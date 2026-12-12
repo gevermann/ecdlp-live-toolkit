@@ -33,19 +33,59 @@ struct EnumParamsHost {
     float max_rem;
 };
 
+struct ProjIdealGPUHost {
+    uint32_t ell;
+    uint32_t s1;
+    uint32_t s2;
+    uint32_t s3;
+    uint32_t lg;
+};
+
+struct Sieve4DParamsHost {
+    int64_t B[16];
+    int32_t H0;
+    int32_t H1;
+    int32_t H2;
+    int32_t H3;
+    int32_t L0;
+    uint32_t n_pg;
+    uint32_t n_pf;
+    uint32_t thresh_g;
+    uint32_t thresh_f;
+    uint32_t max_out;
+    uint32_t n_planes;
+};
+
+struct Sieve4DCandHost {
+    int32_t score;
+    int32_t pad;
+    int64_t c0;
+    int64_t c1;
+    int64_t d0;
+    int64_t d1;
+};
+
 static id<MTLDevice> g_dev = nil;
 static id<MTLCommandQueue> g_queue = nil;
 static id<MTLComputePipelineState> g_pso = nil;
 static id<MTLComputePipelineState> g_pso_enum = nil;
+static id<MTLComputePipelineState> g_pso_sieve4d = nil;
 static id<MTLBuffer> g_primes_buf = nil;
 static id<MTLBuffer> g_combos_buf = nil;
 static id<MTLBuffer> g_in_buf = nil;
 static id<MTLBuffer> g_bases_buf = nil;
 static id<MTLBuffer> g_out_buf = nil;
 static id<MTLBuffer> g_cnt_buf = nil;
+static id<MTLBuffer> g_pg_buf = nil;
+static id<MTLBuffer> g_pf_buf = nil;
+static id<MTLBuffer> g_s4d_out_buf = nil;
+static id<MTLBuffer> g_s4d_cnt_buf = nil;
 static size_t g_in_cap = 0;
 static size_t g_bases_cap = 0;
 static size_t g_out_cap = 0;
+static size_t g_pg_cap = 0;
+static size_t g_pf_cap = 0;
+static size_t g_s4d_out_cap = 0;
 static uint32_t g_n_primes = 0;
 static uint32_t g_n_combos = 0;
 static bool g_metal_tried = false;
@@ -160,6 +200,25 @@ extern "C" int mnt4_metal_init(const char *shader_path) {
         id<MTLFunction> fn_enum = [lib newFunctionWithName:@"stage5a_enum_score_kernel"];
         if (fn_enum) {
             g_pso_enum = [g_dev newComputePipelineStateWithFunction:fn_enum error:&err];
+        }
+        // Also compile sibling sieve4d.metal if present for Stage-5B GPU 4D sieving
+        NSString *s4d_path = [[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"sieve4d.metal"];
+        NSString *s4d_src = [NSString stringWithContentsOfFile:s4d_path encoding:NSUTF8StringEncoding error:nil];
+        if (s4d_src) {
+            id<MTLLibrary> s4d_lib = [g_dev newLibraryWithSource:s4d_src options:opts error:&err];
+            if (s4d_lib) {
+                id<MTLFunction> fn_s4d = [s4d_lib newFunctionWithName:@"sieve4d_kernel"];
+                if (fn_s4d) {
+                    g_pso_sieve4d = [g_dev newComputePipelineStateWithFunction:fn_s4d error:&err];
+                    if (g_pso_sieve4d) {
+                        g_s4d_cnt_buf = [g_dev newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+                    } else {
+                        fprintf(stderr, "[mnt4-metal] sieve4d pipeline error: %s\n", err.localizedDescription.UTF8String);
+                    }
+                }
+            } else {
+                fprintf(stderr, "[mnt4-metal] sieve4d.metal compile failed: %s\n", err.localizedDescription.UTF8String);
+            }
         }
         // Build 36 shortest primitive linear combinations of rows[0..5] (6 single rows + 30 pairs r_i +- r_j)
         // Keeping only shortest combinations keeps nf in 258..274 bits (~4-5x higher smoothness probability!)
@@ -293,5 +352,90 @@ extern "C" int mnt4_metal_enum_score(const int64_t *bases_in, int n_bases, float
             std::memcpy(out_vecs, g_out_buf.contents, (size_t)n * 9 * sizeof(int64_t));
         }
         return n;
+    }
+}
+
+extern "C" int mnt4_metal_sieve4d_available() {
+    return (g_metal_ok && g_pso_sieve4d != nil) ? 1 : 0;
+}
+
+extern "C" int mnt4_metal_sieve_4d(const int64_t *B_flat,
+                                   const ProjIdealGPUHost *pg, int n_pg,
+                                   const ProjIdealGPUHost *pf, int n_pf,
+                                   int H0, int H1, int H2, int H3,
+                                   int thresh_g, int thresh_f,
+                                   int max_out, int64_t *out_coords) {
+    if (!g_metal_ok || !g_pso_sieve4d || max_out <= 0) return -1;
+    int L0 = 2 * H0;
+    if (L0 <= 0 || L0 > 1024 || n_pg <= 0 || n_pg > 4096 || H2 <= 0 || H3 <= 0) return -1;
+    @autoreleasepool {
+        size_t need_pg = (size_t)n_pg * sizeof(ProjIdealGPUHost);
+        if (need_pg > g_pg_cap) {
+            g_pg_buf = [g_dev newBufferWithLength:need_pg options:MTLResourceStorageModeShared];
+            g_pg_cap = need_pg;
+        }
+        std::memcpy(g_pg_buf.contents, pg, need_pg);
+
+        int eff_pf = std::max(1, n_pf);
+        size_t need_pf = (size_t)eff_pf * sizeof(ProjIdealGPUHost);
+        if (need_pf > g_pf_cap) {
+            g_pf_buf = [g_dev newBufferWithLength:need_pf options:MTLResourceStorageModeShared];
+            g_pf_cap = need_pf;
+        }
+        if (n_pf > 0) std::memcpy(g_pf_buf.contents, pf, (size_t)n_pf * sizeof(ProjIdealGPUHost));
+
+        uint32_t raw_cap = (uint32_t)std::max(max_out * 16, 1048576);
+        size_t need_out = (size_t)raw_cap * sizeof(Sieve4DCandHost);
+        if (need_out > g_s4d_out_cap) {
+            g_s4d_out_buf = [g_dev newBufferWithLength:need_out options:MTLResourceStorageModeShared];
+            g_s4d_out_cap = need_out;
+        }
+        uint32_t zero = 0;
+        std::memcpy(g_s4d_cnt_buf.contents, &zero, sizeof(uint32_t));
+
+        uint32_t n_planes = (uint32_t)(H2 + (H3 - 1) * 2 * H2);
+        Sieve4DParamsHost P;
+        for (int i = 0; i < 16; i++) P.B[i] = B_flat[i];
+        P.H0 = H0; P.H1 = H1; P.H2 = H2; P.H3 = H3; P.L0 = L0;
+        P.n_pg = (uint32_t)n_pg; P.n_pf = (uint32_t)n_pf;
+        P.thresh_g = (uint32_t)std::max(0, thresh_g);
+        P.thresh_f = (uint32_t)std::max(0, thresh_f);
+        P.max_out = raw_cap;
+        P.n_planes = n_planes;
+
+        id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:g_pso_sieve4d];
+        [enc setBuffer:g_pg_buf offset:0 atIndex:0];
+        [enc setBuffer:g_pf_buf offset:0 atIndex:1];
+        [enc setBytes:&P length:sizeof(P) atIndex:2];
+        [enc setBuffer:g_s4d_out_buf offset:0 atIndex:3];
+        [enc setBuffer:g_s4d_cnt_buf offset:0 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(n_planes, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+
+        uint32_t cnt = 0;
+        std::memcpy(&cnt, g_s4d_cnt_buf.contents, sizeof(uint32_t));
+        uint32_t n_raw = std::min(cnt, raw_cap);
+        if (n_raw == 0) return 0;
+
+        auto *cands = (Sieve4DCandHost *)g_s4d_out_buf.contents;
+        uint32_t keep = std::min<uint32_t>(n_raw, (uint32_t)max_out);
+        if (n_raw > keep) {
+            std::nth_element(cands, cands + keep, cands + n_raw,
+                             [](const Sieve4DCandHost &a, const Sieve4DCandHost &b) { return a.score > b.score; });
+        }
+        std::sort(cands, cands + keep,
+                  [](const Sieve4DCandHost &a, const Sieve4DCandHost &b) { return a.score > b.score; });
+        for (uint32_t i = 0; i < keep; i++) {
+            out_coords[i * 4 + 0] = cands[i].c0;
+            out_coords[i * 4 + 1] = cands[i].c1;
+            out_coords[i * 4 + 2] = cands[i].d0;
+            out_coords[i * 4 + 3] = cands[i].d1;
+        }
+        return (int)keep;
     }
 }

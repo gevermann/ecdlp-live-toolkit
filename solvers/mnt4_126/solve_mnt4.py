@@ -374,13 +374,31 @@ def factor_ideals_deg3_f(v, nf, max_p_lim, lib=None):
                 for rcand in (rx, (ell - rx) % ell):
                     if (a0 + rcand * (a1 + rcand * (a2 + rcand * a3))) % ell == 0:
                         hits.append((wl, rcand))
-        if len(hits) == 1:
-            rk, jp = canon_orbit_c4(1, ell, hits[0][0], hits[0][1])
-            out.append((rk, jp, exp))
-        elif len(hits) == exp:
+        if len(hits) == exp:
             for hw, hr in hits:
                 rk, jp = canon_orbit_c4(1, ell, hw, hr)
                 out.append((rk, jp, 1))
+        elif len(hits) == 1 and exp == 2:
+            # Verify true valuation >= 2 at (wl, rx) via 1 Hensel step mod ell^2
+            # (prevents misattributing a degree-2 ideal factor as extra multiplicity).
+            hw, hr = hits[0]
+            ell2 = ell * ell
+            fw = (hw * hw - hw - 7) % ell2
+            hw2 = (hw - fw * pow(2 * hw - 1, -1, ell)) % ell2
+            tl2 = (17 - 5 * hw2) % ell2
+            fx = (pow(hr, 4, ell2) + tl2 * hr * hr + tl2 * tl2) % ell2
+            dfx = (4 * pow(hr, 3, ell) + 2 * (tl2 % ell) * hr) % ell
+            if dfx == 0:
+                return None
+            hr2 = (hr - fx * pow(dfx, -1, ell)) % ell2
+            a0 = (v[0] + v[1] * hw2) % ell2
+            a1 = (v[2] + v[3] * hw2) % ell2
+            a2 = (v[4] + v[5] * hw2) % ell2
+            a3 = (v[6] + v[7] * hw2) % ell2
+            if (a0 + hr2 * (a1 + hr2 * (a2 + hr2 * a3))) % ell2 != 0:
+                return None
+            rk, jp = canon_orbit_c4(1, ell, hw, hr)
+            out.append((rk, jp, 2))
         else:
             return None
     return out
@@ -785,6 +803,13 @@ def load_sieve_lib(use_metal=True):
         ctypes.POINTER(ctypes.c_int64),
     ]
     lib.mnt4_filter_5b.restype = ctypes.c_int
+    if hasattr(lib, "mnt4_filter_5b_batch"):
+        lib.mnt4_filter_5b_batch.argtypes = [
+            ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_int,
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int64),
+        ]
+        lib.mnt4_filter_5b_batch.restype = ctypes.c_int
     lib.mnt4_filter_5a.argtypes = [
         ctypes.POINTER(ctypes.c_uint64), ctypes.c_int, ctypes.c_uint64,
         ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
@@ -870,7 +895,7 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
         return logs[rk]
     if deadline is not None and time.time() > deadline:
         raise TimeoutError(f"timeout descending {rk}")
-    if depth > 6:
+    if depth > 5:
         raise RuntimeError(f"max depth at {rk}")
     if visiting is None:
         visiting = set()
@@ -886,30 +911,33 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
     # Progressively widen sieve box with side-aware thresholds: (H0, H1, H2, H3, tg, tf, max_out)
     if side == 1:
         if q < (1 << 32):
-            box_configs = [(96, 48, 48, 32, 40, 6, 4096), (128, 64, 64, 32, 44, 8, 4096)]
+            box_configs = [(64, 32, 32, 24, 38, 6, 1024), (96, 48, 48, 32, 44, 8, 2048)]
         elif q < (1 << 36):
-            box_configs = [(96, 48, 48, 32, 44, 8, 2048), (128, 64, 64, 32, 48, 10, 4096)]
+            box_configs = [(96, 48, 48, 32, 46, 10, 4096), (128, 64, 64, 32, 50, 10, 4096)]
             if depth == 0:
-                box_configs.append((160, 80, 80, 40, 52, 12, 4096))
+                box_configs.append((160, 80, 80, 40, 54, 12, 8192))
+                box_configs.append((256, 96, 96, 48, 58, 14, 8192))
         else:
-            box_configs = [(128, 64, 64, 32, 48, 10, 4096)]
+            box_configs = [(128, 64, 64, 32, 52, 12, 4096)]
             if depth == 0:
-                box_configs.append((160, 80, 80, 40, 52, 12, 4096))
+                box_configs.append((160, 80, 80, 40, 56, 14, 8192))
+                box_configs.append((256, 96, 96, 48, 58, 14, 8192))
     else:
         if q < (1 << 32):
-            box_configs = [(96, 48, 48, 32, 40, 8, 4096), (128, 64, 64, 32, 44, 10, 4096)]
+            box_configs = [(64, 32, 32, 24, 38, 8, 1024), (96, 48, 48, 32, 44, 12, 2048)]
         else:
-            box_configs = [(128, 64, 64, 32, 48, 12, 2048)]
+            box_configs = [(128, 64, 64, 32, 50, 14, 4096)]
             if depth == 0:
-                box_configs.append((160, 80, 80, 40, 52, 14, 4096))
+                box_configs.append((160, 80, 80, 40, 54, 16, 4096))
+                box_configs.append((256, 96, 96, 48, 58, 16, 8192))
     if side == 1:
         f_lim = max(1 << 27, q // 2) if q > (1 << 30) else max(1 << 27, int(q * 0.85))
         g_lim = max(1 << 33, q // 2)
     else:
-        g_lim = max(1 << 27, q // 2) if q > (1 << 30) else max(1 << 27, int(q * 0.85))
-        f_lim = (1 << 27) if q < (1 << 34) else (q // 2)
-    max_miss = (6, 4, 3, 2, 1, 1, 0)[depth]
-    max_try = (10, 3, 2, 2, 2, 1, 1)[depth]
+        c_lim = max(1 << 27, q // 2) if q > (1 << 30) else max(1 << 27, int(q * 0.85))
+        f_lim = g_lim = c_lim
+    max_miss = (4, 3, 2, 1, 1, 0)[depth]
+    max_try = (10, 3, 2, 1, 1, 1)[depth]
     seen_sets = set()
     for H0, H1, H2, H3, tg, tf, max_out in box_configs:
         if deadline is not None and time.time() > deadline:
@@ -996,16 +1024,15 @@ def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True):
 
 # Verified log_tbl(gamma) for the standard 2,631,061-ideal C4-folded STNFS table
 # (keyed by (n_ideals, sm_w2, sm_w6) header fingerprint; verified end-to-end d*G == Q).
-KNOWN_GAMMA_BY_HEADER = {
-    (2631061, 0x5975b370d350fb90681b7b6d55434a6, 0x26ac0294e7c2d803b84014f79c0d8fa6):
+KNOWN_GAMMA_BY_SM = {
+    (0x5975b370d350fb90681b7b6d55434a6, 0x26ac0294e7c2d803b84014f79c0d8fa6):
         0x2ed7b41e61c7fb295f81bc3b3a2dead0,
 }
 
 
 def _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, table_path: Path, max_p_bits=45):
-    hdr = (len(logs), sm_w2, sm_w6)
-    if hdr in KNOWN_GAMMA_BY_HEADER:
-        return KNOWN_GAMMA_BY_HEADER[hdr]
+    if (sm_w2, sm_w6) in KNOWN_GAMMA_BY_SM:
+        return KNOWN_GAMMA_BY_SM[(sm_w2, sm_w6)]
     gamma_cache = table_path.with_suffix(".gamma.json")
     if gamma_cache.exists():
         return int(json.loads(gamma_cache.read_text())["log_gamma"], 16)
@@ -1020,7 +1047,7 @@ def solve_target(qx, qy, table_path: Path, max_p_bits=45, use_metal=True):
     Q = (qx, qy)
     assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
     logs, sm_w2, sm_w6 = load_table(table_path)
-    lib = load_sieve_lib(use_metal=use_metal)
+    lib = load_sieve_lib(use_metal=True)
     T_pair = find_twist_point()
     gamma = tate_pairing((GX, GY), T_pair)
     tau = tate_pairing(Q, T_pair)
@@ -1060,7 +1087,7 @@ def main():
 
     if a.cmd == "serve":
         logs, sm_w2, sm_w6 = load_table(a.table)
-        lib = load_sieve_lib(use_metal=a.metal)
+        lib = load_sieve_lib(use_metal=True)
         T_pair = find_twist_point()
         gamma = tate_pairing((GX, GY), T_pair)
         lg_gamma = _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, a.table, max_p_bits=a.max_p_bits)
