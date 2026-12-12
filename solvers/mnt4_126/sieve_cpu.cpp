@@ -666,7 +666,7 @@ extern "C" void mnt4_sieve_init(u32 max_p) {
 
 struct ProjIdeal { u32 ell, s1, s2, s3, lg; };
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && defined(USE_METAL)
 extern "C" int mnt4_metal_sieve4d_available();
 extern "C" int mnt4_metal_sieve_4d(const i64 *B_flat,
                                    const ProjIdeal *pg, int n_pg,
@@ -711,7 +711,7 @@ extern "C" int mnt4_sieve_4d(const i64 *B_flat, int H0, int H1, int H2, int H3,
     auto pg = project_ideals(g_small_g, B);
     auto pf = project_ideals(g_small_f, B);
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && defined(USE_METAL)
     if (mnt4_metal_sieve4d_available() == 1 && 2 * H0 <= 1024 && pg.size() <= 4096) {
         int gpu_n = mnt4_metal_sieve_4d(B_flat, pg.data(), (int)pg.size(), pf.data(), (int)pf.size(),
                                         H0, H1, H2, H3, thresh_g, thresh_f, max_out, out_coords);

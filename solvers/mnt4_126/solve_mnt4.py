@@ -1047,7 +1047,7 @@ def solve_target(qx, qy, table_path: Path, max_p_bits=45, use_metal=True):
     Q = (qx, qy)
     assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
     logs, sm_w2, sm_w6 = load_table(table_path)
-    lib = load_sieve_lib(use_metal=True)
+    lib = load_sieve_lib(use_metal=use_metal)
     T_pair = find_twist_point()
     gamma = tate_pairing((GX, GY), T_pair)
     tau = tate_pairing(Q, T_pair)
@@ -1069,11 +1069,11 @@ def main():
     p1.add_argument("qy")
     p1.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
     p1.add_argument("--max-p-bits", type=int, default=41)
-    p1.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU Stage 5A pre-filter")
+    p1.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU acceleration (Stage 5A & Stage 5B 4D sieve)")
     p2 = sub.add_parser("serve")
     p2.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
     p2.add_argument("--max-p-bits", type=int, default=41)
-    p2.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU Stage 5A pre-filter")
+    p2.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU acceleration (Stage 5A & Stage 5B 4D sieve)")
     a = ap.parse_args()
 
     if a.cmd == "selftest":
@@ -1087,7 +1087,7 @@ def main():
 
     if a.cmd == "serve":
         logs, sm_w2, sm_w6 = load_table(a.table)
-        lib = load_sieve_lib(use_metal=True)
+        lib = load_sieve_lib(use_metal=a.metal)
         T_pair = find_twist_point()
         gamma = tate_pairing((GX, GY), T_pair)
         lg_gamma = _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, a.table, max_p_bits=a.max_p_bits)
