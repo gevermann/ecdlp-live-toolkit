@@ -664,7 +664,17 @@ extern "C" void mnt4_sieve_init(u32 max_p) {
     }
 }
 
-struct ProjIdeal { u32 ell, s1, s2, s3; u8 lg; };
+struct ProjIdeal { u32 ell, s1, s2, s3, lg; };
+
+#if defined(__APPLE__) && defined(USE_METAL)
+extern "C" int mnt4_metal_sieve4d_available();
+extern "C" int mnt4_metal_sieve_4d(const i64 *B_flat,
+                                   const ProjIdeal *pg, int n_pg,
+                                   const ProjIdeal *pf, int n_pf,
+                                   int H0, int H1, int H2, int H3,
+                                   int thresh_g, int thresh_f,
+                                   int max_out, i64 *out_coords);
+#endif
 
 static std::vector<ProjIdeal> project_ideals(const std::vector<IdealSieve> &src, const i64 B[4][4]) {
     std::vector<ProjIdeal> out;
@@ -700,6 +710,14 @@ extern "C" int mnt4_sieve_4d(const i64 *B_flat, int H0, int H1, int H2, int H3,
 
     auto pg = project_ideals(g_small_g, B);
     auto pf = project_ideals(g_small_f, B);
+
+#if defined(__APPLE__) && defined(USE_METAL)
+    if (mnt4_metal_sieve4d_available() == 1 && 2 * H0 <= 1024 && pg.size() <= 4096) {
+        int gpu_n = mnt4_metal_sieve_4d(B_flat, pg.data(), (int)pg.size(), pf.data(), (int)pf.size(),
+                                        H0, H1, H2, H3, thresh_g, thresh_f, max_out, out_coords);
+        if (gpu_n >= 0) return gpu_n;
+    }
+#endif
 
     if (nthreads <= 0) nthreads = (int)std::max(1u, std::thread::hardware_concurrency());
     int L0 = 2 * H0;
@@ -1068,24 +1086,26 @@ static bool is_smooth_u256(u64 v[4], u64 max_p, int side, u32 rho_steps, int max
     return true;
 }
 
-extern "C" int mnt4_filter_5b(const i64 *in_coords, int nc, int side, u64 q, u64 max_p_f, u64 max_p_g,
-                              u32 rho_steps, int nthreads, i64 *out_coords) {
+extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 q, u64 max_p_f, u64 max_p_g,
+                                    u32 rho_steps, int max_hits, int nthreads, i64 *out_coords) {
     init_sp_primes();
     if (nthreads <= 0) nthreads = (int)std::max(1u, std::thread::hardware_concurrency());
     std::vector<std::vector<int>> keep(nthreads);
     std::atomic<int> total_hits{0};
     auto worker = [&](int tid) {
         auto &loc = keep[tid];
-        for (int idx = tid; idx < nc && total_hits.load(std::memory_order_relaxed) < 24; idx += nthreads) {
+        for (int idx = tid; idx < nc && (max_hits <= 0 || total_hits.load(std::memory_order_relaxed) < max_hits); idx += nthreads) {
             i64 c0 = in_coords[idx*4], c1 = in_coords[idx*4+1], d0 = in_coords[idx*4+2], d1 = in_coords[idx*4+3];
             u64 ng[4], nf[4], tmp[4];
             eval_norms_u256(c0, c1, d0, d1, ng, nf);
-            if (side == 1) {
-                if (divmod_u256_u64(nf, q, tmp) != 0) continue;
-                for (int i = 0; i < 4; i++) nf[i] = tmp[i];
-            } else {
-                if (divmod_u256_u64(ng, q, tmp) != 0) continue;
-                for (int i = 0; i < 4; i++) ng[i] = tmp[i];
+            if (q > 1) {
+                if (side == 1) {
+                    if (divmod_u256_u64(nf, q, tmp) != 0) continue;
+                    for (int i = 0; i < 4; i++) nf[i] = tmp[i];
+                } else {
+                    if (divmod_u256_u64(ng, q, tmp) != 0) continue;
+                    for (int i = 0; i < 4; i++) ng[i] = tmp[i];
+                }
             }
             int max_cb = 185;
             if (!is_smooth_u256(nf, max_p_f, 1, rho_steps, max_cb)) continue;
@@ -1105,6 +1125,11 @@ extern "C" int mnt4_filter_5b(const i64 *in_coords, int nc, int side, u64 q, u64
         }
     }
     return out_n;
+}
+
+extern "C" int mnt4_filter_5b(const i64 *in_coords, int nc, int side, u64 q, u64 max_p_f, u64 max_p_g,
+                              u32 rho_steps, int nthreads, i64 *out_coords) {
+    return mnt4_filter_5b_batch(in_coords, nc, side, q, max_p_f, max_p_g, rho_steps, 24, nthreads, out_coords);
 }
 
 // 12-thread C++ Stage-5A smoothness filter on <= 253-bit cofactors (already trial-divided by small primes)

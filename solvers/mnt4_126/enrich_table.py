@@ -1,17 +1,27 @@
 #!/usr/bin/env python3
 """Incremental MNT4-126 STNFS table enricher (clean-room MIT, zero linear algebra).
 
-Fills missing ideals in [min_p, max_p] (default 2^23..2^27) by finding direct 0-child
-4D special-q relations against the existing 2,631,061-ideal base table and appending
-verified 32-byte records (<4B3I2Q>) to <table_stem>.extra.bin.
+Supports two modes:
+  --mode harvest  (default, ~50-100x faster):
+      Sweeps small-norm 4D lattices (I_4 and known small special-q lattices from the
+      existing table) with mnt4_filter_5b_batch (uncapped hits) and resolves every
+      1-missing-ideal relation directly plus 2-missing-ideal relations via a BFS
+      snowball queue. Every 0-missing relation and redundant snowball edge is checked
+      modulo R as a continuous online algebraic invariant.
+  --mode targeted:
+      Iterates missing C4-canonical ideals in [min_p, max_p] and searches each
+      ideal's own 4D special-q lattice for a direct 0-child relation.
 
 The original base table (mnt4_126_fb_logs.bin) is never modified, keeping its SHA-256
-intact. solve_mnt4.py automatically loads <table_stem>.extra.bin if present.
+intact. Verified 32-byte records (<4B3I2Q>) are appended to <table_stem>.extra.bin,
+which solve_mnt4.py automatically loads if present.
 
 Usage:
-  python3 solvers/mnt4_126/enrich_table.py [--min-p 8388608] [--max-p 134217728] [--threads 8]
+  python3 solvers/mnt4_126/enrich_table.py --mode harvest --threads 6 --nice 15
+  python3 solvers/mnt4_126/enrich_table.py --mode targeted --min-p 8388608 --max-p 134217728
 """
 import argparse
+from collections import defaultdict, deque
 import ctypes
 import math
 import os
@@ -25,10 +35,11 @@ ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 import solve_mnt4 as sm  # noqa: E402
 
+MAX_STORABLE_ELL = (1 << 32) - 1
+
 
 def iter_missing_ideals(min_p: int, max_p: int, side_filter: str, logs: dict):
     """Yield missing C4-canonical ideals (side, ell, rw, rr) in [min_p, max_p]."""
-    # Segmented sieve in 1M chunks so memory stays tiny
     seg = 1_000_000
     small_lim = int(math.isqrt(max_p)) + 1
     base_primes = sm._sieve_primes(small_lim)
@@ -119,12 +130,223 @@ def try_direct_solve(rk, logs, sm_w2, sm_w6, lib, nthreads):
     return None
 
 
+def _write_record(ef, rk, val: int):
+    sd, ell, rw, rr = rk
+    ef.write(struct.pack("<4B3I2Q", sd, 0, 0, 0, ell, rw, rr, val & ((1 << 64) - 1), val >> 64))
+
+
+def _record_and_cascade(rk, val: int, logs: dict, pending: dict, ef, stats: dict, max_ideals: int):
+    """Store rk -> val, persist to .extra.bin, and BFS-cascade into 2-missing pending edges."""
+    if rk in logs or rk[1] > MAX_STORABLE_ELL:
+        return 0
+    q = deque([(rk, val, False)])
+    newly = 0
+    while q:
+        cur_k, cur_v, from_cascade = q.popleft()
+        if cur_k in logs:
+            if logs[cur_k] != cur_v:
+                raise RuntimeError(f"Algebraic mismatch on {cur_k}: {logs[cur_k]:#x} != {cur_v:#x}")
+            continue
+        logs[cur_k] = cur_v
+        _write_record(ef, cur_k, cur_v)
+        newly += 1
+        stats["added"] += 1
+        if from_cascade:
+            stats["cascaded"] += 1
+        if cur_k[1] > stats["max_ell"]:
+            stats["max_ell"] = cur_k[1]
+        edges = pending.pop(cur_k, None)
+        if edges:
+            for other_k, c_self, c_other, rhs in edges:
+                rem = (rhs - c_self * cur_v) % sm.R
+                other_v = (rem * pow(c_other, -1, sm.R)) % sm.R
+                if other_k in logs:
+                    if logs[other_k] != other_v:
+                        raise RuntimeError(
+                            f"Snowball consistency mismatch on {other_k}: {logs[other_k]:#x} != {other_v:#x}"
+                        )
+                    stats["checked"] += 1
+                elif other_k[1] <= MAX_STORABLE_ELL:
+                    q.append((other_k, other_v, True))
+        if max_ideals and stats["added"] >= max_ideals:
+            break
+    return newly
+
+
+def _process_harvest_batch(B, box, thresh_g, thresh_f, side, q, lim, rho_steps, max_out,
+                           logs, sm_w2, sm_w6, lib, nthreads, pending, max_pending, ef, stats, max_ideals):
+    """Sieve one 4D lattice, filter all smooth relations, and harvest 1- and 2-missing ideals."""
+    H0, H1, H2, H3 = box
+    B_flat = (ctypes.c_int64 * 16)(*[B[i][j] for i in range(4) for j in range(4)])
+    out_buf = (ctypes.c_int64 * (4 * max_out))()
+    nc = lib.mnt4_sieve_4d(B_flat, H0, H1, H2, H3, thresh_g, thresh_f, max_out, nthreads, out_buf)
+    if nc == 0:
+        return 0
+    filt_buf = (ctypes.c_int64 * (4 * nc))()
+    nf_ok = lib.mnt4_filter_5b_batch(
+        out_buf, nc, side, ctypes.c_uint64(q), ctypes.c_uint64(lim), ctypes.c_uint64(lim),
+        rho_steps, 0, nthreads, filt_buf,
+    )
+    stats["sieved"] += nc
+    stats["smooth"] += nf_ok
+    added_here = 0
+    for idx in range(nf_ok):
+        c0, c1, d0, d1 = filt_buf[idx*4], filt_buf[idx*4+1], filt_buf[idx*4+2], filt_buf[idx*4+3]
+        ng, nf = sm.eval_norms(c0, c1, d0, d1)
+        f_id = sm.factor_ideals(c0, c1, d0, d1, 1, nf, lim, lib=lib, rho_steps=rho_steps)
+        if f_id is None:
+            continue
+        g_id = sm.factor_ideals(c0, c1, d0, d1, 0, ng, lim, lib=lib, rho_steps=rho_steps)
+        if g_id is None:
+            continue
+        coeffs = {}
+        for k, jp, exp in g_id:
+            coeffs[k] = (coeffs.get(k, 0) + exp * sm.W4_POW[jp]) % sm.R
+        for k, jp, exp in f_id:
+            coeffs[k] = (coeffs.get(k, 0) - exp * sm.W4_POW[jp]) % sm.R
+        s2, s6 = sm.sm_lf_26(c0, c1, d0, d1)
+        rhs = (s2 * sm_w2 + s6 * sm_w6) % sm.R
+        missing = []
+        for k, c in coeffs.items():
+            if c == 0:
+                continue
+            v = logs.get(k)
+            if v is not None:
+                rhs = (rhs - c * v) % sm.R
+            else:
+                missing.append((k, c))
+        nm = len(missing)
+        if nm == 0:
+            if rhs != 0:
+                raise RuntimeError(f"0-missing relation check failed at {(c0, c1, d0, d1)}: rhs={rhs:#x}")
+            stats["checked"] += 1
+        elif nm == 1:
+            k0, c0_coef = missing[0]
+            if k0[1] <= MAX_STORABLE_ELL:
+                val = (rhs * pow(c0_coef, -1, sm.R)) % sm.R
+                added_here += _record_and_cascade(k0, val, logs, pending, ef, stats, max_ideals)
+                if max_ideals and stats["added"] >= max_ideals:
+                    break
+        elif nm == 2 and stats["pending_edges"] < max_pending:
+            (k0, c0_coef), (k1, c1_coef) = missing
+            if k0[1] <= MAX_STORABLE_ELL and k1[1] <= MAX_STORABLE_ELL:
+                pending[k0].append((k1, c0_coef, c1_coef, rhs))
+                pending[k1].append((k0, c1_coef, c0_coef, rhs))
+                stats["pending_edges"] += 1
+    return added_here
+
+
+def run_harvest(a, logs, sm_w2, sm_w6, lib, extra_path: Path):
+    """High-throughput relation harvester + 2-missing snowball solver."""
+    if not hasattr(lib, "mnt4_filter_5b_batch"):
+        raise RuntimeError("libsieve_mnt4 is missing mnt4_filter_5b_batch; rebuild with make -C solvers/mnt4_126")
+    lim = min(a.lim, MAX_STORABLE_ELL)
+    pending = defaultdict(list)
+    stats = {"added": 0, "cascaded": 0, "checked": 0, "sieved": 0, "smooth": 0, "pending_edges": 0, "max_ell": 0}
+    t0 = time.time()
+    last_log = t0
+
+    # Collect known small side=0 ideals from the loaded table to sweep as fresh small-norm lattices
+    known_q = sorted(
+        (rk for rk in logs.keys() if rk[0] == 0 and a.start_q <= rk[1] <= a.max_q),
+        key=lambda rk: rk[1],
+    )
+    print(
+        f"[harvest] starting: lim={lim:,} threads={a.threads} known_q={len(known_q):,} "
+        f"(q in [{a.start_q:,}, {a.max_q:,}]) -> {extra_path}",
+        flush=True,
+    )
+
+    with open(extra_path, "ab") as ef:
+        # Phase 0: I_4 skewed box (smallest norms in the entire number field)
+        if a.start_q <= 1:
+            I4 = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+            _process_harvest_batch(
+                I4, (512, 128, 12, 12), 34, 6, 0, 1, lim, 12000, 65536,
+                logs, sm_w2, sm_w6, lib, a.threads, pending, a.max_pending, ef, stats, a.max_ideals,
+            )
+            ef.flush()
+            el = time.time() - t0
+            print(
+                f"[harvest] I_4 box done in {el:.1f}s: +{stats['added']:,} ideals "
+                f"(cascade={stats['cascaded']:,}, smooth={stats['smooth']:,}, "
+                f"checked={stats['checked']:,}, pending={len(pending):,}, total={len(logs):,})",
+                flush=True,
+            )
+
+        # Phase 1: sweep known small side=0 special-q lattices (infinite supply of fresh tiny norms)
+        for qi, rk in enumerate(known_q, 1):
+            if a.max_ideals and stats["added"] >= a.max_ideals:
+                break
+            side, q, wq, rq = rk
+            B = sm.lll_4d_q(q, wq, rq)
+            _process_harvest_batch(
+                B, (64, 48, 24, 16), 38, 6, side, q, lim, 4000, 4096,
+                logs, sm_w2, sm_w6, lib, a.threads, pending, a.max_pending, ef, stats, a.max_ideals,
+            )
+            now = time.time()
+            if qi % 10 == 0 or now - last_log >= 15.0:
+                ef.flush()
+                last_log = now
+                el = now - t0
+                print(
+                    f"[harvest] q#{qi:,} (q={q:,}): +{stats['added']:,} ideals ({stats['added']/el:.1f}/s, "
+                    f"cascade={stats['cascaded']:,}, smooth={stats['smooth']:,}, checked={stats['checked']:,}, "
+                    f"pending_keys={len(pending):,}, total={len(logs):,})",
+                    flush=True,
+                )
+        ef.flush()
+
+    el = time.time() - t0
+    print(
+        f"[harvest] done: +{stats['added']:,} ideals in {el:.1f}s ({stats['added']/max(el, 1e-6):.1f}/s, "
+        f"cascade={stats['cascaded']:,}, checked={stats['checked']:,}, total={len(logs):,})",
+        flush=True,
+    )
+
+
+def run_targeted(a, logs, sm_w2, sm_w6, lib, extra_path: Path):
+    """Targeted sweep over missing ideals in [min_p, max_p]."""
+    print(
+        f"[enrich] starting targeted sweep [{a.min_p:,}, {a.max_p:,}] side={a.side} threads={a.threads} -> {extra_path}",
+        flush=True,
+    )
+    t0 = time.time()
+    tried = 0
+    added = 0
+    with open(extra_path, "ab") as ef:
+        for rk in iter_missing_ideals(a.min_p, a.max_p, a.side, logs):
+            tried += 1
+            val = try_direct_solve(rk, logs, sm_w2, sm_w6, lib, a.threads)
+            if val is not None:
+                logs[rk] = val
+                _write_record(ef, rk, val)
+                added += 1
+                if added % 25 == 0:
+                    ef.flush()
+                    el = time.time() - t0
+                    print(
+                        f"[enrich] +{added:,} ideals ({added / el:.1f}/s, tried={tried:,}, hit={100*added/tried:.1f}%, cur_p={rk[1]:,}, total={len(logs):,})",
+                        flush=True,
+                    )
+                if a.max_ideals and added >= a.max_ideals:
+                    break
+        ef.flush()
+    el = time.time() - t0
+    print(f"[enrich] done: +{added:,} ideals in {el:.1f}s ({added / max(el, 1e-6):.1f}/s, total={len(logs):,})", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description="Enrich MNT4-126 STNFS log table with missing ideals")
+    ap.add_argument("--mode", choices=("harvest", "targeted"), default="harvest")
     ap.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
-    ap.add_argument("--min-p", type=int, default=1 << 23)
-    ap.add_argument("--max-p", type=int, default=1 << 27)
-    ap.add_argument("--side", choices=("both", "0", "1"), default="both")
+    ap.add_argument("--lim", type=int, default=1 << 28, help="Max prime bound for harvested ideals (harvest mode)")
+    ap.add_argument("--start-q", type=int, default=0, help="Min known special-q to sweep (0 includes I_4 box)")
+    ap.add_argument("--max-q", type=int, default=1 << 22, help="Max known special-q to sweep (harvest mode)")
+    ap.add_argument("--max-pending", type=int, default=400_000, help="Max 2-missing relations cached for snowball")
+    ap.add_argument("--min-p", type=int, default=1 << 23, help="Min prime (targeted mode)")
+    ap.add_argument("--max-p", type=int, default=1 << 27, help="Max prime (targeted mode)")
+    ap.add_argument("--side", choices=("both", "0", "1"), default="both", help="Ideal side (targeted mode)")
     ap.add_argument("--threads", type=int, default=max(2, (os.cpu_count() or 8) - 2))
     ap.add_argument("--max-ideals", type=int, default=0, help="Stop after adding N ideals (0 = unlimited)")
     ap.add_argument("--nice", type=int, default=15)
@@ -138,34 +360,10 @@ def main():
     logs, sm_w2, sm_w6 = sm.load_table(a.table)
     lib = sm.load_sieve_lib(use_metal=False)
     extra_path = a.table.with_suffix(".extra.bin")
-    print(
-        f"[enrich] starting sweep [{a.min_p:,}, {a.max_p:,}] side={a.side} threads={a.threads} -> {extra_path}",
-        flush=True,
-    )
-    t0 = time.time()
-    tried = 0
-    added = 0
-    with open(extra_path, "ab") as ef:
-        for rk in iter_missing_ideals(a.min_p, a.max_p, a.side, logs):
-            tried += 1
-            val = try_direct_solve(rk, logs, sm_w2, sm_w6, lib, a.threads)
-            if val is not None:
-                logs[rk] = val
-                sd, ell, rw, rr = rk
-                ef.write(struct.pack("<4B3I2Q", sd, 0, 0, 0, ell, rw, rr, val & ((1 << 64) - 1), val >> 64))
-                added += 1
-                if added % 25 == 0:
-                    ef.flush()
-                    el = time.time() - t0
-                    print(
-                        f"[enrich] +{added:,} ideals ({added / el:.1f}/s, tried={tried:,}, hit={100*added/tried:.1f}%, cur_p={ell:,}, total={len(logs):,})",
-                        flush=True,
-                    )
-                if a.max_ideals and added >= a.max_ideals:
-                    break
-        ef.flush()
-    el = time.time() - t0
-    print(f"[enrich] done: +{added:,} ideals in {el:.1f}s ({added / max(el, 1e-6):.1f}/s, total={len(logs):,})", flush=True)
+    if a.mode == "harvest":
+        run_harvest(a, logs, sm_w2, sm_w6, lib, extra_path)
+    else:
+        run_targeted(a, logs, sm_w2, sm_w6, lib, extra_path)
 
 
 if __name__ == "__main__":

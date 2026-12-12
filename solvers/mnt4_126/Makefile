@@ -32,7 +32,7 @@ METAL_FLAGS :=
 ifeq ($(UNAME_S),Darwin)
   ifneq ($(NO_METAL),1)
     METAL_SRCS := stage5a_metal.mm
-    METAL_FLAGS := -framework Metal -framework Foundation -fobjc-arc
+    METAL_FLAGS := -DUSE_METAL -framework Metal -framework Foundation -fobjc-arc
   endif
 endif
 
