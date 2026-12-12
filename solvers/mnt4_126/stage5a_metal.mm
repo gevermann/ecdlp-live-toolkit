@@ -14,6 +14,7 @@
 struct SplitPrimeHost {
     uint32_t p;
     float log2p;
+    uint64_t barrett;
 };
 
 struct ScoreParamsHost {
@@ -23,16 +24,30 @@ struct ScoreParamsHost {
     float max_rem;
 };
 
+struct EnumParamsHost {
+    uint32_t n_bases;
+    uint32_t n_combos;
+    uint32_t n_primes;
+    uint32_t max_out;
+    float max_nb;
+    float max_rem;
+};
+
 static id<MTLDevice> g_dev = nil;
 static id<MTLCommandQueue> g_queue = nil;
 static id<MTLComputePipelineState> g_pso = nil;
+static id<MTLComputePipelineState> g_pso_enum = nil;
 static id<MTLBuffer> g_primes_buf = nil;
+static id<MTLBuffer> g_combos_buf = nil;
 static id<MTLBuffer> g_in_buf = nil;
+static id<MTLBuffer> g_bases_buf = nil;
 static id<MTLBuffer> g_out_buf = nil;
 static id<MTLBuffer> g_cnt_buf = nil;
 static size_t g_in_cap = 0;
+static size_t g_bases_cap = 0;
 static size_t g_out_cap = 0;
 static uint32_t g_n_primes = 0;
+static uint32_t g_n_combos = 0;
 static bool g_metal_tried = false;
 static bool g_metal_ok = false;
 
@@ -77,10 +92,14 @@ static std::vector<SplitPrimeHost> build_f_split_primes(uint32_t max_count) {
 
     std::vector<SplitPrimeHost> out;
     out.reserve(max_count);
+    auto make_sp = [](uint32_t p) -> SplitPrimeHost {
+        uint64_t mu = (uint64_t)(((__uint128_t)1 << 64) / p);
+        return {p, std::log2f((float)p), mu};
+    };
     for (uint32_t p = 2; p <= LIM && out.size() < max_count; p++) {
         if (!is_p[p]) continue;
         if (p <= 37) {
-            out.push_back({p, std::log2f((float)p)});
+            out.push_back(make_sp(p));
             continue;
         }
         if (p % 6 != 1) continue;
@@ -102,7 +121,7 @@ static std::vector<SplitPrimeHost> build_f_split_primes(uint32_t max_count) {
             if (powmod64_m((om0 * tl) % p, (p - 1) >> 1, p) == 1 ||
                 powmod64_m((om1 * tl) % p, (p - 1) >> 1, p) == 1) split = true;
         }
-        if (split) out.push_back({p, std::log2f((float)p)});
+        if (split) out.push_back(make_sp(p));
     }
     return out;
 }
@@ -138,7 +157,32 @@ extern "C" int mnt4_metal_init(const char *shader_path) {
             fprintf(stderr, "[mnt4-metal] pipeline error: %s\n", err.localizedDescription.UTF8String);
             return 0;
         }
-        auto ps = build_f_split_primes(160);
+        id<MTLFunction> fn_enum = [lib newFunctionWithName:@"stage5a_enum_score_kernel"];
+        if (fn_enum) {
+            g_pso_enum = [g_dev newComputePipelineStateWithFunction:fn_enum error:&err];
+        }
+        // Build 36 shortest primitive linear combinations of rows[0..5] (6 single rows + 30 pairs r_i +- r_j)
+        // Keeping only shortest combinations keeps nf in 258..274 bits (~4-5x higher smoothness probability!)
+        std::vector<int8_t> combos;
+        auto add_c = [&](int8_t a0, int8_t a1, int8_t a2, int8_t a3, int8_t a4, int8_t a5) {
+            combos.push_back(a0); combos.push_back(a1); combos.push_back(a2);
+            combos.push_back(a3); combos.push_back(a4); combos.push_back(a5);
+        };
+        for (int i = 0; i < 6; i++) {
+            int8_t v[6] = {0,0,0,0,0,0}; v[i] = 1;
+            add_c(v[0],v[1],v[2],v[3],v[4],v[5]);
+        }
+        for (int i = 0; i < 6; i++) for (int j = i + 1; j < 6; j++) {
+            int8_t vp[6] = {0,0,0,0,0,0}, vm[6] = {0,0,0,0,0,0};
+            vp[i] = 1; vp[j] = 1; vm[i] = 1; vm[j] = -1;
+            add_c(vp[0],vp[1],vp[2],vp[3],vp[4],vp[5]);
+            add_c(vm[0],vm[1],vm[2],vm[3],vm[4],vm[5]);
+        }
+        g_n_combos = (uint32_t)(combos.size() / 6);
+        g_combos_buf = [g_dev newBufferWithBytes:combos.data()
+                                          length:combos.size()
+                                         options:MTLResourceStorageModeShared];
+        auto ps = build_f_split_primes(256);
         g_n_primes = (uint32_t)ps.size();
         g_primes_buf = [g_dev newBufferWithBytes:ps.data()
                                           length:ps.size() * sizeof(SplitPrimeHost)
@@ -189,6 +233,55 @@ extern "C" int mnt4_metal_score(const int64_t *in_vecs, int n_vecs, float max_re
         MTLSize grid = MTLSizeMake((NSUInteger)n_vecs, 1, 1);
         MTLSize group = MTLSizeMake(tg, 1, 1);
         [enc dispatchThreads:grid threadsPerThreadgroup:group];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+
+        uint32_t cnt = 0;
+        std::memcpy(&cnt, g_cnt_buf.contents, sizeof(uint32_t));
+        int n = (int)std::min<uint32_t>(cnt, (uint32_t)max_out);
+        if (n > 0) {
+            std::memcpy(out_vecs, g_out_buf.contents, (size_t)n * 9 * sizeof(int64_t));
+        }
+        return n;
+    }
+}
+
+// Enumerate 128 small linear combinations per LLL basis + Barrett-score 256 f-split primes on Metal GPU.
+// bases_in: n_bases * 49 int64_t (gid, rows[0..5][0..7]).
+// out_vecs: max_out * 9 int64_t (gid, v[0..7]).
+extern "C" int mnt4_metal_enum_score(const int64_t *bases_in, int n_bases, float max_nb,
+                                     float max_rem, int max_out, int64_t *out_vecs) {
+    if (!g_metal_ok || !g_pso_enum || n_bases <= 0 || max_out <= 0) return 0;
+    @autoreleasepool {
+        size_t need_b = (size_t)n_bases * 49 * sizeof(int64_t);
+        if (need_b > g_bases_cap) {
+            g_bases_buf = [g_dev newBufferWithLength:need_b options:MTLResourceStorageModeShared];
+            g_bases_cap = need_b;
+        }
+        size_t need_out = (size_t)max_out * 9 * sizeof(int64_t);
+        if (need_out > g_out_cap) {
+            g_out_buf = [g_dev newBufferWithLength:need_out options:MTLResourceStorageModeShared];
+            g_out_cap = need_out;
+        }
+        std::memcpy(g_bases_buf.contents, bases_in, need_b);
+        uint32_t zero = 0;
+        std::memcpy(g_cnt_buf.contents, &zero, sizeof(uint32_t));
+
+        EnumParamsHost P = {(uint32_t)n_bases, g_n_combos, g_n_primes, (uint32_t)max_out, max_nb, max_rem};
+        id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        [enc setComputePipelineState:g_pso_enum];
+        [enc setBuffer:g_bases_buf offset:0 atIndex:0];
+        [enc setBuffer:g_combos_buf offset:0 atIndex:1];
+        [enc setBuffer:g_primes_buf offset:0 atIndex:2];
+        [enc setBytes:&P length:sizeof(P) atIndex:3];
+        [enc setBuffer:g_out_buf offset:0 atIndex:4];
+        [enc setBuffer:g_cnt_buf offset:0 atIndex:5];
+
+        NSUInteger total = (NSUInteger)n_bases * g_n_combos;
+        NSUInteger tg = std::min<NSUInteger>(g_pso_enum.maxTotalThreadsPerThreadgroup, 256);
+        [enc dispatchThreads:MTLSizeMake(total, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];

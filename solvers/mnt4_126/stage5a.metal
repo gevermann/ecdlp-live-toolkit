@@ -1,7 +1,7 @@
 // Clean-room MIT Apple Metal compute shader for MNT4-126 Stage-5A degree-3 norm smoothness scoring.
-// Pure lockstep integer arithmetic: each GPU thread evaluates N_f(v) mod p across the first
-// N_PRIMES f-side split primes (stored in constant memory) and emits vectors whose remaining
-// bit-length (log2(|N_f(v)|) - sum log2(p)) is below max_rem into shared Unified Memory.
+// Pure lockstep integer arithmetic using Barrett reduction (zero hardware % divisions):
+// each GPU thread evaluates N_f(v) mod p across N_PRIMES f-side split primes in constant memory
+// and emits vectors whose remaining bit-length (log2(|N_f(v)|) - sum log2(p)) <= max_rem.
 
 #include <metal_stdlib>
 using namespace metal;
@@ -9,6 +9,7 @@ using namespace metal;
 struct SplitPrime {
     uint32_t p;
     float log2p;
+    uint64_t barrett; // floor(2^64 / p)
 };
 
 struct ScoreParams {
@@ -18,12 +19,19 @@ struct ScoreParams {
     float max_rem;
 };
 
+static inline uint32_t barrett_mod(uint64_t x, uint32_t p, uint64_t mu) {
+    uint64_t q = mulhi(x, mu);
+    uint64_t r = x - q * (uint64_t)p;
+    if (r >= p) r -= p;
+    if (r >= p) r -= p;
+    return (uint32_t)r;
+}
+
 static inline void k2m_f(float a0, float a1, float b0, float b1, thread float &r0, thread float &r1) {
     r0 = a0 * b0 + 7.0f * a1 * b1;
     r1 = a0 * b1 + a1 * b0 + a1 * b1;
 }
 
-// Homogeneous degree-8 norm log2(|N_f(v)|), scaled by 2^-32 per coord to stay inside fp32 range.
 static inline float approx_nf_deg3_bits_f(const thread int64_t v[8]) {
     const float S = 2.3283064365386963e-10f; // 2^-32
     float a[8];
@@ -56,54 +64,62 @@ static inline float approx_nf_deg3_bits_f(const thread int64_t v[8]) {
     return log2(nf) + 256.0f;
 }
 
-static inline void km32(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1,
-                        uint32_t p, thread uint32_t &r0, thread uint32_t &r1) {
+static inline void km32b(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1,
+                         uint32_t p, uint64_t mu, thread uint32_t &r0, thread uint32_t &r1) {
     uint64_t t0 = (uint64_t)a0 * b0 + 7ULL * (uint64_t)a1 * b1;
     uint64_t t1 = (uint64_t)a0 * b1 + (uint64_t)a1 * b0 + (uint64_t)a1 * b1;
-    r0 = (uint32_t)(t0 % p);
-    r1 = (uint32_t)(t1 % p);
+    r0 = barrett_mod(t0, p, mu);
+    r1 = barrett_mod(t1, p, mu);
 }
 
-static inline uint32_t nf_deg3_mod_p(const thread int64_t v[8], uint32_t p) {
+static inline uint32_t nf_deg3_mod_p_b(const thread int64_t v[8], uint32_t p, uint64_t mu) {
     uint32_t a[8];
-    int64_t sp = (int64_t)p;
     for (int i = 0; i < 8; i++) {
-        int64_t r = v[i] % sp;
-        a[i] = (uint32_t)(r < 0 ? r + sp : r);
+        int64_t vi = v[i];
+        if (vi >= 0) {
+            a[i] = barrett_mod((uint64_t)vi, p, mu);
+        } else {
+            uint32_t r = barrett_mod((uint64_t)(-vi), p, mu);
+            a[i] = r ? (p - r) : 0u;
+        }
     }
     uint32_t c00, c01, t0, t1, t2, t3, c10, c11, c20, c21, c30, c31;
-    km32(a[0], a[1], a[0], a[1], p, c00, c01);
-    km32(a[0], a[1], a[4], a[5], p, t0, t1);
-    km32(a[2], a[3], a[2], a[3], p, t2, t3);
-    c10 = (2u * t0 + p - t2) % p;
-    c11 = (2u * t1 + p - t3) % p;
-    km32(a[4], a[5], a[4], a[5], p, t0, t1);
-    km32(a[2], a[3], a[6], a[7], p, t2, t3);
-    c20 = (t0 + 2u * (p - t2)) % p;
-    c21 = (t1 + 2u * (p - t3)) % p;
-    km32(a[6], a[7], a[6], a[7], p, t0, t1);
-    c30 = (p - t0) % p;
-    c31 = (p - t1) % p;
-    uint32_t tau0 = 17u % p, tau1 = (p - (5u % p)) % p;
-    uint32_t tau20 = 464u % p, tau21 = (p - (145u % p)) % p;
-    uint32_t tau30 = 12963u % p, tau31 = (p - (4060u % p)) % p;
+    km32b(a[0], a[1], a[0], a[1], p, mu, c00, c01);
+    km32b(a[0], a[1], a[4], a[5], p, mu, t0, t1);
+    km32b(a[2], a[3], a[2], a[3], p, mu, t2, t3);
+    c10 = barrett_mod((uint64_t)(2u * t0 + p - t2), p, mu);
+    c11 = barrett_mod((uint64_t)(2u * t1 + p - t3), p, mu);
+    km32b(a[4], a[5], a[4], a[5], p, mu, t0, t1);
+    km32b(a[2], a[3], a[6], a[7], p, mu, t2, t3);
+    c20 = barrett_mod((uint64_t)(t0 + 2u * (p - t2)), p, mu);
+    c21 = barrett_mod((uint64_t)(t1 + 2u * (p - t3)), p, mu);
+    km32b(a[6], a[7], a[6], a[7], p, mu, t0, t1);
+    c30 = t0 ? (p - t0) : 0u;
+    c31 = t1 ? (p - t1) : 0u;
+    uint32_t tau0 = barrett_mod(17ULL, p, mu);
+    uint32_t tau1 = barrett_mod((uint64_t)(p - barrett_mod(5ULL, p, mu)), p, mu);
+    uint32_t tau20 = barrett_mod(464ULL, p, mu);
+    uint32_t tau21 = barrett_mod((uint64_t)(p - barrett_mod(145ULL, p, mu)), p, mu);
+    uint32_t tau30 = barrett_mod(12963ULL, p, mu);
+    uint32_t tau31 = barrett_mod((uint64_t)(p - barrett_mod(4060ULL, p, mu)), p, mu);
     uint32_t u0, u1, w0, w1, z0, z1;
-    km32(c20, c21, tau20, tau21, p, u0, u1);
-    km32(c30, c31, tau30, tau31, p, w0, w1);
-    km32(c20, c21, tau0, tau1, p, z0, z1);
-    uint32_t p00 = (c00 + p - u0 + w0) % p;
-    uint32_t p01 = (c01 + p - u1 + w1) % p;
-    uint32_t p10 = (c10 + p - z0) % p;
-    uint32_t p11 = (c11 + p - z1) % p;
-    km32(p00, p01, p00, p01, p, t0, t1);
-    km32(p00, p01, p10, p11, p, u0, u1);
-    km32(u0, u1, tau0, tau1, p, w0, w1);
-    km32(p10, p11, p10, p11, p, u0, u1);
-    km32(u0, u1, tau20, tau21, p, z0, z1);
-    uint32_t n0 = (t0 + p - w0 + z0) % p;
-    uint32_t n1 = (t1 + p - w1 + z1) % p;
-    uint64_t val = (uint64_t)n0 * n0 + (uint64_t)n0 * n1 + (uint64_t)(p - (7u % p)) * n1 * n1;
-    return (uint32_t)(val % p);
+    km32b(c20, c21, tau20, tau21, p, mu, u0, u1);
+    km32b(c30, c31, tau30, tau31, p, mu, w0, w1);
+    km32b(c20, c21, tau0, tau1, p, mu, z0, z1);
+    uint32_t p00 = barrett_mod((uint64_t)(c00 + p - u0 + w0), p, mu);
+    uint32_t p01 = barrett_mod((uint64_t)(c01 + p - u1 + w1), p, mu);
+    uint32_t p10 = barrett_mod((uint64_t)(c10 + p - z0), p, mu);
+    uint32_t p11 = barrett_mod((uint64_t)(c11 + p - z1), p, mu);
+    km32b(p00, p01, p00, p01, p, mu, t0, t1);
+    km32b(p00, p01, p10, p11, p, mu, u0, u1);
+    km32b(u0, u1, tau0, tau1, p, mu, w0, w1);
+    km32b(p10, p11, p10, p11, p, mu, u0, u1);
+    km32b(u0, u1, tau20, tau21, p, mu, z0, z1);
+    uint32_t n0 = barrett_mod((uint64_t)(t0 + p - w0 + z0), p, mu);
+    uint32_t n1 = barrett_mod((uint64_t)(t1 + p - w1 + z1), p, mu);
+    uint32_t m7 = barrett_mod((uint64_t)(p - barrett_mod(7ULL, p, mu)), p, mu);
+    uint64_t val = (uint64_t)n0 * n0 + (uint64_t)n0 * n1 + (uint64_t)m7 * n1 * n1;
+    return barrett_mod(val, p, mu);
 }
 
 kernel void stage5a_score_kernel(
@@ -124,8 +140,7 @@ kernel void stage5a_score_kernel(
 
     float score = 0.0f;
     for (uint32_t i = 0; i < P.n_primes; i++) {
-        uint32_t p = primes[i].p;
-        if (nf_deg3_mod_p(v, p) == 0u) {
+        if (nf_deg3_mod_p_b(v, primes[i].p, primes[i].barrett) == 0u) {
             score += primes[i].log2p;
         }
     }
@@ -134,6 +149,61 @@ kernel void stage5a_score_kernel(
         if (slot < P.max_out) {
             device int64_t *dst = out_vecs + (size_t)slot * 9;
             dst[0] = src[0];
+            for (int i = 0; i < 8; i++) dst[1 + i] = v[i];
+        }
+    }
+}
+
+struct EnumParams {
+    uint32_t n_bases;
+    uint32_t n_combos;
+    uint32_t n_primes;
+    uint32_t max_out;
+    float max_nb;
+    float max_rem;
+};
+
+kernel void stage5a_enum_score_kernel(
+    device const int64_t *bases        [[buffer(0)]], // n_bases * 49: (gid, rows[0..5][0..7])
+    constant int8_t *combos            [[buffer(1)]], // n_combos * 6
+    constant SplitPrime *primes        [[buffer(2)]],
+    constant EnumParams &P             [[buffer(3)]],
+    device int64_t *out_vecs           [[buffer(4)]], // max_out * 9: (gid, v[0..7])
+    device atomic_uint *out_count      [[buffer(5)]],
+    uint tid                           [[thread_position_in_grid]]
+) {
+    uint32_t total = P.n_bases * P.n_combos;
+    if (tid >= total) return;
+    uint32_t bidx = tid / P.n_combos;
+    uint32_t cidx = tid - bidx * P.n_combos;
+    device const int64_t *bp = bases + (size_t)bidx * 49;
+    constant int8_t *c = combos + (size_t)cidx * 6;
+
+    int64_t v[8];
+    for (int t = 0; t < 8; t++) {
+        int64_t acc = 0;
+        for (int r = 0; r < 6; r++) {
+            int8_t cr = c[r];
+            if (cr != 0) acc += (int64_t)cr * bp[1 + r * 8 + t];
+        }
+        v[t] = acc;
+    }
+    if ((v[2] | v[3] | v[6] | v[7]) == 0LL) return;
+
+    float nb = approx_nf_deg3_bits_f(v);
+    if (nb > P.max_nb) return;
+
+    float score = 0.0f;
+    for (uint32_t i = 0; i < P.n_primes; i++) {
+        if (nf_deg3_mod_p_b(v, primes[i].p, primes[i].barrett) == 0u) {
+            score += primes[i].log2p;
+        }
+    }
+    if (nb - score <= P.max_rem) {
+        uint32_t slot = atomic_fetch_add_explicit(out_count, 1u, memory_order_relaxed);
+        if (slot < P.max_out) {
+            device int64_t *dst = out_vecs + (size_t)slot * 9;
+            dst[0] = bp[0];
             for (int i = 0; i < 8; i++) dst[1 + i] = v[i];
         }
     }
