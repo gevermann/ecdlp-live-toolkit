@@ -1,0 +1,156 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # README "Try It in 30 Seconds": the flagship test. Zero network, zero
+  # submissions, ~24 s. Covers RFC 9380 Q derivation for 9 curves against
+  # archived round 34685812, BSGS, pre.c build+serve, rho109cpu + dpserver109,
+  # a real Certicom ECCp-109 planted-table solve, mkfilter109, offline ECDSA
+  # signing, and the mnt4-126 pairing selftest.
+  offline-e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 tests/test_e2e_offline.py
+
+  # README Quickstart A.3: the heavy-curve host unit tests. ~45 s for all three.
+  # Each one also compiles walk109.h / the .inc headers as C++17 (cxxcheck),
+  # which is what the nvcc host pass sees, and cross-checks every field,
+  # scalar and EC op against Python big integers.
+  host-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: make -C solvers/pre96 test
+      - run: make -C solvers/bn96 test
+      - run: make -C solvers/eccp109 test
+
+  # The same offline suite with every C binary built under AddressSanitizer +
+  # UBSan. test_e2e_offline.py hardcodes `cc -O3 ...`, so the flags are injected
+  # with a `cc` shim earlier on PATH rather than by editing the test.
+  sanitizers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      # Flip detect_leaks to 1 once the walkers and dpserver are known
+      # leak-free at exit; a leak at exit would not be a correctness bug.
+      ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+      UBSAN_OPTIONS: print_stacktrace=1
+    steps:
+      - uses: actions/checkout@v7
+      - name: install a sanitizing cc shim
+        run: |
+          mkdir -p "$RUNNER_TEMP/sanbin"
+          cat > "$RUNNER_TEMP/sanbin/cc" <<'EOF'
+          #!/usr/bin/env bash
+          exec /usr/bin/cc -g -fsanitize=address,undefined \
+               -fno-omit-frame-pointer -fno-sanitize-recover=undefined "$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/sanbin/cc"
+          echo "$RUNNER_TEMP/sanbin" >> "$GITHUB_PATH"
+      - name: cc is the shim
+        run: cc --version | head -1 && command -v cc
+      - run: python3 tests/test_e2e_offline.py
+
+  # solvers/eccp109 and solvers/bn96 are warning-clean today, so -Werror is a
+  # real gate there. pre96 (3 unused statics in field96_host.inc /
+  # pre96_host.inc) and solvers/small/pre.c (unused cmpu64) are reported but
+  # not blocking, so this job going red always means something new.
+  warnings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: eccp109 -Werror
+        run: make -C solvers/eccp109 CFLAGS="-O2 -std=gnu11 -Wall -Wextra -Werror"
+      - name: bn96 -Werror
+        run: make -C solvers/bn96 CFLAGS="-O2 -std=gnu11 -Wall -Wextra -Werror"
+      - name: pre96 -Werror (advisory)
+        continue-on-error: true
+        run: make -C solvers/pre96 CFLAGS="-O2 -std=gnu11 -Wall -Wextra -Werror"
+      - name: solvers/small/pre.c -Werror, all 5 variants (advisory)
+        continue-on-error: true
+        run: |
+          for f in "-DBITS=36" "-DSS=36" "-DBITS=52" "-DSS=52" "-DBITS=64"; do
+            echo "== cc $f"
+            cc -O2 -Wall -Wextra -Werror $f solvers/small/pre.c -lpthread -o /tmp/pre_check
+          done
+
+  # README Quickstart A.2. Build + vet only: `drand_pubsub -count 2` would
+  # dial the live League of Entropy network, which has no place in CI.
+  go-client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/drand_pubsub/go.mod
+          cache-dependency-path: tools/drand_pubsub/go.sum
+      - working-directory: tools/drand_pubsub
+        run: |
+          go build -o "$RUNNER_TEMP/drand_pubsub" .
+          go vet ./...
+
+  # The Metal/Objective-C++ code only ever gets compiled on a Mac, by hand.
+  # mnt4-126 is under active development, so this is the job most likely to
+  # catch a break early. The .metal shaders themselves are not compiled here:
+  # that needs the separately downloaded Metal toolchain.
+  macos-metal:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: mnt4-126 sieve lib (CPU + Metal scorer, GMP if present)
+        run: make -C solvers/mnt4_126
+      - name: mnt4-126 lib loads and selftests
+        run: python3 solvers/mnt4_126/solve_mnt4.py selftest
+      - name: pre80 Metal host
+        run: |
+          clang -O3 -fobjc-arc -framework Metal -framework Foundation \
+                -I solvers/pre80 solvers/pre80/pre80.m -o "$RUNNER_TEMP/pre80_metal"
+      - name: mnt4-126 without Metal (portable CPU path)
+        run: make -C solvers/mnt4_126 clean && make -C solvers/mnt4_126 NO_METAL=1
+
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.9'   # the floor the README promises
+      - name: byte-compile on the oldest supported Python
+        run: python -m compileall -q runner tools solvers tests
+      - name: runner imports with stdlib only
+        run: |
+          cd runner && python -c "import daily, fastpath, derive_q, ecdlp, drand_sweep"
+      - uses: astral-sh/ruff-action@v4
+        with:
+          # Error-class rules only: syntax, undefined names, bad f-strings.
+          # Clean today. F401 is left out: it flags two unused imports in
+          # solve_mnt4.py and test_e2e_offline.py, and solve_mnt4.py is
+          # being actively edited.
+          args: check --select E9,F63,F7,F82,F821 .

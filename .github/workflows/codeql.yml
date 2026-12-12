@@ -1,0 +1,62 @@
+name: codeql
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '27 5 * * 1'   # Mondays 05:27 UTC: nowhere near a 00:00 UTC drop
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      security-events: write   # upload the SARIF results
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [c-cpp, python, go]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        if: matrix.language == 'go'
+        with:
+          go-version-file: tools/drand_pubsub/go.mod
+          cache-dependency-path: tools/drand_pubsub/go.sum
+
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          queries: security-and-quality
+
+      # Explicit builds rather than autobuild: four independent Makefiles, a
+      # Go module two directories down, and .cu files that are not part of any
+      # host build. Only the C that CodeQL can analyse is built here.
+      - name: build the C trees
+        if: matrix.language == 'c-cpp'
+        run: |
+          make -C solvers/eccp109
+          make -C solvers/bn96
+          make -C solvers/pre96
+          make -C solvers/mnt4_126
+          cc -O2 -DBITS=36 solvers/small/pre.c -lpthread -o "$RUNNER_TEMP/pre36"
+          cc -O2 -DSS=36   solvers/small/pre.c -lpthread -o "$RUNNER_TEMP/pre_ss36"
+          cc -O2 -DBITS=52 solvers/small/pre.c -lpthread -o "$RUNNER_TEMP/pre52"
+          cc -O2 -DSS=52   solvers/small/pre.c -lpthread -o "$RUNNER_TEMP/pre_ss52"
+          cc -O2 -DBITS=64 solvers/small/pre.c -lpthread -o "$RUNNER_TEMP/pre64"
+
+      - name: build the Go client
+        if: matrix.language == 'go'
+        working-directory: tools/drand_pubsub
+        run: go build -o "$RUNNER_TEMP/drand_pubsub" .
+
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}
