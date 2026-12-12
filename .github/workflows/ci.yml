@@ -83,10 +83,15 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      # -Wno-stringop-truncation: gcc (not clang) fires it on walk109.h:627,
+      #   strncpy(c->name, name, sizeof(c->name) - 1); c->name[... - 1] = 0;
+      # which is the correct deliberate-truncation idiom, already explicitly
+      # NUL-terminated. Switching that line to snprintf would silence gcc for
+      # real; that belongs in its own change, not in a CI PR.
       - name: eccp109 -Werror
-        run: make -C solvers/eccp109 CFLAGS="-O2 -std=gnu11 -Wall -Wextra -Werror"
+        run: make -C solvers/eccp109 CFLAGS="-O2 -std=gnu11 -Wall -Wextra -Werror -Wno-stringop-truncation"
       - name: bn96 -Werror
-        run: make -C solvers/bn96 CFLAGS="-O2 -std=gnu11 -Wall -Wextra -Werror"
+        run: make -C solvers/bn96 CFLAGS="-O2 -std=gnu11 -Wall -Wextra -Werror -Wno-stringop-truncation"
       - name: pre96 -Werror (advisory)
         continue-on-error: true
         run: make -C solvers/pre96 CFLAGS="-O2 -std=gnu11 -Wall -Wextra -Werror"
@@ -147,10 +152,12 @@ jobs:
       - name: runner imports with stdlib only
         run: |
           cd runner && python -c "import daily, fastpath, derive_q, ecdlp, drand_sweep"
-      - uses: astral-sh/ruff-action@v4
-        with:
-          # Error-class rules only: syntax, undefined names, bad f-strings.
-          # Clean today. F401 is left out: it flags two unused imports in
-          # solve_mnt4.py and test_e2e_offline.py, and solve_mnt4.py is
-          # being actively edited.
-          args: check --select E9,F63,F7,F82,F821 .
+      # Error-class rules only: syntax, undefined names, bad f-strings.
+      # Clean today. F401 is left out: it flags two unused imports in
+      # solve_mnt4.py and test_e2e_offline.py, and solve_mnt4.py is being
+      # actively edited. ruff is pip-installed rather than run through
+      # astral-sh/ruff-action, which publishes no floating v4 tag.
+      - name: ruff (error-class rules)
+        run: |
+          python -m pip install --quiet ruff
+          python -m ruff check --select E9,F63,F7,F82,F821 .
