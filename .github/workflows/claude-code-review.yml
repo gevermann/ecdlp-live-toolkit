@@ -1,23 +1,21 @@
 name: Claude Code Review
 
 on:
+  # Deliberately not `synchronize`: that would start a fresh review on every
+  # push to an open pull request, so a branch pushed ten times gets reviewed
+  # ten times. Re-review on demand by commenting "@claude" (see claude.yml),
+  # or by marking a draft ready for review.
   pull_request:
-    types: [opened, synchronize, ready_for_review, reopened]
-    # Optional: Only run on specific file changes
-    # paths:
-    #   - "src/**/*.ts"
-    #   - "src/**/*.tsx"
-    #   - "src/**/*.js"
-    #   - "src/**/*.jsx"
+    types: [opened, ready_for_review]
 
 jobs:
   claude-review:
-    # Optional: Filter by PR author
-    # if: |
-    #   github.event.pull_request.user.login == 'external-contributor' ||
-    #   github.event.pull_request.user.login == 'new-developer' ||
-    #   github.event.pull_request.author_association == 'FIRST_TIME_CONTRIBUTOR'
-
+    # Fork pull requests get no secrets on a public repository, so
+    # CLAUDE_CODE_OAUTH_TOKEN would be empty and the job would fail on exactly
+    # the outside contributions the README invites (SM=89 / SM=86 benchmark
+    # numbers). Skip them instead of showing a red X; review those by
+    # commenting "@claude" on the pull request.
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -27,7 +25,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
