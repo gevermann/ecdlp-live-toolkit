@@ -14,3 +14,13 @@ updates:
     schedule:
       interval: monthly
     open-pull-requests-limit: 3
+    ignore:
+      # go.mod pins v0.52.0. Dependabot reaches for the repository's v6.0.23
+      # tag, which has no /v6 module path, so Go resolves it as
+      # v6.0.23+incompatible and pulls in the pre-modules packages
+      # (go-libp2p-core, go-libp2p-crypto, go-libp2p-peer ...). The module
+      # graph then does not resolve and the whole run fails with
+      # dependency_file_not_resolvable. Minor and patch updates still come
+      # through.
+      - dependency-name: github.com/libp2p/go-libp2p
+        update-types: [version-update:semver-major]
