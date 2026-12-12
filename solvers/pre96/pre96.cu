@@ -67,9 +67,9 @@ __global__ void pwalk(unsigned*S, unsigned*PRE, const unsigned*Mt, unsigned*cnt,
       fe dd=fsub(md,x);
       if(iszero(dd)){ PRE[2*NW+w]=SKIP; restart(S,NW,w,Dx,Dy,pr.jmax); continue; }
       PRE[w]=acc.a; PRE[NW+w]=acc.b; PRE[2*NW+w]=acc.c; PRE[3*NW+w]=acc.d;
-      acc=fmul(acc,dd);
+      acc=fmul_l(acc,dd);
     }
-    fe inv=finv(acc);
+    fe inv=finv_l(acc);
     for(int i=(int)pr.W-1;i>=0;i--){
       unsigned w=(unsigned)i*pr.T+gid;
       if(PRE[2*NW+w]==SKIP) continue;
@@ -79,9 +79,9 @@ __global__ void pwalk(unsigned*S, unsigned*PRE, const unsigned*Mt, unsigned*cnt,
       fe mx={Mt[k*8],Mt[k*8+1],Mt[k*8+2],Mt[k*8+3]}, my={Mt[k*8+4],Mt[k*8+5],Mt[k*8+6],Mt[k*8+7]};
       fe dd=fsub(mx,x);
       fe pre={PRE[w],PRE[NW+w],PRE[2*NW+w],PRE[3*NW+w]};
-      fe di=fmul(inv,pre); inv=fmul(inv,dd);
-      fe lam=fmul(fsub(my,y),di);
-      fe x3=fsub(fsub(fmul(lam,lam),x),mx);
+      fe di=fmul_l(inv,pre); inv=fmul_l(inv,dd);
+      fe lam=fmul_l(fsub(my,y),di);
+      fe x3=fsub(fsub(fcanon(fsqr_l(lam)),x),mx);
       if(branchk(x3)==k){ off++; if(off>=2048u) restart(S,NW,w,Dx,Dy,pr.jmax); else OFF[w]=off; continue; }
       fe y3=fsub(fmul(lam,fsub(x,x3)),y);
       fe zero={0,0,0,0}; if(gthalf(y3)) y3=fsub(zero,y3);
@@ -99,8 +99,8 @@ __global__ void pwalk(unsigned*S, unsigned*PRE, const unsigned*Mt, unsigned*cnt,
 __global__ void ftest(const unsigned*in, unsigned*out, int n){
   int i=blockIdx.x*blockDim.x+threadIdx.x; if(i>=n) return;
   fe a={in[i*8],in[i*8+1],in[i*8+2],in[i*8+3]}, b={in[i*8+4],in[i*8+5],in[i*8+6],in[i*8+7]};
-  fe r[4]={fmul(a,b),fadd(a,b),fsub(a,b),finv(a)};
-  for(int j=0;j<4;j++){ out[i*16+j*4]=r[j].a; out[i*16+j*4+1]=r[j].b; out[i*16+j*4+2]=r[j].c; out[i*16+j*4+3]=r[j].d; }
+  fe r[6]={fmul(a,b),fadd(a,b),fsub(a,b),finv(a),fcanon(fsqr_l(fmul_l(a,b))),fcanon(finv_l(a))};   // [5],[6]: lazy path
+  for(int j=0;j<6;j++){ out[i*24+j*4]=r[j].a; out[i*24+j*4+1]=r[j].b; out[i*24+j*4+2]=r[j].c; out[i*24+j*4+3]=r[j].d; }
 }
 
 struct Hit96 { unsigned xa, xb, xc, xd, w, j, tab_id; };
@@ -181,9 +181,9 @@ __global__ void k_serve96(unsigned *__restrict__ S, unsigned *__restrict__ PRE, 
       fe dd=fsub(md,x);
       if(iszero(dd)){ PRE[2*NW+w]=SKIP; restart(S,NW,w,Dx,Dy,pr.jmax); continue; }
       PRE[w]=acc.a; PRE[NW+w]=acc.b; PRE[2*NW+w]=acc.c; PRE[3*NW+w]=acc.d;
-      acc=fmul(acc,dd);
+      acc=fmul_l(acc,dd);
     }
-    fe inv=finv(acc);
+    fe inv=finv_l(acc);
     for(int i=(int)pr.W-1;i>=0;i--){
       unsigned w=(unsigned)i*pr.T+gid;
       if(PRE[2*NW+w]==SKIP) continue;
@@ -194,9 +194,9 @@ __global__ void k_serve96(unsigned *__restrict__ S, unsigned *__restrict__ PRE, 
       fe my={__ldg(&Mt[k*8+4]),__ldg(&Mt[k*8+5]),__ldg(&Mt[k*8+6]),__ldg(&Mt[k*8+7])};
       fe dd=fsub(mx,x);
       fe pre={PRE[w],PRE[NW+w],PRE[2*NW+w],PRE[3*NW+w]};
-      fe di=fmul(inv,pre); inv=fmul(inv,dd);
-      fe lam=fmul(fsub(my,y),di);
-      fe x3=fsub(fsub(fmul(lam,lam),x),mx);
+      fe di=fmul_l(inv,pre); inv=fmul_l(inv,dd);
+      fe lam=fmul_l(fsub(my,y),di);
+      fe x3=fsub(fsub(fcanon(fsqr_l(lam)),x),mx);
       if(branchk(x3)==k){ off++; if(off>=2048u) restart(S,NW,w,Dx,Dy,pr.jmax); else OFF[w]=off; continue; }
       fe y3=fsub(fmul(lam,fsub(x,x3)),y);
       fe zero={0,0,0,0}; if(gthalf(y3)) y3=fsub(zero,y3);
@@ -286,14 +286,14 @@ int main(int argc, char**argv){
 
   if(!strcmp(mode,"fieldtest")){     // device field vs CPU reference
     gpu_init(256,1,1,argc>2?atoi(argv[2]):0);
-    const int n=1<<16; unsigned *in,*out; CK(cudaMallocManaged(&in,n*8*4)); CK(cudaMallocManaged(&out,n*16*4));
+    const int n=1<<16; unsigned *in,*out; CK(cudaMallocManaged(&in,n*8*4)); CK(cudaMallocManaged(&out,n*24*4));
     u64 st=777; u128 *va=(u128*)malloc(n*16),*vb=(u128*)malloc(n*16);
     for(int i=0;i<n;i++){ va[i]=((((u128)splitmix_r(&st))<<64)|splitmix_r(&st))%P; vb[i]=((((u128)splitmix_r(&st))<<64)|splitmix_r(&st))%P;
       if(i<6){ u128 e[6]={0,1,2,P-1,P-2,(P-1)/2}; va[i]=e[i]; vb[i]=e[(i+3)%6]; } if(!va[i]) va[i]=1;
       tolimbs(va[i],in+i*8); tolimbs(vb[i],in+i*8+4); }
     ftest<<<(n+255)/256,256>>>(in,out,n); CK(cudaDeviceSynchronize());
-    int bad=0; for(int i=0;i<n;i++){ u128 ex[4]={mulm(va[i],vb[i]),addm(va[i],vb[i]),subm(va[i],vb[i]),invm(va[i])};
-      for(int j=0;j<4;j++) if(fromlimbs(out[i*16+j*4],out[i*16+j*4+1],out[i*16+j*4+2],out[i*16+j*4+3])!=ex[j]) bad++; }
+    int bad=0; for(int i=0;i<n;i++){ u128 ab=mulm(va[i],vb[i]); u128 ex[6]={ab,addm(va[i],vb[i]),subm(va[i],vb[i]),invm(va[i]),mulm(ab,ab),invm(va[i])};
+      for(int j=0;j<6;j++) if(fromlimbs(out[i*24+j*4],out[i*24+j*4+1],out[i*24+j*4+2],out[i*24+j*4+3])!=ex[j]) bad++; }
     printf("fieldtest: %d mismatches -> %s\n",bad,bad?"BROKEN":"ok"); return bad!=0;
   }
 

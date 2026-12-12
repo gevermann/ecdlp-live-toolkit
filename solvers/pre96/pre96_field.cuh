@@ -74,6 +74,73 @@ __device__ __forceinline__ fe finv(fe x){   // x^(p-2), p-2 = (2^91-1)*2^5 + 13
   fe x13=fmul(fmul(x8,x4),x);
   return fmul(hi,x13);
 }
+#define INL __device__ __forceinline__
+#define U64 u64c
+#define U32 unsigned
+// ---- lazy reduction + dedicated squaring (perf: ~+7% walk throughput on an RTX 5090) ----
+// Lazy form: limb1 < 2^24+2^7, other limbs < 2^24; value is congruent mod p but NOT canonical (may be >= p, even
+// slightly >= 2^96). Lazy values may ONLY feed fmul_l / fsqr_l / fcanon -- never fsub, compares, branch, or storage
+// as a point. Bounds for lazy-or-canonical inputs: products <= 2^48.03; c0+17*c4 < 2^54; d3 <= 4*2^48.03 + carry
+// => top < 2^26.1 and 17*top < 2^30.2; after that one fold, a single d0->d1 carry leaves d1 < 2^24 + 2^7.
+INL fe norm_l(U64 d0, U64 d1, U64 d2, U64 d3){
+  d1 += d0 >> 24; d0 &= M24;
+  d2 += d1 >> 24; d1 &= M24;
+  d3 += d2 >> 24; d2 &= M24;
+  U64 top = d3 >> 24; d3 &= M24;
+  d0 += 17 * top;
+  d1 += d0 >> 24; d0 &= M24;
+  fe v = { U32(d0), U32(d1), U32(d2), U32(d3) }; return v;
+}
+INL fe fmul_l(fe x, fe y){
+  U64 c0 = m(x.a,y.a);
+  U64 c1 = m(x.a,y.b) + m(x.b,y.a);
+  U64 c2 = m(x.a,y.c) + m(x.b,y.b) + m(x.c,y.a);
+  U64 c3 = m(x.a,y.d) + m(x.b,y.c) + m(x.c,y.b) + m(x.d,y.a);
+  U64 c4 = m(x.b,y.d) + m(x.c,y.c) + m(x.d,y.b);
+  U64 c5 = m(x.c,y.d) + m(x.d,y.c);
+  U64 c6 = m(x.d,y.d);
+  return norm_l(c0 + 17*c4, c1 + 17*c5, c2 + 17*c6, c3);
+}
+INL fe fsqr_l(fe x){            // 10 products instead of 16
+  U32 a2 = x.a<<1, b2 = x.b<<1, cc2 = x.c<<1;
+  U64 c0 = m(x.a,x.a);
+  U64 c1 = m(a2,x.b);
+  U64 c2 = m(a2,x.c) + m(x.b,x.b);
+  U64 c3 = m(a2,x.d) + m(b2,x.c);
+  U64 c4 = m(b2,x.d) + m(x.c,x.c);
+  U64 c5 = m(cc2,x.d);
+  U64 c6 = m(x.d,x.d);
+  return norm_l(c0 + 17*c4, c1 + 17*c5, c2 + 17*c6, c3);
+}
+INL fe fcanon(fe v){            // lazy (or canonical) -> canonical
+  v.c += v.b >> 24; v.b &= M24; v.d += v.c >> 24; v.c &= M24;
+  U32 top = v.d >> 24; v.d &= M24; v.a += 17*top;
+  v.b += v.a >> 24; v.a &= M24; v.c += v.b >> 24; v.b &= M24; v.d += v.c >> 24; v.c &= M24;   // every limb < 2^24 again
+  top = v.d >> 24; v.d &= M24; v.a += 17*top;   // top==1 only if the first fold wrapped 2^96 again; then a was tiny
+  return red1(red1(v));
+}
+INL fe sqrn_l(fe x, int n){ for(int i=0;i<n;i++) x=fsqr_l(x); return x; }
+INL fe finv_l(fe x){            // same addition chain as finv; lazy output
+  fe e1  = x;
+  fe e2  = fmul_l(sqrn_l(e1,1), e1);
+  fe e3  = fmul_l(sqrn_l(e2,1), e1);
+  fe e6  = fmul_l(sqrn_l(e3,3), e3);
+  fe e12 = fmul_l(sqrn_l(e6,6), e6);
+  fe e24 = fmul_l(sqrn_l(e12,12), e12);
+  fe e48 = fmul_l(sqrn_l(e24,24), e24);
+  fe e72 = fmul_l(sqrn_l(e48,24), e24);
+  fe e84 = fmul_l(sqrn_l(e72,12), e12);
+  fe e90 = fmul_l(sqrn_l(e84,6), e6);
+  fe e91 = fmul_l(sqrn_l(e90,1), e1);
+  fe hi  = sqrn_l(e91, 5);
+  fe x2  = fsqr_l(x); fe x4 = fsqr_l(x2); fe x8 = fsqr_l(x4);
+  fe x13 = fmul_l(fmul_l(x8,x4), x);
+  return fmul_l(hi, x13);
+}
+#undef INL
+#undef U64
+#undef U32
+
 __device__ __forceinline__ bool iszero(fe x){ return (x.a|x.b|x.c|x.d)==0; }
 __device__ __forceinline__ bool gthalf(fe y){ return (y.d>H3) || (y.d==H3 && (y.c>H2 || (y.c==H2 && (y.b>H1 || (y.b==H1 && y.a>H0))))); }
 __device__ __forceinline__ unsigned branchk(fe x){ return (x.b >> 13) & 2047u; }
