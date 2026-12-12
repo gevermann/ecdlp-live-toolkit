@@ -614,15 +614,16 @@ def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True
         use_metal
         and hasattr(lib, "mnt4_metal_available")
         and lib.mnt4_metal_available() == 1
-        and hasattr(lib, "mnt4_gen_vecs")
+        and hasattr(lib, "mnt4_gen_bases")
+        and hasattr(lib, "mnt4_metal_enum_score")
         and hasattr(lib, "mnt4_bernstein_check")
     ):
-        steps = 16384
-        max_raw = 655360
+        steps = 2048
+        max_bases = nprocs * steps
         max_gpu = 65536
-        raw_buf = (ctypes.c_int64 * (9 * max_raw))()
+        bases_buf = (ctypes.c_int64 * (49 * max_bases))()
         gpu_buf = (ctypes.c_int64 * (9 * max_gpu))()
-        total_raw = 0
+        total_evals = 0
         total_gpu = 0
         while True:
             seeds = [secrets.randbelow(R - 1) + 1 for _ in range(nprocs)]
@@ -630,11 +631,11 @@ def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True
             for se in seeds:
                 starts.extend(_pack_fp4(fp4_mul(h, fp4_pow(gamma, se))))
             starts_arr = (ctypes.c_uint64 * (8 * nprocs))(*starts)
-            n_raw = lib.mnt4_gen_vecs(
-                starts_arr, gamma_arr, nprocs, steps, ctypes.c_float(290.0), max_raw, raw_buf,
+            n_bases = lib.mnt4_gen_bases(starts_arr, gamma_arr, nprocs, steps, max_bases, bases_buf)
+            n_gpu = lib.mnt4_metal_enum_score(
+                bases_buf, n_bases, ctypes.c_float(278.0), ctypes.c_float(242.0), max_gpu, gpu_buf,
             )
-            n_gpu = lib.mnt4_metal_score(raw_buf, n_raw, ctypes.c_float(244.0), max_gpu, gpu_buf)
-            total_raw += n_raw
+            total_evals += n_bases * 36
             total_gpu += n_gpu
             hit = lib.mnt4_bernstein_check(gpu_buf, n_gpu, ctypes.c_uint64(max_p), nprocs)
             if hit >= 0:
@@ -648,14 +649,14 @@ def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True
                     if phi_gt_deg3(v) == fp4_pow(fp4_mul(h, fp4_pow(gamma, e)), E_MOD):
                         max_q = max((rk[1] for rk, _, _ in ideals), default=0)
                         print(
-                            f"[5A-Metal] split found in {time.time() - t0:.2f}s ({total_raw:,} norms -> {total_gpu:,} GPU survivors, "
+                            f"[5A-Metal] split found in {time.time() - t0:.2f}s ({total_evals:,} GPU combos -> {total_gpu:,} survivors, "
                             f"nf=2^{nf.bit_length()}, {len(ideals)} ideals, max_q=2^{math.log2(max_q):.1f})",
                             file=sys.stderr, flush=True,
                         )
                         return (e, v, ideals)
             el = time.time() - t0
             print(
-                f"[5A-Metal] {total_raw:,} norms ({total_raw / el:,.0f}/s, {total_gpu:,} GPU survivors)...",
+                f"[5A-Metal] {total_evals:,} GPU combos ({total_evals / el:,.0f}/s, {total_gpu:,} survivors)...",
                 file=sys.stderr, flush=True,
             )
     if hasattr(lib, "mnt4_stage5a_gmp"):
@@ -780,7 +781,7 @@ def load_sieve_lib(use_metal=True):
     lib.mnt4_pollard_rho256.restype = ctypes.c_int
     lib.mnt4_filter_5b.argtypes = [
         ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_int,
-        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int,
         ctypes.POINTER(ctypes.c_int64),
     ]
     lib.mnt4_filter_5b.restype = ctypes.c_int
@@ -802,6 +803,12 @@ def load_sieve_lib(use_metal=True):
             ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.POINTER(ctypes.c_int64),
         ]
         lib.mnt4_gen_vecs.restype = ctypes.c_int
+    if hasattr(lib, "mnt4_gen_bases"):
+        lib.mnt4_gen_bases.argtypes = [
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int64),
+        ]
+        lib.mnt4_gen_bases.restype = ctypes.c_int
     if hasattr(lib, "mnt4_bernstein_check"):
         lib.mnt4_bernstein_check.argtypes = [
             ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_uint64, ctypes.c_int,
@@ -817,11 +824,16 @@ def load_sieve_lib(use_metal=True):
             ctypes.c_int, ctypes.POINTER(ctypes.c_int64),
         ]
         lib.mnt4_metal_score.restype = ctypes.c_int
+        lib.mnt4_metal_enum_score.argtypes = [
+            ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_float, ctypes.c_float,
+            ctypes.c_int, ctypes.POINTER(ctypes.c_int64),
+        ]
+        lib.mnt4_metal_enum_score.restype = ctypes.c_int
         if use_metal:
             shader = HERE / "stage5a.metal"
             if shader.exists():
                 lib.mnt4_metal_init(str(shader).encode())
-    lib.mnt4_sieve_init(32768)
+    lib.mnt4_sieve_init(16384)
     return lib
 
 
@@ -840,7 +852,16 @@ def load_table(table_path: Path):
     for i in range(n_sol):
         sd, _, _, _, ell, rw, rr, ll, lh = struct.unpack_from("<4B3I2Q", raw, i * 32)
         logs[(sd, ell, rw, rr)] = ll | (lh << 64)
-    print(f"[mnt4-126] loaded {len(logs):,} ideals in {time.time() - t0:.2f}s", file=sys.stderr, flush=True)
+    extra_path = table_path.with_suffix(".extra.bin")
+    n_extra = 0
+    if extra_path.exists():
+        eraw = extra_path.read_bytes()
+        n_extra = len(eraw) // 32
+        for i in range(n_extra):
+            sd, _, _, _, ell, rw, rr, ll, lh = struct.unpack_from("<4B3I2Q", eraw, i * 32)
+            logs[(sd, ell, rw, rr)] = ll | (lh << 64)
+    extra_msg = f" (+{n_extra:,} extra)" if n_extra else ""
+    print(f"[mnt4-126] loaded {len(logs):,} ideals{extra_msg} in {time.time() - t0:.2f}s", file=sys.stderr, flush=True)
     return logs, sm_w2, sm_w6
 
 
@@ -849,7 +870,7 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
         return logs[rk]
     if deadline is not None and time.time() > deadline:
         raise TimeoutError(f"timeout descending {rk}")
-    if depth > 5:
+    if depth > 6:
         raise RuntimeError(f"max depth at {rk}")
     if visiting is None:
         visiting = set()
@@ -865,31 +886,30 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
     # Progressively widen sieve box with side-aware thresholds: (H0, H1, H2, H3, tg, tf, max_out)
     if side == 1:
         if q < (1 << 32):
-            box_configs = [(64, 32, 32, 24, 38, 6, 1024), (96, 48, 48, 32, 44, 8, 2048)]
+            box_configs = [(96, 48, 48, 32, 40, 6, 4096), (128, 64, 64, 32, 44, 8, 4096)]
         elif q < (1 << 36):
-            box_configs = [(96, 48, 48, 32, 46, 10, 4096), (128, 64, 64, 32, 50, 10, 4096)]
+            box_configs = [(96, 48, 48, 32, 44, 8, 2048), (128, 64, 64, 32, 48, 10, 4096)]
             if depth == 0:
-                box_configs.append((160, 80, 80, 40, 54, 12, 8192))
+                box_configs.append((160, 80, 80, 40, 52, 12, 4096))
         else:
-            box_configs = [(128, 64, 64, 32, 52, 12, 4096)]
+            box_configs = [(128, 64, 64, 32, 48, 10, 4096)]
             if depth == 0:
-                box_configs.append((160, 80, 80, 40, 56, 14, 8192))
+                box_configs.append((160, 80, 80, 40, 52, 12, 4096))
     else:
         if q < (1 << 32):
-            box_configs = [(64, 32, 32, 24, 38, 8, 1024), (96, 48, 48, 32, 44, 12, 2048)]
+            box_configs = [(96, 48, 48, 32, 40, 8, 4096), (128, 64, 64, 32, 44, 10, 4096)]
         else:
-            box_configs = [(128, 64, 64, 32, 50, 14, 4096)]
+            box_configs = [(128, 64, 64, 32, 48, 12, 2048)]
             if depth == 0:
-                box_configs.append((160, 80, 80, 40, 54, 16, 4096))
+                box_configs.append((160, 80, 80, 40, 52, 14, 4096))
     if side == 1:
         f_lim = max(1 << 27, q // 2) if q > (1 << 30) else max(1 << 27, int(q * 0.85))
         g_lim = max(1 << 33, q // 2)
-        c_lim = g_lim
     else:
-        c_lim = max(1 << 27, q // 2) if q > (1 << 30) else max(1 << 27, int(q * 0.85))
-        f_lim = g_lim = c_lim
-    max_miss = (4, 3, 2, 1, 1, 0)[depth]
-    max_try = (10, 3, 2, 1, 1, 1)[depth]
+        g_lim = max(1 << 27, q // 2) if q > (1 << 30) else max(1 << 27, int(q * 0.85))
+        f_lim = (1 << 27) if q < (1 << 34) else (q // 2)
+    max_miss = (6, 4, 3, 2, 1, 1, 0)[depth]
+    max_try = (10, 3, 2, 2, 2, 1, 1)[depth]
     seen_sets = set()
     for H0, H1, H2, H3, tg, tf, max_out in box_configs:
         if deadline is not None and time.time() > deadline:
@@ -899,8 +919,11 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
         if nc == 0:
             continue
         filt_buf = (ctypes.c_int64 * (4 * nc))()
-        rho_st = 4000 if q < (1 << 32) else 12000
-        nf_ok = lib.mnt4_filter_5b(out_buf, nc, side, ctypes.c_uint64(q), ctypes.c_uint64(c_lim), rho_st, nthreads, filt_buf)
+        rho_st = 24000
+        nf_ok = lib.mnt4_filter_5b(
+            out_buf, nc, side, ctypes.c_uint64(q), ctypes.c_uint64(f_lim), ctypes.c_uint64(g_lim),
+            rho_st, nthreads, filt_buf,
+        )
         cands = []
         for idx in range(nf_ok):
             c0, c1, d0, d1 = filt_buf[idx*4], filt_buf[idx*4+1], filt_buf[idx*4+2], filt_buf[idx*4+3]
@@ -1018,12 +1041,12 @@ def main():
     p1.add_argument("qx")
     p1.add_argument("qy")
     p1.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
-    p1.add_argument("--max-p-bits", type=int, default=45)
-    p1.add_argument("--cpu", action="store_true", help="Disable Apple Metal GPU acceleration")
+    p1.add_argument("--max-p-bits", type=int, default=41)
+    p1.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU Stage 5A pre-filter")
     p2 = sub.add_parser("serve")
     p2.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
-    p2.add_argument("--max-p-bits", type=int, default=45)
-    p2.add_argument("--cpu", action="store_true", help="Disable Apple Metal GPU acceleration")
+    p2.add_argument("--max-p-bits", type=int, default=41)
+    p2.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU Stage 5A pre-filter")
     a = ap.parse_args()
 
     if a.cmd == "selftest":
@@ -1037,7 +1060,7 @@ def main():
 
     if a.cmd == "serve":
         logs, sm_w2, sm_w6 = load_table(a.table)
-        lib = load_sieve_lib(use_metal=not a.cpu)
+        lib = load_sieve_lib(use_metal=a.metal)
         T_pair = find_twist_point()
         gamma = tate_pairing((GX, GY), T_pair)
         lg_gamma = _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, a.table, max_p_bits=a.max_p_bits)
@@ -1050,14 +1073,14 @@ def main():
             Q = (qx, qy)
             assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
             tau = tate_pairing(Q, T_pair)
-            e1, lp1 = log_in_gt(tau, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=a.max_p_bits, use_metal=not a.cpu)
+            e1, lp1 = log_in_gt(tau, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=a.max_p_bits, use_metal=a.metal)
             d = ((lp1 * pow(lg_gamma, -1, R)) - e1) % R
             assert ec_mul(d, (GX, GY)) == Q, "recovered d failed d*G == Q!"
             print(f"{d:032x}", flush=True)
         return
 
     t0 = time.time()
-    d = solve_target(int(a.qx, 16), int(a.qy, 16), a.table, max_p_bits=a.max_p_bits, use_metal=not a.cpu)
+    d = solve_target(int(a.qx, 16), int(a.qy, 16), a.table, max_p_bits=a.max_p_bits, use_metal=a.metal)
     print(f"[mnt4-126] SOLVED in {time.time() - t0:.2f}s: d={d:032x}", file=sys.stderr)
     print(f"{d:032x}")
 

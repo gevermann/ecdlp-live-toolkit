@@ -140,17 +140,17 @@ static void lll_8d(i128 B[8][8]) {
     auto gs_from = [&](int start) {
         for (int i = start; i < 8; i++) gs_one(i);
     };
-    for (int pass = 0; pass < 4; pass++) {
+    for (int pass = 0; pass < 5; pass++) {
         for (int i = 0; i < 8; i++) emb_row(i);
         gs_from(0);
         int k = 1, iter = 0, changes = 0;
-        while (k < 8 && iter < 400) {
+        while (k < 8 && iter < 2000) {
             iter++;
             for (int j = k - 1; j >= 0; j--) {
                 if (std::fabs(mu[k][j]) > 0.501) {
                     double m = mu[k][j];
-                    if (m > 4e18) m = 4e18; else if (m < -4e18) m = -4e18;
-                    i128 qr = (i128)std::llround(m);
+                    if (m > 1e28) m = 1e28; else if (m < -1e28) m = -1e28;
+                    i128 qr = (i128)std::nearbyint(m);
                     if (qr != 0) {
                         double qd = (double)qr;
                         for (int t = 0; t < 8; t++) B[k][t] -= qr * B[j][t];
@@ -313,7 +313,7 @@ extern "C" int mnt4_stage5a_batch(const u64 *h_starts, const u64 *gamma_u64, int
                 for (int r = 0; r < 6; r++) {
                     bool ok64 = true;
                     for (int t = 0; t < 8; t++) {
-                        if (B[r][t] > (i128)1000000000000LL || B[r][t] < (i128)-1000000000000LL) { ok64 = false; break; }
+                        if (B[r][t] > (i128)1000000000000000LL || B[r][t] < (i128)-1000000000000000LL) { ok64 = false; break; }
                         rows[nrows][t] = (i64)B[r][t];
                     }
                     if (ok64) nrows++;
@@ -703,41 +703,73 @@ extern "C" int mnt4_sieve_4d(const i64 *B_flat, int H0, int H1, int H2, int H3,
 
     if (nthreads <= 0) nthreads = (int)std::max(1u, std::thread::hardware_concurrency());
     int L0 = 2 * H0;
+    std::vector<ProjIdeal> pg_s, pg_m;
+    pg_s.reserve(pg.size());
+    pg_m.reserve(pg.size());
+    for (const auto &sp : pg) {
+        if ((int)sp.ell < L0) pg_s.push_back(sp);
+        else pg_m.push_back(sp);
+    }
     struct Cand { int score; double ng_d, nf_d; i64 c0, c1, d0, d1; };
     std::vector<std::vector<Cand>> per_thr(nthreads);
 
     auto worker = [&](int tid) {
         std::vector<u8> sg(L0), sf(L0);
+        std::vector<u32> idx_s(pg_s.size()), idx_m(pg_m.size());
         auto &loc = per_thr[tid];
+        u8 *sgd = sg.data();
+        u8 *sfd = sf.data();
+        const size_t n_s = pg_s.size(), n_m = pg_m.size();
         for (int i3 = tid; i3 < H3; i3 += nthreads) {
             for (int i2 = -H2; i2 < H2; i2++) {
-                for (int i1 = -H1; i1 < H1; i1++) {
-                    if (i3 == 0 && (i2 < 0 || (i2 == 0 && i1 < 0))) continue;
-                    std::memset(sg.data(), 0, L0);
-                    for (const auto &sp : pg) {
-                        i64 r = (i64)sp.s1 * i1 + (i64)sp.s2 * i2 + (i64)sp.s3 * i3 + H0;
-                        int idx = (int)(r % (i64)sp.ell);
-                        if (idx < 0) idx += (int)sp.ell;
-                        for (int pos = idx; pos < L0; pos += (int)sp.ell) {
-                            int nv = sg[pos] + sp.lg;
-                            sg[pos] = nv > 250 ? 250 : (u8)nv;
-                        }
+                if (i3 == 0 && i2 < 0) continue;
+                int i1_start = (i3 == 0 && i2 == 0) ? 0 : -H1;
+                for (size_t k = 0; k < n_s; k++) {
+                    const auto &sp = pg_s[k];
+                    i64 r = (i64)sp.s1 * i1_start + (i64)sp.s2 * i2 + (i64)sp.s3 * i3 + H0;
+                    i64 rem = r % (i64)sp.ell;
+                    if (rem < 0) rem += (i64)sp.ell;
+                    idx_s[k] = (u32)rem;
+                }
+                for (size_t k = 0; k < n_m; k++) {
+                    const auto &sp = pg_m[k];
+                    i64 r = (i64)sp.s1 * i1_start + (i64)sp.s2 * i2 + (i64)sp.s3 * i3 + H0;
+                    i64 rem = r % (i64)sp.ell;
+                    if (rem < 0) rem += (i64)sp.ell;
+                    idx_m[k] = (u32)rem;
+                }
+                for (int i1 = i1_start; i1 < H1; i1++) {
+                    std::memset(sgd, 0, L0);
+                    for (size_t k = 0; k < n_s; k++) {
+                        const auto &sp = pg_s[k];
+                        u32 idx = idx_s[k];
+                        u32 ell = sp.ell;
+                        u8 lg = sp.lg;
+                        for (int pos = (int)idx; pos < L0; pos += (int)ell) sgd[pos] += lg;
+                        idx += sp.s1;
+                        if (idx >= ell) idx -= ell;
+                        idx_s[k] = idx;
+                    }
+                    for (size_t k = 0; k < n_m; k++) {
+                        const auto &sp = pg_m[k];
+                        u32 idx = idx_m[k];
+                        if ((int)idx < L0) sgd[idx] += sp.lg;
+                        idx += sp.s1;
+                        if (idx >= sp.ell) idx -= sp.ell;
+                        idx_m[k] = idx;
                     }
                     // Quick check if any i0 clears thresh_g before sieving f-side
-                    bool any_g = false;
-                    for (int pos = 0; pos < L0; pos++) if (sg[pos] >= thresh_g) { any_g = true; break; }
-                    if (!any_g) continue;
+                    u8 max_g = 0;
+                    for (int pos = 0; pos < L0; pos++) if (sgd[pos] > max_g) max_g = sgd[pos];
+                    if ((int)max_g < thresh_g) continue;
 
                     if (thresh_f > 0) {
-                        std::memset(sf.data(), 0, L0);
+                        std::memset(sfd, 0, L0);
                         for (const auto &sp : pf) {
                             i64 r = (i64)sp.s1 * i1 + (i64)sp.s2 * i2 + (i64)sp.s3 * i3 + H0;
                             int idx = (int)(r % (i64)sp.ell);
                             if (idx < 0) idx += (int)sp.ell;
-                            for (int pos = idx; pos < L0; pos += (int)sp.ell) {
-                                int nv = sf[pos] + sp.lg;
-                                sf[pos] = nv > 250 ? 250 : (u8)nv;
-                            }
+                            for (int pos = idx; pos < L0; pos += (int)sp.ell) sfd[pos] += sp.lg;
                         }
                     }
                     for (int pos = 0; pos < L0; pos++) {
@@ -1036,14 +1068,15 @@ static bool is_smooth_u256(u64 v[4], u64 max_p, int side, u32 rho_steps, int max
     return true;
 }
 
-extern "C" int mnt4_filter_5b(const i64 *in_coords, int nc, int side, u64 q, u64 max_p,
+extern "C" int mnt4_filter_5b(const i64 *in_coords, int nc, int side, u64 q, u64 max_p_f, u64 max_p_g,
                               u32 rho_steps, int nthreads, i64 *out_coords) {
     init_sp_primes();
     if (nthreads <= 0) nthreads = (int)std::max(1u, std::thread::hardware_concurrency());
     std::vector<std::vector<int>> keep(nthreads);
+    std::atomic<int> total_hits{0};
     auto worker = [&](int tid) {
         auto &loc = keep[tid];
-        for (int idx = tid; idx < nc; idx += nthreads) {
+        for (int idx = tid; idx < nc && total_hits.load(std::memory_order_relaxed) < 24; idx += nthreads) {
             i64 c0 = in_coords[idx*4], c1 = in_coords[idx*4+1], d0 = in_coords[idx*4+2], d1 = in_coords[idx*4+3];
             u64 ng[4], nf[4], tmp[4];
             eval_norms_u256(c0, c1, d0, d1, ng, nf);
@@ -1055,9 +1088,10 @@ extern "C" int mnt4_filter_5b(const i64 *in_coords, int nc, int side, u64 q, u64
                 for (int i = 0; i < 4; i++) ng[i] = tmp[i];
             }
             int max_cb = 185;
-            if (!is_smooth_u256(nf, max_p, 1, rho_steps, max_cb)) continue;
-            if (!is_smooth_u256(ng, max_p, 0, rho_steps, max_cb)) continue;
+            if (!is_smooth_u256(nf, max_p_f, 1, rho_steps, max_cb)) continue;
+            if (!is_smooth_u256(ng, max_p_g, 0, rho_steps, max_cb)) continue;
             loc.push_back(idx);
+            total_hits.fetch_add(1, std::memory_order_relaxed);
         }
     };
     std::vector<std::thread> ths;
@@ -1277,7 +1311,7 @@ extern "C" int mnt4_stage5a_gmp(const u64 *h_starts, const u64 *gamma_u64, int n
     std::atomic<bool> found{false};
     std::atomic<u64> total_vecs{0};
     int pbits = max_p ? (64 - __builtin_clzll(max_p)) : 44;
-    int cof_lim = std::min(176, 4 * pbits);
+    int cof_lim = std::min(164, 4 * pbits);
 
     auto worker = [&](int tid) {
         const u64 *hp = h_starts + tid * 8;
@@ -1350,7 +1384,7 @@ extern "C" int mnt4_stage5a_gmp(const u64 *h_starts, const u64 *gamma_u64, int n
                     u64 cof[4] = {0, 0, 0, 0};
                     size_t cnt = 0;
                     mpz_export(cof, &cnt, -1, sizeof(u64), 0, 0, x);
-                    u32 rsteps = (bl <= 140) ? 2500000u : ((bl <= 160) ? 800000u : 250000u);
+                    u32 rsteps = (bl <= 155) ? 2500000u : 1500000u;
                     if (is_smooth_u256(cof, max_p, 1, rsteps, 253)) {
                         bool exp = false;
                         if (found.compare_exchange_strong(exp, true)) {
@@ -1409,9 +1443,10 @@ extern "C" int mnt4_stage5a_gmp(const u64 *h_starts, const u64 *gamma_u64, int n
                 i128 B[8][8];
                 std::memset(B, 0, sizeof(B));
                 B[0][0] = (i128)P_MOD; B[1][1] = (i128)P_MOD;
+                const u128 HALF_P = P_MOD >> 1;
                 for (int col = 0; col < 6; col++) {
-                    B[2 + col][0] = (i128)cols[col].c0;
-                    B[2 + col][1] = (i128)cols[col].c1;
+                    B[2 + col][0] = (cols[col].c0 > HALF_P) ? ((i128)cols[col].c0 - (i128)P_MOD) : (i128)cols[col].c0;
+                    B[2 + col][1] = (cols[col].c1 > HALF_P) ? ((i128)cols[col].c1 - (i128)P_MOD) : (i128)cols[col].c1;
                     B[2 + col][2 + col] = 1;
                 }
                 lll_8d(B);
@@ -1420,7 +1455,7 @@ extern "C" int mnt4_stage5a_gmp(const u64 *h_starts, const u64 *gamma_u64, int n
                 for (int r = 0; r < 6; r++) {
                     bool ok64 = true;
                     for (int t = 0; t < 8; t++) {
-                        if (B[r][t] > (i128)1000000000000LL || B[r][t] < (i128)-1000000000000LL) { ok64 = false; break; }
+                        if (B[r][t] > (i128)1000000000000000LL || B[r][t] < (i128)-1000000000000000LL) { ok64 = false; break; }
                         rows[nrows][t] = (i64)B[r][t];
                     }
                     if (ok64) nrows++;
@@ -1574,18 +1609,42 @@ extern "C" int mnt4_bernstein_check(const i64 *in_vecs, int n_vecs, u64 max_p, i
     init_pb_gmp();
     if (nthreads <= 0) nthreads = (int)std::max(1u, std::thread::hardware_concurrency());
     int pbits = max_p ? (64 - __builtin_clzll(max_p)) : 44;
-    int cof_lim = std::min(176, 4 * pbits);
+    int cof_lim = std::min(164, 4 * pbits);
     std::atomic<int> hit_idx{-1};
 
-    int chunk = (n_vecs + nthreads - 1) / nthreads;
+    // Deduplicate C4 conjugates (identical 270-bit norms) before building GMP product trees (~3-4x speedup!)
+    int n_uniq = 0;
+    std::vector<int> uniq_idx;
+    uniq_idx.reserve(n_vecs);
+    {
+        std::vector<std::pair<u64, int>> hashes;
+        hashes.reserve(n_vecs);
+        for (int i = 0; i < n_vecs; i++) {
+            const i64 *v = in_vecs + (size_t)i * 9 + 1;
+            // Fast norm-based hash using approx_nf_deg3_bits quantized + gid (same LLL conjugates have identical nb)
+            float nb = approx_nf_deg3_bits(v);
+            u64 key = ((u64)in_vecs[(size_t)i * 9] << 24) ^ (u64)std::llround((double)nb * 10000.0);
+            hashes.push_back({key, i});
+        }
+        std::sort(hashes.begin(), hashes.end());
+        for (size_t i = 0; i < hashes.size(); i++) {
+            if (i == 0 || hashes[i].first != hashes[i - 1].first) {
+                uniq_idx.push_back(hashes[i].second);
+            }
+        }
+        n_uniq = (int)uniq_idx.size();
+    }
+    if (n_uniq <= 0) return -1;
+
+    int chunk = (n_uniq + nthreads - 1) / nthreads;
     auto worker = [&](int tid) {
         int lo = tid * chunk;
-        int hi = std::min(n_vecs, lo + chunk);
+        int hi = std::min(n_uniq, lo + chunk);
         if (lo >= hi) return;
         NfScratch nf_scratch;
         mpz_t x, g;
         mpz_inits(x, g, NULL);
-        const int BSZ = 4096;
+        const int BSZ = 2048;
         for (int b0 = lo; b0 < hi && hit_idx.load(std::memory_order_relaxed) < 0; b0 += BSZ) {
             int m = std::min(BSZ, hi - b0);
             std::vector<std::vector<mpz_t*>> tree;
@@ -1593,7 +1652,7 @@ extern "C" int mnt4_bernstein_check(const i64 *in_vecs, int n_vecs, u64 max_p, i
             for (int i = 0; i < m; i++) {
                 mpz_t *z = new mpz_t[1];
                 mpz_init(*z);
-                nf_deg3_mpz(in_vecs + (size_t)(b0 + i) * 9 + 1, *z, nf_scratch);
+                nf_deg3_mpz(in_vecs + (size_t)uniq_idx[b0 + i] * 9 + 1, *z, nf_scratch);
                 if (mpz_cmp_ui(*z, 2) < 0) mpz_set_ui(*z, 1);
                 tree[0][i] = z;
             }
@@ -1642,10 +1701,10 @@ extern "C" int mnt4_bernstein_check(const i64 *in_vecs, int n_vecs, u64 max_p, i
                     u64 cof[4] = {0, 0, 0, 0};
                     size_t cnt = 0;
                     mpz_export(cof, &cnt, -1, sizeof(u64), 0, 0, x);
-                    u32 rsteps = (bl <= 140) ? 2500000u : ((bl <= 160) ? 800000u : 250000u);
+                    u32 rsteps = (bl <= 155) ? 2500000u : 1500000u;
                     if (is_smooth_u256(cof, max_p, 1, rsteps, 253)) {
                         int exp = -1;
-                        hit_idx.compare_exchange_strong(exp, b0 + i);
+                        hit_idx.compare_exchange_strong(exp, uniq_idx[b0 + i]);
                     }
                 }
             }
@@ -1720,9 +1779,10 @@ extern "C" int mnt4_gen_vecs(const u64 *h_starts, const u64 *gamma_u64, int nthr
                 i128 B[8][8];
                 std::memset(B, 0, sizeof(B));
                 B[0][0] = (i128)P_MOD; B[1][1] = (i128)P_MOD;
+                const u128 HALF_P = P_MOD >> 1;
                 for (int col = 0; col < 6; col++) {
-                    B[2 + col][0] = (i128)cols[col].c0;
-                    B[2 + col][1] = (i128)cols[col].c1;
+                    B[2 + col][0] = (cols[col].c0 > HALF_P) ? ((i128)cols[col].c0 - (i128)P_MOD) : (i128)cols[col].c0;
+                    B[2 + col][1] = (cols[col].c1 > HALF_P) ? ((i128)cols[col].c1 - (i128)P_MOD) : (i128)cols[col].c1;
                     B[2 + col][2 + col] = 1;
                 }
                 lll_8d(B);
@@ -1731,7 +1791,7 @@ extern "C" int mnt4_gen_vecs(const u64 *h_starts, const u64 *gamma_u64, int nthr
                 for (int r = 0; r < 6; r++) {
                     bool ok64 = true;
                     for (int t = 0; t < 8; t++) {
-                        if (B[r][t] > (i128)1000000000000LL || B[r][t] < (i128)-1000000000000LL) { ok64 = false; break; }
+                        if (B[r][t] > (i128)1000000000000000LL || B[r][t] < (i128)-1000000000000000LL) { ok64 = false; break; }
                         rows[nrows][t] = (i64)B[r][t];
                     }
                     if (ok64) nrows++;
@@ -1789,6 +1849,101 @@ extern "C" int mnt4_gen_vecs(const u64 *h_starts, const u64 *gamma_u64, int nthr
                             add_v(v1); add_v(v2); add_v(v3); add_v(v4);
                         }
                     }
+                }
+            }
+        }
+    };
+    std::vector<std::thread> ths;
+    for (int t = 0; t < nthreads; t++) ths.emplace_back(worker, t);
+    for (auto &t : ths) t.join();
+    return std::min(out_cnt.load(), max_out);
+}
+
+// Fast 12-thread CPU 8D LLL basis generator for Metal GPU linear-combination enumeration.
+// Writes (gid, rows[0..5][0..7]) = 49 int64_t per valid LLL basis into out_bases.
+extern "C" int mnt4_gen_bases(const u64 *h_starts, const u64 *gamma_u64, int nthreads,
+                              int steps_per_thr, int max_out, i64 *out_bases) {
+    init_minkowski_emb();
+    auto ld128 = [](const u64 *p) -> u128 { return (u128)p[0] | ((u128)p[1] << 64); };
+    Fp4 gamma = {{ld128(gamma_u64), ld128(gamma_u64 + 2)}, {ld128(gamma_u64 + 4), ld128(gamma_u64 + 6)}};
+    u128 absx = (u128)(-X_PARAM);
+    Fp2 xtau = {fp_neg(fp_mul(absx, 17)), fp_mul(absx, 5)};
+    Fp2 neg_xt = {fp_neg(xtau.c0), fp_neg(xtau.c1)};
+    auto mul_w = [](Fp2 a) -> Fp2 {
+        u128 a1_7 = fp_add(fp_add(fp_add(a.c1, a.c1), fp_add(a.c1, a.c1)), fp_add(fp_add(a.c1, a.c1), a.c1));
+        return {a1_7, fp_add(a.c0, a.c1)};
+    };
+    Fp2 w_neg_xt = mul_w(neg_xt);
+    std::atomic<int> out_cnt{0};
+
+    auto worker = [&](int tid) {
+        const u64 *hp = h_starts + tid * 8;
+        Fp4 cur = {{ld128(hp), ld128(hp + 2)}, {ld128(hp + 4), ld128(hp + 6)}};
+        constexpr int MB = 64;
+        Fp4 curs[MB];
+        u128 norms[MB], pref[MB], inv_norms[MB];
+        for (int base = 0; base < steps_per_thr && out_cnt.load(std::memory_order_relaxed) < max_out; base += MB) {
+            int nb = std::min(MB, steps_per_thr - base);
+            u128 acc = 1;
+            for (int q = 0; q < nb; q++) {
+                curs[q] = cur;
+                cur = fp4_mul(cur, gamma, xtau);
+                u128 a00 = fp_mul(curs[q].u1.c0, curs[q].u1.c0);
+                u128 a01 = fp_mul(curs[q].u1.c0, curs[q].u1.c1);
+                u128 a11 = fp_mul(curs[q].u1.c1, curs[q].u1.c1);
+                u128 a11_7 = fp_add(fp_add(fp_add(a11, a11), fp_add(a11, a11)), fp_add(fp_add(a11, a11), a11));
+                u128 nm = fp_sub(fp_add(a00, a01), a11_7);
+                norms[q] = nm;
+                pref[q] = acc;
+                if (nm != 0) acc = fp_mul(acc, nm);
+            }
+            u128 inv_acc = fp_inv(acc);
+            for (int q = nb - 1; q >= 0; q--) {
+                if (norms[q] != 0) {
+                    inv_norms[q] = fp_mul(inv_acc, pref[q]);
+                    inv_acc = fp_mul(inv_acc, norms[q]);
+                } else {
+                    inv_norms[q] = 0;
+                }
+            }
+            for (int q = 0; q < nb && out_cnt.load(std::memory_order_relaxed) < max_out; q++) {
+                if (norms[q] == 0) continue;
+                i64 gid = (i64)tid * steps_per_thr + (base + q);
+                Fp2 c = fp2_conj(curs[q].u1);
+                Fp2 u1_inv = {fp_mul(c.c0, inv_norms[q]), fp_mul(c.c1, inv_norms[q])};
+                Fp2 mu = fp2_mul(curs[q].u0, u1_inv);
+                Fp2 w_mu = mul_w(mu);
+                Fp2 mx = fp2_mul(mu, xtau);
+                Fp2 w_mx = mul_w(mx);
+                Fp2 cols[6] = {mu, w_mu, neg_xt, w_neg_xt, mx, w_mx};
+                i128 B[8][8];
+                std::memset(B, 0, sizeof(B));
+                B[0][0] = (i128)P_MOD; B[1][1] = (i128)P_MOD;
+                const u128 HALF_P = P_MOD >> 1;
+                for (int col = 0; col < 6; col++) {
+                    B[2 + col][0] = (cols[col].c0 > HALF_P) ? ((i128)cols[col].c0 - (i128)P_MOD) : (i128)cols[col].c0;
+                    B[2 + col][1] = (cols[col].c1 > HALF_P) ? ((i128)cols[col].c1 - (i128)P_MOD) : (i128)cols[col].c1;
+                    B[2 + col][2 + col] = 1;
+                }
+                lll_8d(B);
+                i64 rows[6][8];
+                int nrows = 0;
+                for (int r = 0; r < 6; r++) {
+                    bool ok64 = true;
+                    for (int t = 0; t < 8; t++) {
+                        if (B[r][t] > (i128)1000000000000000LL || B[r][t] < (i128)-1000000000000000LL) { ok64 = false; break; }
+                        rows[nrows][t] = (i64)B[r][t];
+                    }
+                    if (ok64) nrows++;
+                }
+                if (nrows < 4) continue;
+                for (int r = nrows; r < 6; r++)
+                    for (int t = 0; t < 8; t++) rows[r][t] = 0;
+                int slot = out_cnt.fetch_add(1, std::memory_order_relaxed);
+                if (slot < max_out) {
+                    i64 *dst = out_bases + (size_t)slot * 49;
+                    dst[0] = gid;
+                    std::memcpy(dst + 1, rows, 48 * sizeof(i64));
                 }
             }
         }
