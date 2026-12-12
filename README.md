@@ -172,3 +172,13 @@ python3 runner/daily.py --curves ecdlp-80
 - **[docs/TABLES.md](docs/TABLES.md)** — Exact commands to build, merge, and verify precomputed tables for every curve.
 - **[CREDITS.md](CREDITS.md)** — Acknowledgments and upstream references.
 - **[LICENSE](LICENSE)** — MIT License.
+
+---
+
+## Related Repositories
+- **[grittygrease/ecdlp.live](https://github.com/grittygrease/ecdlp.live)** — Official `ecdlp.live` arena, curve specs, and verification Worker.
+- **[DrWhax/mnt4-126](https://github.com/DrWhax/mnt4-126)** — Pairing-friendly `mnt4-126` solver for `ecdlp.live`.
+- **[raullenchai/open-research](https://github.com/raullenchai/open-research)** — Open research papers and reproducible cryptographic artifacts by Raullen Chai & MachineFi Labs.
+- **[jgajek/ecdlp-live](https://github.com/jgajek/ecdlp-live)** — Native CPU/CUDA client, precomputation, and RTX 4090 benchmarks across `ecdlp.live` curves.
+- **[brianstrauch/ecdlp](https://github.com/brianstrauch/ecdlp)** — Apple Metal solvers for `ecdlp.live` prime puzzles through `ecdlp-96`.
+- **[nate-santos/ss256-mov-nfs](https://github.com/nate-santos/ss256-mov-nfs)** — Rust MOV/Tate + NFS pipeline for `ss-256`.
