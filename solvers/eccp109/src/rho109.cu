@@ -428,7 +428,7 @@ __device__ __forceinline__ u32 d_exp_digit3(fe e, u32 i) {
   return v & 7u;
 }
 #ifdef W109_R116
-/* Branchless 4x32-bit PTX CTZ-BGCD inversion for ECCp-109 (36 regs, 0 spills,
+/* Previous inversion (kept as d_finv_eccp109_bgcd; -DW109_FINV_OLD): branchless 4x32-bit PTX CTZ-BGCD for ECCp-109 (36 regs, 0 spills,
  * ~4.50 G-invs/s on RTX 5090). Input: x_hat = x*2^116 mod p in [0, 2p).
  * Output: x^-1*2^116 mod p in [0, p); 0 -> 0. */
 __device__ __forceinline__ fe d_bgcd_msub(fe a, fe b, fe p) {
@@ -481,7 +481,7 @@ __device__ __forceinline__ fe d_bgcd_div2_32(fe s) {
       : "r"(m), "r"(s.l0), "r"(s.l1), "r"(s.l2), "r"(s.l3));
   return fe_make(t0, t1, t2, t3);
 }
-__device__ __noinline__ fe d_finv_eccp109(fe x) {
+__device__ __noinline__ fe d_finv_eccp109_bgcd(fe x) {   /* previous routine; -DW109_FINV_OLD selects it */
   const fe P29 = fe_make(0x0d9fb599u, 0x1ada90f3u, 0x1e4ace02u, 0x0037aaf2u);
   const fe P32 = fe_make(0x6d9fb599u, 0x0b5b521eu, 0x79792b38u, 0x00001bd5u);
   x = d_f_mred(x, P29);
@@ -526,6 +526,188 @@ __device__ __noinline__ fe d_finv_eccp109(fe x) {
                  ((u32)(rlo >> 58) | ((u32)rhi << 6)) & W109_M29,
                  (u32)(rhi >> 23));
 }
+
+#ifdef W109_FINV_OLD
+__device__ __noinline__ fe d_finv_eccp109(fe x) { return d_finv_eccp109_bgcd(x); }
+#else
+/* T_k = R^3 * 2^-k mod p (radix-2^29 limbs), k = 109..218: Kaliski almost-inverse fix-up (see d_finv_eccp109). */
+__device__ const u32 d_kal_T[110][4] = {
+  {0x03e8e5b5u, 0x13a075fbu, 0x107625f1u, 0x002726e5u},
+  {0x08c44da7u, 0x073d8377u, 0x076079fau, 0x002f68ecu},
+  {0x0b3201a0u, 0x110c0a35u, 0x12d5a3feu, 0x003389efu},
+  {0x159900d0u, 0x0886051au, 0x196ad1ffu, 0x0019c4f7u},
+  {0x0acc8068u, 0x1443028du, 0x1cb568ffu, 0x000ce27bu},
+  {0x15664034u, 0x1a218146u, 0x1e5ab47fu, 0x0006713du},
+  {0x0ab3201au, 0x1d10c0a3u, 0x1f2d5a3fu, 0x0003389eu},
+  {0x1559900du, 0x1e886051u, 0x0f96ad1fu, 0x00019c4fu},
+  {0x117ca2d3u, 0x0cb178a2u, 0x06f0bd91u, 0x001ca3a1u},
+  {0x1f8e2c36u, 0x03c604cau, 0x029dc5cau, 0x002a274au},
+  {0x0fc7161bu, 0x01e30265u, 0x014ee2e5u, 0x001513a5u},
+  {0x0eb365dau, 0x1e5ec9acu, 0x1fccd873u, 0x00265f4bu},
+  {0x0759b2edu, 0x1f2f64d6u, 0x1fe66c39u, 0x00132fa5u},
+  {0x1a7cb443u, 0x0d04fae4u, 0x0f189d1eu, 0x00256d4cu},
+  {0x040e34eeu, 0x13efc5ecu, 0x16b1b590u, 0x002e8c1fu},
+  {0x02071a77u, 0x09f7e2f6u, 0x1b58dac8u, 0x0017460fu},
+  {0x17d36808u, 0x126939f4u, 0x0cd1d465u, 0x00277881u},
+  {0x0be9b404u, 0x19349cfau, 0x1668ea32u, 0x0013bc40u},
+  {0x05f4da02u, 0x0c9a4e7du, 0x0b347519u, 0x0009de20u},
+  {0x12fa6d01u, 0x164d273eu, 0x059a3a8cu, 0x0004ef10u},
+  {0x004d114du, 0x1893dc19u, 0x11f28447u, 0x001e4d01u},
+  {0x06f66373u, 0x09b73686u, 0x081ea925u, 0x002afbfau},
+  {0x1a4b0c86u, 0x0248e3bcu, 0x1334bb94u, 0x00315376u},
+  {0x0d258643u, 0x012471deu, 0x099a5dcau, 0x0018a9bbu},
+  {0x1d629deeu, 0x0dff8168u, 0x03f295e6u, 0x00282a57u},
+  {0x0eb14ef7u, 0x06ffc0b4u, 0x11f94af3u, 0x0014152bu},
+  {0x1e288248u, 0x00ed28d3u, 0x08220c7bu, 0x0025e00fu},
+  {0x1f144124u, 0x10769469u, 0x1411063du, 0x0012f007u},
+  {0x1f8a2092u, 0x183b4a34u, 0x1a08831eu, 0x00097803u},
+  {0x0fc51049u, 0x0c1da51au, 0x1d04418fu, 0x0004bc01u},
+  {0x1eb262f1u, 0x037c1b06u, 0x0da787c9u, 0x001e337au},
+  {0x06290c45u, 0x1f2b55fdu, 0x15f92ae5u, 0x002aef36u},
+  {0x09e460efu, 0x0d02f378u, 0x1a21fc74u, 0x00314d14u},
+  {0x1bc20b44u, 0x13eec235u, 0x1c36653bu, 0x00347c03u},
+  {0x1de105a2u, 0x19f7611au, 0x1e1b329du, 0x001a3e01u},
+  {0x0ef082d1u, 0x1cfbb08du, 0x1f0d994eu, 0x000d1f00u},
+  {0x0e481c35u, 0x1beb20c0u, 0x1eac33a8u, 0x002264f9u},
+  {0x1df3e8e7u, 0x1b62d8d9u, 0x0e7b80d5u, 0x002d07f6u},
+  {0x15c9cf40u, 0x0b1eb4e6u, 0x1663276cu, 0x00325974u},
+  {0x0ae4e7a0u, 0x058f5a73u, 0x0b3193b6u, 0x00192cbau},
+  {0x157273d0u, 0x02c7ad39u, 0x0598c9dbu, 0x000c965du},
+  {0x1ab939e8u, 0x1163d69cu, 0x12cc64edu, 0x00064b2eu},
+  {0x0d5c9cf4u, 0x18b1eb4eu, 0x09663276u, 0x00032597u},
+  {0x06ae4e7au, 0x0c58f5a7u, 0x14b3193bu, 0x000192cbu},
+  {0x1357273du, 0x162c7ad3u, 0x1a598c9du, 0x0000c965u},
+  {0x107b6e6bu, 0x088385e3u, 0x0c522d50u, 0x001c3a2cu},
+  {0x0f0d9202u, 0x11af0b6bu, 0x154e7da9u, 0x0029f28fu},
+  {0x1786c901u, 0x18d785b5u, 0x1aa73ed4u, 0x0014f947u},
+  {0x12933f4du, 0x19d90b54u, 0x0c79066bu, 0x0026521du},
+  {0x00197a73u, 0x0a59ce24u, 0x0561ea37u, 0x002efe88u},
+  {0x16dc9806u, 0x029a2f8bu, 0x11d65c1du, 0x003354bdu},
+  {0x1b6e4c03u, 0x114d17c5u, 0x18eb2e0eu, 0x0019aa5eu},
+  {0x148700ceu, 0x1613d45cu, 0x1b9afe08u, 0x0028aaa8u},
+  {0x0a438067u, 0x0b09ea2eu, 0x0dcd7f04u, 0x00145554u},
+  {0x1bf19b00u, 0x12f23d90u, 0x160c2683u, 0x00260023u},
+  {0x0df8cd80u, 0x19791ec8u, 0x1b061341u, 0x00130011u},
+  {0x06fc66c0u, 0x1cbc8f64u, 0x1d8309a0u, 0x00098008u},
+  {0x037e3360u, 0x0e5e47b2u, 0x0ec184d0u, 0x0004c004u},
+  {0x01bf19b0u, 0x072f23d9u, 0x0760c268u, 0x00026002u},
+  {0x10df8cd8u, 0x039791ecu, 0x03b06134u, 0x00013001u},
+  {0x086fc66cu, 0x01cbc8f6u, 0x11d8309au, 0x00009800u},
+  {0x0437e336u, 0x00e5e47bu, 0x08ec184du, 0x00004c00u},
+  {0x121bf19bu, 0x1072f23du, 0x04760c26u, 0x00002600u},
+  {0x0fddd39au, 0x15a6c198u, 0x11606d14u, 0x001be879u},
+  {0x07eee9cdu, 0x0ad360ccu, 0x18b0368au, 0x000df43cu},
+  {0x1ac74fb3u, 0x12d6f8dfu, 0x1b7d8246u, 0x0022cf97u},
+  {0x143382a6u, 0x16d8c4e9u, 0x0ce42824u, 0x002d3d45u},
+  {0x1a19c153u, 0x0b6c6274u, 0x16721412u, 0x00169ea2u},
+  {0x03dcbb76u, 0x132379b4u, 0x1a5e710au, 0x002724cau},
+  {0x01ee5dbbu, 0x0991bcdau, 0x0d2f3885u, 0x00139265u},
+  {0x17c709aau, 0x023626e6u, 0x05bd0344u, 0x00259eacu},
+  {0x0be384d5u, 0x011b1373u, 0x02de81a2u, 0x0012cf56u},
+  {0x0cc19d37u, 0x0dfad233u, 0x1094a7d2u, 0x00253d24u},
+  {0x0d30a968u, 0x146ab193u, 0x176fbaeau, 0x002e740bu},
+  {0x169854b4u, 0x0a3558c9u, 0x1bb7dd75u, 0x00173a05u},
+  {0x1b4c2a5au, 0x151aac64u, 0x1ddbeebau, 0x000b9d02u},
+  {0x0da6152du, 0x0a8d5632u, 0x0eedf75du, 0x0005ce81u},
+  {0x1da2e563u, 0x02b3f392u, 0x069c62b0u, 0x001ebcbau},
+  {0x05a14d7eu, 0x0ec74243u, 0x12739859u, 0x002b33d6u},
+  {0x12d0a6bfu, 0x1763a121u, 0x0939cc2cu, 0x001599ebu},
+  {0x10382e2cu, 0x191f190au, 0x03c24d17u, 0x0026a26fu},
+  {0x081c1716u, 0x1c8f8c85u, 0x11e1268bu, 0x00135137u},
+  {0x140e0b8bu, 0x1e47c642u, 0x18f09345u, 0x0009a89bu},
+  {0x00d6e092u, 0x0c912b9bu, 0x0b9db0a4u, 0x0020a9c7u},
+  {0x106b7049u, 0x064895cdu, 0x15ced852u, 0x001054e3u},
+  {0x0f0592f1u, 0x10919360u, 0x0a0cd32au, 0x0023ffebu},
+  {0x1e52a445u, 0x15b61229u, 0x042bd096u, 0x002dd56fu},
+  {0x15f92cefu, 0x1848518eu, 0x013b4f4cu, 0x0032c031u},
+  {0x01cc7144u, 0x19917141u, 0x1fc30ea7u, 0x00353591u},
+  {0x10e638a2u, 0x1cc8b8a0u, 0x1fe18753u, 0x001a9ac8u},
+  {0x08731c51u, 0x1e645c50u, 0x0ff0c3a9u, 0x000d4d64u},
+  {0x1b0968f5u, 0x0c9f76a1u, 0x171dc8d6u, 0x00227c2bu},
+  {0x14548f47u, 0x13bd03cau, 0x0ab44b6cu, 0x002d138fu},
+  {0x00fa2270u, 0x174bca5fu, 0x047f8cb7u, 0x00325f41u},
+  {0x107d1138u, 0x1ba5e52fu, 0x123fc65bu, 0x00192fa0u},
+  {0x183e889cu, 0x1dd2f297u, 0x091fe32du, 0x000c97d0u},
+  {0x1c1f444eu, 0x1ee9794bu, 0x048ff196u, 0x00064be8u},
+  {0x1e0fa227u, 0x0f74bca5u, 0x0247f8cbu, 0x000325f4u},
+  {0x15d7abe0u, 0x0527a6ccu, 0x10496367u, 0x001d6873u},
+  {0x0aebd5f0u, 0x1293d366u, 0x1824b1b3u, 0x000eb439u},
+  {0x0575eaf8u, 0x1949e9b3u, 0x1c1258d9u, 0x00075a1cu},
+  {0x12baf57cu, 0x1ca4f4d9u, 0x0e092c6cu, 0x0003ad0eu},
+  {0x195d7abeu, 0x0e527a6cu, 0x07049636u, 0x0001d687u},
+  {0x0caebd5fu, 0x07293d36u, 0x13824b1bu, 0x0000eb43u},
+  {0x1d27397cu, 0x0101e714u, 0x08e68c8fu, 0x001c4b1bu},
+  {0x0e939cbeu, 0x1080f38au, 0x14734647u, 0x000e258du},
+  {0x0749ce5fu, 0x184079c5u, 0x1a39a323u, 0x000712c6u},
+  {0x0a74c1fcu, 0x098d855cu, 0x1c423893u, 0x001f5edcu},
+  {0x053a60feu, 0x14c6c2aeu, 0x0e211c49u, 0x000faf6eu},
+  {0x029d307fu, 0x1a636157u, 0x07108e24u, 0x0007d7b7u}
+};
+
+/* Kaliski almost-Montgomery-inverse for ECCp-109 (binary GCD with multi-bit shifts).
+ * Same subtract/shift loop as the plain BGCD, but the cofactors r, s are only added and
+ * shifted left: they stay <= p (< 2^109), so the per-iteration mod-p halving of the old
+ * routine (d_bgcd_msub + d_bgcd_div2k) disappears. The loop returns p - r = x^-1 * 2^k
+ * (109 <= k <= 218); one Montgomery product with T_k = R^3 2^-k fixes the power of two
+ * and lands in Montgomery form. Input: x_hat = x*2^116 mod p in [0, 2p).
+ * Output: x^-1*2^116 mod p in [0, p); 0 -> 0. Branchless per iteration (select-based). */
+__device__ __forceinline__ fe d_kal_pick(bool p, fe a, fe b) {   /* p ? a : b, one SEL per limb */
+  return fe_make(p ? a.l0 : b.l0, p ? a.l1 : b.l1, p ? a.l2 : b.l2, p ? a.l3 : b.l3);
+}
+__device__ __forceinline__ fe d_kal_shl(fe c, u32 tz) {   /* tz in [0,31]; funnelshift_l(lo,hi,0) == hi */
+  return fe_make(c.l0 << tz,
+                 __funnelshift_l(c.l0, c.l1, tz),
+                 __funnelshift_l(c.l1, c.l2, tz),
+                 __funnelshift_l(c.l2, c.l3, tz));
+}
+__device__ __noinline__ fe d_finv_eccp109(fe x) {
+  const fe P29 = fe_make(0x0d9fb599u, 0x1ada90f3u, 0x1e4ace02u, 0x0037aaf2u);
+  const fe P32 = fe_make(0x6d9fb599u, 0x0b5b521eu, 0x79792b38u, 0x00001bd5u);
+  x = d_f_mred(x, P29);
+  if ((x.l0 | x.l1 | x.l2 | x.l3) == 0u) return x;
+  const u64 lo = d_pack_lo64(x), hi = d_pack_hi64(x);
+  fe u = P32;
+  fe v = fe_make((u32)lo, (u32)(lo >> 32), (u32)hi, (u32)(hi >> 32));
+  fe r = fe_make(0u, 0u, 0u, 0u);
+  fe s = fe_make(1u, 0u, 0u, 0u);
+  u32 k = 0u;
+  while (v.l0 == 0u) { v = fe_make(v.l1, v.l2, v.l3, 0u); k += 32u; }       /* r == 0: shifting it is a no-op */
+  { const u32 tz = (u32)(__ffs((int)v.l0) - 1); v = d_bgcd_shr(v, tz); k += tz; }
+  for (;;) {                                                     /* u, v odd */
+    fe d;
+    const u32 bw = d_s_sub4(u, v, d);                            /* bw = 1 iff u < v */
+    const u32 m = 0u - bw;
+    d = d_s_add4(fe_make(d.l0 ^ m, d.l1 ^ m, d.l2 ^ m, d.l3 ^ m), fe_make(bw, 0u, 0u, 0u));   /* |u - v| */
+    const fe sum = d_s_add4(r, s);
+    if ((d.l0 | d.l1 | d.l2 | d.l3) == 0u) {                     /* u == v == 1: last step */
+      r = d_kal_shl(r, 1u); k += 1u; break;
+    }
+    const bool lt = (bw != 0u);
+    fe c = d_kal_pick(lt, r, s);                                 /* cofactor that gets shifted */
+    if (__builtin_expect(d.l0 == 0u, 0)) {                       /* >= 32 trailing zeros: ~2^-31 per step */
+      do { d = fe_make(d.l1, d.l2, d.l3, 0u); c = fe_make(0u, c.l0, c.l1, c.l2); k += 32u; } while (d.l0 == 0u);
+    }
+    const u32 tz = (u32)(__ffs((int)d.l0) - 1);                  /* 0..31 (0 only after the rare word shift) */
+    const fe D = d_bgcd_shr(d, tz);
+    const fe sh = d_kal_shl(c, tz);
+    k += tz;
+    u = d_kal_pick(lt, u, D);                                    /* u > v: u = |d|>>tz, r = r+s, s <<= tz */
+    v = d_kal_pick(lt, D, v);                                    /* u < v: v = |d|>>tz, s = s+r, r <<= tz */
+    r = d_kal_pick(lt, sh, sum);
+    s = d_kal_pick(lt, sum, sh);
+  }
+  fe pr;                                                         /* almost inverse = p - (r mod p) */
+  if (!d_s_sub4(r, P32, pr)) r = pr;
+  d_s_sub4(P32, r, pr);
+  const u64 rlo = (u64)pr.l0 | ((u64)pr.l1 << 32);
+  const u64 rhi = (u64)pr.l2 | ((u64)pr.l3 << 32);
+  const fe a29 = fe_make((u32)rlo & W109_M29, (u32)(rlo >> 29) & W109_M29,
+                         ((u32)(rlo >> 58) | ((u32)rhi << 6)) & W109_M29, (u32)(rhi >> 23));
+  const u32 *t = d_kal_T[k - 109u];
+  const fe T = fe_make(__ldg(t), __ldg(t + 1), __ldg(t + 2), __ldg(t + 3));
+  return d_f_mred(d_mm_lazy(a29, T, P29, 0x110f3157u), P29);
+}
+#endif
 #endif
 
 __device__ __noinline__ fe d_finv_generic(fe x, fe p, u32 n0, fe e, u32 ntriples) {
