@@ -33,7 +33,11 @@ permissions:
 
 jobs:
   nvcc:
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: that is now Ubuntu 26.04, whose NVIDIA repo
+    # (.../repos/ubuntu2604/x86_64) carries no CUDA 12.x -- the first run got
+    # "E: Unable to locate package cuda-nvcc-12-8". 24.04 also matches the
+    # toolkit the rented 5090 boxes actually run.
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false

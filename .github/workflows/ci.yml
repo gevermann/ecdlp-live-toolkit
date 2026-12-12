@@ -140,7 +140,11 @@ jobs:
         run: make -C solvers/mnt4_126 clean && make -C solvers/mnt4_126 NO_METAL=1
 
   python:
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest: that is now Ubuntu 26.04, and
+    # actions/setup-python has no prebuilt 3.9 for it ("The version '3.9'
+    # with architecture 'x64' was not found for Ubuntu 26.04"). 24.04 is
+    # where the floor the README promises can actually be tested.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
