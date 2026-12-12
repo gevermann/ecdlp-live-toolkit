@@ -1,0 +1,16 @@
+version: 2
+updates:
+  # Keeps the pinned action majors in .github/workflows from going stale.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3
+
+  # tools/drand_pubsub: libp2p + BLS12-381 verification, the one place this
+  # repo has third-party code. Security updates only, to avoid churn.
+  - package-ecosystem: gomod
+    directory: /tools/drand_pubsub
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 3

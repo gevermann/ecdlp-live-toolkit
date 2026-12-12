@@ -1,5 +1,7 @@
 # ecdlp-live-toolkit
 
+[![ci](https://github.com/gevermann/ecdlp-live-toolkit/actions/workflows/ci.yml/badge.svg)](https://github.com/gevermann/ecdlp-live-toolkit/actions/workflows/ci.yml)
+
 Open-source low-latency runners, `drand` GossipSub beacon ingestion, and CUDA / Metal / CPU Bernstein–Lange precomputed Pollard's rho solvers for the educational daily challenges on [ecdlp.live](https://ecdlp.live).
 
 > **Educational & Benchmark Scope:** Every solver in this repository targets small/toy prime-field and pairing curves (`36`–`109` bits) from the public `ecdlp.live` daily benchmark using standard, textbook Pollard's rho and Bernstein–Lange precomputation. It does not implement novel cryptanalysis or target real-world production curves.
