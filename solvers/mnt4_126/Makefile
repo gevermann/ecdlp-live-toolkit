@@ -27,11 +27,20 @@ else ifneq ($(wildcard /usr/include/gmp.h),)
   GMP_FLAGS := -DUSE_GMP -lgmp
 endif
 
+METAL_SRCS :=
+METAL_FLAGS :=
+ifeq ($(UNAME_S),Darwin)
+  ifneq ($(NO_METAL),1)
+    METAL_SRCS := stage5a_metal.mm
+    METAL_FLAGS := -framework Metal -framework Foundation -fobjc-arc
+  endif
+endif
+
 .PHONY: all clean
 all: $(LIB)
 
-$(LIB): sieve_cpu.cpp
-	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -shared -o $@ sieve_cpu.cpp $(GMP_FLAGS)
+$(LIB): sieve_cpu.cpp $(METAL_SRCS)
+	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -shared -o $@ sieve_cpu.cpp $(METAL_SRCS) $(GMP_FLAGS) $(METAL_FLAGS)
 
 clean:
 	rm -f libsieve_mnt4.dylib libsieve_mnt4.so

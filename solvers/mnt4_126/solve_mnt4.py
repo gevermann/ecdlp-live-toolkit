@@ -604,12 +604,60 @@ def bernstein_batch_cofactors(norms, pb):
     return out
 
 
-def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None):
+def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True):
     if nprocs is None:
         nprocs = os.cpu_count() or 8
     t0 = time.time()
     max_p = 1 << max_p_bits
     gamma_arr = (ctypes.c_uint64 * 8)(*_pack_fp4(gamma))
+    if (
+        use_metal
+        and hasattr(lib, "mnt4_metal_available")
+        and lib.mnt4_metal_available() == 1
+        and hasattr(lib, "mnt4_gen_vecs")
+        and hasattr(lib, "mnt4_bernstein_check")
+    ):
+        steps = 16384
+        max_raw = 655360
+        max_gpu = 65536
+        raw_buf = (ctypes.c_int64 * (9 * max_raw))()
+        gpu_buf = (ctypes.c_int64 * (9 * max_gpu))()
+        total_raw = 0
+        total_gpu = 0
+        while True:
+            seeds = [secrets.randbelow(R - 1) + 1 for _ in range(nprocs)]
+            starts = []
+            for se in seeds:
+                starts.extend(_pack_fp4(fp4_mul(h, fp4_pow(gamma, se))))
+            starts_arr = (ctypes.c_uint64 * (8 * nprocs))(*starts)
+            n_raw = lib.mnt4_gen_vecs(
+                starts_arr, gamma_arr, nprocs, steps, ctypes.c_float(290.0), max_raw, raw_buf,
+            )
+            n_gpu = lib.mnt4_metal_score(raw_buf, n_raw, ctypes.c_float(244.0), max_gpu, gpu_buf)
+            total_raw += n_raw
+            total_gpu += n_gpu
+            hit = lib.mnt4_bernstein_check(gpu_buf, n_gpu, ctypes.c_uint64(max_p), nprocs)
+            if hit >= 0:
+                gid = int(gpu_buf[hit * 9])
+                v = [int(gpu_buf[hit * 9 + 1 + k]) for k in range(8)]
+                tid, step = divmod(gid, steps)
+                nf = nf_deg3(v)
+                ideals = factor_ideals_deg3_f(v, nf, max_p, lib=lib)
+                if ideals is not None:
+                    e = (seeds[tid] + step) % R
+                    if phi_gt_deg3(v) == fp4_pow(fp4_mul(h, fp4_pow(gamma, e)), E_MOD):
+                        max_q = max((rk[1] for rk, _, _ in ideals), default=0)
+                        print(
+                            f"[5A-Metal] split found in {time.time() - t0:.2f}s ({total_raw:,} norms -> {total_gpu:,} GPU survivors, "
+                            f"nf=2^{nf.bit_length()}, {len(ideals)} ideals, max_q=2^{math.log2(max_q):.1f})",
+                            file=sys.stderr, flush=True,
+                        )
+                        return (e, v, ideals)
+            el = time.time() - t0
+            print(
+                f"[5A-Metal] {total_raw:,} norms ({total_raw / el:,.0f}/s, {total_gpu:,} GPU survivors)...",
+                file=sys.stderr, flush=True,
+            )
     if hasattr(lib, "mnt4_stage5a_gmp"):
         out_buf = (ctypes.c_int64 * 10)()
         vecs_out = ctypes.c_uint64(0)
@@ -700,7 +748,7 @@ def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None):
 
 
 # ---------------- Stage 5B: Recursive 4D Special-q Descent ----------------
-def load_sieve_lib():
+def load_sieve_lib(use_metal=True):
     ext = "dylib" if sys.platform == "darwin" else "so"
     lib_path = HERE / f"libsieve_mnt4.{ext}"
     if not lib_path.exists():
@@ -748,6 +796,31 @@ def load_sieve_lib():
             ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_uint64),
         ]
         lib.mnt4_stage5a_gmp.restype = ctypes.c_int
+    if hasattr(lib, "mnt4_gen_vecs"):
+        lib.mnt4_gen_vecs.argtypes = [
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.POINTER(ctypes.c_int64),
+        ]
+        lib.mnt4_gen_vecs.restype = ctypes.c_int
+    if hasattr(lib, "mnt4_bernstein_check"):
+        lib.mnt4_bernstein_check.argtypes = [
+            ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_uint64, ctypes.c_int,
+        ]
+        lib.mnt4_bernstein_check.restype = ctypes.c_int
+    if hasattr(lib, "mnt4_metal_init"):
+        lib.mnt4_metal_init.argtypes = [ctypes.c_char_p]
+        lib.mnt4_metal_init.restype = ctypes.c_int
+        lib.mnt4_metal_available.argtypes = []
+        lib.mnt4_metal_available.restype = ctypes.c_int
+        lib.mnt4_metal_score.argtypes = [
+            ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_float,
+            ctypes.c_int, ctypes.POINTER(ctypes.c_int64),
+        ]
+        lib.mnt4_metal_score.restype = ctypes.c_int
+        if use_metal:
+            shader = HERE / "stage5a.metal"
+            if shader.exists():
+                lib.mnt4_metal_init(str(shader).encode())
     lib.mnt4_sieve_init(32768)
     return lib
 
@@ -792,7 +865,7 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
     # Progressively widen sieve box with side-aware thresholds: (H0, H1, H2, H3, tg, tf, max_out)
     if side == 1:
         if q < (1 << 32):
-            box_configs = [(64, 32, 32, 24, 38, 6, 2048), (96, 48, 48, 32, 44, 8, 4096)]
+            box_configs = [(64, 32, 32, 24, 38, 6, 1024), (96, 48, 48, 32, 44, 8, 2048)]
         elif q < (1 << 36):
             box_configs = [(96, 48, 48, 32, 46, 10, 4096), (128, 64, 64, 32, 50, 10, 4096)]
             if depth == 0:
@@ -803,7 +876,7 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
                 box_configs.append((160, 80, 80, 40, 56, 14, 8192))
     else:
         if q < (1 << 32):
-            box_configs = [(64, 32, 32, 24, 38, 8, 2048), (96, 48, 48, 32, 44, 12, 4096)]
+            box_configs = [(64, 32, 32, 24, 38, 8, 1024), (96, 48, 48, 32, 44, 12, 2048)]
         else:
             box_configs = [(128, 64, 64, 32, 50, 14, 4096)]
             if depth == 0:
@@ -826,7 +899,7 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
         if nc == 0:
             continue
         filt_buf = (ctypes.c_int64 * (4 * nc))()
-        rho_st = 24000
+        rho_st = 4000 if q < (1 << 32) else 12000
         nf_ok = lib.mnt4_filter_5b(out_buf, nc, side, ctypes.c_uint64(q), ctypes.c_uint64(c_lim), rho_st, nthreads, filt_buf)
         cands = []
         for idx in range(nf_ok):
@@ -881,10 +954,10 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
     raise RuntimeError(f"failed to descend {rk}")
 
 
-def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=46):
+def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True):
     """Compute virtual log of h in G_T relative to the table basis, and return (e, log_prod)."""
     while True:
-        e, v, f_ideals = find_initial_split(h, gamma, lib, max_p_bits=max_p_bits)
+        e, v, f_ideals = find_initial_split(h, gamma, lib, max_p_bits=max_p_bits, use_metal=use_metal)
         try:
             for rk, _, _ in sorted(f_ideals, key=lambda x: x[0][1], reverse=True):
                 if rk not in logs:
@@ -920,17 +993,17 @@ def _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, table_path: Path, max_p_bits=
     return lg_gamma
 
 
-def solve_target(qx, qy, table_path: Path, max_p_bits=45):
+def solve_target(qx, qy, table_path: Path, max_p_bits=45, use_metal=True):
     Q = (qx, qy)
     assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
     logs, sm_w2, sm_w6 = load_table(table_path)
-    lib = load_sieve_lib()
+    lib = load_sieve_lib(use_metal=use_metal)
     T_pair = find_twist_point()
     gamma = tate_pairing((GX, GY), T_pair)
     tau = tate_pairing(Q, T_pair)
     assert gamma != ((1, 0), (0, 0)), "degenerate pairing"
     lg_gamma = _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, table_path, max_p_bits=max_p_bits)
-    e1, lp1 = log_in_gt(tau, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=max_p_bits)
+    e1, lp1 = log_in_gt(tau, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=max_p_bits, use_metal=use_metal)
     d = ((lp1 * pow(lg_gamma, -1, R)) - e1) % R
     assert ec_mul(d, (GX, GY)) == Q, "recovered d failed d*G == Q!"
     return d
@@ -946,9 +1019,11 @@ def main():
     p1.add_argument("qy")
     p1.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
     p1.add_argument("--max-p-bits", type=int, default=45)
+    p1.add_argument("--cpu", action="store_true", help="Disable Apple Metal GPU acceleration")
     p2 = sub.add_parser("serve")
     p2.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
     p2.add_argument("--max-p-bits", type=int, default=45)
+    p2.add_argument("--cpu", action="store_true", help="Disable Apple Metal GPU acceleration")
     a = ap.parse_args()
 
     if a.cmd == "selftest":
@@ -962,7 +1037,7 @@ def main():
 
     if a.cmd == "serve":
         logs, sm_w2, sm_w6 = load_table(a.table)
-        lib = load_sieve_lib()
+        lib = load_sieve_lib(use_metal=not a.cpu)
         T_pair = find_twist_point()
         gamma = tate_pairing((GX, GY), T_pair)
         lg_gamma = _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, a.table, max_p_bits=a.max_p_bits)
@@ -975,14 +1050,14 @@ def main():
             Q = (qx, qy)
             assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
             tau = tate_pairing(Q, T_pair)
-            e1, lp1 = log_in_gt(tau, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=a.max_p_bits)
+            e1, lp1 = log_in_gt(tau, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=a.max_p_bits, use_metal=not a.cpu)
             d = ((lp1 * pow(lg_gamma, -1, R)) - e1) % R
             assert ec_mul(d, (GX, GY)) == Q, "recovered d failed d*G == Q!"
             print(f"{d:032x}", flush=True)
         return
 
     t0 = time.time()
-    d = solve_target(int(a.qx, 16), int(a.qy, 16), a.table, max_p_bits=a.max_p_bits)
+    d = solve_target(int(a.qx, 16), int(a.qy, 16), a.table, max_p_bits=a.max_p_bits, use_metal=not a.cpu)
     print(f"[mnt4-126] SOLVED in {time.time() - t0:.2f}s: d={d:032x}", file=sys.stderr)
     print(f"{d:032x}")
 
