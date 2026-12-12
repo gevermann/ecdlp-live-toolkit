@@ -1,6 +1,9 @@
 # Building & Managing Precomputed Tables
 
-Precomputed Bernstein–Lange tables are excluded from git due to size (`4 MB` to `64 GB`). This guide shows how to regenerate and verify every table from scratch.
+Precomputed Bernstein–Lange tables are excluded from git due to size (`4 MB` to `64 GB`).
+
+- **Download prebuilt tables (CPU 36/52/64-bit + `bn-96` 1B GPU table):** **[huggingface.co/datasets/gevermann/ecdlp-live-tables](https://huggingface.co/datasets/gevermann/ecdlp-live-tables)** (MIT license, verified `SHA256SUMS.txt`).
+- **Or regenerate from scratch:** this guide shows how to build and verify every table locally.
 
 ---
 

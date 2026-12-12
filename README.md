@@ -92,7 +92,7 @@ cc -O3 -DBITS=52 solvers/small/pre.c -lpthread -o runner/bin/pre52
 cc -O3 -DSS=52   solvers/small/pre.c -lpthread -o runner/bin/pre_ss52
 cc -O3 -DBITS=64 solvers/small/pre.c -lpthread -o runner/bin/pre64
 ```
-*(Build tables per [docs/TABLES.md](docs/TABLES.md). Note: `ecdlp-36` and `ss-36` also have a built-in pure-Python BSGS fallback if no table is present.)*
+*(Download prebuilt tables from **[huggingface.co/datasets/gevermann/ecdlp-live-tables](https://huggingface.co/datasets/gevermann/ecdlp-live-tables)** or build them from scratch per [docs/TABLES.md](docs/TABLES.md). Note: `ecdlp-36` and `ss-36` also have a built-in pure-Python BSGS fallback if no table is present.)*
 
 **2. Optional: Build the BLS12-381 verified `drand` GossipSub client** (requires Go 1.21+ with `GOTOOLCHAIN=auto`, or Go matching `tools/drand_pubsub/go.mod`):
 ```bash
@@ -153,7 +153,7 @@ python3 runner/daily.py --curves ecdlp-80
 - **No waiting for assignments:**
   - Because `dpserver109` and `mkfilter109` support cross-seed table shards, picking any random 64-bit `--seed` (and incrementing `--epoch` on restarts) automatically produces 100% disjoint walks with zero overlap — or claim an open `--node` range (`0..255`) in a GitHub Discussion.
 - **Zero-trust shard pooling:**
-  - Don't commit multi-GB shards to git PRs — share `.dp` / `.dp16` + `.manifest` files via a Hugging Face Dataset PR or a download link in a GitHub Issue/Discussion. Every shard is independently verified with `dpserver109 verify` before merging into the shared table and updated 1 GiB `mkfilter109` Bloom filter.
+  - Don't commit multi-GB shards to git PRs — share `.dp` / `.dp16` + `.manifest` files via a Pull Request on **[huggingface.co/datasets/gevermann/ecdlp-live-tables](https://huggingface.co/datasets/gevermann/ecdlp-live-tables)** or a download link in a GitHub Issue/Discussion. Every shard is independently verified with `dpserver109 verify` before merging into the shared table and updated 1 GiB `mkfilter109` Bloom filter.
 - **Want to collaborate or share benchmarks?**
   - Open a GitHub Issue / PR (especially `SM=89` / `SM=86` `tests/test_cuda_e2e.sh` numbers or kernel/table optimizations) or reach out on X at **[@dadstrengthday](https://x.com/dadstrengthday)**.
 
