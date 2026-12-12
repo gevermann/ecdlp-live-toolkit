@@ -1,0 +1,9 @@
+
+# Certicom ECCp-109 (ecdlp.live eccp-109): y^2 = x^3 + a x + b over F_p, prime order n, h = 1
+name=eccp109
+p=1bd579792b380b5b521e6d9fb599
+a=0fd4c926fd178e9805e663021744
+b=153d3cbb508ffe3a7f31ff4faffd
+n=1bd579792b380b049c4d13a75ae5
+gx=04cc974ebbcbfdc3636feb9f11c7
+gy=07611b0eb1229c0bfc5f35521692

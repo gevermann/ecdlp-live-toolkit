@@ -1,0 +1,9 @@
+
+# 36-bit test curve: p = 2^36 - 5, a = p - 3, b = 33, prime order n, h = 1
+name=ecdlp36
+p=ffffffffb
+a=ffffffff8
+b=21
+n=ffff911cb
+gx=2
+gy=3f3f2025c

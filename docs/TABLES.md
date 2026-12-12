@@ -1,0 +1,96 @@
+# Building & Managing Precomputed Tables
+
+Precomputed Bernstein–Lange tables are excluded from git due to size (`4 MB` to `64 GB`). This guide shows how to regenerate and verify every table from scratch.
+
+---
+
+## 1. Small & Medium CPU Tables (`ecdlp-36`, `ss-36`, `ecdlp-52`, `ss-52`, `ecdlp-64`)
+
+Compiled from `solvers/small/pre.c` (run from repo root):
+```bash
+mkdir -p runner/bin runner/tables
+cc -O3 -DBITS=36 solvers/small/pre.c -lpthread -o runner/bin/pre36
+cc -O3 -DSS=36   solvers/small/pre.c -lpthread -o runner/bin/pre_ss36
+cc -O3 -DBITS=52 solvers/small/pre.c -lpthread -o runner/bin/pre52
+cc -O3 -DSS=52   solvers/small/pre.c -lpthread -o runner/bin/pre_ss52
+cc -O3 -DBITS=64 solvers/small/pre.c -lpthread -o runner/bin/pre64
+```
+
+> **Note:** In `pre.c`, the 32-bit entry ID packs `(thread_id << 28) | j`, so `build` uses at most 16 threads (larger values are clamped to 16). `serve` uses up to 64 threads (clamped to 64).
+
+```bash
+# 4 MB tables (2^19 entries) for ecdlp-36 / ss-36 (~20 s each on a 12-core Apple Silicon Mac)
+./runner/bin/pre36    build runner/tables/pre36.bin    19 16
+./runner/bin/pre_ss36 build runner/tables/pre_ss36.bin 19 16
+
+# 512 MB tables (2^26 entries) for ecdlp-52 / ss-52 (20+ min each on the same Mac; plan for a long build)
+./runner/bin/pre52    build runner/tables/pre52.bin    26 16
+./runner/bin/pre_ss52 build runner/tables/pre_ss52.bin 26 16
+
+# 2.0 GiB table (2^28 entries) for ecdlp-64 (much longer; a 16-core+ Linux box is recommended)
+./runner/bin/pre64    build runner/tables/pre64.bin    28 16
+```
+`build` automatically replays 8 evenly spaced entries at completion and exits `0` only if `replay check 8/8` passes.
+
+---
+
+## 2. `ecdlp-80` GPU Table + 12-Byte Sidecar (`25.7 GB` + `38.5 GB`)
+
+Compiled from `solvers/pre80/pre80.cu`:
+```bash
+nvcc -O3 -std=c++17 -arch=sm_120 -I solvers/pre80 solvers/pre80/pre80.cu -o runner/bin/pre80 -lpthread
+./runner/bin/pre80 fieldtest 0   # must print: 0 mismatches -> ok
+```
+
+### Fast Multi-GPU Build with CUDA MPS
+Each session covers `262,144` walkers × `1,024` trails ≈ `267M` DPs (`~2.0 GiB` table + `~3.2 GB` sidecar). Because 1 session uses `256` blocks (`T=32768, W=8`), running **2–3 concurrent sessions per RTX 5090 under CUDA MPS** saturates all 170 SMs (`~20–23.5 Gs/s` per GPU):
+
+```bash
+# Enable CUDA MPS for concurrent multi-session execution per GPU
+nvidia-cuda-mps-control -d
+
+# Example: 12 sessions (~3.21B DPs = 25.65 GB table + 38.47 GB sidecar) across 6 GPUs (2/GPU)
+# Write .raw files to a dedicated directory on /dev/shm (needs ~77 GB RAM) or fast NVMe
+mkdir -p /dev/shm/pre80_shards
+for s in 0 1 2 3 4 5 6 7 8 9 10 11; do
+  dev=$((s / 2))
+  nohup ./runner/bin/pre80 build /dev/shm/pre80_shards/s${s}.raw $s 1 $dev </dev/null >build${s}.log 2>&1 &
+done
+```
+Every build process automatically spot-checks both `x` and the GPU-tracked scalar `a` against host CPU `replay()` on the first 16 DPs and every 16.7Mth DP, aborting immediately on any mismatch.
+
+### Finalize & Self-Test
+Once all 12 sessions exit with status `0`:
+```bash
+echo quit | nvidia-cuda-mps-control || true
+
+# Produces both pre80_24gb.bin (25.65 GB) and pre80_24gb.bin.sidecar (38.47 GB).
+# Only remove the raw shards AFTER both finalize AND selftest succeed!
+./runner/bin/pre80 finalize /dev/shm/pre80_shards/s{0..11}.raw runner/tables/pre80_24gb.bin && \
+./runner/bin/pre80 selftest runner/tables/pre80_24gb.bin --devs 0,1,2,3,4,5 --T 87040 --W 4 && \
+rm -rf /dev/shm/pre80_shards
+```
+Expected `selftest` output on 8× RTX 5090: **`mean ~148 ms`** (`init ~0.1 ms`, `gpu ~50–250 ms`, `replay ~3–12 ms`). Live solves are slower (beacon, derivation and network add to this). Point `daily.py` at the table with `PRE80_TABLE=/path/to/pre80_24gb.bin` (or `PRE80_TABLE=tables/pre80_24gb.bin` when running from `runner/`), or save it as `runner/tables/pre80.bin`.
+
+---
+
+## 3. `ecdlp-96`, `bn-96`, & `eccp-109` Distributed Tables + Bloom Filter
+
+- **`ecdlp-96` (`solvers/pre96/`):**
+  Build with `make -C solvers/pre96 cuda` (set `SM=120` for RTX 5090, `SM=89` for RTX 4090) and verify with `make -C solvers/pre96 test`. Build a single resumable raw file with `./solvers/pre96/pre96 build <pre96.raw> <sess.txt> [log2_entries] [dev]` (e.g. `31` for `2^31` entries; if combining multiple GPU raw files, concatenate them first with `cat s*.raw > all.raw`) and finalize the single raw input into a table with `./solvers/pre96/pre96 finalize <all.raw> <pre96.bin>`.
+- **`bn-96` (`solvers/bn96/`):**
+  Compile the CUDA walker with `-DW109_R96` (`nvcc -O3 -std=c++17 -arch=sm_120 -DW109_R96 -I solvers/bn96/src solvers/bn96/src/rho109.cu -o solvers/bn96/rho109 -lpthread`) and `make -C solvers/bn96 dpserver109` (the bn96 Makefile defaults to `W109_R96=1`; the server and walkers **must** use the same radix, because it changes the walk). Collect `.dp` shards with `./solvers/bn96/rho109 walk solvers/bn96/params/bn96.txt - - --node 0 --seed 0x424e3936 --dpb 20 --epoch 1 --out shard0.dp --table-mode` and compact with `./solvers/bn96/dpserver109 convert solvers/bn96/params/bn96.txt - - --d - --seed 0x424e3936 --dpb 20 --out bn96.tbl shard0.dp ...` (add `--fast` to skip the per-record EC check once a run is trusted).
+- **`eccp-109` (`solvers/eccp109/`):**
+  1. Build the CUDA walker (`nvcc -O3 -std=c++17 -arch=sm_120 -DW109_R116 -I solvers/eccp109/src solvers/eccp109/src/rho109.cu -o solvers/eccp109/rho109 -lpthread`) and host tools (`make -C solvers/eccp109 all`).
+  2. Create the shard directory and collect precompute `.dp` shards (`mkdir -p dp_dir` first, otherwise `--out dp_dir` writes a single file):
+     ```bash
+     mkdir -p dp_dir
+     ./solvers/eccp109/rho109 walk solvers/eccp109/params/eccp109.txt - - --node 0 --seed 0x1097ab1e --dpb 25 --epoch 1 --out dp_dir --table-mode
+     ```
+     *(Writes 32-byte `.dp` records + `.manifest`; add `--no-a` for 16-byte `.dp16` records.)*
+  3. Build and verify the 1 GiB 256-bit Blocked Bloom Filter (`99.67%` non-hit filtering):
+     ```bash
+     ./solvers/eccp109/mkfilter109 build --dir dp_dir --out table_21p.bf
+     ./solvers/eccp109/mkfilter109 verify --filter table_21p.bf --dir dp_dir
+     ```
+  4. Pass `--filter table_21p.bf` to `rho109 walk` during online solving to emit `FILTER_HIT` lines on stdout for external DP shippers alongside local `.dp` output.

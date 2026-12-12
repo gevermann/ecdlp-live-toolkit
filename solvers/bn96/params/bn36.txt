@@ -1,0 +1,7 @@
+name=bn36
+p=2da083d6a53
+a=0
+b=3
+n=2da08226bcd
+gx=1
+gy=2

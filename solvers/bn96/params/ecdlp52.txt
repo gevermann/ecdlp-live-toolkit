@@ -1,0 +1,9 @@
+
+# 52-bit test curve: p = 0xfffffffffff53, a = p - 3, b = 124, prime order n, h = 1
+name=ecdlp52
+p=fffffffffff53
+a=fffffffffff50
+b=7c
+n=ffffff93b7551
+gx=2
+gy=baa6a51ea47ae

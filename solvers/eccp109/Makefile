@@ -1,0 +1,83 @@
+
+# eccp109 host build: macOS (clang, arm64 -> -mcpu=native) and Linux (gcc, -march=native)
+#
+# Step-table size: r = 2^W109_STEP_BITS (default 13, set in src/walk109.h).
+# Fast W109_R116 kernels pack branch indices in 13 bits (W109_STEP_BITS <= 13).
+# To use W109_STEP_BITS > 13 (up to 16), also set W109_R116=0 for ALL binaries:
+#   make clean && make W109_R116=0 W109_STEP_BITS=14
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+
+CC ?= cc
+CXX ?= c++
+PYTHON ?= python3
+
+ifeq ($(UNAME_S),Darwin)
+  ifeq ($(UNAME_M),arm64)
+    ARCHFLAGS ?= -mcpu=native
+  else
+    ARCHFLAGS ?= -march=native
+  endif
+else
+  ARCHFLAGS ?= -march=native
+endif
+
+DEFS ?=
+W109_R116 ?= 1
+RBITS := 128
+VARIANT_DEFS :=
+ifdef W109_STEP_BITS
+  VARIANT_DEFS += -DW109_STEP_BITS=$(W109_STEP_BITS)
+endif
+ifneq ($(W109_R116),0)
+  VARIANT_DEFS += -DW109_R116
+  RBITS := 116
+endif
+
+CFLAGS ?= -O3 -std=gnu11 -Wall -Wextra
+ALLCFLAGS = $(CFLAGS) $(ARCHFLAGS) $(VARIANT_DEFS) $(DEFS) -pthread
+LDLIBS ?= -lm
+
+HDR = src/walk109.h
+
+# rho109cpu / dpserver109 are built by `all` as soon as their sources exist
+BINS = hosttest
+ifneq ($(wildcard src/rho109cpu.c),)
+  BINS += rho109cpu
+endif
+ifneq ($(wildcard src/dpserver109.c),)
+  BINS += dpserver109
+endif
+ifneq ($(wildcard src/mkfilter109.c),)
+  BINS += mkfilter109
+endif
+
+.PHONY: all test cxxcheck clean
+
+all: $(BINS)
+
+hosttest: src/hosttest.c $(HDR)
+	$(CC) $(ALLCFLAGS) -o $@ src/hosttest.c $(LDLIBS)
+
+rho109cpu: src/rho109cpu.c $(HDR)
+	$(CC) $(ALLCFLAGS) -o $@ src/rho109cpu.c $(LDLIBS)
+
+dpserver109: src/dpserver109.c $(HDR)
+	$(CC) $(ALLCFLAGS) -o $@ src/dpserver109.c $(LDLIBS)
+
+mkfilter109: src/mkfilter109.c src/dpfilter109.h $(HDR)
+	$(CC) $(ALLCFLAGS) -o $@ src/mkfilter109.c $(LDLIBS)
+
+# walk109.h must also be valid C++17 (it is included by the nvcc .cu host part)
+cxxcheck: src/hosttest.c $(HDR)
+	$(CXX) -std=c++17 -x c++ -Wall $(VARIANT_DEFS) $(DEFS) -fsyntax-only src/hosttest.c
+
+test: hosttest cxxcheck
+	mkdir -p build
+	./hosttest params build/hosttest_ops.txt
+	W109_RBITS=$(RBITS) $(PYTHON) tools/check_field.py build/hosttest_ops.txt
+	rm -f build/hosttest_ops.txt
+
+clean:
+	rm -f hosttest rho109cpu dpserver109 mkfilter109
+	rm -rf build

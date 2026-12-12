@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>ecdlp.live — Complete Hall of Fame (Exact ms, All Curves)</title>
+<style>
+  :root {
+    --bg: #0b0e14; --card: #121722; --border: #222b3d; --text: #e6edf7;
+    --muted: #8b9bb4; --gold: #f5c542; --silver: #c0cad8; --bronze: #d98a4e;
+    --accent: #4cc9f0; --me-bg: rgba(245, 197, 66, 0.10); --me-border: rgba(245, 197, 66, 0.45);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+    background: var(--bg); color: var(--text); padding: 24px; line-height: 1.45;
+  }
+  .wrap { max-width: 1280px; margin: 0 auto; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px;
+  }
+  h1 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  .controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  input, button {
+    background: var(--card); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 12px; font-size: 13px;
+  }
+  button { cursor: pointer; font-weight: 600; }
+  button:hover { border-color: var(--accent); }
+  .tabs { display: flex; gap: 8px; margin-bottom: 18px; }
+  .tab { padding: 8px 14px; border-radius: 8px; background: var(--card); border: 1px solid var(--border); cursor: pointer; font-size: 13px; font-weight: 600; color: var(--muted); }
+  .tab.active { color: var(--text); border-color: var(--accent); background: rgba(76, 201, 240, 0.12); }
+  h2 { font-size: 16px; margin: 26px 0 12px; display: flex; align-items: center; gap: 8px; }
+  .pill { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(76,201,240,.14); color: var(--accent); font-weight: 600; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px;
+  }
+  .card.own { border-color: var(--me-border); background: linear-gradient(180deg, var(--me-bg), var(--card) 55%); }
+  .card-hdr { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; }
+  .curve { font-size: 16px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .best-ms { font-size: 15px; font-weight: 700; color: var(--gold); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 5px 4px; border-top: 1px solid rgba(255,255,255,0.05); }
+  th { color: var(--muted); font-weight: 600; border-top: none; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .r1 { color: var(--gold); font-weight: 700; }
+  .r2 { color: var(--silver); font-weight: 600; }
+  .r3 { color: var(--bronze); font-weight: 600; }
+  .me { background: rgba(245, 197, 66, 0.12); }
+  .muted { color: var(--muted); font-size: 12px; }
+  .status { font-size: 12px; color: var(--muted); }
+  .summary { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 16px; }
+  .stat { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; min-width: 150px; }
+  .stat .k { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+  .stat .v { font-size: 20px; font-weight: 700; margin-top: 2px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>ecdlp.live — Complete Hall of Fame (All Curves, Exact ms)</h1>
+      <div class="sub">Live from <code>ecdlp.live/api/leaderboard</code> — includes sub-1s speed curves hidden from the main Hall of Fame UI, with exact millisecond precision.</div>
+    </div>
+    <div class="controls">
+      <label class="muted">Highlight handle:</label>
+      <input id="handle" value="" placeholder="your_handle" size="14" />
+      <button id="refresh">Refresh Live</button>
+    </div>
+  </header>
+
+  <div class="summary" id="summary"></div>
+  <div class="tabs">
+    <div class="tab active" data-tab="alltime">All-Time Hall of Fame</div>
+    <div class="tab" data-tab="daily">Today's Daily Leaderboard</div>
+  </div>
+  <div class="status" id="status">Loading live data from ecdlp.live...</div>
+  <div id="content"></div>
+</div>
+
+<script>
+const SPEED_ORDER = ["ecdlp-36","ss-36","ecdlp-52","ss-52","ecdlp-64","ecdlp-80","ss-128","ss-192"];
+const HEAVY_ORDER = ["ecdlp-96","bn-96","mnt4-126","ss-256","ss-320","eccp-109","secp112r1"];
+let state = { tab: "alltime", alltime: null, daily: null };
+
+function fmtMs(ms) {
+  if (ms == null) return "—";
+  if (ms < 1000) return `${ms} ms`;
+  if (ms < 60000) return `${(ms/1000).toFixed(3)} s`;
+  const m = Math.floor(ms / 60000);
+  const s = ((ms % 60000) / 1000).toFixed(3);
+  return `${m}m ${s}s`;
+}
+
+function groupByCurve(entries) {
+  const m = new Map();
+  for (const e of entries) {
+    if (!m.has(e.curveId)) m.set(e.curveId, []);
+    m.get(e.curveId).push(e);
+  }
+  for (const arr of m.values()) arr.sort((a, b) => (a.solveMs ?? 1e15) - (b.solveMs ?? 1e15));
+  return m;
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+}
+
+function renderCard(cid, rows, me) {
+  const top = rows[0];
+  const own = me && top && String(top.handle).toLowerCase() === me;
+  const trs = rows.map((r, idx) => {
+    const isMe = me && String(r.handle).toLowerCase() === me;
+    const rc = idx === 0 ? "r1" : idx === 1 ? "r2" : idx === 2 ? "r3" : "";
+    const comp = r.computeMs != null ? fmtMs(r.computeMs) : "—";
+    return `<tr class="${isMe ? "me" : ""}">
+      <td class="${rc}">#${idx+1}</td>
+      <td class="${isMe ? "r1" : ""}">${esc(r.handle)}</td>
+      <td class="mono">${fmtMs(r.solveMs)}</td>
+      <td class="mono muted">${comp}</td>
+      <td class="muted">${esc((r.utcDate || "").slice(5))}</td>
+    </tr>`;
+  }).join("");
+  return `<div class="card ${own ? "own" : ""}">
+    <div class="card-hdr">
+      <div class="curve">${esc(cid)}</div>
+      <div class="best-ms">${top ? fmtMs(top.solveMs) : "—"}</div>
+    </div>
+    <table>
+      <thead><tr><th>#</th><th>Handle</th><th>Wall</th><th>Compute</th><th>Date</th></tr></thead>
+      <tbody>${trs}</tbody>
+    </table>
+  </div>`;
+}
+
+function render() {
+  const me = document.getElementById("handle").value.trim().toLowerCase();
+  const data = state[state.tab];
+  if (!data) return;
+  const byCurve = groupByCurve(data.entries || []);
+  const allCurves = [...byCurve.keys()];
+  const speed = SPEED_ORDER.filter(c => byCurve.has(c))
+    .concat(allCurves.filter(c => !SPEED_ORDER.includes(c) && !HEAVY_ORDER.includes(c) && (byCurve.get(c)[0]?.solveMs ?? 9999) < 1000));
+  const heavy = HEAVY_ORDER.filter(c => byCurve.has(c))
+    .concat(allCurves.filter(c => !SPEED_ORDER.includes(c) && !HEAVY_ORDER.includes(c) && !speed.includes(c)));
+
+  let crowns = 0, speedCrowns = 0, heavyCrowns = 0;
+  for (const [c, rows] of byCurve.entries()) {
+    if (me && rows[0] && String(rows[0].handle).toLowerCase() === me) {
+      crowns++;
+      if (speed.includes(c)) speedCrowns++; else heavyCrowns++;
+    }
+  }
+  const tabLabel = state.tab === "alltime" ? "All-Time" : "Today";
+  document.getElementById("summary").innerHTML = me ? `
+    <div class="stat"><div class="k">${tabLabel} #1s (${esc(me)})</div><div class="v" style="color:var(--gold)">${crowns} / ${byCurve.size}</div></div>
+    <div class="stat"><div class="k">Sub-1s Speed #1s</div><div class="v">${speedCrowns} / ${speed.length}</div></div>
+    <div class="stat"><div class="k">Heavy Compute #1s</div><div class="v">${heavyCrowns} / ${heavy.length}</div></div>
+    <div class="stat"><div class="k">UTC Date</div><div class="v" style="font-size:16px">${esc(data.utcDate || "All-Time")}</div></div>
+  ` : `
+    <div class="stat"><div class="k">Curves Tracked</div><div class="v" style="color:var(--gold)">${byCurve.size}</div></div>
+    <div class="stat"><div class="k">Sub-1s Speed Curves</div><div class="v">${speed.length}</div></div>
+    <div class="stat"><div class="k">Heavy Compute Curves</div><div class="v">${heavy.length}</div></div>
+    <div class="stat"><div class="k">UTC Date</div><div class="v" style="font-size:16px">${esc(data.utcDate || "All-Time")}</div></div>
+  `;
+
+  document.getElementById("content").innerHTML = `
+    <h2>⚡ Sub-1s Speed Curves <span class="pill">${speed.length} curves · hidden from main HoF UI</span></h2>
+    <div class="grid">${speed.map(c => renderCard(c, byCurve.get(c), me)).join("")}</div>
+    <h2>🏋️ Heavy Compute Frontier <span class="pill">${heavy.length} curves</span></h2>
+    <div class="grid">${heavy.map(c => renderCard(c, byCurve.get(c), me)).join("")}</div>
+  `;
+}
+
+async function load() {
+  const st = document.getElementById("status");
+  st.textContent = "Fetching live leaderboards from ecdlp.live...";
+  try {
+    const [at, dy] = await Promise.all([
+      fetch("https://ecdlp.live/api/leaderboard?scope=alltime&curve=all").then(r => r.json()),
+      fetch("https://ecdlp.live/api/leaderboard?scope=daily&curve=all").then(r => r.json()),
+    ]);
+    state.alltime = at; state.daily = dy;
+    st.textContent = `Updated ${new Date().toLocaleTimeString()} · ${at.entries.length} all-time entries, ${dy.entries.length} daily entries (${dy.utcDate})`;
+    render();
+  } catch (e) {
+    st.textContent = "Fetch failed: " + e;
+  }
+}
+
+document.querySelectorAll(".tab").forEach(el => el.onclick = () => {
+  document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+  el.classList.add("active");
+  state.tab = el.dataset.tab;
+  render();
+});
+document.getElementById("handle").oninput = render;
+document.getElementById("refresh").onclick = load;
+load();
+</script>
+</body>
+</html>
