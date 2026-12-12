@@ -98,9 +98,15 @@ __global__ void pwalk(unsigned*S, unsigned*PRE, const unsigned*Mt, unsigned*cnt,
 
 __global__ void ftest(const unsigned*in, unsigned*out, int n){
   int i=blockIdx.x*blockDim.x+threadIdx.x; if(i>=n) return;
-  fe a={in[i*8],in[i*8+1],in[i*8+2],in[i*8+3]}, b={in[i*8+4],in[i*8+5],in[i*8+6],in[i*8+7]};
-  fe r[6]={fmul(a,b),fadd(a,b),fsub(a,b),finv(a),fcanon(fsqr_l(fmul_l(a,b))),fcanon(finv_l(a))};   // [5],[6]: lazy path
-  for(int j=0;j<6;j++){ out[i*24+j*4]=r[j].a; out[i*24+j*4+1]=r[j].b; out[i*24+j*4+2]=r[j].c; out[i*24+j*4+3]=r[j].d; }
+  fe a={in[i*12],in[i*12+1],in[i*12+2],in[i*12+3]}, b={in[i*12+4],in[i*12+5],in[i*12+6],in[i*12+7]};
+  fe L={in[i*12+8],in[i*12+9],in[i*12+10],in[i*12+11]};   // crafted LAZY limbs: limb1 up to 2^24+127, value may be >= 2^96
+  fe r[12]={fmul(a,b),fadd(a,b),fsub(a,b),finv(a),
+            fcanon(fsqr_l(fmul_l(a,b))),fcanon(finv_l(a)),   // [4],[5]: lazy chains fed from canonical inputs
+            fmul(fmul_l(a,b),b),                             // [6]:     canonical fmul with a lazy operand (pwalk's lam*(x-x3))
+            fcanon(L),fmul(L,b),                             // [7],[8]: worst-case limb1 into fcanon and into fmul
+            fcanon(fmul_l(L,L)),fcanon(fsqr_l(L)),           // [9],[10]: both operands lazy; fsqr_l's doubled terms at the bound
+            fcanon(finv_l(L))};                              // [11]:    a full finv_l chain started from a worst-case lazy value
+  for(int j=0;j<12;j++){ out[i*48+j*4]=r[j].a; out[i*48+j*4+1]=r[j].b; out[i*48+j*4+2]=r[j].c; out[i*48+j*4+3]=r[j].d; }
 }
 
 struct Hit96 { unsigned xa, xb, xc, xd, w, j, tab_id; };
@@ -286,14 +292,33 @@ int main(int argc, char**argv){
 
   if(!strcmp(mode,"fieldtest")){     // device field vs CPU reference
     gpu_init(256,1,1,argc>2?atoi(argv[2]):0);
-    const int n=1<<16; unsigned *in,*out; CK(cudaMallocManaged(&in,n*8*4)); CK(cudaMallocManaged(&out,n*24*4));
-    u64 st=777; u128 *va=(u128*)malloc(n*16),*vb=(u128*)malloc(n*16);
+    const int n=1<<16; unsigned *in,*out; CK(cudaMallocManaged(&in,n*12*4)); CK(cudaMallocManaged(&out,n*48*4));
+    u64 st=777; u128 *va=(u128*)malloc(n*16),*vb=(u128*)malloc(n*16),*vl=(u128*)malloc(n*16);
+    // Worst-case lazy limbs: limb1 at its bound 2^24+127, and limb1 exactly at the 2^24 carry boundary. The first
+    // row is every limb maximal, whose value exceeds 2^96 and forces fcanon's fold. These cannot be produced by
+    // tolimbs (which is canonical by construction), so they are written straight into the limb slots.
+    static const unsigned LZ[6][4] = {
+      {0xFFFFFFu, 0x100007Fu, 0xFFFFFFu, 0xFFFFFFu},
+      {0u,        0x100007Fu, 0u,        0xFFFFFFu},
+      {0xFFFFFFu, 0x100007Fu, 0u,        0u       },
+      {1u,        0x100007Fu, 0xFFFFFFu, 0u       },
+      {0xFFFFEFu, 0x100007Fu, 0xFFFFFFu, 0xFFFFFFu},
+      {0u,        0x1000000u, 0u,        0u       },
+    };
     for(int i=0;i<n;i++){ va[i]=((((u128)splitmix_r(&st))<<64)|splitmix_r(&st))%P; vb[i]=((((u128)splitmix_r(&st))<<64)|splitmix_r(&st))%P;
       if(i<6){ u128 e[6]={0,1,2,P-1,P-2,(P-1)/2}; va[i]=e[i]; vb[i]=e[(i+3)%6]; } if(!va[i]) va[i]=1;
-      tolimbs(va[i],in+i*8); tolimbs(vb[i],in+i*8+4); }
+      tolimbs(va[i],in+i*12); tolimbs(vb[i],in+i*12+4);
+      unsigned*L=in+i*12+8;
+      if(i<6){ for(int j=0;j<4;j++) L[j]=LZ[i][j]; }
+      else { tolimbs(va[i],L); L[1]=(L[1]&0xFFFFFFu)+(unsigned)(i&127); }   // limb1 <= 2^24+127: still lazy-legal
+      vl[i]=fromlimbs(L[0],L[1],L[2],L[3])%P;
+      if(!vl[i]){ for(int j=0;j<4;j++) L[j]=LZ[0][j]; vl[i]=fromlimbs(L[0],L[1],L[2],L[3])%P; } }   // finv_l needs nonzero
     ftest<<<(n+255)/256,256>>>(in,out,n); CK(cudaDeviceSynchronize());
-    int bad=0; for(int i=0;i<n;i++){ u128 ab=mulm(va[i],vb[i]); u128 ex[6]={ab,addm(va[i],vb[i]),subm(va[i],vb[i]),invm(va[i]),mulm(ab,ab),invm(va[i])};
-      for(int j=0;j<6;j++) if(fromlimbs(out[i*24+j*4],out[i*24+j*4+1],out[i*24+j*4+2],out[i*24+j*4+3])!=ex[j]) bad++; }
+    int bad=0; for(int i=0;i<n;i++){ u128 ab=mulm(va[i],vb[i]);
+      u128 ex[12]={ab,addm(va[i],vb[i]),subm(va[i],vb[i]),invm(va[i]),mulm(ab,ab),invm(va[i]),
+                   mulm(ab,vb[i]),
+                   vl[i],mulm(vl[i],vb[i]),mulm(vl[i],vl[i]),mulm(vl[i],vl[i]),invm(vl[i])};
+      for(int j=0;j<12;j++) if(fromlimbs(out[i*48+j*4],out[i*48+j*4+1],out[i*48+j*4+2],out[i*48+j*4+3])!=ex[j]) bad++; }
     printf("fieldtest: %d mismatches -> %s\n",bad,bad?"BROKEN":"ok"); return bad!=0;
   }
 

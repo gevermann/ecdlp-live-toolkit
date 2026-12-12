@@ -79,9 +79,23 @@ __device__ __forceinline__ fe finv(fe x){   // x^(p-2), p-2 = (2^91-1)*2^5 + 13
 #define U32 unsigned
 // ---- lazy reduction + dedicated squaring (perf: ~+7% walk throughput on an RTX 5090) ----
 // Lazy form: limb1 < 2^24+2^7, other limbs < 2^24; value is congruent mod p but NOT canonical (may be >= p, even
-// slightly >= 2^96). Lazy values may ONLY feed fmul_l / fsqr_l / fcanon -- never fsub, compares, branch, or storage
-// as a point. Bounds for lazy-or-canonical inputs: products <= 2^48.03; c0+17*c4 < 2^54; d3 <= 4*2^48.03 + carry
-// => top < 2^26.1 and 17*top < 2^30.2; after that one fold, a single d0->d1 carry leaves d1 < 2^24 + 2^7.
+// slightly >= 2^96).
+//
+// Where a lazy value may go:
+//   fmul_l, fsqr_l, fcanon   - designed for it (either operand of fmul_l may be lazy; pwalk/k_serve96 read a lazy
+//                              prefix product back out of PRE[] and pass it straight to fmul_l).
+//   fmul                     - tolerates lazy operands too, which pwalk/k_serve96 rely on for lam*(x-x3). Each lazy
+//                              operand's extra 2^7 on limb1 adds < 2^31 to c3, lifting norm()'s top by <= 127 and
+//                              17*top by <= 2159 (<= 4318 if both are lazy). That is far below 2^24, so the pass-2
+//                              d0>>24 bound norm() depends on is unchanged, and the output is canonical as always.
+//   nothing else             - fadd, fsub and red1 assume every limb < 2^24 and have no slack: a lazy limb1 makes
+//                              fsub's borrow chain produce a wrong canonical value. iszero, gthalf, branchk and any
+//                              stored point coordinate need the unique canonical form. Call fcanon first.
+//
+// Bounds for lazy-or-canonical inputs: fmul_l products <= 2^48.03, fsqr_l's doubled terms reach ~2^49.0;
+// c0+17*c4 < 2^54; d3 <= 2^50.01 => top <= 2^26.01, where the invariant needs only top <= 2^26.91 (17*top <= 128*2^24).
+// So 17*top >> 24 <= 127, and the single d0->d1 carry leaves d1 < 2^24 + 2^7.
+// `pre96 fieldtest` checks all of this on the device, including crafted worst-case limb1 = 2^24+127 inputs.
 INL fe norm_l(U64 d0, U64 d1, U64 d2, U64 d3){
   d1 += d0 >> 24; d0 &= M24;
   d2 += d1 >> 24; d1 &= M24;
@@ -116,8 +130,12 @@ INL fe fcanon(fe v){            // lazy (or canonical) -> canonical
   v.c += v.b >> 24; v.b &= M24; v.d += v.c >> 24; v.c &= M24;
   U32 top = v.d >> 24; v.d &= M24; v.a += 17*top;
   v.b += v.a >> 24; v.a &= M24; v.c += v.b >> 24; v.b &= M24; v.d += v.c >> 24; v.c &= M24;   // every limb < 2^24 again
-  top = v.d >> 24; v.d &= M24; v.a += 17*top;   // top==1 only if the first fold wrapped 2^96 again; then a was tiny
-  return red1(red1(v));
+  // A second fold. limb0 is deliberately not re-masked, and does not need to be: top==1 requires a carry all the way
+  // a->b->c->d, which requires v.a >= 2^24 before its mask above, so the masked a <= 16 and a + 17 <= 33 < 2^24.
+  // (Unreachable for any value norm_l produced -- that leaves masked limb1 <= 127, which cannot carry into limb2 --
+  // so this is cheap insurance for hand-built inputs, not a live path.)
+  top = v.d >> 24; v.d &= M24; v.a += 17*top;
+  return red1(red1(v));   // value < 2^96 = p+17 here, so one subtraction already suffices
 }
 INL fe sqrn_l(fe x, int n){ for(int i=0;i<n;i++) x=fsqr_l(x); return x; }
 INL fe finv_l(fe x){            // same addition chain as finv; lazy output
