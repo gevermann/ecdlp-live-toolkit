@@ -10,6 +10,8 @@ CURVES = {
     # supersingular y^2 = x^3 + x, cofactor 4; ECDSA over the prime-order subgroup
     'ss-36': dict(p=2**38 - 3213, a=1, b=0, n=0xffffffcdd, G=(5, 0x12ef4e02f8), nb=5),
     'ss-52': dict(p=2**54 - 1341, a=1, b=0, n=0xffffffffffeb1, G=(6, 0x12bd3ad70c8a42), nb=7),
+    'mnt4-126': dict(p=0x33596ba8606bb014d1f9f66e65d97751, b=0x229a572ee5271aecdb2b04ac17a13bb9,
+                     n=0x33596ba8606bb01544a140ea0926d901, G=(4, 0x19e86a464e2088c96dec50506c955514), nb=16),
 }
 
 class Curve:

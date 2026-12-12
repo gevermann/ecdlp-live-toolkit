@@ -1,6 +1,9 @@
 __pycache__/
 *.pyc
 *.o
+*.so
+*.dylib
+*.gamma.json
 *.raw
 *.bin
 *.bin.sidecar

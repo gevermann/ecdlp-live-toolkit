@@ -52,9 +52,22 @@ def _nice10():
     except OSError: pass
 
 class PreServer:
-    """Precomputed-rho solver process: loads its table up front, then solves 'Qx Qy' lines from stdin."""
+    """Precomputed-table solver process: loads its table up front, then solves 'Qx Qy' lines from stdin."""
     def __init__(self, cid):
-        bits = cid.split('-')[1]; name = f'pre{bits}' if cid.startswith('ecdlp') else f'pre_ss{bits}'; exe = BIN / name; self.p = None
+        self.p = None
+        if cid == 'mnt4-126':
+            script = BASE.parent / 'solvers' / 'mnt4_126' / 'solve_mnt4.py'
+            table = Path(os.environ['MNT4_TABLE']) if os.environ.get('MNT4_TABLE') else (SSD_TABLES / 'mnt4_126_fb_logs.bin')
+            if not (script.exists() and table.exists()): return
+            (BASE / 'logs').mkdir(parents=True, exist_ok=True)
+            extra = os.environ['MNT4_ARGS'].split() if os.environ.get('MNT4_ARGS') else []
+            self.base = 16
+            self.p = subprocess.Popen([sys.executable, str(script), 'serve', '--table', str(table)] + extra,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=open(BASE / 'logs' / 'mnt4_126.err', 'a'), text=True)
+            if self.p.stdout.readline().strip() != 'ready': self.p.kill(); self.p = None
+            return
+        bits = cid.split('-')[1]; name = f'pre{bits}' if cid.startswith('ecdlp') else f'pre_ss{bits}'; exe = BIN / name
         if bits == '80':   # GPU table solver, table via PRE80_TABLE override or tables/pre80.bin
             table = Path(os.environ['PRE80_TABLE']) if os.environ.get('PRE80_TABLE') else (SSD_TABLES / 'pre80.bin')
             args = os.environ['PRE80_ARGS'].split() if os.environ.get('PRE80_ARGS') else []

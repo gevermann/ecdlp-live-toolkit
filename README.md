@@ -20,6 +20,7 @@ The best live results below come from the public leaderboard (`ecdlp.live/api/le
 | **`ecdlp-80`** | CUDA `sm_120` (`pre80.cu`) + 12-byte sidecar | `25.7 GB` (`3.21B` DPs) + `38.5 GB` sidecar | `30.4 Gsteps/s` per RTX 5090; `148 ms` mean `selftest` on 8× 5090 | `701 ms` wall / `230 ms` compute (daily #1 and first solve that day; all-time #3) |
 | **`ecdlp-96`** | CUDA (`pre96.cu`) | `5.7 GiB` (`~765M` DPs) | `hosttest96` passes (field, EC, walk, 64/64 end-to-end solves) | `1,668 s` wall (all-time #6 of 13) |
 | **`bn-96`** (6-fold GLV) | CUDA (`bn96/src/rho109.cu`, `-DW109_R96`) + `dpserver109` + `submit_bn96.py` | `22.4 GiB` (`1.0B` DPs) | — | **`217.7 s`** wall (all-time #1) |
+| **`mnt4-126`** (Phase-B STNFS) | CPU C++20 + GMP Bernstein (`solvers/mnt4_126/`) | `84.2 MB` (`2.63M` ideals, fetched on demand via `fetch_table.py`) | Tate pairing `selftest` + end-to-end `d * G == Q` verified on round `34743412` | Verified offline (`d * G == Q`); fast CPU + Metal GPU pass in progress |
 
 `daily.py` drives the five small curves and `ecdlp-80`. The `bn-96` run used `submit_bn96.py armed-run`. For `ecdlp-96`, this repo has the solver and table tools, but not the multi-GPU orchestration script used for the live run.
 
@@ -48,7 +49,8 @@ ecdlp-live-toolkit/
 │   ├── pre80/               # pre80.cu (PTX field arithmetic, 32-group inversion, 12-byte sidecar) & Metal port
 │   ├── pre96/               # pre96.cu + hosttest96.c (ecdlp-96)
 │   ├── bn96/                # 6-fold GLV CUDA walker, dpserver, and midnight submitter (fork of eccp109/)
-│   └── eccp109/             # 109-bit CUDA walker, dpserver, and 1 GiB Blocked Bloom Filter
+│   ├── eccp109/             # 109-bit CUDA walker, dpserver, and 1 GiB Blocked Bloom Filter
+│   └── mnt4_126/            # Clean-room MIT Phase-B STNFS descent solver (8D LLL + GMP Bernstein + 4D sieve)
 ├── tests/
 │   ├── test_e2e_offline.py  # 100% offline CPU end-to-end solve test (archived round 34685812 + Certicom 109-bit)
 │   └── test_cuda_e2e.sh     # End-to-end CUDA compile + fieldtest + selftest across all 5 GPU solvers

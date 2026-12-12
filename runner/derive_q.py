@@ -29,10 +29,12 @@ CURVES = {
     "ss-36": (0x3ffffff373, 1, 0, 0xffffffcdd, 4, 0x5, 0x12ef4e02f8, "svdw", 21, -1),
     "ss-52": (0x3ffffffffffac3, 1, 0, 0xffffffffffeb1, 4, 0x6, 0x12bd3ad70c8a42, "svdw", 23, -1),
     "bn-96": (0x800edc33324abaad30caa07b, 0, 3, 0x800edc33324a059dbcf2a185, 1, 1, 2, "svdw", 28, 1),
+    "mnt4-126": (0x33596ba8606bb014d1f9f66e65d97751, 0x33596ba8606bb014d1f9f66e65d9774e, 0x229a572ee5271aecdb2b04ac17a13bb9,
+                 0x33596ba8606bb01544a140ea0926d901, 1, 0x4, 0x19e86a464e2088c96dec50506c955514, "sswu", 32, -7),
 }
 _SUITE = {"ecdlp-36": "ECDLP36", "ecdlp-52": "ECDLP52", "ecdlp-64": "ECDLP64",
           "ecdlp-80": "ECDLP80", "ecdlp-96": "ECDLP96", "ss-36": "SS36", "ss-52": "SS52",
-          "bn-96": "BN96G1"}
+          "bn-96": "BN96G1", "mnt4-126": "MNT4126G1"}
 
 
 def _dst(curve_id):
@@ -85,8 +87,29 @@ def expand_message_xmd(msg, dst, len_in_bytes):
 
 
 def _sqrt(a, p):
-    # all supported primes are 3 mod 4
-    return pow(a % p, (p + 1) >> 2, p)
+    a %= p
+    if a == 0:
+        return 0
+    if p & 3 == 3:
+        return pow(a, (p + 1) >> 2, p)
+    if pow(a, (p - 1) >> 1, p) != 1:
+        return 0
+    q, s = p - 1, 0
+    while (q & 1) == 0:
+        q >>= 1
+        s += 1
+    z = 2
+    while pow(z, (p - 1) >> 1, p) != p - 1:
+        z += 1
+    m, c, t, r = s, pow(z, q, p), pow(a, q, p), pow(a, (q + 1) >> 1, p)
+    while t != 1:
+        tt, i = t, 0
+        while tt != 1:
+            tt = (tt * tt) % p
+            i += 1
+        b = pow(c, 1 << (m - i - 1), p)
+        m, c, t, r = i, (b * b) % p, (t * b * b) % p, (r * b) % p
+    return r
 
 
 def _inv(a, p):

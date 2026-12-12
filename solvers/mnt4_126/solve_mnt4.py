@@ -1,0 +1,991 @@
+#!/usr/bin/env python3
+"""Clean-room MIT Phase-B STNFS descent solver for MNT4-126 on CPU / Apple Silicon.
+
+Uses the precomputed 2,631,061-ideal C4-folded STNFS log table published under Apache-2.0
+by Raullen Chai & MachineFi Labs (downloaded on demand via fetch_table.py; not bundled):
+  https://github.com/raullenchai/open-research/tree/main/mnt4-126/table
+
+Pipeline:
+  1. Tate pairing e_r(P, T) in G_T <= F_{p^4}^* (Miller's loop with twist point T)
+  2. Stage 5A: multi-core 8D LLL degree-3 f-side initial split of target in G_T (N_f ~ 2^270)
+  3. Stage 5B: multi-core C++20 4D special-q lattice sieve (libsieve_mnt4) + recursive descent
+     against the 2.63M-ideal table + exact Schirokauer maps (sm2, sm6)
+  4. Recovers d mod r and verifies d*G == Q on E(F_p).
+
+Usage:
+  python3 solvers/mnt4_126/solve_mnt4.py selftest
+  python3 solvers/mnt4_126/solve_mnt4.py solve <Qx_hex> <Qy_hex> [--table PATH]
+"""
+import argparse
+import ctypes
+import json
+import math
+import multiprocessing as mp
+import os
+import secrets
+import struct
+import subprocess
+import sys
+import time
+from fractions import Fraction
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+
+# MNT4-126 curve & STNFS tower parameters
+P = 0x33596BA8606BB014D1F9F66E65D97751
+A = 0x33596BA8606BB014D1F9F66E65D9774E
+B = 0x229A572EE5271AECDB2B04AC17A13BB9
+R = 0x33596BA8606BB01544A140EA0926D901
+R2 = R * R
+GX = 0x04
+GY = 0x19E86A464E2088C96DEC50506C955514
+X_PARAM = -8261653936315654576
+OMEGA4 = P % R
+W4_POW = (1, OMEGA4, R - 1, (R - OMEGA4) % R)
+E_MOD = ((P * P - 1) * ((P * P + 1) // R)) % R
+E_SM = R**4 - 1
+FREE_G = frozenset((2, 3, 13, 29, 13331, 52883, 56341039))
+FREE_F = frozenset((2, 3, 29))
+
+XTAU = ((X_PARAM * 17) % P, (X_PARAM * (-5)) % P)
+EPS = (2, 1)
+
+
+# ---------------- F_p, F_{p^2}, F_{p^4}, E(F_p) ----------------
+def fp2_add(a, b): return ((a[0] + b[0]) % P, (a[1] + b[1]) % P)
+def fp2_sub(a, b): return ((a[0] - b[0]) % P, (a[1] - b[1]) % P)
+def fp2_neg(a): return ((-a[0]) % P, (-a[1]) % P)
+def fp2_mul(a, b):
+    return ((a[0] * b[0] + 7 * a[1] * b[1]) % P, (a[0] * b[1] + a[1] * b[0] + a[1] * b[1]) % P)
+def fp2_conj(a): return ((a[0] + a[1]) % P, (-a[1]) % P)
+def fp2_inv(a):
+    n = (a[0] * a[0] + a[0] * a[1] - 7 * a[1] * a[1]) % P
+    inv = pow(n, -1, P)
+    c = fp2_conj(a)
+    return ((c[0] * inv) % P, (c[1] * inv) % P)
+
+def fp4_mul(u, v):
+    return (
+        fp2_add(fp2_mul(u[0], v[0]), fp2_mul(fp2_mul(u[1], v[1]), XTAU)),
+        fp2_add(fp2_mul(u[0], v[1]), fp2_mul(u[1], v[0])),
+    )
+
+def fp4_inv(u):
+    d = fp2_sub(fp2_mul(u[0], u[0]), fp2_mul(XTAU, fp2_mul(u[1], u[1])))
+    id_ = fp2_inv(d)
+    return (fp2_mul(u[0], id_), fp2_mul(fp2_neg(u[1]), id_))
+
+def fp4_pow(u, e):
+    res = ((1, 0), (0, 0))
+    b = u
+    while e:
+        if e & 1:
+            res = fp4_mul(res, b)
+        b = fp4_mul(b, b)
+        e >>= 1
+    return res
+
+def fp4_frob(u):
+    return (fp2_conj(u[0]), fp2_neg(fp2_mul(EPS, fp2_conj(u[1]))))
+
+def phi_gt_deg3(v):
+    u0 = fp2_add((v[0] % P, v[1] % P), fp2_mul((v[4] % P, v[5] % P), XTAU))
+    u1 = fp2_add((v[2] % P, v[3] % P), fp2_mul((v[6] % P, v[7] % P), XTAU))
+    el = (u0, u1)
+    easy = fp4_mul(fp4_frob(fp4_frob(el)), fp4_inv(el))
+    return fp4_pow(easy, (P * P + 1) // R)
+
+def ec_add(p1, p2):
+    if p1 is None: return p2
+    if p2 is None: return p1
+    x1, y1 = p1; x2, y2 = p2
+    if x1 == x2:
+        if (y1 + y2) % P == 0: return None
+        lam = (3 * x1 * x1 + A) * pow(2 * y1, -1, P) % P
+    else:
+        lam = (y2 - y1) * pow(x2 - x1, -1, P) % P
+    x3 = (lam * lam - x1 - x2) % P
+    return (x3, (lam * (x1 - x3) - y1) % P)
+
+def ec_mul(k, pt):
+    res, cur = None, pt
+    k %= R
+    while k:
+        if k & 1: res = ec_add(res, cur)
+        cur = ec_add(cur, cur)
+        k >>= 1
+    return res
+
+
+# ---------------- Tate Pairing e_r(P, T) in G_T <= F_{p^4}^* ----------------
+def fp2_sqrt(a):
+    """Square root in F_{p^2} = F_p[w]/(w^2 - w - 7) if it exists, else None."""
+    # Norm n = a0^2 + a0*a1 - 7*a1^2 must be a square in F_p
+    n = (a[0] * a[0] + a[0] * a[1] - 7 * a[1] * a[1]) % P
+    sn = sqrt_mod(n, P)
+    if sn is None:
+        return None
+    # In F_{p^2}, solve (x0 + x1 w)^2 = a0 + a1 w; trace of x is 2*x0 + x1
+    # Note (2*x0 + x1)^2 - 29*x1^2 = 4*n, and (2*x0 + x1)^2 + 29*x1^2 = 4*a0 + 2*a1?
+    # Simpler: a^((p^2 - 1)/2) == 1 check via Tonelli-Shanks in F_{p^2} or direct formula:
+    # Let t = (a0 + a1/2) + (a1/2)*(2w - 1) where (2w - 1)^2 = 29.
+    inv2 = (P + 1) // 2
+    u = (a[0] + a[1] * inv2) % P
+    v = (a[1] * inv2) % P
+    # Now a = u + v*sqrt(29), norm = u^2 - 29*v^2 = n = sn^2.
+    # Want (x + y*sqrt(29))^2 = u + v*sqrt(29) => x^2 = (u + sn)/2 or (u - sn)/2.
+    for cand_s in (sn, (-sn) % P):
+        x2 = ((u + cand_s) * inv2) % P
+        x = sqrt_mod(x2, P)
+        if x is not None:
+            if x == 0:
+                y2 = (v * pow(29, -1, P)) % P
+                # Actually if x == 0, 29*y^2 = u
+                y = sqrt_mod((u * pow(29, -1, P)) % P, P)
+                if y is None:
+                    continue
+            else:
+                y = (v * pow(2 * x, -1, P)) % P
+            # Convert back: x + y*(2w - 1) = (x - y) + (2y)*w
+            r0 = (x - y) % P
+            r1 = (2 * y) % P
+            if fp2_mul((r0, r1), (r0, r1)) == a:
+                return (r0, r1)
+    return None
+
+
+def find_twist_point():
+    """Find a deterministic point T = (x_T, y_T * x) on E(F_{p^4}) with x_T in F_{p^2}, y_T in F_{p^2}."""
+    inv_xtau = fp2_inv(XTAU)
+    for k in range(1, 200):
+        xT = (k, 1)
+        rhs = fp2_add(fp2_mul(fp2_mul(xT, xT), xT), fp2_add((A * xT[0] % P, A * xT[1] % P), (B, 0)))
+        # Want y^2 = rhs with y = y_1 * x => y_1^2 * XTAU = rhs => y_1^2 = rhs / XTAU in F_{p^2}
+        y1 = fp2_sqrt(fp2_mul(rhs, inv_xtau))
+        if y1 is not None:
+            return xT, y1
+    raise RuntimeError("failed to find twist point T")
+
+
+def tate_pairing(pt, T_pair):
+    """Compute reduced Tate pairing e_r(pt, T) in G_T <= F_{p^4}^*."""
+    xT, yT1 = T_pair  # T = (xT, yT1 * x)
+    # Line l(T) = (yT1 * x - yR) - lam * (xT - xR) = (-(yR + lam*(xT - xR)), yT1)
+    f = ((1, 0), (0, 0))
+    cur = pt
+    bits = bin(R)[3:]
+    for bit in bits:
+        xR, yR = cur
+        lam = (3 * xR * xR + A) * pow(2 * yR, -1, P) % P
+        # Tangent line at cur evaluated at T
+        dx = ((xT[0] - xR) % P, xT[1])
+        u0 = ((-yR - lam * dx[0]) % P, (-lam * dx[1]) % P)
+        f = fp4_mul(fp4_mul(f, f), (u0, yT1))
+        x3 = (lam * lam - 2 * xR) % P
+        y3 = (lam * (xR - x3) - yR) % P
+        cur = (x3, y3)
+        if bit == "1":
+            xR, yR = cur
+            if xR == pt[0] and (yR + pt[1]) % P == 0:
+                cur = None
+                continue
+            lam = (pt[1] - yR) * pow(pt[0] - xR, -1, P) % P
+            dx = ((xT[0] - xR) % P, xT[1])
+            u0 = ((-yR - lam * dx[0]) % P, (-lam * dx[1]) % P)
+            f = fp4_mul(f, (u0, yT1))
+            x3 = (lam * lam - xR - pt[0]) % P
+            y3 = (lam * (xR - x3) - yR) % P
+            cur = (x3, y3)
+    # Final exponentiation: (p^4 - 1) / r = (p^2 - 1) * (p^2 + 1) / r
+    easy = fp4_mul(fp4_frob(fp4_frob(f)), fp4_inv(f))
+    return fp4_pow(easy, (P * P + 1) // R)
+
+
+# ---------------- Number Theory & Tower Algebra ----------------
+def is_prime(n):
+    if n < 2: return False
+    for p0 in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if n == p0: return True
+        if n % p0 == 0: return False
+    d, s = n - 1, 0
+    while (d & 1) == 0: d >>= 1; s += 1
+    for a in (2, 325, 9375, 28178, 450775, 9780504, 1795265022):
+        if a % n == 0: continue
+        x = pow(a, d, n)
+        if x == 1 or x == n - 1: continue
+        for _ in range(s - 1):
+            x = (x * x) % n
+            if x == n - 1: break
+        else:
+            return False
+    return True
+
+def sqrt_mod(a, p):
+    a %= p
+    if a == 0: return 0
+    if pow(a, (p - 1) // 2, p) != 1: return None
+    if p % 4 == 3: return pow(a, (p + 1) // 4, p)
+    q, s = p - 1, 0
+    while (q & 1) == 0: q >>= 1; s += 1
+    z = 2
+    while pow(z, (p - 1) // 2, p) != p - 1: z += 1
+    m, c, t, r = s, pow(z, q, p), pow(a, q, p), pow(a, (q + 1) // 2, p)
+    while t != 1:
+        tt, i = t, 0
+        while tt != 1: tt = (tt * tt) % p; i += 1
+        b = pow(c, 1 << (m - i - 1), p)
+        m, c, t, r = i, (b * b) % p, (t * b * b) % p, (r * b) % p
+    return r
+
+def _sieve_primes(lim):
+    sv = bytearray(b"\x01") * (lim + 1); sv[0] = sv[1] = 0
+    for i in range(2, int(lim**0.5) + 1):
+        if sv[i]: sv[i * i : lim + 1 : i] = b"\x00" * ((lim - i * i) // i + 1)
+    return [i for i in range(2, lim + 1) if sv[i]]
+
+SMALL_PRIMES = _sieve_primes(16384)
+
+def factor_smooth(v, max_p_lim, lib=None, rho_steps=None):
+    facs = {}
+    for p0 in SMALL_PRIMES:
+        if p0 > max_p_lim: break
+        if v % p0 == 0:
+            e = 0
+            while v % p0 == 0: v //= p0; e += 1
+            facs[p0] = e
+            if v == 1: return facs
+    if v == 1: return facs
+    stack = [v]
+    max_steps = 8000 if max_p_lim <= (1 << 28) else 25000
+    c_steps = rho_steps if rho_steps is not None else (30000 if max_p_lim <= (1 << 28) else 150000)
+    f_lo = ctypes.c_uint64()
+    f_hi = ctypes.c_uint64()
+    n_arr = (ctypes.c_uint64 * 4)()
+    f_arr = (ctypes.c_uint64 * 4)()
+    while stack:
+        n = stack.pop()
+        if n == 1: continue
+        if is_prime(n):
+            if n > max_p_lim: return None
+            facs[n] = facs.get(n, 0) + 1
+            continue
+        if n.bit_length() > 170 and max_p_lim <= (1 << 28):
+            return None
+        f_found = None
+        if lib is not None and n.bit_length() <= 63:
+            ok = lib.mnt4_pollard_rho128(
+                ctypes.c_uint64(n),
+                ctypes.c_uint64(0),
+                ctypes.c_uint32(c_steps),
+                ctypes.byref(f_lo),
+                ctypes.byref(f_hi),
+            )
+            if ok:
+                f_found = int(f_lo.value)
+        elif lib is not None and n.bit_length() <= 253:
+            n_arr[0] = n & 0xFFFFFFFFFFFFFFFF
+            n_arr[1] = (n >> 64) & 0xFFFFFFFFFFFFFFFF
+            n_arr[2] = (n >> 128) & 0xFFFFFFFFFFFFFFFF
+            n_arr[3] = (n >> 192) & 0xFFFFFFFFFFFFFFFF
+            ok = lib.mnt4_pollard_rho256(n_arr, ctypes.c_uint32(c_steps), f_arr)
+            if ok:
+                f_found = int(f_arr[0]) | (int(f_arr[1]) << 64) | (int(f_arr[2]) << 128) | (int(f_arr[3]) << 192)
+        else:
+            for seed_c, lim_st in ((1, max_steps), (3, max_steps // 2)):
+                x = y = 2; d = q_acc = 1; r = 1; steps = 0
+                while d == 1 and steps < lim_st:
+                    x = y
+                    for _ in range(r): y = (y * y + seed_c) % n
+                    k = 0
+                    while k < r and d == 1 and steps < lim_st:
+                        ys = y; lm = min(64, r - k)
+                        for _ in range(lm):
+                            y = (y * y + seed_c) % n
+                            q_acc = (q_acc * abs(x - y)) % n
+                        d = math.gcd(q_acc, n); k += lm; steps += lm
+                    r <<= 1
+                if d == n:
+                    while True:
+                        ys = (ys * ys + seed_c) % n
+                        d = math.gcd(abs(x - ys), n)
+                        if d > 1: break
+                if 1 < d < n:
+                    f_found = d; break
+        if f_found is None:
+            return None
+        stack.append(f_found); stack.append(n // f_found)
+    return facs
+
+def nf_deg3(v):
+    def k2m(a, b): return (a[0]*b[0] + 7*a[1]*b[1], a[0]*b[1] + a[1]*b[0] + a[1]*b[1])
+    def k2a(a, b): return (a[0] + b[0], a[1] + b[1])
+    def k2s(a, b): return (a[0] - b[0], a[1] - b[1])
+    a0, a1, a2, a3 = (v[0], v[1]), (v[2], v[3]), (v[4], v[5]), (v[6], v[7])
+    c0 = k2m(a0, a0)
+    t = k2m(a0, a2)
+    c1 = k2s((2*t[0], 2*t[1]), k2m(a1, a1))
+    t = k2m(a1, a3)
+    c2 = k2s(k2m(a2, a2), (2*t[0], 2*t[1]))
+    t = k2m(a3, a3)
+    c3 = (-t[0], -t[1])
+    tau = (17, -5)
+    tau2 = (464, -145)
+    tau3 = (12963, -4060)
+    p0 = k2a(k2s(c0, k2m(c2, tau2)), k2m(c3, tau3))
+    p1 = k2s(c1, k2m(c2, tau))
+    n = k2a(k2s(k2m(p0, p0), k2m(k2m(p0, p1), tau)), k2m(k2m(p1, p1), tau2))
+    return abs(n[0]*n[0] + n[0]*n[1] - 7*n[1]*n[1])
+
+def factor_ideals_deg3_f(v, nf, max_p_lim, lib=None):
+    for fp in FREE_F:
+        while nf % fp == 0: nf //= fp
+    if nf == 1: return []
+    fs = factor_smooth(nf, max_p_lim, lib=lib, rho_steps=2500000)
+    if fs is None: return None
+    out = []
+    for ell, exp in fs.items():
+        if ell in FREE_F: continue
+        if pow(29 % ell, (ell - 1) // 2, ell) != 1:
+            if exp % 2 != 0: return None
+            continue
+        s29 = sqrt_mod(29, ell)
+        s_m3 = sqrt_mod(-3, ell)
+        if s_m3 is None:
+            if exp % 2 != 0: return None
+            continue
+        inv2 = (ell + 1) // 2
+        w0 = ((1 + s29) * inv2) % ell; w1 = (1 - w0) % ell
+        hits = []
+        for wl in (w0, w1):
+            a0 = (v[0] + v[1] * wl) % ell
+            a1 = (v[2] + v[3] * wl) % ell
+            a2 = (v[4] + v[5] * wl) % ell
+            a3 = (v[6] + v[7] * wl) % ell
+            if a0 == 0 and a1 == 0 and a2 == 0 and a3 == 0:
+                return None
+            tl = (17 - 5 * wl) % ell
+            y1 = ((-tl + tl * s_m3) * inv2) % ell
+            y2 = ((-tl - tl * s_m3) * inv2) % ell
+            for yv in (y1, y2):
+                rx = sqrt_mod(yv, ell)
+                if rx is None: continue
+                for rcand in (rx, (ell - rx) % ell):
+                    if (a0 + rcand * (a1 + rcand * (a2 + rcand * a3))) % ell == 0:
+                        hits.append((wl, rcand))
+        if len(hits) == 1:
+            rk, jp = canon_orbit_c4(1, ell, hits[0][0], hits[0][1])
+            out.append((rk, jp, exp))
+        elif len(hits) == exp:
+            for hw, hr in hits:
+                rk, jp = canon_orbit_c4(1, ell, hw, hr)
+                out.append((rk, jp, 1))
+        else:
+            return None
+    return out
+
+def eval_norms(c0, c1, d0, d1):
+    a02_0 = c0 * c0 + 7 * c1 * c1; a02_1 = 2 * c0 * c1 + c1 * c1
+    a12_0 = d0 * d0 + 7 * d1 * d1; a12_1 = 2 * d0 * d1 + d1 * d1
+    t0 = 17 * a12_0 - 35 * a12_1; t1 = 17 * a12_1 - 5 * a12_0 - 5 * a12_1
+    g0 = a02_0 - X_PARAM * t0; g1 = a02_1 - X_PARAM * t1
+    ng = abs(g0 * g0 + g0 * g1 - 7 * g1 * g1)
+    a4_0 = a02_0 * a02_0 + 7 * a02_1 * a02_1; a4_1 = 2 * a02_0 * a02_1 + a02_1 * a02_1
+    m0 = a02_0 * t0 + 7 * a02_1 * t1; m1 = a02_0 * t1 + a02_1 * t0 + a02_1 * t1
+    t2_0 = t0 * t0 + 7 * t1 * t1; t2_1 = 2 * t0 * t1 + t1 * t1
+    f0 = a4_0 + m0 + t2_0; f1 = a4_1 + m1 + t2_1
+    nf = abs(f0 * f0 + f0 * f1 - 7 * f1 * f1)
+    return ng, nf
+
+def canon_orbit_c4(side, ell, wl, rx):
+    pts = []; cw, cr = wl, rx
+    for _ in range(4):
+        pts.append((cw, cr))
+        cw, cr = (1 - cw) % ell, ((2 + cw) * cr) % ell
+    rep = min(pts)
+    return (side, ell, rep[0], rep[1]), (4 - pts.index(rep)) % 4
+
+def factor_ideals(c0, c1, d0, d1, side, nv, max_p_lim, lib=None, rho_steps=None):
+    free_s = FREE_G if side == 0 else FREE_F
+    for fp in free_s:
+        while nv % fp == 0: nv //= fp
+    if nv == 1: return []
+    fs = factor_smooth(nv, max_p_lim, lib=lib, rho_steps=rho_steps)
+    if fs is None: return None
+    out = []
+    for ell, exp in fs.items():
+        if ell in free_s: continue
+        if pow(29 % ell, (ell - 1) // 2, ell) != 1:
+            if exp % 2 != 0: return None
+            continue
+        s29 = sqrt_mod(29, ell)
+        inv2 = (ell + 1) // 2
+        w0 = ((1 + s29) * inv2) % ell; w1 = (1 - w0) % ell
+        hits = []
+        for wl in (w0, w1):
+            v0, v1 = (c0 + c1 * wl) % ell, (d0 + d1 * wl) % ell
+            if v0 == 0 and v1 == 0: return None
+            if v1 == 0: continue
+            rx = ((-v0) * pow(v1, -1, ell)) % ell
+            tl = (17 - 5 * wl) % ell
+            ok = ((rx * rx - X_PARAM * tl) % ell == 0) if side == 0 else ((pow(rx, 4, ell) + tl * rx * rx + tl * tl) % ell == 0)
+            if ok: hits.append((wl, rx))
+        if len(hits) == 1:
+            rk, jp = canon_orbit_c4(side, ell, hits[0][0], hits[0][1])
+            out.append((rk, jp, exp))
+        elif len(hits) == exp:
+            for hw, hr in hits:
+                rk, jp = canon_orbit_c4(side, ell, hw, hr)
+                out.append((rk, jp, 1))
+        else:
+            return None
+    return out
+
+def sm_lf_26_u(u_coeffs):
+    def f2m(a, b, m): return ((a[0]*b[0]+7*a[1]*b[1])%m, (a[0]*b[1]+a[1]*b[0]+a[1]*b[1])%m)
+    def f2a(a, b, m): return ((a[0]+b[0])%m, (a[1]+b[1])%m)
+    def f2s(a, b, m): return ((a[0]-b[0])%m, (a[1]-b[1])%m)
+    def f2c(a, m): return ((a[0]+a[1])%m, (-a[1])%m)
+    def lfm(u, v, m):
+        tau = (17 % m, (-5) % m); tau2 = f2m(tau, tau, m)
+        c = [(0, 0)] * 7
+        for i in range(4):
+            for j in range(4): c[i + j] = f2a(c[i + j], f2m(u[i], v[j], m), m)
+        for deg in (6, 5, 4):
+            c[deg - 2] = f2s(c[deg - 2], f2m(c[deg], tau, m), m)
+            c[deg - 4] = f2s(c[deg - 4], f2m(c[deg], tau2, m), m)
+        return c[:4]
+    def lfp(u, e, m):
+        res = [(1, 0), (0, 0), (0, 0), (0, 0)]; base = list(u)
+        while e:
+            if e & 1: res = lfm(res, base, m)
+            base = lfm(base, base, m); e >>= 1
+        return res
+    def lfg(u, m):
+        se = ((-2) % m, (-1) % m); out = []; pw = (1, 0)
+        for k in range(4): out.append(f2m(f2c(u[k], m), pw, m)); pw = f2m(pw, se, m)
+        return out
+    u = [(a % R2, b % R2) for a, b in u_coeffs]
+    pw = lfp(u, E_SM, R2)
+    pw[0] = ((pw[0][0] - 1) % R2, pw[0][1] % R2)
+    lam = [(x // R, y // R) for x, y in pw]
+    acc = [(0, 0)] * 4; cur = lam; iw = pow(OMEGA4, -1, R); pwi = 1
+    for _ in range(4):
+        for k in range(4): acc[k] = ((acc[k][0] + pwi * cur[k][0]) % R, (acc[k][1] + pwi * cur[k][1]) % R)
+        cur = lfg(cur, R); pwi = (pwi * iw) % R
+    return acc[1][0], acc[3][0]
+
+def sm_lf_26(c0, c1, d0, d1):
+    return sm_lf_26_u([(c0, c1), (d0, d1), (0, 0), (0, 0)])
+
+def sm_lf_26_deg3(v):
+    return sm_lf_26_u([(v[0], v[1]), (v[2], v[3]), (v[4], v[5]), (v[6], v[7])])
+
+
+# ---------------- Exact 4D LLL ----------------
+def lll_4d(B, weights=(1, 1, 1, 1)):
+    """Exact rational 4D LLL reduction with optional diagonal column weights."""
+    B = [list(row) for row in B]
+    def gs():
+        Bo = []; mu = [[Fraction(0)] * 4 for _ in range(4)]; Bn = [Fraction(0)] * 4
+        for i in range(4):
+            vi = [Fraction(B[i][t] * weights[t]) for t in range(4)]
+            for j in range(i):
+                dp = sum(vi[t] * Bo[j][t] for t in range(4))
+                mu[i][j] = dp / Bn[j]
+                vi = [vi[t] - mu[i][j] * Bo[j][t] for t in range(4)]
+            Bo.append(vi); Bn[i] = sum(x * x for x in vi)
+        return Bo, mu, Bn
+    Bo, mu, Bn = gs(); k = 1
+    while k < 4:
+        for j in range(k - 1, -1, -1):
+            if abs(mu[k][j]) > Fraction(1, 2):
+                qr = round(mu[k][j])
+                B[k] = [B[k][t] - qr * B[j][t] for t in range(4)]
+                Bo, mu, Bn = gs()
+        if Bn[k] >= (Fraction(99, 100) - mu[k][k - 1] ** 2) * Bn[k - 1]:
+            k += 1
+        else:
+            B[k], B[k - 1] = B[k - 1], B[k]; Bo, mu, Bn = gs(); k = max(k - 1, 1)
+    return B
+
+def lll_4d_q(q, wq, rq):
+    """Weighted 4D LLL for special-q ideal (q, w - wq, x - rq)."""
+    w1 = (1.0 + math.sqrt(29.0)) * 0.5; w2 = (1.0 - math.sqrt(29.0)) * 0.5
+    st1 = 16.0 * math.sqrt(17.0 - 5.0 * w1); st2 = 16.0 * math.sqrt(17.0 - 5.0 * w2)
+    SH = 1 << 24
+    W1, W2 = int(round(w1 * SH)), int(round(w2 * SH))
+    S1, S2 = int(round(st1 * SH)), int(round(st2 * SH))
+    B = [[q, 0, 0, 0], [-wq, 1, 0, 0], [-rq, 0, 1, 0], [-(wq * rq) % q, 0, 0, 1]]
+    def emb(v):
+        return [
+            Fraction((v[0] * SH + v[1] * W1) * SH),
+            Fraction((v[0] * SH + v[1] * W2) * SH),
+            Fraction((v[2] * SH + v[3] * W1) * S1),
+            Fraction((v[2] * SH + v[3] * W2) * S2),
+        ]
+    def gs():
+        Bo = []; mu = [[Fraction(0)] * 4 for _ in range(4)]; Bn = [Fraction(0)] * 4
+        for i in range(4):
+            vi = emb(B[i])
+            for j in range(i):
+                dp = sum(vi[t] * Bo[j][t] for t in range(4))
+                mu[i][j] = dp / Bn[j]
+                vi = [vi[t] - mu[i][j] * Bo[j][t] for t in range(4)]
+            Bo.append(vi); Bn[i] = sum(x * x for x in vi)
+        return Bo, mu, Bn
+    Bo, mu, Bn = gs(); k = 1
+    while k < 4:
+        for j in range(k - 1, -1, -1):
+            if abs(mu[k][j]) > Fraction(1, 2):
+                qr = round(mu[k][j])
+                B[k] = [B[k][t] - qr * B[j][t] for t in range(4)]
+                Bo, mu, Bn = gs()
+        if Bn[k] >= (Fraction(99, 100) - mu[k][k - 1] ** 2) * Bn[k - 1]:
+            k += 1
+        else:
+            B[k], B[k - 1] = B[k - 1], B[k]; Bo, mu, Bn = gs(); k = max(k - 1, 1)
+    return B
+
+
+# ---------------- Stage 5A: 8D LLL Degree-3 f-side Initial Split ----------------
+def _pack_fp4(u):
+    return [
+        u[0][0] & 0xFFFFFFFFFFFFFFFF, u[0][0] >> 64,
+        u[0][1] & 0xFFFFFFFFFFFFFFFF, u[0][1] >> 64,
+        u[1][0] & 0xFFFFFFFFFFFFFFFF, u[1][0] >> 64,
+        u[1][1] & 0xFFFFFFFFFFFFFFFF, u[1][1] >> 64,
+    ]
+
+
+def _prod_tree(xs):
+    tree = [xs]
+    while len(tree[-1]) > 1:
+        cur = tree[-1]
+        nxt = [cur[i] * cur[i + 1] for i in range(0, len(cur) - 1, 2)]
+        if len(cur) & 1:
+            nxt.append(cur[-1])
+        tree.append(nxt)
+    return tree
+
+
+_BERNSTEIN_PB = None
+
+
+def _get_bernstein_pb(bound=131072):
+    global _BERNSTEIN_PB
+    if _BERNSTEIN_PB is None:
+        ps = _sieve_primes(bound)
+        _BERNSTEIN_PB = _prod_tree(ps)[-1][0]
+    return _BERNSTEIN_PB
+
+
+def bernstein_batch_cofactors(norms, pb):
+    """Strip all prime factors dividing pb (up to p^8) from every norm in one product/remainder tree pass."""
+    if not norms:
+        return []
+    tree = _prod_tree(norms)
+    rems = [pb % tree[-1][0]]
+    for lvl in range(len(tree) - 2, -1, -1):
+        cur = tree[lvl]
+        rems = [rems[i >> 1] % n for i, n in enumerate(cur)]
+    out = []
+    for n, r in zip(norms, rems):
+        x = n
+        for _ in range(3):
+            g = math.gcd(x, r)
+            if g == 1:
+                break
+            while g > 1:
+                x //= g
+                g = math.gcd(x, g)
+        out.append(x)
+    return out
+
+
+def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None):
+    if nprocs is None:
+        nprocs = os.cpu_count() or 8
+    t0 = time.time()
+    max_p = 1 << max_p_bits
+    gamma_arr = (ctypes.c_uint64 * 8)(*_pack_fp4(gamma))
+    if hasattr(lib, "mnt4_stage5a_gmp"):
+        out_buf = (ctypes.c_int64 * 10)()
+        vecs_out = ctypes.c_uint64(0)
+        total_vecs = 0
+        trials_per_thr = 16384
+        while True:
+            seeds = [secrets.randbelow(R - 1) + 1 for _ in range(nprocs)]
+            starts = []
+            for se in seeds:
+                starts.extend(_pack_fp4(fp4_mul(h, fp4_pow(gamma, se))))
+            starts_arr = (ctypes.c_uint64 * (8 * nprocs))(*starts)
+            ok = lib.mnt4_stage5a_gmp(
+                starts_arr, gamma_arr, nprocs, trials_per_thr,
+                ctypes.c_uint64(max_p), out_buf, ctypes.byref(vecs_out),
+            )
+            total_vecs += vecs_out.value
+            if ok:
+                step, tid = int(out_buf[0]), int(out_buf[1])
+                v = [int(out_buf[2 + k]) for k in range(8)]
+                nf = nf_deg3(v)
+                ideals = factor_ideals_deg3_f(v, nf, max_p, lib=lib)
+                if ideals is not None:
+                    e = (seeds[tid] + step) % R
+                    if phi_gt_deg3(v) == fp4_pow(fp4_mul(h, fp4_pow(gamma, e)), E_MOD):
+                        max_q = max((rk[1] for rk, _, _ in ideals), default=0)
+                        print(
+                            f"[5A] split found in {time.time() - t0:.2f}s ({total_vecs:,} GMP-Bernstein norms, "
+                            f"nf=2^{nf.bit_length()}, {len(ideals)} ideals, max_q=2^{math.log2(max_q):.1f})",
+                            file=sys.stderr, flush=True,
+                        )
+                        return (e, v, ideals)
+            el = time.time() - t0
+            print(f"[5A] {total_vecs:,} GMP-Bernstein norms ({total_vecs / el:,.0f}/s)...", file=sys.stderr, flush=True)
+    pb = _get_bernstein_pb(262144)
+    max_out = 2048
+    out_buf = (ctypes.c_int64 * (10 * max_out))()
+    cofs_buf = (ctypes.c_uint64 * (4 * max_out))()
+    idx_buf = (ctypes.c_int * max_out)()
+    trials_per_thr = 2048
+    total_trials = 0
+    while True:
+        seeds = [secrets.randbelow(R - 1) + 1 for _ in range(nprocs)]
+        starts = []
+        for se in seeds:
+            starts.extend(_pack_fp4(fp4_mul(h, fp4_pow(gamma, se))))
+        starts_arr = (ctypes.c_uint64 * (8 * nprocs))(*starts)
+        nc = lib.mnt4_stage5a_batch(starts_arr, gamma_arr, nprocs, trials_per_thr, ctypes.c_float(256.0), max_out, out_buf)
+        total_trials += nprocs * trials_per_thr
+        raw_meta = []
+        raw_norms = []
+        seen_nf = set()
+        for i in range(nc):
+            o = out_buf[i * 10 : (i + 1) * 10]
+            v = [int(o[2 + k]) for k in range(8)]
+            nf = nf_deg3(v)
+            if nf > 1 and nf not in seen_nf:
+                seen_nf.add(nf)
+                raw_meta.append((int(o[0]), int(o[1]), v, nf))
+                raw_norms.append(nf)
+        cofs = bernstein_batch_cofactors(raw_norms, pb)
+        scored = [(rem.bit_length(), meta, rem) for meta, rem in zip(raw_meta, cofs) if rem.bit_length() <= 236]
+        scored.sort(key=lambda x: x[0])
+        cand_meta = []
+        for _, meta, rem in scored[:192]:
+            j = len(cand_meta)
+            cand_meta.append(meta)
+            cofs_buf[j*4 + 0] = rem & 0xFFFFFFFFFFFFFFFF
+            cofs_buf[j*4 + 1] = (rem >> 64) & 0xFFFFFFFFFFFFFFFF
+            cofs_buf[j*4 + 2] = (rem >> 128) & 0xFFFFFFFFFFFFFFFF
+            cofs_buf[j*4 + 3] = (rem >> 192) & 0xFFFFFFFFFFFFFFFF
+        n_ok = lib.mnt4_filter_5a(cofs_buf, len(cand_meta), ctypes.c_uint64(max_p), 250000, nprocs, idx_buf) if cand_meta else 0
+        for k in range(n_ok):
+            step, tid, v, nf = cand_meta[idx_buf[k]]
+            ideals = factor_ideals_deg3_f(v, nf, max_p, lib=lib)
+            if ideals is not None:
+                e = (seeds[tid] + step) % R
+                if phi_gt_deg3(v) == fp4_pow(fp4_mul(h, fp4_pow(gamma, e)), E_MOD):
+                    max_q = max((rk[1] for rk, _, _ in ideals), default=0)
+                    print(
+                        f"[5A] split found in {time.time() - t0:.2f}s ({total_trials:,} 8D LLLs, "
+                        f"nf=2^{nf.bit_length()}, {len(ideals)} ideals, max_q=2^{math.log2(max_q):.1f})",
+                        file=sys.stderr, flush=True,
+                    )
+                    return (e, v, ideals)
+        if total_trials % (nprocs * trials_per_thr * 4) == 0:
+            el = time.time() - t0
+            print(f"[5A] {total_trials:,} 8D LLLs ({total_trials / el:,.0f}/s), last batch {len(cand_meta)}/{len(raw_norms)} uniq...", file=sys.stderr, flush=True)
+
+
+# ---------------- Stage 5B: Recursive 4D Special-q Descent ----------------
+def load_sieve_lib():
+    ext = "dylib" if sys.platform == "darwin" else "so"
+    lib_path = HERE / f"libsieve_mnt4.{ext}"
+    if not lib_path.exists():
+        subprocess.run(["make", "-C", str(HERE), "all"], check=True)
+    lib = ctypes.CDLL(str(lib_path))
+    lib.mnt4_sieve_init.argtypes = [ctypes.c_uint32]
+    lib.mnt4_sieve_4d.argtypes = [
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int64),
+    ]
+    lib.mnt4_sieve_4d.restype = ctypes.c_int
+    lib.mnt4_stage5a_batch.argtypes = [
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int64),
+    ]
+    lib.mnt4_stage5a_batch.restype = ctypes.c_int
+    lib.mnt4_pollard_rho128.argtypes = [
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.mnt4_pollard_rho128.restype = ctypes.c_int
+    lib.mnt4_pollard_rho256.argtypes = [
+        ctypes.POINTER(ctypes.c_uint64), ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.mnt4_pollard_rho256.restype = ctypes.c_int
+    lib.mnt4_filter_5b.argtypes = [
+        ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int64),
+    ]
+    lib.mnt4_filter_5b.restype = ctypes.c_int
+    lib.mnt4_filter_5a.argtypes = [
+        ctypes.POINTER(ctypes.c_uint64), ctypes.c_int, ctypes.c_uint64,
+        ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.mnt4_filter_5a.restype = ctypes.c_int
+    if hasattr(lib, "mnt4_stage5a_gmp"):
+        lib.mnt4_stage5a_gmp.argtypes = [
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.mnt4_stage5a_gmp.restype = ctypes.c_int
+    lib.mnt4_sieve_init(32768)
+    return lib
+
+
+def load_table(table_path: Path):
+    if not table_path.exists():
+        sys.path.insert(0, str(HERE))
+        import fetch_table
+        fetch_table.fetch_table(table_path)
+    t0 = time.time()
+    with open(table_path, "rb") as f:
+        n_sol, s2l, s2h, s6l, s6h = struct.unpack("<I4Q", f.read(36))
+        sm_w2 = s2l | (s2h << 64)
+        sm_w6 = s6l | (s6h << 64)
+        raw = f.read(n_sol * 32)
+    logs = {}
+    for i in range(n_sol):
+        sd, _, _, _, ell, rw, rr, ll, lh = struct.unpack_from("<4B3I2Q", raw, i * 32)
+        logs[(sd, ell, rw, rr)] = ll | (lh << 64)
+    print(f"[mnt4-126] loaded {len(logs):,} ideals in {time.time() - t0:.2f}s", file=sys.stderr, flush=True)
+    return logs, sm_w2, sm_w6
+
+
+def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=None, deadline=None):
+    if rk in logs:
+        return logs[rk]
+    if deadline is not None and time.time() > deadline:
+        raise TimeoutError(f"timeout descending {rk}")
+    if depth > 5:
+        raise RuntimeError(f"max depth at {rk}")
+    if visiting is None:
+        visiting = set()
+    if failed is None:
+        failed = set()
+    if rk in visiting or rk in failed:
+        raise RuntimeError(f"skip/cycle at {rk}")
+    visiting.add(rk)
+    side, q, wq, rq = rk
+    B = lll_4d_q(q, wq, rq)
+    B_flat = (ctypes.c_int64 * 16)(*[B[i][j] for i in range(4) for j in range(4)])
+    nthreads = os.cpu_count() or 4
+    # Progressively widen sieve box with side-aware thresholds: (H0, H1, H2, H3, tg, tf, max_out)
+    if side == 1:
+        if q < (1 << 32):
+            box_configs = [(64, 32, 32, 24, 38, 6, 2048), (96, 48, 48, 32, 44, 8, 4096)]
+        elif q < (1 << 36):
+            box_configs = [(96, 48, 48, 32, 46, 10, 4096), (128, 64, 64, 32, 50, 10, 4096)]
+            if depth == 0:
+                box_configs.append((160, 80, 80, 40, 54, 12, 8192))
+        else:
+            box_configs = [(128, 64, 64, 32, 52, 12, 4096)]
+            if depth == 0:
+                box_configs.append((160, 80, 80, 40, 56, 14, 8192))
+    else:
+        if q < (1 << 32):
+            box_configs = [(64, 32, 32, 24, 38, 8, 2048), (96, 48, 48, 32, 44, 12, 4096)]
+        else:
+            box_configs = [(128, 64, 64, 32, 50, 14, 4096)]
+            if depth == 0:
+                box_configs.append((160, 80, 80, 40, 54, 16, 4096))
+    if side == 1:
+        f_lim = max(1 << 27, q // 2) if q > (1 << 30) else max(1 << 27, int(q * 0.85))
+        g_lim = max(1 << 33, q // 2)
+        c_lim = g_lim
+    else:
+        c_lim = max(1 << 27, q // 2) if q > (1 << 30) else max(1 << 27, int(q * 0.85))
+        f_lim = g_lim = c_lim
+    max_miss = (4, 3, 2, 1, 1, 0)[depth]
+    max_try = (10, 3, 2, 1, 1, 1)[depth]
+    seen_sets = set()
+    for H0, H1, H2, H3, tg, tf, max_out in box_configs:
+        if deadline is not None and time.time() > deadline:
+            break
+        out_buf = (ctypes.c_int64 * (4 * max_out))()
+        nc = lib.mnt4_sieve_4d(B_flat, H0, H1, H2, H3, tg, tf, max_out, nthreads, out_buf)
+        if nc == 0:
+            continue
+        filt_buf = (ctypes.c_int64 * (4 * nc))()
+        rho_st = 24000
+        nf_ok = lib.mnt4_filter_5b(out_buf, nc, side, ctypes.c_uint64(q), ctypes.c_uint64(c_lim), rho_st, nthreads, filt_buf)
+        cands = []
+        for idx in range(nf_ok):
+            c0, c1, d0, d1 = filt_buf[idx*4], filt_buf[idx*4+1], filt_buf[idx*4+2], filt_buf[idx*4+3]
+            if (c0 + c1 * wq) % q == 0 and (d0 + d1 * wq) % q == 0:
+                continue
+            ng, nf = eval_norms(c0, c1, d0, d1)
+            if (ng if side == 0 else nf) % q != 0:
+                continue
+            f_id = factor_ideals(c0, c1, d0, d1, 1, nf // q if side == 1 else nf, f_lim, lib=lib, rho_steps=rho_st)
+            if f_id is None:
+                continue
+            if side == 1 and any(k == rk for k, _, _ in f_id):
+                continue
+            g_id = factor_ideals(c0, c1, d0, d1, 0, ng // q if side == 0 else ng, g_lim, lib=lib, rho_steps=rho_st)
+            if g_id is None:
+                continue
+            if side == 0 and any(k == rk for k, _, _ in g_id):
+                continue
+            missing = [k for k, _, _ in g_id + f_id if k not in logs]
+            if len(missing) == 0:
+                cands.insert(0, (0, 0, c0, c1, d0, d1, g_id, f_id, missing))
+                break
+            if len(missing) <= max_miss and not any(m in failed or m in visiting for m in missing):
+                mkey = tuple(sorted(missing))
+                if mkey in seen_sets:
+                    continue
+                seen_sets.add(mkey)
+                max_m = max(k[1] for k in missing)
+                cands.append((max_m, len(missing), c0, c1, d0, d1, g_id, f_id, missing))
+        cands.sort(key=lambda x: (x[1], x[0]))
+        for _, _, c0, c1, d0, d1, g_id, f_id, missing in cands[:max_try]:
+            try:
+                for mk in sorted(missing, key=lambda m: m[1], reverse=True):
+                    descend_ideal(mk, logs, sm_w2, sm_w6, lib, depth + 1, visiting, failed, deadline)
+            except RuntimeError:
+                continue
+            # Compute log(rk) from g_log - f_log - sm == 0 (mod R)
+            gl = sum(exp * W4_POW[jp] * logs[k] for k, jp, exp in g_id) % R
+            fl = sum(exp * W4_POW[jp] * logs[k] for k, jp, exp in f_id) % R
+            s2, s6 = sm_lf_26(c0, c1, d0, d1)
+            sm = (s2 * sm_w2 + s6 * sm_w6) % R
+            # Target ideal rk has canonical j_pow = 0 (since we built the lattice directly for (wq, rq))
+            val = ((fl + sm - gl) % R) if side == 0 else ((gl - fl - sm) % R)
+            logs[rk] = val
+            visiting.remove(rk)
+            print(f"{'  ' * depth}[5B] solved side={side} q={q} (2^{math.log2(q):.1f}) via {len(missing)} child(ren)", file=sys.stderr, flush=True)
+            return val
+    visiting.remove(rk)
+    if depth <= 2 and (deadline is None or time.time() <= deadline):
+        failed.add(rk)
+    raise RuntimeError(f"failed to descend {rk}")
+
+
+def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=46):
+    """Compute virtual log of h in G_T relative to the table basis, and return (e, log_prod)."""
+    while True:
+        e, v, f_ideals = find_initial_split(h, gamma, lib, max_p_bits=max_p_bits)
+        try:
+            for rk, _, _ in sorted(f_ideals, key=lambda x: x[0][1], reverse=True):
+                if rk not in logs:
+                    descend_ideal(rk, logs, sm_w2, sm_w6, lib, deadline=time.time() + 180.0)
+            break
+        except (RuntimeError, TimeoutError) as ex:
+            print(f"[5B] {ex}; retrying with a fresh 5A split...", file=sys.stderr, flush=True)
+    fl = sum(exp * W4_POW[jp] * logs[rk] for rk, jp, exp in f_ideals) % R
+    s2, s6 = sm_lf_26_deg3(v)
+    lg_prod = (fl + s2 * sm_w2 + s6 * sm_w6) % R
+    return e, lg_prod
+
+
+# Verified log_tbl(gamma) for the standard 2,631,061-ideal C4-folded STNFS table
+# (keyed by (n_ideals, sm_w2, sm_w6) header fingerprint; verified end-to-end d*G == Q).
+KNOWN_GAMMA_BY_HEADER = {
+    (2631061, 0x5975b370d350fb90681b7b6d55434a6, 0x26ac0294e7c2d803b84014f79c0d8fa6):
+        0x2ed7b41e61c7fb295f81bc3b3a2dead0,
+}
+
+
+def _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, table_path: Path, max_p_bits=45):
+    hdr = (len(logs), sm_w2, sm_w6)
+    if hdr in KNOWN_GAMMA_BY_HEADER:
+        return KNOWN_GAMMA_BY_HEADER[hdr]
+    gamma_cache = table_path.with_suffix(".gamma.json")
+    if gamma_cache.exists():
+        return int(json.loads(gamma_cache.read_text())["log_gamma"], 16)
+    print("[mnt4-126] one-time calibration: descending generator gamma = e(G, T)...", file=sys.stderr, flush=True)
+    e0, lp0 = log_in_gt(gamma, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=max_p_bits)
+    lg_gamma = (lp0 * pow((1 + e0) % R, -1, R)) % R
+    gamma_cache.write_text(json.dumps({"log_gamma": hex(lg_gamma)}))
+    return lg_gamma
+
+
+def solve_target(qx, qy, table_path: Path, max_p_bits=45):
+    Q = (qx, qy)
+    assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
+    logs, sm_w2, sm_w6 = load_table(table_path)
+    lib = load_sieve_lib()
+    T_pair = find_twist_point()
+    gamma = tate_pairing((GX, GY), T_pair)
+    tau = tate_pairing(Q, T_pair)
+    assert gamma != ((1, 0), (0, 0)), "degenerate pairing"
+    lg_gamma = _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, table_path, max_p_bits=max_p_bits)
+    e1, lp1 = log_in_gt(tau, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=max_p_bits)
+    d = ((lp1 * pow(lg_gamma, -1, R)) - e1) % R
+    assert ec_mul(d, (GX, GY)) == Q, "recovered d failed d*G == Q!"
+    return d
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p0 = sub.add_parser("selftest")
+    p0.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
+    p1 = sub.add_parser("solve")
+    p1.add_argument("qx")
+    p1.add_argument("qy")
+    p1.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
+    p1.add_argument("--max-p-bits", type=int, default=45)
+    p2 = sub.add_parser("serve")
+    p2.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
+    p2.add_argument("--max-p-bits", type=int, default=45)
+    a = ap.parse_args()
+
+    if a.cmd == "selftest":
+        T_pair = find_twist_point()
+        g1 = tate_pairing((GX, GY), T_pair)
+        k = 0x123456789ABCDEF123456789ABCDE
+        gk = tate_pairing(ec_mul(k, (GX, GY)), T_pair)
+        assert fp4_pow(g1, k) == gk, "Tate pairing bilinearity failed!"
+        print("[PASS] Tate pairing bilinearity in G_T <= F_{p^4}^* verified")
+        return
+
+    if a.cmd == "serve":
+        logs, sm_w2, sm_w6 = load_table(a.table)
+        lib = load_sieve_lib()
+        T_pair = find_twist_point()
+        gamma = tate_pairing((GX, GY), T_pair)
+        lg_gamma = _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, a.table, max_p_bits=a.max_p_bits)
+        print("ready", flush=True)
+        for line in sys.stdin:
+            parts = line.strip().split()
+            if len(parts) < 2:
+                continue
+            qx, qy = int(parts[0], 16), int(parts[1], 16)
+            Q = (qx, qy)
+            assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
+            tau = tate_pairing(Q, T_pair)
+            e1, lp1 = log_in_gt(tau, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=a.max_p_bits)
+            d = ((lp1 * pow(lg_gamma, -1, R)) - e1) % R
+            assert ec_mul(d, (GX, GY)) == Q, "recovered d failed d*G == Q!"
+            print(f"{d:032x}", flush=True)
+        return
+
+    t0 = time.time()
+    d = solve_target(int(a.qx, 16), int(a.qy, 16), a.table, max_p_bits=a.max_p_bits)
+    print(f"[mnt4-126] SOLVED in {time.time() - t0:.2f}s: d={d:032x}", file=sys.stderr)
+    print(f"{d:032x}")
+
+
+if __name__ == "__main__":
+    main()

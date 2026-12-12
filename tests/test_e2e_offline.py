@@ -85,7 +85,7 @@ def test_derivation_and_vectors():
         C = ecdlp.Curve(cid)
         assert C.mul(d, C.G) == qs[cid], f"{cid}: historical d*G != derived Q"
 
-    print(f"[PASS] Stage 1: RFC 9380 Q derivation (8 curves) + 6 historical d*G==Q checks ({time.time() - t0:.2f}s)")
+    print(f"[PASS] Stage 1: RFC 9380 Q derivation ({len(qs)} curves) + 6 historical d*G==Q checks ({time.time() - t0:.2f}s)")
     return qs
 
 
@@ -311,6 +311,18 @@ def test_offline_signing(qs):
     print(f"[PASS] Stage 6: fastpath.Prep + submit_bn96 offline ECDSA sign + verify ({time.time() - t0:.2f}s)")
 
 
+def test_mnt4_126_offline():
+    t0 = time.time()
+    mnt4_script = ROOT / "solvers" / "mnt4_126" / "solve_mnt4.py"
+    subprocess.run([sys.executable, str(mnt4_script), "selftest"], check=True, stdout=subprocess.DEVNULL)
+    # Verify our clean-room STNFS solution for real round 34743412 satisfies d*G == Q
+    C = ecdlp.Curve("mnt4-126")
+    d = 0x1854B4B8F8B9B5310421BC60115E8FF2
+    Q = (0x019076CC31A70759D928F78803BB6A82, 0x1852CC956106C2DEA300AFCE9CFF7E41)
+    assert C.mul(d, C.G) == Q, "mnt4-126: d*G != Q for round 34743412"
+    print(f"[PASS] Stage 7: mnt4-126 Tate pairing bilinearity + round 34743412 d*G==Q ({time.time() - t0:.2f}s)")
+
+
 def main():
     t0 = time.time()
     qs = test_derivation_and_vectors()
@@ -321,6 +333,7 @@ def main():
         test_distributed_rho109_e2e(qs, tmp)
         test_eccp109_certicom_planted_e2e(tmp)
     test_offline_signing(qs)
+    test_mnt4_126_offline()
     print(f"\nALL OFFLINE E2E TESTS PASSED in {time.time() - t0:.2f}s (zero network, zero submissions)")
 
 
