@@ -1,0 +1,43 @@
+name: Claude Code Review
+
+on:
+  # Deliberately not `synchronize`: that would start a fresh review on every
+  # push to an open pull request, so a branch pushed ten times gets reviewed
+  # ten times. Re-review on demand by commenting "@claude" (see claude.yml),
+  # or by marking a draft ready for review.
+  pull_request:
+    types: [opened, ready_for_review]
+
+jobs:
+  claude-review:
+    # Fork pull requests get no secrets on a public repository, so
+    # CLAUDE_CODE_OAUTH_TOKEN would be empty and the job would fail on exactly
+    # the outside contributions the README invites (SM=89 / SM=86 benchmark
+    # numbers). Skip them instead of showing a red X; review those by
+    # commenting "@claude" on the pull request.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Run Claude Code Review
+        id: claude-review
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          plugin_marketplaces: 'https://github.com/anthropics/claude-code.git'
+          plugins: 'code-review@claude-code-plugins'
+          prompt: '/code-review:code-review --comment ${{ github.repository }}/pull/${{ github.event.pull_request.number }}'
+          claude_args: '--allowedTools "mcp__github_inline_comment__create_inline_comment"'
+          # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
+          # or https://code.claude.com/docs/en/cli-reference for available options
+
