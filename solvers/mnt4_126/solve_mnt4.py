@@ -1167,8 +1167,34 @@ def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True, 
         root_budget = 14.0 if attempt <= 3 else 60.0
         dl_split = time.time() + split_budget
         try:
-            for rk in missing_roots:
-                descend_ideal(rk, logs, sm_w2, sm_w6, lib, deadline=min(dl_split, time.time() + root_budget))
+            eff_cpus = _effective_cpus()
+            if len(missing_roots) > 1 and eff_cpus >= 8:
+                n_workers = min(len(missing_roots), 4 if eff_cpus >= 24 else 2)
+                thr_per_worker = max(4, eff_cpus // n_workers)
+                cancel_ev = threading.Event()
+                first_err = None
+
+                def _run_root(rk_target):
+                    dl = min(dl_split, time.time() + root_budget)
+                    return descend_ideal(
+                        rk_target, logs, sm_w2, sm_w6, lib,
+                        deadline=dl, nthreads=thr_per_worker, cancel_ev=cancel_ev,
+                    )
+
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    futs = [pool.submit(_run_root, rk) for rk in missing_roots]
+                    for fut in as_completed(futs):
+                        try:
+                            fut.result()
+                        except (RuntimeError, TimeoutError) as ex:
+                            if first_err is None:
+                                first_err = ex
+                            cancel_ev.set()
+                if first_err is not None:
+                    raise first_err
+            else:
+                for rk in missing_roots:
+                    descend_ideal(rk, logs, sm_w2, sm_w6, lib, deadline=min(dl_split, time.time() + root_budget))
             break
         except (RuntimeError, TimeoutError) as ex:
             print(f"[5B] {ex}; retrying with a fresh 5A split...", file=sys.stderr, flush=True)
