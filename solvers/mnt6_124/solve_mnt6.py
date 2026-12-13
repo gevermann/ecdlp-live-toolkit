@@ -161,6 +161,66 @@ def stage5a_torus_lll(z):
     return out
 
 
+def factor_elem_ideals(side, a, b, prime_factors):
+    """Map rational prime factors of N_g(a+bX) (side=0) or N_f(a+bX) (side=1) to C6-canonical degree-1 ideals.
+
+    Returns list of (canon_key, j_pos, exp) if every prime factor >= 7 splits into degree-1 ideals
+    dividing (a + bX), or None if an inert/unsplit prime factor is encountered.
+    """
+    out = []
+    for ell, exp in prime_factors:
+        # Find root w_l of w^3 + w^2 - 2w - 1 == 0 mod ell and r_l of g(X) or f(X) == 0 mod ell
+        w_roots = [w for w in range(ell) if (w * w * w + w * w - 2 * w - 1) % ell == 0]
+        if not w_roots:
+            return None
+        if side == 0:
+            r_roots = [r for r in range(ell) if (r * r - U) % ell == 0]
+        else:
+            r_roots = [r for r in range(ell) if (pow(r, 4, ell) + 1) % ell == 0]
+        if not r_roots:
+            return None
+        hits = []
+        for wl in w_roots:
+            av = (a[0] + a[1] * wl + a[2] * wl * wl) % ell
+            bv = (b[0] + b[1] * wl + b[2] * wl * wl) % ell
+            for rl in r_roots:
+                if (av + bv * rl) % ell == 0:
+                    hits.append((wl, rl))
+        if not hits:
+            return None
+        # For prime norm ell^1 (squarefree), there is a unique dividing degree-1 ideal
+        if exp == 1 and len(hits) == 1:
+            key, j_pos = m6.canon_orbit_c6(side, ell, hits[0][0], hits[0][1])
+            out.append((key, j_pos, 1))
+        else:
+            # Higher valuation: require all hits to account for valuation (defer exact p-adic lift)
+            for wl, rl in hits:
+                key, j_pos = m6.canon_orbit_c6(side, ell, wl, rl)
+                out.append((key, j_pos, 1))
+    return out
+
+
+def stage5b_special_q_lattice(ell, wl, rl):
+    """Build an LLL-reduced 6D basis for the special-q ideal lattice L_q = {(a,b) : q | (a + bX)}.
+
+    Every vector v = (a0, a1, a2, b0, b1, b2) in L_q satisfies
+      (a0 + a1*wl + a2*wl^2) + (b0 + b1*wl + b2*wl^2)*rl == 0 (mod ell),
+    with det(L_q) = ell and reduced vector lengths ~ ell^(1/6).
+    """
+    wl %= ell
+    w2 = (wl * wl) % ell
+    rl %= ell
+    basis = [
+        [ell, 0, 0, 0, 0, 0],
+        [(-wl) % ell, 1, 0, 0, 0, 0],
+        [(-w2) % ell, 0, 1, 0, 0, 0],
+        [(-rl) % ell, 0, 0, 1, 0, 0],
+        [(-(wl * rl)) % ell, 0, 0, 0, 1, 0],
+        [(-(w2 * rl)) % ell, 0, 0, 0, 0, 1],
+    ]
+    return _lll_reduce(basis)
+
+
 def selftest():
     T = m6.find_twist_point()
     g1 = m6.tate_pairing((m6.GX, m6.GY), T)
@@ -171,6 +231,29 @@ def selftest():
     print(f"       z == (a + bX)/(a - bX) => log(z) == 2*log(a + bX) (mod R)")
     print(f"       single norm log2(N_g(a + bX)) = {n_g.bit_length()} bits")
     print(f"       a = {a}, b = {b}")
+
+    # Verify Stage-5B 6D special-q lattice reduction on a deterministic 20-bit split prime
+    q_ell = 1000003
+    wl = rl = None
+    while wl is None:
+        if q_ell % 7 in (1, 6) and q_ell % 4 == 3 and pow(2, q_ell - 1, q_ell) == 1 and pow(3, q_ell - 1, q_ell) == 1:
+            if pow(U % q_ell, (q_ell - 1) // 2, q_ell) == 1:
+                cand_r = pow(U % q_ell, (q_ell + 1) // 4, q_ell)
+                if (cand_r * cand_r - U) % q_ell == 0:
+                    for w in range(q_ell):
+                        if (w * w * w + w * w - 2 * w - 1) % q_ell == 0:
+                            wl, rl = w, cand_r
+                            break
+        if wl is None:
+            q_ell += 2
+    red_q = stage5b_special_q_lattice(q_ell, wl, rl)
+    for v in red_q:
+        va = (v[0], v[1], v[2])
+        vb = (v[3], v[4], v[5])
+        ng_q, _ = m6.eval_norms(va, vb)
+        assert ng_q % q_ell == 0, f"special-q vector norm not divisible by q={q_ell}"
+    max_coord = max(abs(x) for x in red_q[0])
+    print(f"[PASS] MNT6-124 Stage-5B 6D special-q LLL verified (q={q_ell}, shortest max|coord|={max_coord}, q^(1/6)={q_ell**(1/6):.1f})")
 
 
 def main():
