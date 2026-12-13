@@ -21,6 +21,16 @@ cc -O3 -DBITS=64 solvers/small/pre.c -lpthread -o runner/bin/pre64
 
 > **Note:** In `pre.c`, the 32-bit entry ID packs `(thread_id << 28) | j`, so `build` uses at most 16 threads (larger values are clamped to 16). `serve` uses up to 64 threads (clamped to 64).
 
+cc -O3 -DSS=68   solvers/small/pre.c -lpthread -o runner/bin/pre_ss68
+```
+
+> **`ss-68` is the one curve here whose field is wider than 64 bits.** p = `0xc9a5eb21bf1ad0167` is 68 bits and has
+> no `2^k - c` form (`2^68 mod p` is 66 bits), so Crandall reduction does not apply. `solvers/small/field68.inc`
+> supplies a Montgomery field (R = 2^128) and `pre.c` switches its element type to `u128` via `FE128`. Elements are
+> held in Montgomery form, so the walk, the DP predicate and the 32-bit table key all run on the Montgomery
+> representative; that is self-consistent, and only the boundaries (curve setup, parsing Q) convert. Measured cost
+> of the wider field: **148 M steps/s against 377 M/s for the u64 Crandall path**, on 8 threads of an Apple M6.
+
 ```bash
 # 4 MB tables (2^19 entries) for ecdlp-36 / ss-36 (~20 s each on a 12-core Apple Silicon Mac)
 ./runner/bin/pre36    build runner/tables/pre36.bin    19 16
@@ -33,6 +43,15 @@ cc -O3 -DBITS=64 solvers/small/pre.c -lpthread -o runner/bin/pre64
 # 2.0 GiB table (2^28 entries) for ecdlp-64 (much longer; a 16-core+ Linux box is recommended)
 ./runner/bin/pre64    build runner/tables/pre64.bin    28 16
 ```
+# 512 MB table (2^26 entries) for ss-68 (~2.1 h on 8 threads of an M6)
+./runner/bin/pre_ss68 build runner/tables/pre_ss68.bin 26 8
+```
+
+Table size is a pure time-for-latency trade, because build work and solve work multiply out to the group order:
+`build_steps = W * 2^DPBITS` and `solve_steps = n / (W * 2^DPBITS)`, so **`build_steps * solve_steps = n`**. For
+`ss-68` (n = 2^60) a 2^26-entry table costs ~2.1 h to build and leaves a ~8 ms mean solve; 2^27 costs 4.3 h to save
+4 ms, which is noise beside the ~164 ms drand beacon, so 2^26 is the sensible stopping point.
+
 `build` automatically replays 8 evenly spaced entries at completion and exits `0` only if `replay check 8/8` passes.
 
 ---
