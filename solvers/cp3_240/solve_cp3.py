@@ -9,6 +9,7 @@ Bridges:
 """
 import argparse
 from fractions import Fraction
+import subprocess
 import sys
 from pathlib import Path
 
@@ -274,8 +275,52 @@ def stage5a_lll_lift(z, g_m):
     return out
 
 
+def parse_cado_relation_line(line):
+    """Parse a CADO-NFS relation line 'a,b:p0_hex,...:p1_hex,...' -> (a, b, list[int], list[int])."""
+    line = line.strip()
+    if not line or line.startswith("#") or ":" not in line:
+        return None
+    ab_str, s0_str, s1_str = line.split(":", 2)
+    a_str, b_str = ab_str.split(",", 1)
+    a, b = int(a_str), int(b_str)
+    p0 = [int(x, 16) for x in s0_str.split(",") if x]
+    p1 = [int(x, 16) for x in s1_str.split(",") if x]
+    return a, b, p0, p1
+
+
+def run_las_descent_one(
+    side, q, r_root, poly_path, fb0_path, fb1_path, las_descent_bin,
+    lim0=20_000_000, lim1=20_000_000, lpb0=29, lpb1=30, mfb0=87, mfb1=90,
+    log_i=12, threads=16, timeout_s=60,
+):
+    """Run CADO-NFS las_descent on a single special-q ideal (side, q, r_root) and return parsed relations."""
+    cmd = [
+        str(las_descent_bin),
+        "-poly", str(poly_path),
+        "-fb0", str(fb0_path),
+        "-fb1", str(fb1_path),
+        "-lim0", str(lim0), "-lim1", str(lim1),
+        "-lpb0", str(lpb0), "-lpb1", str(lpb1),
+        "-mfb0", str(mfb0), "-mfb1", str(mfb1),
+        "-I", str(log_i),
+        "-t", str(threads),
+        "-sqside", str(side),
+        "-q0", str(q),
+        "-rho", str(r_root),
+        "-allow-largesq",
+        "-exit-early", "1",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+    rels = []
+    for ln in res.stdout.splitlines():
+        parsed = parse_cado_relation_line(ln)
+        if parsed is not None:
+            rels.append(parsed)
+    return rels
+
+
 def load_cado_logs(path):
-    """Load CADO-NFS reconstructlog-dl output into a dict mapping (side, p_hex, r_hex) -> log mod R."""
+    """Load CADO-NFS reconstructlog-dl output into a dict mapping (side_int, p_int, r_int) -> log mod R."""
     logs = {}
     sm_logs = []
     for ln in Path(path).read_text().splitlines():
@@ -283,12 +328,31 @@ def load_cado_logs(path):
         if not ln or ln.startswith("#"):
             continue
         parts = ln.split()
-        if parts[0] == "SM" or parts[1] == "SM":
+        if parts[0] == "SM" or (len(parts) > 1 and parts[1] == "SM"):
             sm_logs.append(int(parts[-1]) % R)
         elif len(parts) >= 4:
             # Standard CADO reconstructlog-dl line: <idx> <side_tag> <p_hex> <r_hex> <log>
-            logs[(parts[1], parts[2].lower(), parts[3].lower())] = int(parts[-1]) % R
+            # side_tag is e.g. "0" / "1" or "alg0" / "alg1"
+            side_tok = parts[1].lower()
+            side = 0 if side_tok.endswith("0") or side_tok == "rat" else 1
+            p_val = int(parts[2], 16)
+            r_val = int(parts[3], 16) if parts[3].lower() != "rat" else -1
+            logs[(side, p_val, r_val)] = int(parts[-1]) % R
     return {"logs": logs, "sm": sm_logs}
+
+
+def lookup_ideal_log(tbl, side, ell, a, b):
+    """Look up the discrete log of the degree-1 ideal (side, ell, a/b mod ell) in tbl."""
+    if b % ell == 0:
+        r_val = ell  # projective root at infinity
+    else:
+        r_val = (a * pow(b, -1, ell)) % ell
+    return tbl["logs"].get((side, ell, r_val)), r_val
+
+
+def verify_ecdlp_solution(d, q_pt):
+    """Verify d * G == Q on CP3-240."""
+    return c3.ec_mul(d % R, (c3.GX, c3.GY)) == q_pt
 
 
 def selftest(poly_path=None):
@@ -309,7 +373,12 @@ def selftest(poly_path=None):
     lifts = stage5a_lll_lift(g1_x, g_m)
     assert lifts, "Stage-5A 6D LLL produced no valid lift"
     A_p, B_p, max_bits = lifts[0]
-    print(f"[PASS] CP3-240 field isomorphism psi & Stage-5A 6D LLL lift verified!")
+    # Verify relation parser and ECDLP verification helper
+    parsed = parse_cado_relation_line("-12345,67:2,3,b:5,d,13")
+    assert parsed == (-12345, 67, [2, 3, 11], [5, 13, 19])
+    k_test = 0xCAFEBABE123456789ABCDEF % R
+    assert verify_ecdlp_solution(k_test, c3.ec_mul(k_test, (c3.GX, c3.GY)))
+    print(f"[PASS] CP3-240 field isomorphism psi, Stage-5A 6D LLL, relation parser & verify verified!")
     print(f"       w0 in F_p[x]/(poly1) verified multiplicative; mapped e_r(G, T)^R == 1")
     print(f"       Stage-5A 6D LLL max|coeff| = {max_bits} bits (~p^(1/2) = 120 bits)")
 
