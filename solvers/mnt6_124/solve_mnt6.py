@@ -4,13 +4,15 @@
 Implements:
   - C6-folded factor-base & Schirokauer-map log table loader
   - Tate pairing reduction E(F_p) -> G_T <= F_{p^6}^*
-  - Stage-5A weighted 12D LLL rational reconstruction in K_g = K_{3,7}[X]/(X^2 - 2x)
-  - Exact verification & self-test of the Stage-5A lattice lift and log consistency
+  - Stage-5A 6D Torus-Compressed weighted LLL lift in K_g = K_{3,7}[X]/(X^2 - 2x)
+  - Stage-5B 6D special-q ideal lattice LLL reduction and degree-1 ideal mapper
 """
 import argparse
+from fractions import Fraction
 import math
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -42,6 +44,9 @@ def load_table(path):
     if r_file != R:
         raise ValueError(f"table R mismatch: {hex(r_file)} != {hex(R)}")
     n_sm_g, n_sm_f, n_ideals = struct.unpack_from("<IIQ", data, 24)
+    expected_len = 40 + 16 * (n_sm_g + n_sm_f) + 32 * n_ideals
+    if len(data) != expected_len:
+        raise ValueError(f"MNT6 table size mismatch in {path}: got {len(data)} bytes, expected {expected_len}")
     off = 40
     sm_g_w = []
     for _ in range(n_sm_g):
@@ -59,29 +64,29 @@ def load_table(path):
         off += 32
         key, j_pos = m6.canon_orbit_c6(side, ell, wl, rl)
         log_val = (lo | (hi << 64)) % R
-        # Store canonical representative log
+        # I = Phi^{j_pos}(rep) => log(rep) = omega_6^{-j_pos} * log(I) (mod R)
         inv_w = m6.W6_POW[(6 - j_pos) % 6]
-        fb[key] = (log_val * inv_w) % R
+        rep_log = (log_val * inv_w) % R
+        if key in fb and fb[key] != rep_log:
+            raise ValueError(f"conflicting duplicate canonical ideal {key} in {path}")
+        fb[key] = rep_log
     return {"sm_g": sm_g_w, "sm_f": sm_f_w, "fb": fb}
 
 
-def _lll_reduce(basis, delta=0.99):
-    """Pure-Python exact rational Gram-Schmidt LLL (for 12D Stage-5A)."""
+def _lll_reduce(basis, delta=Fraction(99, 100)):
+    """Pure-Python exact rational (Fraction) Gram-Schmidt LLL (used for 6D Stage-5A/5B)."""
     n = len(basis)
     m = len(basis[0])
     B = [list(v) for v in basis]
 
-    def dot(u, v):
-        return sum(x * y for x, y in zip(u, v))
-
     def gs():
-        Bo = [[0.0] * m for _ in range(n)]
-        mu = [[0.0] * n for _ in range(n)]
-        Bnorm = [0.0] * n
+        Bo = [[Fraction(0)] * m for _ in range(n)]
+        mu = [[Fraction(0)] * n for _ in range(n)]
+        Bnorm = [Fraction(0)] * n
         for i in range(n):
-            v = [float(x) for x in B[i]]
+            v = [Fraction(x) for x in B[i]]
             for j in range(i):
-                if Bnorm[j] > 0.0:
+                if Bnorm[j] > 0:
                     mu[i][j] = sum(v[t] * Bo[j][t] for t in range(m)) / Bnorm[j]
                     for t in range(m):
                         v[t] -= mu[i][j] * Bo[j][t]
@@ -93,7 +98,7 @@ def _lll_reduce(basis, delta=0.99):
     k = 1
     while k < n:
         for j in range(k - 1, -1, -1):
-            if abs(mu[k][j]) > 0.5:
+            if abs(mu[k][j]) > Fraction(1, 2):
                 q = round(mu[k][j])
                 if q != 0:
                     for t in range(m):
@@ -157,7 +162,7 @@ def stage5a_torus_lll(z):
             continue
         n_g, _ = m6.eval_norms(a, b)
         out.append((a, b, n_g))
-    out.sort(key=lambda t: t[2])
+    out.sort(key=lambda t: abs(t[2]))
     return out
 
 
@@ -254,6 +259,29 @@ def selftest():
         assert ng_q % q_ell == 0, f"special-q vector norm not divisible by q={q_ell}"
     max_coord = max(abs(x) for x in red_q[0])
     print(f"[PASS] MNT6-124 Stage-5B 6D special-q LLL verified (q={q_ell}, shortest max|coord|={max_coord}, q^(1/6)={q_ell**(1/6):.1f})")
+
+    # Synthetic MNT6FB01 table round-trip test exercising W6_POW direction, dedup, and truncation checks
+    test_log = 0x123456789ABCDEF0123456789ABCDE % R
+    wl_inv = ((wl * wl - 2) ** 2 - 2) % q_ell
+    rl_inv = (-rl) % q_ell
+    phi_log = (test_log * m6.OMEGA6) % R
+    key_expected, j_expected = m6.canon_orbit_c6(0, q_ell, wl, rl)
+    rep_expected = (test_log * m6.W6_POW[(6 - j_expected) % 6]) % R
+    with tempfile.NamedTemporaryFile(suffix=".bin") as tf:
+        hdr = TABLE_MAGIC + struct.pack("<QQIIQ", R & ((1 << 64) - 1), R >> 64, 0, 0, 2)
+        rec1 = struct.pack("<B3xIIIQQ", 0, q_ell, wl, rl, test_log & ((1 << 64) - 1), test_log >> 64)
+        rec2 = struct.pack("<B3xIIIQQ", 0, q_ell, wl_inv, rl_inv, phi_log & ((1 << 64) - 1), phi_log >> 64)
+        Path(tf.name).write_bytes(hdr + rec1 + rec2)
+        tbl = load_table(tf.name)
+        assert len(tbl["fb"]) == 1 and tbl["fb"][key_expected] == rep_expected, "MNT6FB01 W6_POW round-trip failed"
+        # Truncated file must raise ValueError
+        Path(tf.name).write_bytes(hdr + rec1)
+        try:
+            load_table(tf.name)
+            raise AssertionError("truncated table did not raise ValueError")
+        except ValueError:
+            pass
+    print("[PASS] MNT6-124 MNT6FB01 table round-trip (W6_POW folding + truncation check) verified!")
 
 
 def main():

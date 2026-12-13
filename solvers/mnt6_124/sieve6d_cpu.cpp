@@ -380,7 +380,8 @@ extern "C" int mnt6_sieve6d_slice(
     if (nthreads <= 0) nthreads = (int)std::max(1u, std::thread::hardware_concurrency());
 
     // Canonicalize b to positive lexicographic half-space (b2 > 0, or b2==0 && b1 > 0, or b2==b1==0 && b0 > 0)
-    // and deduplicate so (a, b) and (a, -b) are never both emitted.
+    // and deduplicate so {-1} x C_2 duplicates ((-a,b), (a,-b), (-a,-b)) are never emitted.
+    // Note: the remaining 3x C_3 (sigma) orbit redundancy is deferred to canonical-orbit dedup in the serializer.
     std::vector<SliceB> bs;
     bs.reserve(n_b);
     for (int i = 0; i < n_b; i++) {
@@ -521,6 +522,7 @@ extern "C" int mnt6_sieve6d_slice(
                         p2_other_lo.push_back((u64)lpg); p2_other_hi.push_back(0);
                     }
                 }
+                // Note: if both fv > 2^64 and qv > 2^64 (4+ large factors), intentionally skipped until recursive pass.
             }
             if (!pass2_idx.empty()) {
                 int gn2 = (int)pass2_idx.size();

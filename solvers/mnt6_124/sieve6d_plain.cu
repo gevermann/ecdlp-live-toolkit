@@ -135,7 +135,9 @@ __global__ void sieve6d_plain_kernel(
             if (vg >= P.thresh_g && (P.thresh_f == 0u || sf[j] >= P.thresh_f)) {
                 int a0 = j - P.Ha;
                 // Canonical half-space for a: a2 > 0, or a2 == 0 and (a1 > 0 || (a1 == 0 && a0 > 0)).
-                // Combined with canonical half-space b on the host, this removes (-a,b), (a,-b), (-a,-b).
+                // Combined with canonical half-space b on the host, this removes {-1} x C_2 duplicates
+                // ((-a,b), (a,-b), (-a,-b)). The remaining 3x C_3 (sigma) orbit redundancy is deduplicated
+                // canonically in the relation serializer.
                 if (a2 == 0 && (a1 < 0 || (a1 == 0 && a0 <= 0))) continue;
                 // Skip collinear a = k*b (gives redundant cube norms N(b)^2*(k^2-2x)^3)
                 if ((i64)a1 * b2 == (i64)a2 * b1 && (i64)a2 * b0 == (i64)a0 * b2 && (i64)a0 * b1 == (i64)a1 * b0) continue;
@@ -189,7 +191,11 @@ extern "C" int mnt6_cuda_sieve6d_plain(
     u32 *out_total_raw
 ) {
     init_s6();
-    if (!g_s6_ok || 2 * Ha > 512 || n_ig <= 0 || n_b <= 0) return SIEVE6D_ERR_CUDA;
+    if (!g_s6_ok || n_ig <= 0 || n_b <= 0) return SIEVE6D_ERR_CUDA;
+    if (Ha <= 0 || 2 * Ha > 512) {
+        std::fprintf(stderr, "[sieve6d] invalid Ha=%d (must satisfy 1 <= Ha <= 256)\n", Ha);
+        return SIEVE6D_ERR_LIMITS;
+    }
     if (n_ig > 256 * SIEVE6D_MAX_G || (thresh_f > 0 && n_if > 256 * SIEVE6D_MAX_F)) {
         std::fprintf(stderr,
             "[sieve6d] ideal count exceeds kernel limit: n_ig=%d (max %d), n_if=%d (max %d)\n",
@@ -215,17 +221,17 @@ extern "C" int mnt6_cuda_sieve6d_plain(
     if ((size_t)n_ig > g_ig_cap) {
         if (g_d_ig) cudaFree(g_d_ig);
         g_ig_cap = std::max<size_t>((size_t)n_ig, 4096);
-        if (cudaMalloc(&g_d_ig, g_ig_cap * sizeof(Ideal6D)) != cudaSuccess) { g_d_ig = nullptr; g_ig_cap = 0; return -1; }
+        if (cudaMalloc(&g_d_ig, g_ig_cap * sizeof(Ideal6D)) != cudaSuccess) { g_d_ig = nullptr; g_ig_cap = 0; return SIEVE6D_ERR_CUDA; }
     }
     if (n_if > 0 && (size_t)n_if > g_if_cap) {
         if (g_d_if) cudaFree(g_d_if);
         g_if_cap = std::max<size_t>((size_t)n_if, 2048);
-        if (cudaMalloc(&g_d_if, g_if_cap * sizeof(Ideal6D)) != cudaSuccess) { g_d_if = nullptr; g_if_cap = 0; return -1; }
+        if (cudaMalloc(&g_d_if, g_if_cap * sizeof(Ideal6D)) != cudaSuccess) { g_d_if = nullptr; g_if_cap = 0; return SIEVE6D_ERR_CUDA; }
     }
     if ((size_t)n_b > g_bs_cap) {
         if (g_d_bs) cudaFree(g_d_bs);
         g_bs_cap = std::max<size_t>((size_t)n_b, 4096);
-        if (cudaMalloc(&g_d_bs, g_bs_cap * sizeof(SliceB)) != cudaSuccess) { g_d_bs = nullptr; g_bs_cap = 0; return -1; }
+        if (cudaMalloc(&g_d_bs, g_bs_cap * sizeof(SliceB)) != cudaSuccess) { g_d_bs = nullptr; g_bs_cap = 0; return SIEVE6D_ERR_CUDA; }
     }
 
     if (cudaMemcpy(g_d_ig, ig, (size_t)n_ig * sizeof(Ideal6D), cudaMemcpyHostToDevice) != cudaSuccess ||
@@ -233,7 +239,7 @@ extern "C" int mnt6_cuda_sieve6d_plain(
         cudaMemcpy(g_d_bs, bs, (size_t)n_b * sizeof(SliceB), cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemset(g_d_cnt, 0, sizeof(u32)) != cudaSuccess) {
         (void)cudaGetLastError();
-        return -1;
+        return SIEVE6D_ERR_CUDA;
     }
 
     Sieve6DParams P{};
@@ -250,7 +256,7 @@ extern "C" int mnt6_cuda_sieve6d_plain(
     sieve6d_plain_kernel<<<n_blocks, 256>>>(g_d_ig, g_d_if, g_d_bs, P, g_d_out, g_d_cnt);
     if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
         (void)cudaGetLastError();
-        return -1;
+        return SIEVE6D_ERR_CUDA;
     }
 
     u32 raw_n = 0;
@@ -260,8 +266,9 @@ extern "C" int mnt6_cuda_sieve6d_plain(
     }
     if (out_total_raw) *out_total_raw = raw_n;
     if (raw_n > RAW6_CAP) {
-        std::fprintf(stderr, "[sieve6d] WARNING: raw candidate buffer overflow (%u > %u); raise thresholds\n",
-                     raw_n, RAW6_CAP);
+        std::fprintf(stderr,
+            "[sieve6d] WARNING: raw buffer overflow (%u > %u); excess candidates dropped non-deterministically by atomic race before top-k ranking; raise thresholds\n",
+            raw_n, RAW6_CAP);
         raw_n = RAW6_CAP;
     }
     if (raw_n == 0u) return 0;
