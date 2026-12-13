@@ -196,7 +196,6 @@ static void *build_worker(void *vp){
   }
   return 0;
 }
-static int cmpu64(const void*a,const void*b){ u64 x=*(u64*)a, y=*(u64*)b; return x<y?-1:x>y; }
 static void radix_sort(u64 *a, u64 n){ u64 *b=malloc(n*8); for(int sh=0; sh<64; sh+=16){ u64 *cnt=calloc(65537,8);
   for(u64 i=0;i<n;i++) cnt[((a[i]>>sh)&0xFFFF)+1]++; for(int i=0;i<65536;i++) cnt[i+1]+=cnt[i];
   for(u64 i=0;i<n;i++) b[cnt[(a[i]>>sh)&0xFFFF]++]=a[i]; u64*tmp=a; a=b; b=tmp; free(cnt);} free(b); }
@@ -383,7 +382,14 @@ int main(int argc,char**argv){
   for(u64 i=1;i<ntab;i++) if(tab[i]<tab[i-1]){ fprintf(stderr,"table not sorted\n"); return 1; }
   build_pref();
   precompute_init(T);
-  fprintf(stderr,"loaded %llu entries\n",(unsigned long long)ntab); printf("ready\n"); fflush(stdout);
+  /* Name the one parameter that has to match the table. A binary and a table built at
+     different DPBITS do not error: serve prints ready and then searches forever for a DP
+     its walk cannot produce. Until serve replays stored entries before declaring ready,
+     this line is what an operator greps when a solve never returns -- compare it against
+     the DPBITS the table was built at (docs/TABLES.md pins it per published table). */
+  fprintf(stderr,"loaded %llu entries, DPBITS=%d SB=%d (table must match DPBITS)\n",
+          (unsigned long long)ntab,(int)DPBITS,(int)SB);
+  printf("ready\n"); fflush(stdout);
   char qx[64], qy[64];
   while(scanf("%63s %63s",qx,qy)==2){
     Q=(pt){fe_hex(qx),fe_hex(qy),0}; done=0; ssteps=0; slookups=0; sfalse=0;

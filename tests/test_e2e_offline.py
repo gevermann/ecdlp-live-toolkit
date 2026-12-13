@@ -168,12 +168,20 @@ def test_small_c_ss68_field128_and_input_guards(qs, tmp):
     # would be a silent behaviour change for anyone driving `serve` by hand. Here a
     # *timeout* is the pass: the coordinate parsed, and a 2^12 table cannot solve a
     # 68-bit curve, so serve legitimately searches. Only a parse error is a failure.
+    p = subprocess.Popen([str(exe), "serve", str(tbl), "2"], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        err = subprocess.run([str(exe), "serve", str(tbl), "2"], input="0x19 0x1\n", timeout=15,
-                             capture_output=True, text=True).stderr
-    except subprocess.TimeoutExpired as e:
-        err = e.stderr.decode() if isinstance(e.stderr, bytes) else (e.stderr or "")
-    assert "fe_hex" not in err, f"fe_hex wrongly rejected a 0x-prefixed coordinate: {err!r}"
+        assert p.stdout.readline().strip() == "ready", "ss-68 serve did not come up"
+        p.stdin.write("0x19 0x1\n")
+        p.stdin.flush()
+        # Accepted means: still running and searching. Asserting only "no fe_hex on stderr"
+        # would also pass if serve had died for an unrelated reason before reading the line.
+        time.sleep(2.0)
+        assert p.poll() is None, (
+            f"serve exited {p.returncode} on a 0x-prefixed coordinate; it should have parsed it")
+    finally:
+        p.kill()
+        p.wait()
     print(f"[PASS] Stage 3b: ss-68 FE128 build self-check + fe_hex input guards ({time.time() - t0:.2f}s)")
 
 

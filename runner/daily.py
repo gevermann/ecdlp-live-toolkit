@@ -51,7 +51,20 @@ def small_threads(cid):
     for CPU_THREADS, a 12-core box oversubscribes 28 threads onto 12 cores at the drop and
     both curves miss their measured times, so they split the cores instead. A box running
     only one heavy curve is unaffected -- in particular ecdlp-64 alone still gets exactly
-    what it got before this curve existed."""
+    what it got before this curve existed.
+
+    The split costs less than the oversubscription it avoids, including on the small box
+    where it halves each curve's threads. Measured on 4 vCPU with both curves solving the
+    same round concurrently, 120 targets each, interleaved passes so box drift cannot be
+    mistaken for an effect (split = 2+2, which this function returns; before = 4+4, which
+    it used to):
+
+        ss-68     split 176.1 ms [154-199]  before 217.7 ms [191-247]  diff -41.6 [-78,-6]
+        ecdlp-64  split 267.9 ms [230-308]  before 278.4 ms [245-316]  diff -10.5 [-63,+43]
+
+    95% bootstrap CIs. ss-68 clearly gains; ecdlp-64 is indistinguishable, i.e. it does not
+    pay for ss-68's gain even though it gives up half its threads. Re-measure before adding
+    a third heavy curve -- this balance is not something the model predicts."""
     if cid in ('ecdlp-36', 'ss-36'): return 1
     if cid in ('ecdlp-52', 'ss-52'): return min(2, CPU_THREADS)
     if cid in HEAVY:
