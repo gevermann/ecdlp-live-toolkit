@@ -2,8 +2,8 @@
 // 100% walk- and table-compatible with solvers/pre80/pre80.metal + pre80.m (pre80.bin).
 // Blackwell (sm_120) optimized:
 //   - 3x32-bit Crandall PTX (mad.lo.cc.u32 / madc.hi.cc.u32) fmul & fsqr (~2x faster ALU)
-//   - Shared-memory lpre[128*W] eliminates register spills in k_serve80<8>
-//   - 2-level Block-Cooperative Inversion (1 finv per 128*W = 1024 walkers)
+//   - Shared-memory lpre[128*W] eliminates register spills in k_serve80<4> (W=4 is the default)
+//   - Product-tree block_inv80: 1 Kaliski kinv_t per warp-0 lane, 4 walkers each (128*W per block)
 //   - Binary-search on-GPU VRAM table lookup + multi-GPU serve + pre-ready warmup
 //   - Built-in GPU `build` (multi-session; refuses to overwrite an existing shard) + `finalize` + `selftest`
 //
@@ -32,8 +32,25 @@
 #include <cuda_runtime.h>
 #include "field80_host.inc"
 
+
 typedef uint32_t u32;
 typedef unsigned long long u64c;
+
+// Tunables come from the environment. atoi() reports no error: it maps "12abc" to 12 and, cast to
+// u32, "-5" to ~4 billion -- which for PRE80_ITERS is indistinguishable from a hang, and for
+// PRE80_T yields T=0. Parse strictly and refuse anything out of range.
+static u32 env_u32(const char *name, u32 def, u32 lo, u32 hi) {
+  const char *v = getenv(name);
+  if (!v || !*v) return def;
+  char *end = NULL;
+  errno = 0;
+  const unsigned long x = strtoul(v, &end, 10);
+  if (errno != 0 || end == v || *end != '\0' || v[0] == '-' || x < lo || x > hi) {
+    fprintf(stderr, "%s must be an integer in [%u, %u]; got \"%s\"\n", name, lo, hi, v);
+    exit(1);
+  }
+  return (u32)x;
+}
 
 static u64 splitmix_r(u64 *st) {
   u64 z = (*st += 0x9E3779B97F4A7C15ULL);
@@ -900,7 +917,7 @@ static void launch_serve80(u32 grid, u32 blk, u32 *dS, const u32 *dM,
   int cdev = 0; cudaGetDevice(&cdev);
   if (!(carve_mask.load() & (1ull << (cdev & 63)))) {
     carve_mask.fetch_or(1ull << (cdev & 63));
-    const int cv = getenv("PRE80_CARVE") ? atoi(getenv("PRE80_CARVE")) : 50;
+    const int cv = (int)env_u32("PRE80_CARVE", 50u, 0u, 100u);
     cudaFuncSetAttribute(k_serve80<1, 0>, cudaFuncAttributePreferredSharedMemoryCarveout, cv);
     cudaFuncSetAttribute(k_serve80<2, 0>, cudaFuncAttributePreferredSharedMemoryCarveout, cv);
     cudaFuncSetAttribute(k_serve80<4, 0>, cudaFuncAttributePreferredSharedMemoryCarveout, cv);
@@ -1046,11 +1063,7 @@ static u128 solve_multi(std::vector<DevCtx> &ctxs, pt Q_in, volatile u32 *hStop,
       // 256 iterations per launch (PRE80_ITERS overrides): the kernel still exits within 16 iterations of a
       // table hit (it polls the device hit counter), so a larger launch only amortises the host round trip.
       // Measured on one 600 W RTX 5090, 25.7 GB table, T=87040 W=4: 64 -> 256 iters = 581 -> 542 ms mean solve.
-      static const u32 serve_iters = getenv("PRE80_ITERS") ? (u32)atoi(getenv("PRE80_ITERS")) : 256u;
-      // 0 (which atoi also returns for a non-numeric value) would make every launch do no
-      // work: no hit ever appears and the `while (!found)` loop below spins forever
-      // enqueuing empty kernels, i.e. serve hangs with no diagnostic. Fail loudly instead.
-      if (serve_iters == 0u) { fprintf(stderr, "PRE80_ITERS must be >= 1\n"); exit(1); }
+      static const u32 serve_iters = env_u32("PRE80_ITERS", 256u, 1u, 1u << 24);
       Params pr = {c.T, c.W, serve_iters, (u32)dpmask, MAXLEN, 1024u, 0xFFFFFFFFu, c.woff};
       // No host-mapped stop flag in the kernel: thread 0 of every block polling it over PCIe every 16
       // iterations cost ~1.3 ms per 64-iteration launch (2.09 vs 0.86 ms; mean solve 1290 -> 581 ms on one
@@ -1068,9 +1081,9 @@ static u128 solve_multi(std::vector<DevCtx> &ctxs, pt Q_in, volatile u32 *hStop,
         CK(cudaMemcpyAsync(&c.hCnt[b], cnt[b], sizeof(u32), cudaMemcpyDeviceToHost, 0));
         CK(cudaEventRecord(c.ev[b], 0));
       };
-      // PRE80_SINGLEBUF=1 restores the old one-launch-at-a-time loop (fallback: the double-buffered path has only
-      // been validated on one GPU).
-      static const bool single = getenv("PRE80_SINGLEBUF") && atoi(getenv("PRE80_SINGLEBUF"));
+      // PRE80_SINGLEBUF=1 restores the old one-launch-at-a-time loop. The double-buffered path has since been
+      // validated across 8 GPUs (15/15 correct scalars, each checked with d*G == Q).
+      static const bool single = env_u32("PRE80_SINGLEBUF", 0u, 0u, 1u) != 0u;
       int cur = 0;
       bool first = true;
       enqueue(0);
@@ -1185,8 +1198,8 @@ int main(int argc, char **argv) {
 
   if (!strcmp(argv[1], "bench")) {
     int dev = argc > 2 ? atoi(argv[2]) : 0;
-    u32 T = getenv("PRE80_T") ? (u32)atoi(getenv("PRE80_T")) : 87040u;
-    u32 W = getenv("PRE80_W") ? (u32)atoi(getenv("PRE80_W")) : 4u;
+    u32 T = env_u32("PRE80_T", 87040u, 1u, 1u << 24);
+    u32 W = env_u32("PRE80_W", 4u, 1u, 8u);
     if (W != 1u && W != 2u && W != 4u && W != 8u) W = 4u;
     CK(cudaSetDevice(dev));
     u32 *hM = (u32 *)malloc((R + 1) * 6 * 4);
@@ -1236,11 +1249,11 @@ int main(int argc, char **argv) {
     CK(cudaSetDevice(dev));
     // NW = 262,144 = exact 18-bit w space.  Walks depend only on (session, w, j), so any T x W = 2^18 builds the same
     // table.  Default W=4 (T=65536): 27.9 vs 17.8 Gsteps/s for W=8 (T=32768, 256 blocks, spills) on an RTX 5090.
-    const u32 W = getenv("PRE80_BUILD_W") ? (u32)atoi(getenv("PRE80_BUILD_W")) : 4u;
+    const u32 W = env_u32("PRE80_BUILD_W", 4u, 4u, 8u);
     if (W != 4u && W != 8u) { fprintf(stderr, "PRE80_BUILD_W must be 4 or 8\n"); return 1; }
     const u32 NW = 1u << 18, T = NW / W;
     {
-      const int cv = getenv("PRE80_CARVE") ? atoi(getenv("PRE80_CARVE")) : 50;
+      const int cv = (int)env_u32("PRE80_CARVE", 50u, 0u, 100u);
       if (W == 4u) cudaFuncSetAttribute(k_serve80<4, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, cv);
     }
     const u32 cap = 1u << 21; // 2M DP buffer per launch
@@ -1463,6 +1476,9 @@ int main(int argc, char **argv) {
   if (!strcmp(argv[1], "serve") || !strcmp(argv[1], "selftest")) {
     bool is_test = !strcmp(argv[1], "selftest");
     const char *tbl = argv[2];
+    // Parse the per-solve tunables now so a bad value fails here, not after loading ~25 GB.
+    (void)env_u32("PRE80_ITERS", 256u, 1u, 1u << 24);
+    (void)env_u32("PRE80_SINGLEBUF", 0u, 0u, 1u);
     std::vector<int> devs;
     // Default W=4: with the current kernel, selftest on one RTX 5090 averages 322 ms at W=4 vs 616 ms at W=8
     // (W=8 spills registers and needs the max-shared carveout).  gpu_sweep_runner.py passes no --W.
@@ -1501,10 +1517,7 @@ int main(int argc, char **argv) {
     if (is_test) {
       u64 st = 0x805E1F7E57ULL;
       double sum = 0;
-      int ntrials = getenv("PRE80_NTRIALS") ? atoi(getenv("PRE80_NTRIALS")) : 10;   // 10 Qs: se ~20%; use 400 to rank changes
-      // 0 trials would print sum/ntrials as nan next to "selftest PASS" and return 0,
-      // so a CI job with a mistyped value reports a pass having tested nothing.
-      if (ntrials < 1) { fprintf(stderr, "PRE80_NTRIALS must be >= 1\n"); return 1; }
+      int ntrials = (int)env_u32("PRE80_NTRIALS", 10u, 1u, 1000000u);   // 10 Qs: se ~20%; use 400 to rank changes
       for (int i = 0; i < ntrials; i++) {
         u128 d_true = ((((u128)splitmix_r(&st)) << 64) | splitmix_r(&st)) % N;
         if (!d_true) d_true = 1;

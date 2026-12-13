@@ -227,7 +227,7 @@ echo quit | nvidia-cuda-mps-control || true
 ./runner/bin/pre80 selftest runner/tables/pre80_24gb.bin --devs 0,1,2,3,4,5 --T 87040 --W 4 && \
 rm -rf /dev/shm/pre80_shards
 ```
-Expected `selftest` output on 8× RTX 5090: **`mean ~148 ms`** (`init ~0.1 ms`, `gpu ~50–250 ms`, `replay ~3–12 ms`). Live solves are slower (beacon, derivation and network add to this). Point `daily.py` at the table with `PRE80_TABLE=/path/to/pre80_24gb.bin` (or `PRE80_TABLE=tables/pre80_24gb.bin` when running from `runner/`), or save it as `runner/tables/pre80.bin`.
+Expected `selftest` output on 8× RTX 5090 with the sidecar present: **`mean ~67.5 ms`** over 40 random solves (`init ~0.1 ms`, `gpu ~50–250 ms`, `replay ~3–5 ms`). Without a sidecar the mean roughly doubles: host-side serial replay becomes the floor. Live solves are slower (beacon, derivation and network add to this). Point `daily.py` at the table with `PRE80_TABLE=/path/to/pre80_24gb.bin` (or `PRE80_TABLE=tables/pre80_24gb.bin` when running from `runner/`), or save it as `runner/tables/pre80.bin`.
 
 ---
 

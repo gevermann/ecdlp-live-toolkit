@@ -30,7 +30,7 @@ On `ecdlp.live` (`v4.15.1+`), wall-clock `solveMs` is stamped on POST body arriv
 ### 2.1 3×32-Bit Inline PTX Crandall Arithmetic
 - Field elements are represented as 3×32-bit limbs `(a, b, c)` with $c < 2^{16}$.
 - **`fmul`:** 3×3 schoolbook multiply using `mul.lo`/`mad.lo.cc`/`madc.hi.cc` with strict early-clobber (`=&r`) constraints, followed by funnel-shift (`__funnelshift_r`) split at bit 80 and 5-IMAD Crandall folding ($2^{80} \equiv 65 \pmod p$).
-- **`fsqr`:** Dedicated 6-product PTX squaring (11 multiplies vs 18 in `fmul`), accelerating both $\lambda^2$ and the 91-op addition-chain `finv` (81 `fsqr` + 10 `fmul` for $p - 2 = 2^7(2^{73} - 1) + 61$).
+- **`fsqr`:** Dedicated 6-product PTX squaring (11 multiplies vs 18 in `fmul`), accelerating $\lambda^2$. The 91-op addition-chain `finv` (81 `fsqr` + 10 `fmul` for $p - 2 = 2^7(2^{73} - 1) + 61$) is no longer on the production path — `kinv_t` replaced it — and remains as the `fieldtest` reference.
 
 ### 2.2 Product-Tree `block_inv80` + Kaliski Inversion
 - A 128-thread block (4 warps × 32 lanes) batches all `128 × W` walkers into a single block-cooperative Montgomery inversion.
@@ -47,7 +47,7 @@ With a `23.9 GiB` (`25.7 GB`) table ($N_T = 3.21\times 10^9$ entries, `DPB=16`, 
 
 $$P(T_{\text{solve}} > t) = \exp\!\left(-\lambda\left(t - \frac{1 - e^{-\mu t}}{\mu}\right)\right), \quad \lambda = \frac{R}{\mu_{\text{coll}}}, \quad \mu = \frac{R}{K L}.$$
 
-In the short-time regime ($\mu t \ll 1$), median solve time scales as $p_{50} \propto \sqrt{K} / R$ (independent of $L$ for fixed $N_T$). Over-parallelizing (`T=87040, W=8`, 696k walkers/GPU) inflates the DP-arrival transient (`667 ms` on 4 GPUs), whereas under-parallelizing (`T=21760, W=4`, 1 block/SM) exposes the `block_inv80` barrier stall (`8.37 Gs/s`). On RTX 5090 (170 SMs), **`--T 87040 --W 4`** (`28.63 Gs/s`, 4 blocks/SM) minimizes $\sqrt{K}/R$, giving **`148 ms` mean / `55 ms` min** in `selftest` (synthetic keys, warm GPUs) across 8× RTX 5090s. The best live solve so far is `701 ms` wall-clock / `230 ms` compute; live runs add beacon fetch, Q derivation, cold-start and network time.
+In the short-time regime ($\mu t \ll 1$), median solve time scales as $p_{50} \propto \sqrt{K} / R$ (independent of $L$ for fixed $N_T$). Over-parallelizing (`T=87040, W=8`, 696k walkers/GPU) inflated the DP-arrival transient (`667 ms` on 4 GPUs) on the earlier kernel, whereas under-parallelizing (`T=21760, W=4`, 1 block/SM) exposes the `block_inv80` barrier stall (`8.37 Gs/s`). On RTX 5090 (170 SMs), **`--T 87040 --W 4`** (`60.32 Gs/s` in `bench`, 4 blocks/SM) minimizes $\sqrt{K}/R$, giving **`67.5 ms` mean** in `selftest` over 40 random solves (synthetic keys, warm GPUs, sidecar present) across 8× RTX 5090s. The `148 ms` previously quoted here was the earlier kernel without a sidecar. The best live solve so far is `701 ms` wall-clock / `230 ms` compute; live runs add beacon fetch, Q derivation, cold-start and network time.
 
 ### 2.5 12-Byte `(full_x, scalar)` Sidecar (`~50 ms → ~6 ms` Replay)
 - Standard `pre80.bin` stores 8 bytes/entry (`(mid32 << 32) | id`). Because walkers hit table trails in proportion to trail length (size-biased mean $2L \approx 131\text{k}$ steps), replaying the table trail on CPU takes ~45–60 ms (up to ~150 ms p99).
