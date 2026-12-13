@@ -8,15 +8,23 @@ It is not one. It replays eight entries of a table the *same binary* just built,
 only ever tests new code against itself. It cannot see that a binary's walk no longer
 matches a table shipped earlier.
 
-When a binary and a table come from different source lineages, `pre serve` does not
-fail. It loads the table, prints `ready`, and then searches forever for distinguished
-points that its walk will never produce. There is no error, no exit, and no timeout --
-and because runner/daily.py's PreServer blocks on `readline()` with no timeout either,
-the curve is silently lost for the night.
+`pre serve` now catches the common case itself: before printing `ready` it replays
+SELFCHECK stored entries against its own walk and refuses to start if they do not match,
+so a DPBITS mismatch fails in milliseconds. This script is therefore a second line of
+defence rather than the only one -- but it is still the stronger check, because it proves
+the pair actually *solves*, end to end, rather than that eight sampled trails replay.
 
-The only check that catches this is the one below: solve a real target against the
-table the box will actually use, under a timeout. Run it after deploying a solver,
-after rebuilding one, and before trusting a table you did not build on that box.
+It also still covers what the startup check cannot: solvers with no self-check (pre80 and
+the CUDA builds), binaries compiled with -DSELFCHECK=0, and any failure that lets a table
+replay correctly yet not solve.
+
+Without a self-check, a mismatched pair fails in the worst possible way: serve loads the
+table, prints `ready`, and then searches forever for distinguished points its walk will
+never produce -- no error, no exit, no timeout -- and because runner/daily.py's PreServer
+blocks on `readline()` with no timeout either, the curve is silently lost for the night.
+
+Run it after deploying a solver, after rebuilding one, and before trusting a table you
+did not build on that box.
 
 Usage
 -----

@@ -16,8 +16,10 @@ same binary just built, which is new code checked against itself.
 What this test asserts
 ----------------------
   1. A binary solves a real archived target against a table *it* built.   (control)
-  2. A binary with a different walk, same source, does NOT solve that same table within
-     a short budget -- i.e. the trap is real and silent, not a loud failure.
+  2. A binary with a different walk refuses to start on that table, exits non-zero, never
+     prints `ready`, and says why -- naming DPBITS.
+  2b. The same mismatch with `-DSELFCHECK=0` still hangs silently, which is the failure
+     mode the startup check removes. Asserted so the trap cannot quietly come back.
   3. tools/check_tables.py reports PASS for the matched pair and FAIL, with a non-zero
      exit, for the mismatched one.
 
@@ -101,15 +103,35 @@ def main():
         assert d == EXPECTED_D, f"matched lineage got {d}, expected {EXPECTED_D:#x}"
         print(f"[PASS] matched binary+table solved {CID} in {secs * 1000:.1f} ms")
 
-        # 2. the trap: a different walk hangs rather than erroring
-        d, secs = solve(b, tbl, qx, qy, MISMATCH_BUDGET)
-        assert d is None, (
-            f"mismatched lineage returned {d} -- if pre.c now detects an incompatible "
-            f"table and fails loudly, that is an improvement: update this test to assert "
-            f"the diagnostic instead of the hang."
-        )
-        print(f"[PASS] mismatched binary+table gave no answer in {secs:.1f}s, "
-              f"and no error -- the trap is silent, as documented")
+        # 2. the fix: a different walk is now REFUSED at startup, not served.
+        #    This assertion used to be `d is None` -- the trap was silent and this test
+        #    documented the hang. serve now replays SELFCHECK stored entries before
+        #    printing ready, so a mismatched pair fails in milliseconds instead.
+        t1 = time.perf_counter()
+        r = subprocess.run([str(b), "serve", str(tbl), "4"], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=MISMATCH_BUDGET)
+        refuse_secs = time.perf_counter() - t1
+        assert r.returncode != 0, (
+            f"mismatched binary exited 0 -- it should refuse to serve a table its walk "
+            f"did not build\n{r.stdout}\n{r.stderr}")
+        assert "ready" not in r.stdout, (
+            f"mismatched binary printed ready; runner/daily.py would then block on "
+            f"readline() forever\n{r.stdout!r}")
+        assert "was not built by this binary's walk" in r.stderr, (
+            f"refusal did not say why\n{r.stderr!r}")
+        assert "DPBITS" in r.stderr, f"refusal did not name DPBITS\n{r.stderr!r}"
+        print(f"[PASS] mismatched binary+table refused at startup in {refuse_secs:.2f}s "
+              f"(exit {r.returncode}), naming DPBITS -- no hang")
+
+        # 2b. and the trap is still real underneath: the same mismatch with the check
+        #     compiled out hangs exactly as it always did. This is what the check prevents,
+        #     so it is worth asserting rather than describing.
+        b_off = tmp / "pre_b_nocheck"
+        build(src, b_off, ["-DBITS=36", "-DDPBITS=6", "-DSELFCHECK=0"])
+        d, secs = solve(b_off, tbl, qx, qy, MISMATCH_BUDGET)
+        assert d is None, f"-DSELFCHECK=0 mismatch returned {d}; expected the silent hang"
+        print(f"[PASS] with -DSELFCHECK=0 the same pair still hangs silently for "
+              f"{secs:.1f}s -- that is the failure the check removes")
 
         # 3. the checker catches it: PASS for matched, FAIL + non-zero for mismatched
         for exe, want_rc, label in ((a, 0, "matched"), (b, 1, "mismatched")):
