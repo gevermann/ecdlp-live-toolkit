@@ -140,6 +140,7 @@ static int roots_k3(u64 p, u64 out[3]) {
     return cnt;
 }
 
+#if defined(USE_GMP) && defined(USE_CUDA)
 static inline bool is_g6_split(u64 p) {
     if (p % 7 != 1 && p % 7 != 6) return false;
     return powmod64(U_PARAM % p, (p - 1) >> 1, p) == 1;
@@ -147,6 +148,7 @@ static inline bool is_g6_split(u64 p) {
 static inline bool is_f6_split(u64 p) {
     return (p % 7 == 1 || p % 7 == 6) && (p % 8 == 1);
 }
+#endif
 
 namespace {
 std::once_flag g_s6_init_once;
