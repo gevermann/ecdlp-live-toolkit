@@ -1280,6 +1280,7 @@ static void init_pb_65k() {
                 if (is_g_deg1_split(p)) pg.push_back(p);
             }
         }
+        // Include fixed g-side prime factor 56341039 (> LIM) of |X_PARAM| so g-side cofactors strip it in O(1)
         pg.push_back(56341039u);
         build_prod_tree(pf, g_pb_f5b);
         build_prod_tree(pg, g_pb_g5b);

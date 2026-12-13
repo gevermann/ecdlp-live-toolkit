@@ -93,11 +93,8 @@ __device__ __forceinline__ float norm_log2_penalty(i64 c0, i64 c1, i64 d0, i64 d
     float t0 = 17.0f * a12_0 - 35.0f * a12_1;
     float t1 = 12.0f * a12_1 - 5.0f * a12_0;
 
-    // X_PARAM = -8261653936315654576 = -1.83445779215... * 2^62? No: -8261653936315654576 -> ~-1.1465...*2^62?
-    // Wait: exact |X_PARAM| = 8261653936315654576 = 1.8344577921520105 * 2^62? No: 2^62 = 4.611686e18, 8.26165e18 / 2^62 = 1.79146057
-    // Keep exact same 2^54-scaled mantissa or exact log2(|X_PARAM|):
-    // 8261653936315654576 = 1.7914605717393884 * 2^62
-    const float NEG_X_MANT = 1.79146057f;
+    // |X_PARAM| = 8261653936315654576 = 1.7914606292... * 2^62
+    const float NEG_X_MANT = 1.79146063f;
     int eg_a = 2 * ec;
     int eg_b = 2 * ed + 62;
     int eg = max(eg_a, eg_b);
@@ -237,55 +234,57 @@ __global__ void sieve4d_kernel(
             }
         }
 
-        if (!hit) continue;
+        if (hit) {
+            for (u32 pos = tid; pos < L0; pos += 256u) {
+                u32 gv = sg[pos];
+                if (gv < P.thresh_g) continue;
+                u32 fv = (eff_pf > 0u) ? sf[pos] : 0u;
+                if (eff_pf > 0u && fv < P.thresh_f) continue;
 
-        for (u32 pos = tid; pos < L0; pos += 256u) {
-            u32 gv = sg[pos];
-            if (gv < P.thresh_g) continue;
-            u32 fv = (eff_pf > 0u) ? sf[pos] : 0u;
-            if (eff_pf > 0u && fv < P.thresh_f) continue;
+                int i0 = (int)pos - P.H0;
+                if (i0 == 0 && i1 == 0 && i2 == 0 && i3 == 0) continue;
+                u32 g01 = gcd_u32((u32)(i0 < 0 ? -i0 : i0), (u32)(i1 < 0 ? -i1 : i1));
+                u32 g23 = gcd_u32((u32)(i2 < 0 ? -i2 : i2), (u32)(i3 < 0 ? -i3 : i3));
+                if (gcd_u32(g01, g23) != 1u) continue;
 
-            int i0 = (int)pos - P.H0;
-            if (i0 == 0 && i1 == 0 && i2 == 0 && i3 == 0) continue;
-            u32 g01 = gcd_u32((u32)(i0 < 0 ? -i0 : i0), (u32)(i1 < 0 ? -i1 : i1));
-            u32 g23 = gcd_u32((u32)(i2 < 0 ? -i2 : i2), (u32)(i3 < 0 ? -i3 : i3));
-            if (gcd_u32(g01, g23) != 1u) continue;
+                i64 c0 = (i64)i0 * P.B[0] + (i64)i1 * P.B[4] + (i64)i2 * P.B[8]  + (i64)i3 * P.B[12];
+                i64 c1 = (i64)i0 * P.B[1] + (i64)i1 * P.B[5] + (i64)i2 * P.B[9]  + (i64)i3 * P.B[13];
+                i64 d0 = (i64)i0 * P.B[2] + (i64)i1 * P.B[6] + (i64)i2 * P.B[10] + (i64)i3 * P.B[14];
+                i64 d1 = (i64)i0 * P.B[3] + (i64)i1 * P.B[7] + (i64)i2 * P.B[11] + (i64)i3 * P.B[15];
+                if (d0 == 0 && d1 == 0) continue;
 
-            i64 c0 = (i64)i0 * P.B[0] + (i64)i1 * P.B[4] + (i64)i2 * P.B[8]  + (i64)i3 * P.B[12];
-            i64 c1 = (i64)i0 * P.B[1] + (i64)i1 * P.B[5] + (i64)i2 * P.B[9]  + (i64)i3 * P.B[13];
-            i64 d0 = (i64)i0 * P.B[2] + (i64)i1 * P.B[6] + (i64)i2 * P.B[10] + (i64)i3 * P.B[14];
-            i64 d1 = (i64)i0 * P.B[3] + (i64)i1 * P.B[7] + (i64)i2 * P.B[11] + (i64)i3 * P.B[15];
-            if (d0 == 0 && d1 == 0) continue;
+                i64 nc2 = c0 * c0 + c0 * c1 - 7 * c1 * c1;
+                if (nc2 < 0) nc2 = -nc2;
+                i64 nd2 = d0 * d0 + d0 * d1 - 7 * d1 * d1;
+                if (nd2 < 0) nd2 = -nd2;
+                i64 det = c0 * d1 - c1 * d0;
+                if (det < 0) det = -det;
+                u64 gg = gcd_u64(gcd_u64((u64)nc2, (u64)nd2), (u64)det);
+                if (gg > 1ULL) {
+                    while ((gg & 1ULL) == 0ULL) gg >>= 1;
+                    while (gg % 3ULL == 0ULL) gg /= 3ULL;
+                    while (gg % 29ULL == 0ULL) gg /= 29ULL;
+                    if (gg > 1ULL) continue;
+                }
 
-            i64 nc2 = c0 * c0 + c0 * c1 - 7 * c1 * c1;
-            if (nc2 < 0) nc2 = -nc2;
-            i64 nd2 = d0 * d0 + d0 * d1 - 7 * d1 * d1;
-            if (nd2 < 0) nd2 = -nd2;
-            i64 det = c0 * d1 - c1 * d0;
-            if (det < 0) det = -det;
-            u64 gg = gcd_u64(gcd_u64((u64)nc2, (u64)nd2), (u64)det);
-            if (gg > 1ULL) {
-                while ((gg & 1ULL) == 0ULL) gg >>= 1;
-                while (gg % 3ULL == 0ULL) gg /= 3ULL;
-                while (gg % 29ULL == 0ULL) gg /= 29ULL;
-                if (gg > 1ULL) continue;
-            }
-
-            float lg_ng = 0.0f, lg_nf = 0.0f;
-            int pen = (int)norm_log2_penalty(c0, c1, d0, d1, lg_ng, lg_nf);
-            int sc = (int)gv + (int)fv - pen;
-            u32 slot = atomicAdd(out_cnt, 1u);
-            if (slot < P.max_out) {
-                out_cands[slot].score = sc;
-                out_cands[slot].lg_ng = lg_ng;
-                out_cands[slot].lg_nf = lg_nf;
-                out_cands[slot].pad = 0;
-                out_cands[slot].c0 = c0;
-                out_cands[slot].c1 = c1;
-                out_cands[slot].d0 = d0;
-                out_cands[slot].d1 = d1;
+                float lg_ng = 0.0f, lg_nf = 0.0f;
+                int pen = (int)norm_log2_penalty(c0, c1, d0, d1, lg_ng, lg_nf);
+                int sc = (int)gv + (int)fv - pen;
+                u32 slot = atomicAdd(out_cnt, 1u);
+                if (slot < P.max_out) {
+                    out_cands[slot].score = sc;
+                    out_cands[slot].lg_ng = lg_ng;
+                    out_cands[slot].lg_nf = lg_nf;
+                    out_cands[slot].pad = 0;
+                    out_cands[slot].c0 = c0;
+                    out_cands[slot].c1 = c1;
+                    out_cands[slot].d0 = d0;
+                    out_cands[slot].d1 = d1;
+                }
             }
         }
+        // Barrier ensures all threads finish reading sg/sf/any_hit before next i1 iteration resets them
+        __syncthreads();
     }
 }
 
@@ -335,6 +334,15 @@ extern "C" int mnt4_cuda_sieve_4d(
 ) {
     init_cuda_s4d();
     if (!g_cuda_ok || 2 * H0 > 1024 || n_pg <= 0 || n_pg > 4096) return -1;
+    for (int i = 0; i < n_pg; i++) {
+        if (pg[i].ell > 65535u) return -1;
+    }
+    if (thresh_f > 0) {
+        int lim_f = std::min(n_pf, 2048);
+        for (int i = 0; i < lim_f; i++) {
+            if (pf[i].ell > 65535u) return -1;
+        }
+    }
 
     std::unique_lock<std::mutex> lk(g_cuda_mtx);
 
@@ -368,14 +376,29 @@ extern "C" int mnt4_cuda_sieve_4d(
     if (P.n_planes == 0u) return 0;
 
     sieve4d_kernel<<<P.n_planes, 256>>>(g_d_pg, g_d_pf, P, g_d_out, g_d_cnt);
-    if (cudaDeviceSynchronize() != cudaSuccess) return -1;
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+    }
 
     u32 raw_n = 0;
-    if (cudaMemcpy(&raw_n, g_d_cnt, sizeof(u32), cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
-    if (raw_n > RAW_CAP) raw_n = RAW_CAP;
+    if (cudaMemcpy(&raw_n, g_d_cnt, sizeof(u32), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+    if (raw_n > RAW_CAP) {
+        static std::once_flag warn_cap;
+        std::call_once(warn_cap, [raw_n]() {
+            std::fprintf(stderr, "[mnt4-cuda] warning: raw candidate buffer overflow (%u > %u)\n", raw_n, RAW_CAP);
+        });
+        raw_n = RAW_CAP;
+    }
     if (raw_n == 0u) return 0;
 
-    if (cudaMemcpy(g_h_out, g_d_out, (size_t)raw_n * sizeof(Sieve4DCand), cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
+    if (cudaMemcpy(g_h_out, g_d_out, (size_t)raw_n * sizeof(Sieve4DCand), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+    }
 
     auto cmp_score = [](const Sieve4DCand &a, const Sieve4DCand &b) {
         return a.score > b.score;
@@ -415,26 +438,36 @@ extern "C" int mnt4_cuda_sieve_4d(
         hc[i] = {g_h_out[i].score, ng_d, nf_d, c0, c1, d0, d1};
     }
     lk.unlock();
+    // Deduplicate C4 conjugates across score buckets by sorting on (ng_d, nf_d) first, then re-sorting by score
     std::sort(hc.begin(), hc.end(), [](const HostCand &a, const HostCand &b) {
-        if (a.score != b.score) return a.score > b.score;
         if (a.ng_d != b.ng_d) return a.ng_d < b.ng_d;
-        return a.nf_d < b.nf_d;
+        if (a.nf_d != b.nf_d) return a.nf_d < b.nf_d;
+        return a.score > b.score;
     });
-
-    int out_n = 0;
-    for (u32 i = 0; i < keep_n && out_n < max_out; i++) {
-        if (out_n > 0) {
-            const auto &p = hc[i - 1];
+    std::vector<HostCand> uniq;
+    uniq.reserve(keep_n);
+    for (u32 i = 0; i < keep_n; i++) {
+        if (!uniq.empty()) {
+            const auto &p = uniq.back();
             if (std::fabs(hc[i].ng_d - p.ng_d) <= 1e-6 * (hc[i].ng_d + 1.0) &&
                 std::fabs(hc[i].nf_d - p.nf_d) <= 1e-6 * (hc[i].nf_d + 1.0)) {
                 continue;
             }
         }
-        out_coords[out_n * 4 + 0] = hc[i].c0;
-        out_coords[out_n * 4 + 1] = hc[i].c1;
-        out_coords[out_n * 4 + 2] = hc[i].d0;
-        out_coords[out_n * 4 + 3] = hc[i].d1;
-        out_n++;
+        uniq.push_back(hc[i]);
+    }
+    std::sort(uniq.begin(), uniq.end(), [](const HostCand &a, const HostCand &b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.ng_d != b.ng_d) return a.ng_d < b.ng_d;
+        return a.nf_d < b.nf_d;
+    });
+
+    int out_n = std::min<int>((int)uniq.size(), max_out);
+    for (int i = 0; i < out_n; i++) {
+        out_coords[i * 4 + 0] = uniq[i].c0;
+        out_coords[i * 4 + 1] = uniq[i].c1;
+        out_coords[i * 4 + 2] = uniq[i].d0;
+        out_coords[i * 4 + 3] = uniq[i].d1;
     }
     return out_n;
 }

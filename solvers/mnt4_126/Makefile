@@ -43,9 +43,10 @@ CUDA_OBJS :=
 CUDA_FLAGS :=
 NVCC ?= nvcc
 SM ?= 89
+CUDA_HOME ?= /usr/local/cuda
 ifeq ($(USE_CUDA),1)
   CUDA_OBJS := sieve4d_cuda.o
-  CUDA_FLAGS := -DUSE_CUDA -L/usr/local/cuda/lib64 -lcudart
+  CUDA_FLAGS := -DUSE_CUDA -L$(CUDA_HOME)/lib64 -lcudart
 endif
 
 .PHONY: all clean

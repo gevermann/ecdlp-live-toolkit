@@ -646,14 +646,21 @@ def bernstein_batch_cofactors(norms, pb):
 
 
 def _effective_cpus():
-    """Return usable CPU count respecting Linux cgroup v2/v1 quotas (avoids spawning 192 threads in 48-vCPU containers)."""
+    """Return usable CPU count respecting affinity/cpusets and Linux cgroup v2/v1 quotas."""
     n = os.cpu_count() or 8
+    try:
+        if hasattr(os, "sched_getaffinity"):
+            aff = len(os.sched_getaffinity(0))
+            if aff > 0:
+                n = min(n, aff)
+    except Exception:
+        pass
     try:
         p2 = Path("/sys/fs/cgroup/cpu.max")
         if p2.exists():
             parts = p2.read_text().strip().split()
             if len(parts) == 2 and parts[0] != "max":
-                q = max(1, int(parts[0]) // int(parts[1]))
+                q = max(1, (int(parts[0]) + int(parts[1]) - 1) // int(parts[1]))
                 n = min(n, q)
         else:
             q_p = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
@@ -662,7 +669,7 @@ def _effective_cpus():
                 qv = int(q_p.read_text().strip())
                 pv = int(per_p.read_text().strip())
                 if qv > 0 and pv > 0:
-                    n = min(n, max(1, qv // pv))
+                    n = min(n, max(1, (qv + pv - 1) // pv))
     except Exception:
         pass
     return n
@@ -1189,7 +1196,7 @@ def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True, 
                         try:
                             fut.result()
                         except (RuntimeError, TimeoutError) as ex:
-                            if first_err is None:
+                            if first_err is None or (str(first_err).startswith("cancelled at ") and not str(ex).startswith("cancelled at ")):
                                 first_err = ex
                             cancel_ev.set()
                 if first_err is not None:

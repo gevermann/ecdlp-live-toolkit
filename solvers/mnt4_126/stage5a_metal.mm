@@ -460,25 +460,35 @@ extern "C" int mnt4_metal_sieve_4d(const int64_t *B_flat,
             double nf_d = std::fabs(f0 * f0 + f0 * f1 - 7.0 * f1 * f1);
             hc[i] = {cands[i].score, ng_d, nf_d, c0, c1, d0, d1};
         }
+        // Deduplicate C4 conjugates across score buckets by sorting on (ng_d, nf_d) first, then re-sorting by score
         std::sort(hc.begin(), hc.end(), [](const HostCand &a, const HostCand &b) {
-            if (a.score != b.score) return a.score > b.score;
             if (a.ng_d != b.ng_d) return a.ng_d < b.ng_d;
-            return a.nf_d < b.nf_d;
+            if (a.nf_d != b.nf_d) return a.nf_d < b.nf_d;
+            return a.score > b.score;
         });
-        int out_n = 0;
-        for (uint32_t i = 0; i < keep_n && out_n < max_out; i++) {
-            if (out_n > 0) {
-                const auto &p = hc[i - 1];
+        std::vector<HostCand> uniq;
+        uniq.reserve(keep_n);
+        for (uint32_t i = 0; i < keep_n; i++) {
+            if (!uniq.empty()) {
+                const auto &p = uniq.back();
                 if (std::fabs(hc[i].ng_d - p.ng_d) <= 1e-6 * (hc[i].ng_d + 1.0) &&
                     std::fabs(hc[i].nf_d - p.nf_d) <= 1e-6 * (hc[i].nf_d + 1.0)) {
                     continue;
                 }
             }
-            out_coords[out_n * 4 + 0] = hc[i].c0;
-            out_coords[out_n * 4 + 1] = hc[i].c1;
-            out_coords[out_n * 4 + 2] = hc[i].d0;
-            out_coords[out_n * 4 + 3] = hc[i].d1;
-            out_n++;
+            uniq.push_back(hc[i]);
+        }
+        std::sort(uniq.begin(), uniq.end(), [](const HostCand &a, const HostCand &b) {
+            if (a.score != b.score) return a.score > b.score;
+            if (a.ng_d != b.ng_d) return a.ng_d < b.ng_d;
+            return a.nf_d < b.nf_d;
+        });
+        int out_n = std::min<int>((int)uniq.size(), max_out);
+        for (int i = 0; i < out_n; i++) {
+            out_coords[i * 4 + 0] = uniq[i].c0;
+            out_coords[i * 4 + 1] = uniq[i].c1;
+            out_coords[i * 4 + 2] = uniq[i].d0;
+            out_coords[i * 4 + 3] = uniq[i].d1;
         }
         return out_n;
     }
