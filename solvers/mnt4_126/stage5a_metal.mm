@@ -426,19 +426,60 @@ extern "C" int mnt4_metal_sieve_4d(const int64_t *B_flat,
         if (n_raw == 0) return 0;
 
         auto *cands = (Sieve4DCandHost *)g_s4d_out_buf.contents;
-        uint32_t keep = std::min<uint32_t>(n_raw, (uint32_t)max_out);
-        if (n_raw > keep) {
-            std::nth_element(cands, cands + keep, cands + n_raw,
+        uint32_t keep_n = std::min<uint32_t>(n_raw, (uint32_t)max_out * 4u);
+        if (n_raw > keep_n) {
+            std::nth_element(cands, cands + keep_n, cands + n_raw,
                              [](const Sieve4DCandHost &a, const Sieve4DCandHost &b) { return a.score > b.score; });
         }
-        std::sort(cands, cands + keep,
-                  [](const Sieve4DCandHost &a, const Sieve4DCandHost &b) { return a.score > b.score; });
-        for (uint32_t i = 0; i < keep; i++) {
-            out_coords[i * 4 + 0] = cands[i].c0;
-            out_coords[i * 4 + 1] = cands[i].c1;
-            out_coords[i * 4 + 2] = cands[i].d0;
-            out_coords[i * 4 + 3] = cands[i].d1;
+        struct HostCand {
+            int32_t score;
+            double ng_d, nf_d;
+            int64_t c0, c1, d0, d1;
+        };
+        std::vector<HostCand> hc(keep_n);
+        constexpr double X_PARAM_D = -8261653936315654576.0;
+        for (uint32_t i = 0; i < keep_n; i++) {
+            int64_t c0 = cands[i].c0, c1 = cands[i].c1, d0 = cands[i].d0, d1 = cands[i].d1;
+            double a02_0 = (double)c0 * c0 + 7.0 * (double)c1 * c1;
+            double a02_1 = 2.0 * (double)c0 * c1 + (double)c1 * c1;
+            double a12_0 = (double)d0 * d0 + 7.0 * (double)d1 * d1;
+            double a12_1 = 2.0 * (double)d0 * d1 + (double)d1 * d1;
+            double t0 = 17.0 * a12_0 - 35.0 * a12_1;
+            double t1 = 12.0 * a12_1 - 5.0 * a12_0;
+            double g0 = a02_0 - X_PARAM_D * t0;
+            double g1 = a02_1 - X_PARAM_D * t1;
+            double ng_d = std::fabs(g0 * g0 + g0 * g1 - 7.0 * g1 * g1);
+            double a4_0 = a02_0 * a02_0 + 7.0 * a02_1 * a02_1;
+            double a4_1 = 2.0 * a02_0 * a02_1 + a02_1 * a02_1;
+            double m0 = a02_0 * t0 + 7.0 * a02_1 * t1;
+            double m1 = a02_0 * t1 + a02_1 * t0 + a02_1 * t1;
+            double t2_0 = t0 * t0 + 7.0 * t1 * t1;
+            double t2_1 = 2.0 * t0 * t1 + t1 * t1;
+            double f0 = a4_0 + m0 + t2_0;
+            double f1 = a4_1 + m1 + t2_1;
+            double nf_d = std::fabs(f0 * f0 + f0 * f1 - 7.0 * f1 * f1);
+            hc[i] = {cands[i].score, ng_d, nf_d, c0, c1, d0, d1};
         }
-        return (int)keep;
+        std::sort(hc.begin(), hc.end(), [](const HostCand &a, const HostCand &b) {
+            if (a.score != b.score) return a.score > b.score;
+            if (a.ng_d != b.ng_d) return a.ng_d < b.ng_d;
+            return a.nf_d < b.nf_d;
+        });
+        int out_n = 0;
+        for (uint32_t i = 0; i < keep_n && out_n < max_out; i++) {
+            if (out_n > 0) {
+                const auto &p = hc[i - 1];
+                if (std::fabs(hc[i].ng_d - p.ng_d) <= 1e-6 * (hc[i].ng_d + 1.0) &&
+                    std::fabs(hc[i].nf_d - p.nf_d) <= 1e-6 * (hc[i].nf_d + 1.0)) {
+                    continue;
+                }
+            }
+            out_coords[out_n * 4 + 0] = hc[i].c0;
+            out_coords[out_n * 4 + 1] = hc[i].c1;
+            out_coords[out_n * 4 + 2] = hc[i].d0;
+            out_coords[out_n * 4 + 3] = hc[i].d1;
+            out_n++;
+        }
+        return out_n;
     }
 }

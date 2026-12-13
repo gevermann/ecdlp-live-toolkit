@@ -76,10 +76,10 @@ static inline float norm_log2_penalty(long c0, long c1, long d0, long d1) {
     float t0 = 17.0f * a12_0 - 35.0f * a12_1;
     float t1 = 12.0f * a12_1 - 5.0f * a12_0;
 
-    // X_PARAM = -20238796608802242 = -1.1234789008941501 * 2^54
-    const float NEG_X_MANT = 1.12347890f;
+    // |X_PARAM| = 8261653936315654576 = 1.7914605717393884 * 2^62
+    const float NEG_X_MANT = 1.79146057f;
     int eg_a = 2 * ec;
-    int eg_b = 2 * ed + 54;
+    int eg_b = 2 * ed + 62;
     int eg = max(eg_a, eg_b);
     float sa_g = exp2((float)(eg_a - eg));
     float sb_g = exp2((float)(eg_b - eg)) * NEG_X_MANT;

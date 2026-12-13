@@ -759,6 +759,15 @@ extern "C" int mnt4_metal_sieve_4d(const i64 *B_flat,
                                    int thresh_g, int thresh_f,
                                    int max_out, i64 *out_coords);
 #endif
+#ifdef USE_CUDA
+extern "C" int mnt4_cuda_sieve4d_available();
+extern "C" int mnt4_cuda_sieve_4d(const i64 *B_flat,
+                                  const ProjIdeal *pg, int n_pg,
+                                  const ProjIdeal *pf, int n_pf,
+                                  int H0, int H1, int H2, int H3,
+                                  int thresh_g, int thresh_f,
+                                  int max_out, i64 *out_coords);
+#endif
 
 static std::vector<ProjIdeal> project_ideals(const std::vector<IdealSieve> &src, const i64 B[4][4]) {
     std::vector<ProjIdeal> out;
@@ -799,6 +808,13 @@ extern "C" int mnt4_sieve_4d(const i64 *B_flat, int H0, int H1, int H2, int H3,
     if (mnt4_metal_sieve4d_available() == 1 && 2 * H0 <= 1024 && pg.size() <= 4096) {
         int gpu_n = mnt4_metal_sieve_4d(B_flat, pg.data(), (int)pg.size(), pf.data(), (int)pf.size(),
                                         H0, H1, H2, H3, thresh_g, thresh_f, max_out, out_coords);
+        if (gpu_n >= 0) return gpu_n;
+    }
+#endif
+#ifdef USE_CUDA
+    if (mnt4_cuda_sieve4d_available() == 1 && 2 * H0 <= 1024 && pg.size() <= 4096) {
+        int gpu_n = mnt4_cuda_sieve_4d(B_flat, pg.data(), (int)pg.size(), pf.data(), (int)pf.size(),
+                                       H0, H1, H2, H3, thresh_g, thresh_f, max_out, out_coords);
         if (gpu_n >= 0) return gpu_n;
     }
 #endif

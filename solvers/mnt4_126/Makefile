@@ -23,6 +23,8 @@ ifneq ($(wildcard /opt/homebrew/include/gmp.h),)
   GMP_FLAGS := -DUSE_GMP -I/opt/homebrew/include -L/opt/homebrew/lib -lgmp
 else ifneq ($(wildcard /usr/local/include/gmp.h),)
   GMP_FLAGS := -DUSE_GMP -I/usr/local/include -L/usr/local/lib -lgmp
+else ifneq ($(wildcard /usr/include/x86_64-linux-gnu/gmp.h),)
+  GMP_FLAGS := -DUSE_GMP -lgmp
 else ifneq ($(wildcard /usr/include/gmp.h),)
   GMP_FLAGS := -DUSE_GMP -lgmp
 endif
@@ -36,11 +38,24 @@ ifeq ($(UNAME_S),Darwin)
   endif
 endif
 
+# Optional NVIDIA CUDA 4D sieve (Linux): make USE_CUDA=1 SM=120
+CUDA_OBJS :=
+CUDA_FLAGS :=
+NVCC ?= nvcc
+SM ?= 89
+ifeq ($(USE_CUDA),1)
+  CUDA_OBJS := sieve4d_cuda.o
+  CUDA_FLAGS := -DUSE_CUDA -L/usr/local/cuda/lib64 -lcudart
+endif
+
 .PHONY: all clean
 all: $(LIB)
 
-$(LIB): sieve_cpu.cpp $(METAL_SRCS)
-	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -shared -o $@ sieve_cpu.cpp $(METAL_SRCS) $(GMP_FLAGS) $(METAL_FLAGS)
+sieve4d_cuda.o: sieve4d.cu
+	$(NVCC) -O3 -std=c++17 -arch=sm_$(SM) -Xcompiler -fPIC -c -o $@ sieve4d.cu
+
+$(LIB): sieve_cpu.cpp $(METAL_SRCS) $(CUDA_OBJS)
+	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -shared -o $@ sieve_cpu.cpp $(METAL_SRCS) $(CUDA_OBJS) $(GMP_FLAGS) $(METAL_FLAGS) $(CUDA_FLAGS)
 
 clean:
-	rm -f libsieve_mnt4.dylib libsieve_mnt4.so
+	rm -f libsieve_mnt4.dylib libsieve_mnt4.so sieve4d_cuda.o
