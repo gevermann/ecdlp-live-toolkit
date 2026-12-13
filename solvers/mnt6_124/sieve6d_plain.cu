@@ -12,28 +12,11 @@
 #include <mutex>
 #include <vector>
 
-using u8  = uint8_t;
-using u16 = uint16_t;
-using u32 = uint32_t;
-using u64 = uint64_t;
-using i32 = int32_t;
-using i64 = int64_t;
-
-struct Ideal6D {
-    u32 ell;
-    u32 wl;   // root of w^3 + w^2 - 2w - 1 == 0 mod ell
-    u32 w2;   // wl^2 mod ell
-    u32 rl;   // root of g(X)=X^2-2x or f(X)=X^4+1 mod ell
-    u32 logw; // round(log2(ell) * 2)
-};
+#include "sieve6d_common.h"
 
 struct Cand6D {
     i32 a0, a1, a2, b0, b1, b2;
     u32 score;
-};
-
-struct SliceB {
-    i32 b0, b1, b2;
 };
 
 struct Sieve6DParams {
@@ -70,8 +53,8 @@ __global__ void sieve6d_plain_kernel(
     int b2 = bs[b_idx].b2;
 
     int tid = (int)threadIdx.x;
-    constexpr int MAX_G = 24;
-    constexpr int MAX_F = 12;
+    constexpr int MAX_G = SIEVE6D_MAX_G;
+    constexpr int MAX_F = SIEVE6D_MAX_F;
     u16 g_ell[MAX_G], g_step[MAX_G], g_rem[MAX_G];
     u8  g_lw[MAX_G];
     int ng = 0;
@@ -151,7 +134,9 @@ __global__ void sieve6d_plain_kernel(
             u32 vg = sg[j];
             if (vg >= P.thresh_g && (P.thresh_f == 0u || sf[j] >= P.thresh_f)) {
                 int a0 = j - P.Ha;
-                if ((a0 | a1 | a2) == 0) continue;
+                // Canonical half-space for a: a2 > 0, or a2 == 0 and (a1 > 0 || (a1 == 0 && a0 > 0)).
+                // Combined with canonical half-space b on the host, this removes (-a,b), (a,-b), (-a,-b).
+                if (a2 == 0 && (a1 < 0 || (a1 == 0 && a0 <= 0))) continue;
                 // Skip collinear a = k*b (gives redundant cube norms N(b)^2*(k^2-2x)^3)
                 if ((i64)a1 * b2 == (i64)a2 * b1 && (i64)a2 * b0 == (i64)a0 * b2 && (i64)a0 * b1 == (i64)a1 * b0) continue;
                 u32 slot = atomicAdd(out_cnt, 1u);
@@ -200,10 +185,31 @@ extern "C" int mnt6_cuda_sieve6d_plain(
     const Ideal6D *if_, int n_if,
     const SliceB *bs, int n_b,
     int Ha, int thresh_g, int thresh_f,
-    int max_out, i32 *out_coords
+    int max_out, i32 *out_coords,
+    u32 *out_total_raw
 ) {
     init_s6();
-    if (!g_s6_ok || 2 * Ha > 512 || n_ig <= 0 || n_b <= 0) return -1;
+    if (!g_s6_ok || 2 * Ha > 512 || n_ig <= 0 || n_b <= 0) return SIEVE6D_ERR_CUDA;
+    if (n_ig > 256 * SIEVE6D_MAX_G || (thresh_f > 0 && n_if > 256 * SIEVE6D_MAX_F)) {
+        std::fprintf(stderr,
+            "[sieve6d] ideal count exceeds kernel limit: n_ig=%d (max %d), n_if=%d (max %d)\n",
+            n_ig, 256 * SIEVE6D_MAX_G, n_if, 256 * SIEVE6D_MAX_F);
+        return SIEVE6D_ERR_LIMITS;
+    }
+    for (int i = 0; i < n_ig; i++) {
+        if (ig[i].ell > SIEVE6D_MAX_ELL) {
+            std::fprintf(stderr, "[sieve6d] g-ideal ell=%u exceeds u16 limit %u\n", ig[i].ell, SIEVE6D_MAX_ELL);
+            return SIEVE6D_ERR_LIMITS;
+        }
+    }
+    if (thresh_f > 0) {
+        for (int i = 0; i < n_if; i++) {
+            if (if_[i].ell > SIEVE6D_MAX_ELL) {
+                std::fprintf(stderr, "[sieve6d] f-ideal ell=%u exceeds u16 limit %u\n", if_[i].ell, SIEVE6D_MAX_ELL);
+                return SIEVE6D_ERR_LIMITS;
+            }
+        }
+    }
     std::unique_lock<std::mutex> lk(g_s6_mtx);
 
     if ((size_t)n_ig > g_ig_cap) {
@@ -250,13 +256,18 @@ extern "C" int mnt6_cuda_sieve6d_plain(
     u32 raw_n = 0;
     if (cudaMemcpy(&raw_n, g_d_cnt, sizeof(u32), cudaMemcpyDeviceToHost) != cudaSuccess) {
         (void)cudaGetLastError();
-        return -1;
+        return SIEVE6D_ERR_CUDA;
     }
-    if (raw_n > RAW6_CAP) raw_n = RAW6_CAP;
+    if (out_total_raw) *out_total_raw = raw_n;
+    if (raw_n > RAW6_CAP) {
+        std::fprintf(stderr, "[sieve6d] WARNING: raw candidate buffer overflow (%u > %u); raise thresholds\n",
+                     raw_n, RAW6_CAP);
+        raw_n = RAW6_CAP;
+    }
     if (raw_n == 0u) return 0;
     if (cudaMemcpy(g_h_out, g_d_out, (size_t)raw_n * sizeof(Cand6D), cudaMemcpyDeviceToHost) != cudaSuccess) {
         (void)cudaGetLastError();
-        return -1;
+        return SIEVE6D_ERR_CUDA;
     }
 
     std::vector<Cand6D> loc(g_h_out, g_h_out + raw_n);
@@ -264,6 +275,8 @@ extern "C" int mnt6_cuda_sieve6d_plain(
 
     int keep = std::min<int>((int)loc.size(), max_out);
     if (keep < (int)loc.size()) {
+        std::fprintf(stderr, "[sieve6d] NOTE: truncated %zu raw candidates to top-%d by score\n",
+                     loc.size(), keep);
         std::nth_element(loc.begin(), loc.begin() + keep, loc.end(),
                          [](const Cand6D &a, const Cand6D &b) { return a.score > b.score; });
     }

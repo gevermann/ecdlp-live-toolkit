@@ -2,6 +2,7 @@
 UNAME_S := $(shell uname -s)
 CXX ?= c++
 NVCC ?= nvcc
+# Default SM=120 targets Blackwell (RTX 5090, requires CUDA 12.8+). Override e.g. SM=89 for Ada/RTX 4090.
 SM ?= 120
 CUDA_HOME ?= /usr/local/cuda
 
@@ -40,13 +41,13 @@ all: $(LIB)
 .build_flags: FORCE
 	@printf '%s\n' '$(BUILD_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(BUILD_FLAGS)' > $@
 
-sieve6d_plain.o: sieve6d_plain.cu .build_flags
+sieve6d_plain.o: sieve6d_plain.cu sieve6d_common.h .build_flags
 	$(NVCC) -O3 -std=c++17 -arch=sm_$(SM) -Xcompiler -fPIC -c -o $@ sieve6d_plain.cu
 
 rho_cuda.o: ../mnt4_126/rho_cuda.cu .build_flags
 	$(NVCC) -O3 -std=c++17 -arch=sm_$(SM) -Xcompiler -fPIC -c -o $@ ../mnt4_126/rho_cuda.cu
 
-$(LIB): sieve6d_cpu.cpp $(CUDA_OBJS) .build_flags
+$(LIB): sieve6d_cpu.cpp sieve6d_common.h $(CUDA_OBJS) .build_flags
 	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -shared -o $@ sieve6d_cpu.cpp $(CUDA_OBJS) $(GMP_FLAGS) $(CUDA_FLAGS)
 
 clean:

@@ -16,39 +16,14 @@
 #include <gmp.h>
 #endif
 
-using u8   = uint8_t;
-using u32  = uint32_t;
-using u64  = uint64_t;
-using i32  = int32_t;
-using i64  = int64_t;
+#include "sieve6d_common.h"
+
 using u128 = unsigned __int128;
 using i128 = __int128;
 
 static constexpr u64 X_PARAM = 2202941387848489593ULL;
 static constexpr u64 U_PARAM = 2ULL * X_PARAM; // 4405882775696979186ULL
-
-struct Ideal6D {
-    u32 ell, wl, w2, rl, logw;
-};
-struct SliceB {
-    i32 b0, b1, b2;
-};
-
-#ifdef USE_CUDA
-extern "C" int mnt6_cuda_sieve6d_available();
-extern "C" int mnt6_cuda_sieve6d_plain(
-    const Ideal6D *ig, int n_ig,
-    const Ideal6D *if_, int n_if,
-    const SliceB *bs, int n_b,
-    int Ha, int thresh_g, int thresh_f,
-    int max_out, i32 *out_coords
-);
-extern "C" int mnt4_cuda_rho128_available();
-extern "C" int mnt4_cuda_rho128_batch(
-    const u64 *n_lo, const u64 *n_hi, int count, u32 max_steps,
-    u64 *f_lo, u64 *f_hi, u8 *ok
-);
-#endif
+[[maybe_unused]] static constexpr int COF_G_LIM_BITS = 126; // max g-side cofactor bitlength sent to 128-bit rho
 
 static inline u64 mulmod64(u64 a, u64 b, u64 m) {
     return (u64)(((u128)a * b) % m);
@@ -154,7 +129,7 @@ namespace {
 std::once_flag g_s6_init_once;
 std::vector<Ideal6D> g_ig, g_if;
 
-void init_ideals_6d() {
+[[maybe_unused]] void init_ideals_6d() {
     std::call_once(g_s6_init_once, []() {
         constexpr u32 LIM_G = 32768, LIM_F = 8192;
         for (u32 p = 11; p <= LIM_G; p += 2) {
@@ -357,7 +332,7 @@ static u64 rho64(u64 n) {
             y = (mulmod64(y, y, n) + c) % n;
             y = (mulmod64(y, y, n) + c) % n;
             u64 diff = x > y ? x - y : y - x;
-            // binary gcd
+            // Euclidean gcd
             u64 a = diff, b = n;
             while (b) { u64 t = a % b; a = b; b = t; }
             d = a;
@@ -380,6 +355,7 @@ static bool is_smooth64(u64 n, u64 fb, u64 lpb, int &lp_used, int max_lp) {
     return is_smooth64(d, fb, lpb, lp_used, max_lp) && is_smooth64(n / d, fb, lpb, lp_used, max_lp);
 }
 
+// Currently accepts <= 64-bit factors only; >64-bit cofactors are deferred to a future recursive 3-factor pass.
 static bool is_smooth128(u128 n, u64 fb, u64 lpb, int &lp_used, int max_lp) {
     if (n <= (u128)UINT64_MAX) return is_smooth64((u64)n, fb, lpb, lp_used, max_lp);
     return false;
@@ -387,6 +363,9 @@ static bool is_smooth128(u128 n, u64 fb, u64 lpb, int &lp_used, int max_lp) {
 #endif
 } // namespace
 
+// Returns norm-smooth candidate tuples (a0,a1,a2,b0,b1,b2) for canonical half-space b slices.
+// NOTE: Norms are checked for smoothness over rational primes; exact degree-1 ideal valuation
+// filtering against the factor base must be applied in the relation serializer before linear algebra.
 extern "C" int mnt6_sieve6d_slice(
     const i32 *bs_flat, int n_b, int Ha,
     int thresh_g, int thresh_f,
@@ -394,24 +373,46 @@ extern "C" int mnt6_sieve6d_slice(
     int nthreads, int max_raw, int max_out,
     i32 *out_coords, int *out_raw_cnt
 ) {
-    init_ideals_6d();
 #if defined(USE_GMP) && defined(USE_CUDA)
+    if (mnt6_cuda_sieve6d_available() != 1) return SIEVE6D_ERR_NO_CUDA;
+    init_ideals_6d();
     init_pb6();
-    if (mnt6_cuda_sieve6d_available() != 1) return -1;
     if (nthreads <= 0) nthreads = (int)std::max(1u, std::thread::hardware_concurrency());
 
-    std::vector<SliceB> bs(n_b);
-    for (int i = 0; i < n_b; i++) bs[i] = {bs_flat[i*3], bs_flat[i*3+1], bs_flat[i*3+2]};
+    // Canonicalize b to positive lexicographic half-space (b2 > 0, or b2==0 && b1 > 0, or b2==b1==0 && b0 > 0)
+    // and deduplicate so (a, b) and (a, -b) are never both emitted.
+    std::vector<SliceB> bs;
+    bs.reserve(n_b);
+    for (int i = 0; i < n_b; i++) {
+        i32 b0 = bs_flat[i*3], b1 = bs_flat[i*3+1], b2 = bs_flat[i*3+2];
+        if (b0 == 0 && b1 == 0 && b2 == 0) continue;
+        if (b2 < 0 || (b2 == 0 && (b1 < 0 || (b1 == 0 && b0 < 0)))) {
+            b0 = -b0; b1 = -b1; b2 = -b2;
+        }
+        bs.push_back({b0, b1, b2});
+    }
+    std::sort(bs.begin(), bs.end(), [](const SliceB &x, const SliceB &y) {
+        if (x.b2 != y.b2) return x.b2 < y.b2;
+        if (x.b1 != y.b1) return x.b1 < y.b1;
+        return x.b0 < y.b0;
+    });
+    bs.erase(std::unique(bs.begin(), bs.end(), [](const SliceB &x, const SliceB &y) {
+        return x.b0 == y.b0 && x.b1 == y.b1 && x.b2 == y.b2;
+    }), bs.end());
+    if (bs.empty()) return 0;
+
     std::vector<i32> raw((size_t)max_raw * 6);
+    u32 total_raw = 0;
     int nc = mnt6_cuda_sieve6d_plain(
         g_ig.data(), (int)g_ig.size(),
         g_if.data(), (int)g_if.size(),
-        bs.data(), n_b, Ha, thresh_g, thresh_f, max_raw, raw.data()
+        bs.data(), (int)bs.size(), Ha, thresh_g, thresh_f, max_raw, raw.data(), &total_raw
     );
-    if (out_raw_cnt) *out_raw_cnt = nc;
-    if (nc <= 0) return 0;
+    if (out_raw_cnt) *out_raw_cnt = (int)total_raw;
+    if (nc < 0) return nc;
+    if (nc == 0) return 0;
 
-    int cof_g_lim = 126;
+    int cof_g_lim = COF_G_LIM_BITS;
     struct Surv6 { int idx; u64 ng_lo, ng_hi; };
     std::vector<std::vector<int>> per_done(nthreads);
     std::vector<std::vector<Surv6>> per_surv(nthreads);
@@ -551,6 +552,7 @@ extern "C" int mnt6_sieve6d_slice(
     (void)bs_flat; (void)n_b; (void)Ha; (void)thresh_g; (void)thresh_f;
     (void)fb_g; (void)lpb_g; (void)fb_f; (void)lpb_f; (void)nthreads;
     (void)max_raw; (void)max_out; (void)out_coords; (void)out_raw_cnt;
-    return -1;
+    std::fprintf(stderr, "[sieve6d] mnt6_sieve6d_slice requires a USE_GMP + USE_CUDA build\n");
+    return SIEVE6D_ERR_NO_CUDA;
 #endif
 }

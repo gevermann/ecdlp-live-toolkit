@@ -67,23 +67,17 @@ def fp3_sq(a):
 
 
 def fp3_inv(a):
-    # Invert a(w) in F_p[w]/(w^3 + w^2 - 2w - 1) via adjugate / norm (multiplication matrix)
+    # Invert a(w) in F_p[w]/(w^3 + w^2 - 2w - 1) via row-multiplication matrix M_a:
+    # v * M_a = v * a, so a^{-1} = e_0 * M_a^{-1} = first row of M_a^{-1}.
     a0, a1, a2 = a
-    # Rows of M_a for basis (1, w, w^2)
     m00, m01, m02 = a0, a1, a2
     m10, m11, m12 = a2, (a0 + 2 * a2) % P, (a1 - a2) % P
     m20, m21, m22 = (a1 - a2) % P, (2 * a1 - a2) % P, (a0 - a1 + 3 * a2) % P
-    # First column of M_a^{-1} gives a^{-1} in basis (1, w, w^2)
-    c0 = (m11 * m22 - m12 * m21) % P
-    c1 = (m12 * m20 - m10 * m22) % P
-    c2 = (m10 * m21 - m11 * m20) % P
-    det = (m00 * c0 + m01 * c1 + m02 * c2) % P
-    inv_d = pow(det, -1, P)
-    # Wait: M_a is row-vector multiplication (v * M_a = v * a), so a^{-1} = e_0 * M_a^{-1}
-    # = first row of M_a^{-1} = cofactors of first column of M_a divided by det!
     r0 = (m11 * m22 - m12 * m21) % P
     r1 = (m02 * m21 - m01 * m22) % P
     r2 = (m01 * m12 - m02 * m11) % P
+    det = (m00 * r0 + m10 * r1 + m20 * r2) % P
+    inv_d = pow(det, -1, P)
     return ((r0 * inv_d) % P, (r1 * inv_d) % P, (r2 * inv_d) % P)
 
 
@@ -197,7 +191,7 @@ def fp3_sqrt(a):
 
 
 def find_twist_point():
-    """Find a deterministic point T = (xt, yt*X) on E(F_{p^6}) \ E(F_{p^3}) via quadratic twist E'(F_{p^3})."""
+    r"""Find a deterministic point T = (xt, yt*X) on E(F_{p^6}) \ E(F_{p^3}) via quadratic twist E'(F_{p^3})."""
     # Quadratic twist by u: y'^2 = x'^3 + A*u^2*x' + B*u^3 -> maps to (x'/u, y'/(u*X)) on E(F_{p^6})
     u_mod = U_PARAM % P
     u_inv = pow(u_mod, -1, P)
@@ -225,7 +219,7 @@ def tate_pairing(P_pt, T_pair):
         # Line at T = (xt, yt_X*X): (yt_X*X - yS) - lam*(xt - xS)
         # = (-yS - lam*(xt - xS)) + yt_X * X
         dx = fp3_sub(xt, (xS, 0, 0))
-        c0 = fp3_sub((-yS) % P and ((-yS) % P, 0, 0) or (0, 0, 0), fp3_scale(dx, lam))
+        c0 = fp3_sub(((-yS) % P, 0, 0), fp3_scale(dx, lam))
         line = (c0, yt_X)
         f = fp6_mul(fp6_mul(f, f), line)
         S = ec_add(S, S)
@@ -315,11 +309,15 @@ W6_POW = (
 
 
 def canon_orbit_c6(side, ell, wl, rl):
-    """Canonical C_6 = <Phi> orbit representative for prime ideal (side, ell, w - wl, X - rl).
+    """Canonical C_6 = <Phi> orbit representative for prime ideal I = (side, ell, w - wl, X - rl).
 
-    Phi(w, X) = (w^2 - 2, -X) matches Frobenius z -> z^p in F_{p^6}, so
-      log(Phi^j(I)) == W6_POW[j] * log(I) (mod R).
-    Returns (canon_key, j_pos) where canon_key = (side, ell, w_rep, r_rep).
+    Phi(w, X) = (sigma(w), -X) = (w^2 - 2, -X) matches Frobenius z -> z^p in F_{p^6}.
+    For an element alpha = a(w) + b(w)*X divisible by I = (ell, w - wl, X - rl),
+    Phi(alpha) = a(sigma(w)) - b(sigma(w))*X is divisible by Phi(I) = (ell, w - sigma^{-1}(wl), X + rl).
+    Iterating (cw, cr) -> (sigma(cw), -cr) applies Phi^{-1}, so if rep = Phi^{-idx}(I),
+    then I = Phi^{idx}(rep) and log(I) == W6_POW[idx] * log(rep) (mod R).
+
+    Returns (canon_key, j_pos) where canon_key = (side, ell, w_rep, r_rep) and j_pos = idx.
     """
     pts = []
     cw, cr = wl % ell, rl % ell
@@ -329,7 +327,7 @@ def canon_orbit_c6(side, ell, wl, rl):
         cr = (-cr) % ell
     rep = min(pts)
     idx = pts.index(rep)
-    return (side, ell, rep[0], rep[1]), (6 - idx) % 6
+    return (side, ell, rep[0], rep[1]), idx
 
 
 def _k3_mul_mod(a, b, mod):
@@ -445,7 +443,37 @@ def selftest():
     assert sigma_k3(sigma_k3(sigma_k3(a))) == a
     assert eval_norms(a, b) == eval_norms(sigma_k3(a), sigma_k3(b))
     assert eval_norms(a, b) == eval_norms(a, (-b[0], -b[1], -b[2]))
-    print(f"[PASS] MNT6-124 curve, Tate pairing bilinearity in F_{{p^6}}^*, and C_6 invariance verified!")
+    # Verify C_6 orbit canonicalization direction against explicit Phi(a + bX) = sigma(a) - sigma(b)X
+    # on both g-side (X^2 - u) and f-side (X^4 + 1) using constructed ideals.
+    checked_c6 = 0
+    for ell in (29, 41, 43, 71, 83, 97, 113, 127, 139, 167, 181, 197, 211, 239, 251, 281, 337):
+        w_roots = [w for w in range(ell) if (w * w * w + w * w - 2 * w - 1) % ell == 0]
+        if not w_roots:
+            continue
+        g_roots = [r for r in range(ell) if (r * r - U_PARAM) % ell == 0]
+        f_roots = [r for r in range(ell) if (pow(r, 4, ell) + 1) % ell == 0]
+        for side, r_roots in ((0, g_roots), (1, f_roots)):
+            if not r_roots:
+                continue
+            wl, rl = w_roots[0], r_roots[0]
+            # Construct alpha = a + bX divisible by (ell, w - wl, X - rl): pick b=(1,2,3), a0 = -(b(wl)*rl) mod ell
+            tb = (1, 2, 3)
+            bv = (tb[0] + tb[1] * wl + tb[2] * wl * wl) % ell
+            ta = ((-bv * rl) % ell, 0, 0)
+            phi_a = sigma_k3(ta)
+            phi_b = tuple(-v for v in sigma_k3(tb))
+            wl_inv = ((wl * wl - 2) ** 2 - 2) % ell  # sigma^{-1}(wl) = sigma^2(wl)
+            rl_inv = (-rl) % ell
+            pav = (phi_a[0] + phi_a[1] * wl_inv + phi_a[2] * wl_inv * wl_inv) % ell
+            pbv = (phi_b[0] + phi_b[1] * wl_inv + phi_b[2] * wl_inv * wl_inv) % ell
+            assert (pav + pbv * rl_inv) % ell == 0, "Phi(I) did not divide Phi(a+bX)"
+            k1, j1 = canon_orbit_c6(side, ell, wl, rl)
+            k2, j2 = canon_orbit_c6(side, ell, wl_inv, rl_inv)
+            assert k1 == k2, "Phi(I) landed in different C_6 orbit"
+            assert j2 == (j1 + 1) % 6, f"C_6 direction mismatch: j1={j1}, j2={j2}"
+            checked_c6 += 1
+    assert checked_c6 >= 6, f"expected >=6 C_6 direction checks, got {checked_c6}"
+    print(f"[PASS] MNT6-124 curve, Tate pairing bilinearity in F_{{p^6}}^*, C_6 invariance & direction ({checked_c6} ideals) verified!")
     print(f"       Frobenius: w^p == sigma^{frob_c3}(w), X^p == -X, omega_6 = p mod R = {hex(OMEGA6)}")
 
 
