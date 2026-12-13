@@ -304,6 +304,131 @@ def detect_frobenius_c6():
     return frob_c3
 
 
+W6_POW = (
+    1,
+    OMEGA6,
+    (OMEGA6 * OMEGA6) % R,
+    R - 1,
+    (-OMEGA6) % R,
+    (-(OMEGA6 * OMEGA6)) % R,
+)
+
+
+def canon_orbit_c6(side, ell, wl, rl):
+    """Canonical C_6 = <Phi> orbit representative for prime ideal (side, ell, w - wl, X - rl).
+
+    Phi(w, X) = (w^2 - 2, -X) matches Frobenius z -> z^p in F_{p^6}, so
+      log(Phi^j(I)) == W6_POW[j] * log(I) (mod R).
+    Returns (canon_key, j_pos) where canon_key = (side, ell, w_rep, r_rep).
+    """
+    pts = []
+    cw, cr = wl % ell, rl % ell
+    for _ in range(6):
+        pts.append((cw, cr))
+        cw = (cw * cw - 2) % ell
+        cr = (-cr) % ell
+    rep = min(pts)
+    idx = pts.index(rep)
+    return (side, ell, rep[0], rep[1]), (6 - idx) % 6
+
+
+def _k3_mul_mod(a, b, mod):
+    a0, a1, a2 = a
+    b0, b1, b2 = b
+    c0 = a0 * b0
+    c1 = a0 * b1 + a1 * b0
+    c2 = a0 * b2 + a1 * b1 + a2 * b0
+    c3 = a1 * b2 + a2 * b1
+    c4 = a2 * b2
+    return ((c0 + c3 - c4) % mod, (c1 + 2 * c3 - c4) % mod, (c2 - c3 + 3 * c4) % mod)
+
+
+def _kg_mul_mod(x, y, mod):
+    u_m = U_PARAM % mod
+    p00 = _k3_mul_mod(x[0], y[0], mod)
+    p11 = _k3_mul_mod(x[1], y[1], mod)
+    p01 = _k3_mul_mod(x[0], y[1], mod)
+    p10 = _k3_mul_mod(x[1], y[0], mod)
+    return (
+        ((p00[0] + u_m * p11[0]) % mod, (p00[1] + u_m * p11[1]) % mod, (p00[2] + u_m * p11[2]) % mod),
+        ((p01[0] + p10[0]) % mod, (p01[1] + p10[1]) % mod, (p01[2] + p10[2]) % mod),
+    )
+
+
+def _kg_pow_mod(x, e, mod):
+    res = ((1, 0, 0), (0, 0, 0))
+    b = x
+    while e:
+        if e & 1:
+            res = _kg_mul_mod(res, b, mod)
+        b = _kg_mul_mod(b, b, mod)
+        e >>= 1
+    return res
+
+
+def sm_g(a, b):
+    """Exact Schirokauer map on K_g = K_{3,7}[X]/(X^2 - 2x) mod R (exponent E_g = R^3 - 1).
+
+    Returns 6-tuple (c0..c5) in (Z/RZ)^6 where ((a + bX)^(R^3 - 1) - 1) / R mod R.
+    """
+    x = (tuple(v % R2 for v in a), tuple(v % R2 for v in b))
+    pw = _kg_pow_mod(x, R**3 - 1, R2)
+    return (
+        ((pw[0][0] - 1) // R) % R,
+        (pw[0][1] // R) % R,
+        (pw[0][2] // R) % R,
+        (pw[1][0] // R) % R,
+        (pw[1][1] // R) % R,
+        (pw[1][2] // R) % R,
+    )
+
+
+def _kf_mul_mod(x, y, mod):
+    # x, y are 4-tuples of K_3 elements modulo X^4 + 1 (so X^4 = -1)
+    r = [[0, 0, 0] for _ in range(4)]
+    for i in range(4):
+        if x[i] == (0, 0, 0):
+            continue
+        for j in range(4):
+            if y[j] == (0, 0, 0):
+                continue
+            prod = _k3_mul_mod(x[i], y[j], mod)
+            k = i + j
+            if k < 4:
+                for t in range(3):
+                    r[k][t] = (r[k][t] + prod[t]) % mod
+            else:
+                for t in range(3):
+                    r[k - 4][t] = (r[k - 4][t] - prod[t]) % mod
+    return tuple(tuple(v) for v in r)
+
+
+def _kf_pow_mod(x, e, mod):
+    res = ((1, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0))
+    b = x
+    while e:
+        if e & 1:
+            res = _kf_mul_mod(res, b, mod)
+        b = _kf_mul_mod(b, b, mod)
+        e >>= 1
+    return res
+
+
+def sm_f(a, b):
+    """Exact Schirokauer map on K_f = K_{3,7}[X]/(X^4 + 1) mod R (exponent E_f = R^6 - 1).
+
+    Returns 12-tuple in (Z/RZ)^12 where ((a + bX)^(R^6 - 1) - 1) / R mod R.
+    """
+    x = (tuple(v % R2 for v in a), tuple(v % R2 for v in b), (0, 0, 0), (0, 0, 0))
+    pw = _kf_pow_mod(x, R**6 - 1, R2)
+    out = []
+    for i in range(4):
+        for t in range(3):
+            v = pw[i][t] - (1 if (i == 0 and t == 0) else 0)
+            out.append((v // R) % R)
+    return tuple(out)
+
+
 def selftest():
     assert (GY * GY - (GX**3 + A * GX + B)) % P == 0, "G not on MNT6-124"
     assert ec_mul(R, (GX, GY)) is None, "R*G != O"
