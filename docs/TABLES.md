@@ -24,6 +24,23 @@ Precomputed Bernstein–Lange tables are excluded from git due to size (`4 MB` t
 
   **`SB` is not part of this.** It is purely solve-side (walkers per thread), so any `SB` reads any table;
   only `DPBITS` and the walk lineage have to match. Retuning `SB` never requires rebuilding a table.
+
+> **⚠️ Four published tables predate this repo's `pre.c` and cannot be served by a build from it.**
+> `pre_ecdlp36.bin`, `pre_ecdlp52.bin`, `pre_ss36.bin` and `pre_ss52.bin` were produced by an earlier
+> solver whose r-adding walk differs from the one in `solvers/small/pre.c`, so a binary built here
+> cannot read them. This is not new — it has been true since the initial release — but it used to be
+> *silent*: `serve` printed `ready` and then searched forever. With the startup self-check it now
+> fails immediately and says so.
+>
+> Confirmed: `-DBITS=36` and `-DSS=36` builds from current source hang indefinitely on their tables
+> (45 s budget, no answer) and the self-check rejects all four. `pre_ecdlp64.bin`, `pre_ss68.bin`
+> and `pre_ss68_d12_t28.bin` are **unaffected** and verify 8/8.
+>
+> Until those four are rebuilt and republished, build their tables locally with the commands in
+> section 1 — a 2^19 table (`ecdlp-36`, `ss-36`) takes minutes; 2^26 (`ecdlp-52`, `ss-52`) takes
+> hours. Do **not** replace a working deployed binary for these curves with a fresh build unless you
+> rebuild its table at the same time: the binary and table are one artifact.
+
 - **Or regenerate from scratch:** this guide shows how to build and verify every table locally.
 
 ---
@@ -123,8 +140,18 @@ nothing at T0. Compiling with `-DSELFCHECK=0` restores exactly that behaviour; t
 compile-time on purpose, since a bypass exported in a cron file and forgotten would quietly
 bring the hang back. `tests/test_table_lineage.py` asserts both halves.
 
-The startup check costs ~45 ms on a 2 GiB table (1.75 s → 1.80 s to load), and nothing at
-solve time.
+The check costs `SELFCHECK × ~2^DPBITS` steps of the *reference* stepper, which does a full
+modular inversion per step — so it scales with `DPBITS`, **not** with table size, and the
+smaller 512 MiB table is the more expensive one to verify. Measured on a 4-vCPU box:
+
+| build | per entry | 8 entries (the default) |
+|---|---|---|
+| `DPBITS=12` (2.0 GiB table) | 3.9 ms | ~31 ms, on a 1.76 s load |
+| `DPBITS=14` (512 MiB table) | 15.7 ms | ~126 ms, on a 0.55 s warm load |
+
+(Derived from the gap between `-DSELFCHECK=8` and `-DSELFCHECK=200` builds, which isolates the
+check from the load. A fast laptop is far quicker — ~0.22 ms/entry at `DPBITS=12` — so treat
+these as the slow end.) It costs nothing at solve time: the check runs once, before `ready`.
 
 So treat a solver binary and its table as one versioned artifact. Never rebuild one
 without the other, and after deploying or rebuilding either, run:

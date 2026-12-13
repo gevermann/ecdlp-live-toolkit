@@ -5,10 +5,14 @@ The trap
 --------
 A precomputed-rho table is only meaningful to a binary whose walk matches the one that
 built it. Change the walk -- a different DPBITS, HSHIFT, R, or r-adding table -- and the
-old table becomes unreadable. `pre serve` does not notice. It loads the table, prints
-`ready`, and then hunts forever for distinguished points its walk cannot produce. No
-error, no exit, no timeout, and runner/daily.py's PreServer waits on `readline()` with no
-timeout of its own, so the curve is quietly lost.
+old table becomes unreadable.
+
+`pre serve` now notices: it replays SELFCHECK stored entries before printing `ready` and
+refuses to start if they do not match. Built with `-DSELFCHECK=0` -- and in the solvers
+that have no such check -- the old behaviour remains, and it is the reason this test
+exists: serve loads the table, prints `ready`, and then hunts forever for distinguished
+points its walk cannot produce. No error, no exit, no timeout, and runner/daily.py's
+PreServer waits on `readline()` with no timeout of its own, so the curve is quietly lost.
 
 `pre build`'s `replay check 8/8` cannot catch this: it replays entries of a table the
 same binary just built, which is new code checked against itself.

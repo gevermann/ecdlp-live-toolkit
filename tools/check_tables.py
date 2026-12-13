@@ -113,14 +113,28 @@ def check_pair(exe, table, cid, qx, qy, threads, timeout):
     """Solve one real target against an already-built table. Returns (ok, detail)."""
     proc = subprocess.Popen(
         [str(exe), "serve", str(table), str(threads)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True,
     )
     try:
         line = readline_timeout(proc, timeout)
-        if line is None:
-            return False, f"no 'ready' line within {timeout}s (table load wedged?)"
-        if line.strip() != "ready":
+        if line is None or line.strip() != "ready":
+            # A solver with a startup self-check refuses a table its walk did not build:
+            # it exits non-zero having written nothing to stdout. That is the failure this
+            # script exists to catch, so report what the binary actually said rather than
+            # "expected 'ready'", which tells an operator nothing.
+            rc = proc.poll()
+            if rc is None:
+                time.sleep(0.2)          # it may be exiting as we look
+                rc = proc.poll()
+            if rc is not None and rc != 0:
+                why = (proc.stderr.read() or "").strip()
+                tail = why.splitlines()[-6:] if why else []
+                return False, ("refused at startup, exit %d%s" % (
+                    rc, (":\n      " + "\n      ".join(tail)) if tail else
+                    " (no diagnostic on stderr)"))
+            if line is None:
+                return False, f"no 'ready' line within {timeout}s (table load wedged?)"
             return False, f"first stdout line was {line.strip()!r}, expected 'ready'"
 
         t0 = time.perf_counter()
@@ -152,7 +166,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--root", default=".", help="deployment root holding bin/ and tables/")
     ap.add_argument("--timeout", type=float, default=60.0,
-                    help="seconds to allow per step (default 60; a mismatch hangs forever, "
+                    help="seconds to allow per step (default 60; a mismatch hangs forever in "
+                     "solvers without a startup self-check, "
                          "so anything well above a real solve separates the two)")
     ap.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 4))
     ap.add_argument("--only", default="", help="comma-separated bin/ names to check")
@@ -207,7 +222,10 @@ def main():
         return 1
     print(f"{checked - failed}/{checked} pairs usable")
     if failed:
-        print("FAILED -- do not rely on the failing solver; it will hang at T0, not error.")
+        print("FAILED -- do not rely on the failing solver.")
+        print("  'refused at startup' means its own self-check rejected the table: fix the pair,")
+        print("  and note it failed loudly, which is the good case.")
+        print("  Any other failure means it would hang at T0 rather than error.")
     return 1 if failed else 0
 
 
