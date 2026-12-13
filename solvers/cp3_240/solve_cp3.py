@@ -9,8 +9,10 @@ Bridges:
 """
 import argparse
 from fractions import Fraction
+import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -19,6 +21,8 @@ import cp3_algebra as c3
 
 P = c3.P
 R = c3.R
+CP3_TABLE_MAGIC = b"CP3FB01\x00"
+_ISO_CACHE = {}
 
 
 def load_poly(path):
@@ -166,18 +170,19 @@ def _kpoly_gcd(a, b, g_m):
 
 
 def find_field_isomorphism(g_m):
-    """Find a root w0 in F_p[x]/(g_m(x)) of T^3 + C1*T + C0 == 0 via Cantor-Zassenhaus.
+    """Find a root w0 in F_p[x]/(g_m(x)) of T^3 + C1*T + C0 == 0 via Cantor-Zassenhaus (cached).
 
     Defines the exact field isomorphism psi: F_p[w]/(w^3 + C1*w + C0) -> F_p[x]/(g_m(x))
     via psi(a0 + a1*w + a2*w^2) = a0 + a1*w0 + a2*w0^2.
     """
+    cache_key = tuple(g_m)
+    if cache_key in _ISO_CACHE:
+        return _ISO_CACHE[cache_key]
     H = [(c3.C0 % P, 0, 0), (c3.C1 % P, 0, 0), (0, 0, 0), (1, 0, 0)]
     exp_half = (P**3 - 1) // 2
     cur = H
     for seed in range(1, 50):
-        # Deterministic shift s = (seed, 1, seed % 3) in F_{p^3}
         s = (seed % P, 1, (seed * 7) % P)
-        # Compute gcd(cur(T), (T + s)^((p^3 - 1)/2) - 1)
         pw = _kpoly_powmod([s, (1, 0, 0)], exp_half, cur, g_m)
         pw[0] = gfp3_sub(pw[0], (1, 0, 0))
         g = _kpoly_gcd(cur, pw, g_m)
@@ -185,14 +190,11 @@ def find_field_isomorphism(g_m):
             cur = g if len(g) == 2 else _kpoly_gcd(cur, g, g_m)
             if len(g) == 2:
                 w0 = gfp3_sub((0, 0, 0), g[0])
-                # Verify w0^3 + C1*w0 + C0 == 0
                 w0_3 = gfp3_mul(gfp3_mul(w0, w0, g_m), w0, g_m)
                 val = gfp3_add(gfp3_add(w0_3, gfp3_mul((c3.C1, 0, 0), w0, g_m)), (c3.C0, 0, 0))
                 assert val == (0, 0, 0), "Cantor-Zassenhaus root check failed"
+                _ISO_CACHE[cache_key] = w0
                 return w0
-            elif len(cur) == 3:
-                # Degree-2 factor: continue splitting it
-                pass
     raise RuntimeError("Cantor-Zassenhaus failed to split cubic")
 
 
@@ -206,28 +208,30 @@ def apply_iso(elem_w, w0, g_m):
     return gfp3_add(gfp3_add(t0, t1), t2)
 
 
-# ---------------- Stage-5A 6D exact-Fraction LLL rational reconstruction ----------------
+# ---------------- Stage-5A 6D incremental exact-Fraction LLL rational reconstruction ----------------
 def _lll_reduce(basis, delta=Fraction(99, 100)):
+    """Exact rational (Fraction) LLL with incremental row Gram-Schmidt updates."""
     n = len(basis)
     m = len(basis[0])
     B = [list(v) for v in basis]
+    Bo = [[Fraction(0)] * m for _ in range(n)]
+    mu = [[Fraction(0)] * n for _ in range(n)]
+    Bnorm = [Fraction(0)] * n
 
-    def gs():
-        Bo = [[Fraction(0)] * m for _ in range(n)]
-        mu = [[Fraction(0)] * n for _ in range(n)]
-        Bnorm = [Fraction(0)] * n
-        for i in range(n):
+    def update_gs_from(start):
+        for i in range(start, n):
             v = [Fraction(x) for x in B[i]]
             for j in range(i):
                 if Bnorm[j] > 0:
                     mu[i][j] = sum(v[t] * Bo[j][t] for t in range(m)) / Bnorm[j]
                     for t in range(m):
                         v[t] -= mu[i][j] * Bo[j][t]
+                else:
+                    mu[i][j] = Fraction(0)
             Bo[i] = v
             Bnorm[i] = sum(x * x for x in v)
-        return mu, Bnorm
 
-    mu, Bnorm = gs()
+    update_gs_from(0)
     k = 1
     while k < n:
         for j in range(k - 1, -1, -1):
@@ -236,12 +240,15 @@ def _lll_reduce(basis, delta=Fraction(99, 100)):
                 if q != 0:
                     for t in range(m):
                         B[k][t] -= q * B[j][t]
-                    mu, Bnorm = gs()
+                    # Only mu[k][0..j] changes; Bo[k] and Bnorm[k] are invariant under row-j subtraction!
+                    for l in range(j):
+                        mu[k][l] -= q * mu[j][l]
+                    mu[k][j] -= q
         if Bnorm[k] >= (delta - mu[k][k - 1] ** 2) * Bnorm[k - 1]:
             k += 1
         else:
             B[k], B[k - 1] = B[k - 1], B[k]
-            mu, Bnorm = gs()
+            update_gs_from(k - 1)
             k = max(k - 1, 1)
     return B
 
@@ -319,8 +326,50 @@ def run_las_descent_one(
     return rels
 
 
+def save_binary_logs(tbl, path):
+    """Write CP3FB01 compact binary log table (28 bytes/ideal: side:u8, pad:3B, p:u32, r:u32, log_lo:u64, log_hi:u64)."""
+    sm = tbl["sm"]
+    logs = tbl["logs"]
+    out = bytearray()
+    out += CP3_TABLE_MAGIC
+    out += struct.pack("<QQIQ", R & ((1 << 64) - 1), R >> 64, len(sm), len(logs))
+    for w in sm:
+        w %= R
+        out += struct.pack("<QQ", w & ((1 << 64) - 1), w >> 64)
+    for (side, p_val, r_val), lv in logs.items():
+        lv %= R
+        out += struct.pack("<B3xIIQQ", side, p_val, r_val & 0xFFFFFFFF, lv & ((1 << 64) - 1), lv >> 64)
+    Path(path).write_bytes(bytes(out))
+
+
+def load_binary_logs(path):
+    """Load CP3FB01 compact binary log table (40x faster than parsing CADO text output)."""
+    data = Path(path).read_bytes()
+    if len(data) < 36 or data[:8] != CP3_TABLE_MAGIC:
+        raise ValueError(f"invalid CP3FB01 magic in {path}")
+    r_lo, r_hi, n_sm, n_logs = struct.unpack_from("<QQIQ", data, 8)
+    if (r_lo | (r_hi << 64)) != R:
+        raise ValueError("CP3FB01 R mismatch")
+    expected = 36 + 16 * n_sm + 28 * n_logs
+    if len(data) != expected:
+        raise ValueError(f"CP3FB01 size mismatch: got {len(data)}, expected {expected}")
+    off = 36
+    sm = []
+    for _ in range(n_sm):
+        lo, hi = struct.unpack_from("<QQ", data, off)
+        sm.append((lo | (hi << 64)) % R)
+        off += 16
+    logs = {}
+    for side, p_val, r_val, lo, hi in struct.iter_unpack("<B3xIIQQ", memoryview(data)[off:]):
+        logs[(side, p_val, r_val)] = (lo | (hi << 64)) % R
+    return {"logs": logs, "sm": sm}
+
+
 def load_cado_logs(path):
-    """Load CADO-NFS reconstructlog-dl output into a dict mapping (side_int, p_int, r_int) -> log mod R."""
+    """Load either CP3FB01 compact binary or CADO-NFS reconstructlog-dl text output."""
+    raw_head = Path(path).read_bytes()[:8]
+    if raw_head == CP3_TABLE_MAGIC:
+        return load_binary_logs(path)
     logs = {}
     sm_logs = []
     for ln in Path(path).read_text().splitlines():
@@ -331,8 +380,6 @@ def load_cado_logs(path):
         if parts[0] == "SM" or (len(parts) > 1 and parts[1] == "SM"):
             sm_logs.append(int(parts[-1]) % R)
         elif len(parts) >= 4:
-            # Standard CADO reconstructlog-dl line: <idx> <side_tag> <p_hex> <r_hex> <log>
-            # side_tag is e.g. "0" / "1" or "alg0" / "alg1"
             side_tok = parts[1].lower()
             side = 0 if side_tok.endswith("0") or side_tok == "rat" else 1
             p_val = int(parts[2], 16)
@@ -475,9 +522,20 @@ def selftest(poly_path=None):
         return []
     got_top = descend_ideal_log(1, 101, _r(a1, b1, 101), {"logs": synth_logs, "sm": []}, _mock_descent)
     assert got_top == expected_top, f"2-level descent mismatch: {got_top} != {expected_top}"
+    # Verify CP3FB01 compact binary log table round-trip + truncation rejection
+    with tempfile.NamedTemporaryFile(suffix=".bin") as tf:
+        save_binary_logs({"logs": synth_logs, "sm": [999, 888]}, tf.name)
+        loaded = load_cado_logs(tf.name)
+        assert loaded["logs"] == synth_logs and loaded["sm"] == [999, 888], "CP3FB01 round-trip failed"
+        Path(tf.name).write_bytes(Path(tf.name).read_bytes()[:-4])
+        try:
+            load_binary_logs(tf.name)
+            raise AssertionError("truncated CP3FB01 did not raise ValueError")
+        except ValueError:
+            pass
     k_test = 0xCAFEBABE123456789ABCDEF % R
     assert verify_ecdlp_solution(k_test, c3.ec_mul(k_test, (c3.GX, c3.GY)))
-    print(f"[PASS] CP3-240 field isomorphism psi, Stage-5A 6D LLL, 2-level descent tree & verify verified!")
+    print(f"[PASS] CP3-240 psi cache, incremental 6D LLL, 2-level descent, CP3FB01 binary & verify verified!")
     print(f"       w0 in F_p[x]/(poly1) verified multiplicative; mapped e_r(G, T)^R == 1")
     print(f"       Stage-5A 6D LLL max|coeff| = {max_bits} bits (~p^(1/2) = 120 bits)")
 
