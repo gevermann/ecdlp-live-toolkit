@@ -1550,7 +1550,7 @@ def _parse_max_p_bits(val):
 
 
 def _worker_base_cmd(a, cmd_name, per_thr, max_p_bits):
-    rb = a.root_budget if a.root_budget is not None else 9.0
+    rb = a.root_budget if a.root_budget is not None else 14.0
     cmd = [
         sys.executable, "-u", str(Path(__file__).resolve()), cmd_name,
         "--table", str(a.table),
@@ -1702,7 +1702,7 @@ def _serve_worker_protocol(a):
                 tau, gamma, logs, sm_w2, sm_w6, lib,
                 max_p_bits=a.max_p_bits, use_metal=a.metal_5a,
                 split_candidates=a.split_candidates, cancel_ev=ev,
-                root_budget_sec=(a.root_budget if a.root_budget is not None else 9.0),
+                root_budget_sec=(a.root_budget if a.root_budget is not None else 14.0),
             )
             d = ((lp1 * pow(lg_gamma, -1, R)) - e1) % R
             assert ec_mul(d, (GX, GY)) == Q, "recovered d failed d*G == Q!"
@@ -1848,7 +1848,7 @@ def main():
     p1.add_argument("--portfolio", type=int, default=1, help="Run N parallel independent-seed workers and take first solution")
     p1.add_argument("--gpus", type=str, default=None, help="Comma-separated CUDA GPU IDs for portfolio workers (e.g. 0,1,2,3)")
     p1.add_argument("--no-smt", action="store_true", help="Pin portfolio workers to physical cores only (disable SMT siblings)")
-    p1.add_argument("--root-budget", type=float, default=None, help="Per-root Stage-5B timeout in seconds (default 14s single, 9s portfolio)")
+    p1.add_argument("--root-budget", type=float, default=None, help="Per-root Stage-5B timeout in seconds (default 14s)")
     p1.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU Stage 5B 4D sieve")
     p1.add_argument("--metal-5a", action="store_true", help="Also enable Metal/CUDA GPU Stage 5A pre-filter")
     p1.add_argument("--split-candidates", type=int, default=None, help="Best-of-K Stage 5A splits to evaluate")
@@ -1859,7 +1859,7 @@ def main():
     p2.add_argument("--portfolio", type=int, default=1, help="Run N warm parallel independent-seed workers and take first solution")
     p2.add_argument("--gpus", type=str, default=None, help="Comma-separated CUDA GPU IDs for portfolio workers (e.g. 0,1,2,3)")
     p2.add_argument("--no-smt", action="store_true", help="Pin portfolio workers to physical cores only (disable SMT siblings)")
-    p2.add_argument("--root-budget", type=float, default=None, help="Per-root Stage-5B timeout in seconds (default 14s single, 9s portfolio)")
+    p2.add_argument("--root-budget", type=float, default=None, help="Per-root Stage-5B timeout in seconds (default 14s)")
     p2.add_argument("--worker-protocol", action="store_true", help=argparse.SUPPRESS)
     p2.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU Stage 5B 4D sieve")
     p2.add_argument("--metal-5a", action="store_true", help="Also enable Metal/CUDA GPU Stage 5A pre-filter")
