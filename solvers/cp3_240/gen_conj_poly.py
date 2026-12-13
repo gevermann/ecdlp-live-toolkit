@@ -82,19 +82,38 @@ def _small_primes(limit=200):
 SMALL_PRIMES = _small_primes(200)
 
 
+def _prime_divisors(n):
+    divs = []
+    d = 2
+    while d * d <= n:
+        if n % d == 0:
+            divs.append(d)
+            while n % d == 0:
+                n //= d
+        d += 1
+    if n > 1:
+        divs.append(n)
+    return divs
+
+
 def is_irred_over_q_monic(coeffs):
-    """Sufficient proof that a monic polynomial is irreducible over Q: irreducible mod some small prime."""
+    """Sufficient proof that a monic polynomial is irreducible over Q: irreducible mod some prime <= 200.
+
+    Note: this is a one-sided test (no false positives, possible false negatives if the Galois group
+    contains no deg-cycle or no witnessing prime lies below 200).
+    """
     deg = len(coeffs) - 1
-    assert coeffs[-1] == 1
+    assert coeffs[-1] == 1 and deg >= 2
+    check_ks = {deg // q for q in _prime_divisors(deg)}
     for l in SMALL_PRIMES:
         f_mod = [c % l for c in coeffs]
         # Rabin irreducibility test mod l:
-        # 1) x^{l^deg} == x mod f_mod
-        # 2) gcd(f_mod, x^{l^{deg//q}} - x) == 1 for each prime divisor q of deg
+        # 1) gcd(f_mod, x^{l^{deg//q}} - x) == 1 for every prime divisor q of deg
+        # 2) x^{l^deg} == x mod f_mod
         xp = [0, 1]
         for k in range(1, deg + 1):
             xp = c3._poly_powmod(xp, l, f_mod, l)
-            if k in (deg // 2, deg // 3) and deg % k == 0:
+            if k in check_ks:
                 diff = list(xp)
                 if len(diff) < 2:
                     diff += [0] * (2 - len(diff))
@@ -114,7 +133,11 @@ def is_irred_over_q_monic(coeffs):
 
 
 def approx_alpha(coeffs, primes=SMALL_PRIMES):
-    """Approximate Murphy alpha(f) over primes <= 200 (negative is better)."""
+    """First-order root-property score alpha(f) over primes <= 200 (negative is better).
+
+    Note: uses the standard simple-root approximation roots*p/(p^2 - 1) for primes <= 200
+    (does not compute higher p-adic valuations for ramified/repeated roots).
+    """
     total = 0.0
     lc = coeffs[-1]
     for p in primes:
@@ -124,8 +147,6 @@ def approx_alpha(coeffs, primes=SMALL_PRIMES):
                 roots += 1
         if lc % p == 0:
             roots += 1  # projective root at infinity
-        # Expected valuation of random integer is 1/(p-1); for F(a,b) with (a,b) coprime:
-        # avg val_p(F(a,b)) ~ roots * p / (p^2 - 1) = roots / (p - 1/p)
         avg_val = roots * p / (p * p - 1.0)
         rand_val = 1.0 / (p - 1.0)
         total += (rand_val - avg_val) * math.log(p)
@@ -133,25 +154,30 @@ def approx_alpha(coeffs, primes=SMALL_PRIMES):
 
 
 def poly_log_l2(coeffs):
-    """Rough log of L2 norm of polynomial (skew=1)."""
+    """Log of L2 norm of polynomial (skew=1)."""
     return 0.5 * math.log(sum(c * c for c in coeffs))
 
 
 def find_best_conj_poly(top_k=5):
     candidates = []
-    # Scan small quadratics Q(t) = t^2 + qa*t + qb with disc = qa^2 - 4*qb a QR mod P (and not a square in Z)
+    log_sqrt_p = 0.5 * math.log(P)  # constant baseline (~83.18) subtracted so score is O(1)
+    # Scan quadratics Q(t) = t^2 + qa*t + qb with disc = qa^2 - 4*qb a QR mod P (and not a square in Z)
     g0_list = [
-        [1, 0, 0, 1], [-1, 0, 0, 1],
-        [1, 1, 0, 1], [-1, 1, 0, 1], [1, -1, 0, 1], [-1, -1, 0, 1],
-        [1, 0, 1, 1], [-1, 0, 1, 1], [1, 0, -1, 1], [-1, 0, -1, 1],
-        [2, 0, 0, 1], [-2, 0, 0, 1], [2, 1, 0, 1], [-2, 1, 0, 1],
+        [c0, c1, c2, 1]
+        for c2 in (-1, 0, 1)
+        for c1 in (-2, -1, 0, 1, 2)
+        for c0 in (-2, -1, 1, 2)
     ]
     g1_list = [
-        [0, 1], [1, 1], [-1, 1], [0, 0, 1], [1, 0, 1], [-1, 0, 1],
-        [0, 1, 1], [1, 1, 1], [1, -1, 1],
+        [d0, d1, d2]
+        for d2 in (-1, 0, 1)
+        for d1 in (-1, 0, 1)
+        for d0 in (-1, 0, 1)
+        if (d0 or d1 or d2) and (d1 or d2)
     ]
-    for qa in range(-3, 4):
-        for qb in range(-10, 11):
+    p60 = _small_primes(60)
+    for qa in range(-4, 5):
+        for qb in range(-12, 13):
             disc = qa * qa - 4 * qb
             if disc == 0:
                 continue
@@ -170,26 +196,34 @@ def find_best_conj_poly(top_k=5):
             g_bits = max(abs(b0).bit_length(), abs(b1).bit_length())
             for g0 in g0_list:
                 for g1 in g1_list:
+                    f = poly_add_z(poly_mul_z(g0, g0), poly_mul_z(g0, g1), 1, qa)
+                    f = poly_add_z(f, poly_mul_z(g1, g1), 1, qb)
+                    if len(f) != 7 or f[6] != 1 or f[0] == 0:
+                        continue
+                    lf = poly_log_l2(f)
+                    af60 = approx_alpha(f, p60)
+                    if lf + af60 > 3.2:
+                        continue
                     g = poly_add_z(g0, g1, b1, -b0)
                     if g[-1] < 0:
                         g = [-c for c in g]
-                    if not is_irred_mod_p([c % P for c in g], P):
+                    if g[0] == 0 or g[-1] == 0:
                         continue
-                    f = poly_add_z(poly_mul_z(g0, g0), poly_mul_z(g0, g1), 1, qa)
-                    f = poly_add_z(f, poly_mul_z(g1, g1), 1, qb)
-                    if len(f) != 7 or f[6] != 1:
+                    lg = poly_log_l2(g)
+                    ag60 = approx_alpha(g, p60)
+                    if (lf + af60) + (lg - log_sqrt_p + ag60) > 2.2:
                         continue
                     rem = c3._poly_mod([c % P for c in f], [c % P for c in g], P)
                     if any(rem):
                         continue
                     if not is_irred_over_q_monic(f):
                         continue
+                    if not is_irred_mod_p([c % P for c in g], P):
+                        continue
                     af = approx_alpha(f)
                     ag = approx_alpha(g)
-                    lf = poly_log_l2(f)
-                    lg = poly_log_l2(g)
-                    # Combined log-size + alpha score (lower is better)
-                    score = (lf + af) + (lg + ag)
+                    # Normalized log-size + alpha score (baseline log(sqrt(P)) subtracted so alpha and size are balanced)
+                    score = (lf + af) + (lg - log_sqrt_p + ag)
                     candidates.append((score, af, ag, max(abs(c) for c in f), g_bits, qa, qb, f, g))
     candidates.sort(key=lambda x: x[0])
     return candidates[:top_k]
@@ -197,16 +231,17 @@ def find_best_conj_poly(top_k=5):
 
 def main():
     import argparse
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--top", type=int, default=1)
-    ap.add_argument("--out", type=str, default="")
+    ap = argparse.ArgumentParser(description="CP3-240 Conjugation polynomial selector")
+    ap.add_argument("--top", type=int, default=1, help="Number of top candidates to print")
+    ap.add_argument("--out", type=str, default="", help="Write the #1 ranked polynomial to this .poly file")
     args = ap.parse_args()
     top = find_best_conj_poly(top_k=max(args.top, 5))
     assert top, "no conjugation polynomial found"
     for idx, (score, af, ag, f_inf, g_bits, qa, qb, f, g) in enumerate(top[:args.top]):
         text = (
             f"# CP3-240 Conjugation poly #{idx+1}: Q(t)=t^2+({qa})t+({qb}), "
-            f"score={score:.2f}, alpha_f={af:.2f}, alpha_g={ag:.2f}, |f|_inf={f_inf}, g_bits={g_bits}\n"
+            f"rel_score={score:.2f}, alpha_f={af:.2f}, alpha_g={ag:.2f}, |f|_inf={f_inf}, g_bits={g_bits}\n"
+            f"# Non-linear irreducible g mod n (Conjugation k=3); CADO-NFS las: -sqside 1 -I 12 -lpb0 29 -lpb1 30 -mfb0 87 -mfb1 90\n"
             f"n: {P}\n"
             f"skew: 1.0\n"
             f"poly0: {','.join(str(x) for x in f)}\n"
