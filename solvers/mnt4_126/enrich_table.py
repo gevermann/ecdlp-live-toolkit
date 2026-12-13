@@ -25,8 +25,10 @@ from collections import defaultdict, deque
 import ctypes
 import math
 import os
+import queue
 import struct
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -246,13 +248,14 @@ def run_harvest(a, logs, sm_w2, sm_w6, lib, extra_path: Path):
     t0 = time.time()
     last_log = t0
 
-    # Collect known small side=0 ideals from the loaded table to sweep as fresh small-norm lattices
+    # Collect known small ideals from the loaded table to sweep as fresh small-norm lattices
+    h_side = int(a.harvest_side)
     known_q = sorted(
-        (rk for rk in logs.keys() if rk[0] == 0 and a.start_q <= rk[1] <= a.max_q),
+        (rk for rk in logs.keys() if rk[0] == h_side and a.start_q <= rk[1] <= a.max_q),
         key=lambda rk: rk[1],
     )
     print(
-        f"[harvest] starting: lim={lim:,} threads={a.threads} known_q={len(known_q):,} "
+        f"[harvest] starting: side={h_side} lim={lim:,} threads={a.threads} known_q={len(known_q):,} "
         f"(q in [{a.start_q:,}, {a.max_q:,}]) -> {extra_path}",
         flush=True,
     )
@@ -262,7 +265,7 @@ def run_harvest(a, logs, sm_w2, sm_w6, lib, extra_path: Path):
         if a.start_q <= 1:
             I4 = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
             _process_harvest_batch(
-                I4, (512, 128, 12, 12), 34, 6, 0, 1, lim, 12000, 65536,
+                I4, (512, 128, 12, 12), 34, 6, 0, 1, lim, 6000, 65536,
                 logs, sm_w2, sm_w6, lib, a.threads, pending, a.max_pending, ef, stats, a.max_ideals,
             )
             ef.flush()
@@ -274,27 +277,111 @@ def run_harvest(a, logs, sm_w2, sm_w6, lib, extra_path: Path):
                 flush=True,
             )
 
-        # Phase 1: sweep known small side=0 special-q lattices (infinite supply of fresh tiny norms)
-        for qi, rk in enumerate(known_q, 1):
-            if a.max_ideals and stats["added"] >= a.max_ideals:
-                break
-            side, q, wq, rq = rk
-            B = sm.lll_4d_q(q, wq, rq)
-            _process_harvest_batch(
-                B, (64, 48, 24, 16), 38, 6, side, q, lim, 4000, 4096,
-                logs, sm_w2, sm_w6, lib, a.threads, pending, a.max_pending, ef, stats, a.max_ideals,
-            )
-            now = time.time()
-            if qi % 10 == 0 or now - last_log >= 15.0:
-                ef.flush()
-                last_log = now
-                el = now - t0
-                print(
-                    f"[harvest] q#{qi:,} (q={q:,}): +{stats['added']:,} ideals ({stats['added']/el:.1f}/s, "
-                    f"cascade={stats['cascaded']:,}, smooth={stats['smooth']:,}, checked={stats['checked']:,}, "
-                    f"pending_keys={len(pending):,}, total={len(logs):,})",
-                    flush=True,
-                )
+        # Phase 1: pipelined GPU sieve + CPU filter/cascade over known small special-q lattices
+        mult = 256.0 if h_side == 1 else 16.0
+        tg, tf = (38, 0) if h_side == 1 else (40, 6)
+        H0, H1, H2, H3 = 96, 48, 32, 24
+        max_out = 8192
+        rho_steps = 6000
+        q_pipe = queue.Queue(maxsize=2)
+        stop_ev = threading.Event()
+
+        def _sieve_producer():
+            try:
+                for qi, rk in enumerate(known_q, 1):
+                    if stop_ev.is_set():
+                        break
+                    side, q, wq, rq = rk
+                    B_flat = (ctypes.c_int64 * 16)()
+                    if hasattr(lib, "mnt4_lll_4d_q") and lib.mnt4_lll_4d_q(
+                        ctypes.c_uint64(q), ctypes.c_uint64(wq), ctypes.c_uint64(rq), ctypes.c_double(mult), B_flat
+                    ) == 1:
+                        pass
+                    else:
+                        B = sm.lll_4d_q(q, wq, rq, mult=mult)
+                        B_flat = (ctypes.c_int64 * 16)(*[B[i][j] for i in range(4) for j in range(4)])
+                    out_buf = (ctypes.c_int64 * (4 * max_out))()
+                    nc = lib.mnt4_sieve_4d(B_flat, H0, H1, H2, H3, tg, tf, max_out, a.threads, out_buf)
+                    q_pipe.put((qi, side, q, out_buf, nc))
+            finally:
+                q_pipe.put(None)
+
+        prod_thr = threading.Thread(target=_sieve_producer, daemon=True)
+        prod_thr.start()
+        try:
+            while True:
+                item = q_pipe.get()
+                if item is None:
+                    break
+                qi, side, q, out_buf, nc = item
+                if nc > 0:
+                    filt_buf = (ctypes.c_int64 * (4 * nc))()
+                    nf_ok = lib.mnt4_filter_5b_batch(
+                        out_buf, nc, side, ctypes.c_uint64(q), ctypes.c_uint64(lim), ctypes.c_uint64(lim),
+                        rho_steps, 0, a.threads, filt_buf,
+                    )
+                    stats["sieved"] += nc
+                    stats["smooth"] += nf_ok
+                    for idx in range(nf_ok):
+                        c0, c1, d0, d1 = filt_buf[idx*4], filt_buf[idx*4+1], filt_buf[idx*4+2], filt_buf[idx*4+3]
+                        ng, nf = sm.eval_norms(c0, c1, d0, d1)
+                        f_id = sm.factor_ideals(c0, c1, d0, d1, 1, nf, lim, lib=lib, rho_steps=rho_steps)
+                        if f_id is None:
+                            continue
+                        g_id = sm.factor_ideals(c0, c1, d0, d1, 0, ng, lim, lib=lib, rho_steps=rho_steps)
+                        if g_id is None:
+                            continue
+                        coeffs = {}
+                        for k, jp, exp in g_id:
+                            coeffs[k] = (coeffs.get(k, 0) + exp * sm.W4_POW[jp]) % sm.R
+                        for k, jp, exp in f_id:
+                            coeffs[k] = (coeffs.get(k, 0) - exp * sm.W4_POW[jp]) % sm.R
+                        s2, s6 = sm.sm_lf_26(c0, c1, d0, d1)
+                        rhs = (s2 * sm_w2 + s6 * sm_w6) % sm.R
+                        missing = []
+                        for k, c in coeffs.items():
+                            if c == 0:
+                                continue
+                            v = logs.get(k)
+                            if v is not None:
+                                rhs = (rhs - c * v) % sm.R
+                            else:
+                                missing.append((k, c))
+                        nm = len(missing)
+                        if nm == 0:
+                            if rhs != 0:
+                                raise RuntimeError(f"0-missing relation check failed at {(c0, c1, d0, d1)}: rhs={rhs:#x}")
+                            stats["checked"] += 1
+                        elif nm == 1:
+                            k0, c0_coef = missing[0]
+                            if k0[1] <= MAX_STORABLE_ELL:
+                                val = (rhs * pow(c0_coef, -1, sm.R)) % sm.R
+                                _record_and_cascade(k0, val, logs, pending, ef, stats, a.max_ideals)
+                                if a.max_ideals and stats["added"] >= a.max_ideals:
+                                    break
+                        elif nm == 2 and stats["pending_edges"] < a.max_pending:
+                            (k0, c0_coef), (k1, c1_coef) = missing
+                            if k0[1] <= MAX_STORABLE_ELL and k1[1] <= MAX_STORABLE_ELL:
+                                pending[k0].append((k1, c0_coef, c1_coef, rhs))
+                                pending[k1].append((k0, c1_coef, c0_coef, rhs))
+                                stats["pending_edges"] += 1
+                if a.max_ideals and stats["added"] >= a.max_ideals:
+                    stop_ev.set()
+                    break
+                now = time.time()
+                if qi % 10 == 0 or now - last_log >= 15.0:
+                    ef.flush()
+                    last_log = now
+                    el = now - t0
+                    print(
+                        f"[harvest] q#{qi:,} (q={q:,}): +{stats['added']:,} ideals ({stats['added']/el:.1f}/s, "
+                        f"cascade={stats['cascaded']:,}, smooth={stats['smooth']:,}, checked={stats['checked']:,}, "
+                        f"pending_keys={len(pending):,}, total={len(logs):,})",
+                        flush=True,
+                    )
+        finally:
+            stop_ev.set()
+            prod_thr.join(timeout=5.0)
         ef.flush()
 
     el = time.time() - t0
@@ -340,14 +427,16 @@ def main():
     ap = argparse.ArgumentParser(description="Enrich MNT4-126 STNFS log table with missing ideals")
     ap.add_argument("--mode", choices=("harvest", "targeted"), default="harvest")
     ap.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
-    ap.add_argument("--lim", type=int, default=1 << 28, help="Max prime bound for harvested ideals (harvest mode)")
+    ap.add_argument("--lim", type=int, default=1 << 30, help="Max prime bound for harvested ideals (harvest mode)")
+    ap.add_argument("--harvest-side", choices=("0", "1"), default="1", help="Known special-q side to sweep in harvest mode")
     ap.add_argument("--start-q", type=int, default=0, help="Min known special-q to sweep (0 includes I_4 box)")
-    ap.add_argument("--max-q", type=int, default=1 << 22, help="Max known special-q to sweep (harvest mode)")
+    ap.add_argument("--max-q", type=int, default=1 << 23, help="Max known special-q to sweep (harvest mode)")
     ap.add_argument("--max-pending", type=int, default=400_000, help="Max 2-missing relations cached for snowball")
     ap.add_argument("--min-p", type=int, default=1 << 23, help="Min prime (targeted mode)")
     ap.add_argument("--max-p", type=int, default=1 << 27, help="Max prime (targeted mode)")
     ap.add_argument("--side", choices=("both", "0", "1"), default="both", help="Ideal side (targeted mode)")
     ap.add_argument("--threads", type=int, default=max(2, (os.cpu_count() or 8) - 2))
+    ap.add_argument("--metal", action="store_true", help="Use Apple Metal GPU 4D sieve (when available)")
     ap.add_argument("--max-ideals", type=int, default=0, help="Stop after adding N ideals (0 = unlimited)")
     ap.add_argument("--nice", type=int, default=15)
     a = ap.parse_args()
@@ -358,7 +447,7 @@ def main():
         pass
 
     logs, sm_w2, sm_w6 = sm.load_table(a.table)
-    lib = sm.load_sieve_lib(use_metal=False)
+    lib = sm.load_sieve_lib(use_metal=a.metal)
     extra_path = a.table.with_suffix(".extra.bin")
     if a.mode == "harvest":
         run_harvest(a, logs, sm_w2, sm_w6, lib, extra_path)

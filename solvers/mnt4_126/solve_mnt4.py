@@ -17,6 +17,7 @@ Usage:
   python3 solvers/mnt4_126/solve_mnt4.py solve <Qx_hex> <Qy_hex> [--table PATH]
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
 import json
 import math
@@ -26,6 +27,7 @@ import secrets
 import struct
 import subprocess
 import sys
+import threading
 import time
 from fractions import Fraction
 from pathlib import Path
@@ -353,8 +355,7 @@ def factor_ideals_deg3_f(v, nf, max_p_lim, lib=None):
         s29 = sqrt_mod(29, ell)
         s_m3 = sqrt_mod(-3, ell)
         if s_m3 is None:
-            if exp % 2 != 0: return None
-            continue
+            return None
         inv2 = (ell + 1) // 2
         w0 = ((1 + s29) * inv2) % ell; w1 = (1 - w0) % ell
         hits = []
@@ -449,13 +450,35 @@ def factor_ideals(c0, c1, d0, d1, side, nv, max_p_lim, lib=None, rho_steps=None)
             tl = (17 - 5 * wl) % ell
             ok = ((rx * rx - X_PARAM * tl) % ell == 0) if side == 0 else ((pow(rx, 4, ell) + tl * rx * rx + tl * tl) % ell == 0)
             if ok: hits.append((wl, rx))
-        if len(hits) == 1:
-            rk, jp = canon_orbit_c4(side, ell, hits[0][0], hits[0][1])
-            out.append((rk, jp, exp))
-        elif len(hits) == exp:
+        if len(hits) == exp:
             for hw, hr in hits:
                 rk, jp = canon_orbit_c4(side, ell, hw, hr)
                 out.append((rk, jp, 1))
+        elif len(hits) == 1 and exp == 2:
+            # Verify true valuation >= 2 via 1 Hensel step mod ell^2
+            hw, hr = hits[0]
+            ell2 = ell * ell
+            fw = (hw * hw - hw - 7) % ell2
+            hw2 = (hw - fw * pow(2 * hw - 1, -1, ell)) % ell2
+            tl2 = (17 - 5 * hw2) % ell2
+            if side == 0:
+                gx = (hr * hr - X_PARAM * tl2) % ell2
+                dgx = (2 * hr) % ell
+                if dgx == 0:
+                    return None
+                hr2 = (hr - gx * pow(dgx, -1, ell)) % ell2
+            else:
+                fx = (pow(hr, 4, ell2) + tl2 * hr * hr + tl2 * tl2) % ell2
+                dfx = (4 * pow(hr, 3, ell) + 2 * (tl2 % ell) * hr) % ell
+                if dfx == 0:
+                    return None
+                hr2 = (hr - fx * pow(dfx, -1, ell)) % ell2
+            v0 = (c0 + c1 * hw2) % ell2
+            v1 = (d0 + d1 * hw2) % ell2
+            if (v0 + hr2 * v1) % ell2 != 0:
+                return None
+            rk, jp = canon_orbit_c4(side, ell, hw, hr)
+            out.append((rk, jp, 2))
         else:
             return None
     return out
@@ -528,10 +551,10 @@ def lll_4d(B, weights=(1, 1, 1, 1)):
             B[k], B[k - 1] = B[k - 1], B[k]; Bo, mu, Bn = gs(); k = max(k - 1, 1)
     return B
 
-def lll_4d_q(q, wq, rq):
+def lll_4d_q(q, wq, rq, mult=16.0):
     """Weighted 4D LLL for special-q ideal (q, w - wq, x - rq)."""
     w1 = (1.0 + math.sqrt(29.0)) * 0.5; w2 = (1.0 - math.sqrt(29.0)) * 0.5
-    st1 = 16.0 * math.sqrt(17.0 - 5.0 * w1); st2 = 16.0 * math.sqrt(17.0 - 5.0 * w2)
+    st1 = mult * math.sqrt(17.0 - 5.0 * w1); st2 = mult * math.sqrt(17.0 - 5.0 * w2)
     SH = 1 << 24
     W1, W2 = int(round(w1 * SH)), int(round(w2 * SH))
     S1, S2 = int(round(st1 * SH)), int(round(st2 * SH))
@@ -803,6 +826,12 @@ def load_sieve_lib(use_metal=True):
         ctypes.POINTER(ctypes.c_int64),
     ]
     lib.mnt4_filter_5b.restype = ctypes.c_int
+    if hasattr(lib, "mnt4_lll_4d_q"):
+        lib.mnt4_lll_4d_q.argtypes = [
+            ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+            ctypes.c_double, ctypes.POINTER(ctypes.c_int64),
+        ]
+        lib.mnt4_lll_4d_q.restype = ctypes.c_int
     if hasattr(lib, "mnt4_filter_5b_batch"):
         lib.mnt4_filter_5b_batch.argtypes = [
             ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_int,
@@ -890,12 +919,14 @@ def load_table(table_path: Path):
     return logs, sm_w2, sm_w6
 
 
-def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=None, deadline=None):
+def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=None, deadline=None, nthreads=None, cancel_ev=None):
     if rk in logs:
         return logs[rk]
+    if cancel_ev is not None and cancel_ev.is_set():
+        raise RuntimeError(f"cancelled at {rk}")
     if deadline is not None and time.time() > deadline:
         raise TimeoutError(f"timeout descending {rk}")
-    if depth > 5:
+    if depth > 4:
         raise RuntimeError(f"max depth at {rk}")
     if visiting is None:
         visiting = set()
@@ -905,54 +936,122 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
         raise RuntimeError(f"skip/cycle at {rk}")
     visiting.add(rk)
     side, q, wq, rq = rk
-    B = lll_4d_q(q, wq, rq)
-    B_flat = (ctypes.c_int64 * 16)(*[B[i][j] for i in range(4) for j in range(4)])
-    nthreads = os.cpu_count() or 4
-    # Progressively widen sieve box with side-aware thresholds: (H0, H1, H2, H3, tg, tf, max_out)
+    if nthreads is None:
+        nthreads = os.cpu_count() or 4
+    # Progressively widen sieve box with side-aware thresholds: (H0, H1, H2, H3, tg, tf, max_out, mult)
     if side == 1:
-        if q < (1 << 32):
-            box_configs = [(64, 32, 32, 24, 38, 6, 1024), (96, 48, 48, 32, 44, 8, 2048)]
+        if q < (1 << 30):
+            box_configs = [(64, 32, 32, 24, 38, 0, 2048, 16.0), (96, 48, 48, 32, 42, 0, 4096, 256.0)]
+            if depth <= 2:
+                box_configs.append((160, 80, 80, 40, 48, 0, 8192, 256.0))
+                box_configs.append((160, 80, 80, 40, 48, 0, 8192, 16.0))
+            if depth == 0:
+                box_configs.append((256, 96, 96, 48, 52, 0, 8192, 256.0))
+        elif q < (1 << 32):
+            box_configs = [(96, 48, 48, 32, 42, 0, 4096, 256.0), (160, 80, 80, 40, 48, 0, 8192, 256.0)]
+            if depth <= 2:
+                box_configs.append((160, 80, 80, 40, 48, 0, 8192, 16.0))
+            if depth == 0:
+                box_configs.append((256, 96, 96, 48, 52, 0, 8192, 256.0))
         elif q < (1 << 36):
-            box_configs = [(96, 48, 48, 32, 46, 10, 4096), (128, 64, 64, 32, 50, 10, 4096)]
+            box_configs = [(128, 64, 64, 32, 46, 0, 4096, 256.0), (160, 80, 80, 40, 50, 0, 8192, 256.0)]
+            if depth <= 1:
+                box_configs.append((256, 96, 96, 48, 54, 0, 8192, 256.0))
             if depth == 0:
-                box_configs.append((160, 80, 80, 40, 54, 12, 8192))
-                box_configs.append((256, 96, 96, 48, 58, 14, 8192))
+                box_configs.append((256, 96, 96, 48, 54, 6, 8192, 16.0))
         else:
-            box_configs = [(128, 64, 64, 32, 52, 12, 4096)]
+            box_configs = [(128, 64, 64, 32, 46, 0, 4096, 256.0), (160, 80, 80, 40, 50, 0, 8192, 256.0)]
+            if depth <= 1:
+                box_configs.append((256, 96, 96, 48, 54, 0, 8192, 256.0))
             if depth == 0:
-                box_configs.append((160, 80, 80, 40, 56, 14, 8192))
-                box_configs.append((256, 96, 96, 48, 58, 14, 8192))
+                box_configs.append((256, 96, 96, 48, 54, 6, 8192, 16.0))
     else:
         if q < (1 << 32):
-            box_configs = [(64, 32, 32, 24, 38, 8, 1024), (96, 48, 48, 32, 44, 12, 2048)]
-        else:
-            box_configs = [(128, 64, 64, 32, 50, 14, 4096)]
+            box_configs = [(64, 32, 32, 24, 36, 0, 2048, 16.0), (96, 48, 48, 32, 40, 0, 4096, 16.0)]
+            if depth <= 2:
+                box_configs.append((128, 64, 64, 32, 44, 0, 4096, 64.0))
+                box_configs.append((160, 80, 80, 40, 48, 0, 8192, 16.0))
             if depth == 0:
-                box_configs.append((160, 80, 80, 40, 54, 16, 4096))
-                box_configs.append((256, 96, 96, 48, 58, 16, 8192))
+                box_configs.append((256, 96, 96, 48, 52, 0, 8192, 16.0))
+        else:
+            box_configs = [(128, 64, 64, 32, 48, 0, 4096, 16.0), (160, 80, 80, 40, 52, 0, 8192, 16.0)]
+            if depth == 0:
+                box_configs.append((256, 96, 96, 48, 56, 6, 8192, 16.0))
     if side == 1:
-        f_lim = max(1 << 27, q // 2) if q > (1 << 30) else max(1 << 27, int(q * 0.85))
-        g_lim = max(1 << 33, q // 2)
+        if depth == 0:
+            f_lim = min(1 << 34, max(1 << 31, q // 2))
+            g_lim = min(1 << 34, max(1 << 32, q // 2))
+        elif depth == 1:
+            f_lim = min(1 << 32, max(1 << 30, q // 2))
+            g_lim = min(1 << 32, max(1 << 31, q // 2))
+        else:
+            f_lim = 1 << 30
+            g_lim = 1 << 30
     else:
-        c_lim = max(1 << 27, q // 2) if q > (1 << 30) else max(1 << 27, int(q * 0.85))
-        f_lim = g_lim = c_lim
-    max_miss = (4, 3, 2, 1, 1, 0)[depth]
-    max_try = (10, 3, 2, 1, 1, 1)[depth]
+        if depth == 0:
+            g_lim = min(1 << 33, max(1 << 31, q // 2))
+            f_lim = min(1 << 33, max(1 << 31, q // 2))
+        elif depth == 1:
+            g_lim = min(1 << 31, max(1 << 30, q // 2))
+            f_lim = min(1 << 31, max(1 << 30, q // 2))
+        else:
+            g_lim = 1 << 30
+            f_lim = 1 << 30
+    max_miss = (4, 3, 2, 1, 0)[depth]
+    max_try = (6, 3, 2, 2, 1)[depth]
     seen_sets = set()
-    for H0, H1, H2, H3, tg, tf, max_out in box_configs:
-        if deadline is not None and time.time() > deadline:
+    basis_cache = {}
+    all_cands = []
+    tried_keys = set()
+
+    def _finish(c0, c1, d0, d1, g_id, f_id, missing):
+        gl = sum(exp * W4_POW[jp] * logs[k] for k, jp, exp in g_id) % R
+        fl = sum(exp * W4_POW[jp] * logs[k] for k, jp, exp in f_id) % R
+        s2, s6 = sm_lf_26(c0, c1, d0, d1)
+        sm = (s2 * sm_w2 + s6 * sm_w6) % R
+        val = ((fl + sm - gl) % R) if side == 0 else ((gl - fl - sm) % R)
+        logs[rk] = val
+        visiting.remove(rk)
+        print(f"{'  ' * depth}[5B] solved side={side} q={q} (2^{math.log2(q):.1f}) via {len(missing)} child(ren)", file=sys.stderr, flush=True)
+        return val
+
+    # Pass 1: probe boxes for an immediate 0-child table hit before spending time on recursion
+    for bi, (H0, H1, H2, H3, tg, tf, max_out, mult) in enumerate(box_configs):
+        if (deadline is not None and time.time() > deadline) or (cancel_ev is not None and cancel_ev.is_set()):
             break
+        cur_f_lim = max(f_lim, q // 2) if (side == 1 and depth <= 1 and bi >= len(box_configs) - 2) else f_lim
+        cur_g_lim = max(g_lim, 1 << 33, q // 2) if (side == 1 and depth <= 1 and bi >= len(box_configs) - 2) else g_lim
+        if mult not in basis_cache:
+            bf = (ctypes.c_int64 * 16)()
+            if hasattr(lib, "mnt4_lll_4d_q") and lib.mnt4_lll_4d_q(
+                ctypes.c_uint64(q), ctypes.c_uint64(wq), ctypes.c_uint64(rq), ctypes.c_double(mult), bf
+            ) == 1:
+                basis_cache[mult] = bf
+            else:
+                Bm = lll_4d_q(q, wq, rq, mult=mult)
+                basis_cache[mult] = (ctypes.c_int64 * 16)(*[Bm[i][j] for i in range(4) for j in range(4)])
+        B_flat = basis_cache[mult]
         out_buf = (ctypes.c_int64 * (4 * max_out))()
         nc = lib.mnt4_sieve_4d(B_flat, H0, H1, H2, H3, tg, tf, max_out, nthreads, out_buf)
-        if nc == 0:
+        if nc == 0 or (cancel_ev is not None and cancel_ev.is_set()):
             continue
         filt_buf = (ctypes.c_int64 * (4 * nc))()
-        rho_st = 24000
-        nf_ok = lib.mnt4_filter_5b(
-            out_buf, nc, side, ctypes.c_uint64(q), ctypes.c_uint64(f_lim), ctypes.c_uint64(g_lim),
-            rho_st, nthreads, filt_buf,
-        )
-        cands = []
+        if bi == 0:
+            rho_st = 12000 if depth == 0 else 10000
+            mh = 6 if depth == 0 else 5
+        else:
+            rho_st = 24000 if depth <= 1 else 16000
+            mh = 12 if depth <= 1 else 8
+        if hasattr(lib, "mnt4_filter_5b_batch"):
+            nf_ok = lib.mnt4_filter_5b_batch(
+                out_buf, nc, side, ctypes.c_uint64(q), ctypes.c_uint64(cur_f_lim), ctypes.c_uint64(cur_g_lim),
+                rho_st, mh, nthreads, filt_buf,
+            )
+        else:
+            nf_ok = lib.mnt4_filter_5b(
+                out_buf, nc, side, ctypes.c_uint64(q), ctypes.c_uint64(cur_f_lim), ctypes.c_uint64(cur_g_lim),
+                rho_st, nthreads, filt_buf,
+            )
         for idx in range(nf_ok):
             c0, c1, d0, d1 = filt_buf[idx*4], filt_buf[idx*4+1], filt_buf[idx*4+2], filt_buf[idx*4+3]
             if (c0 + c1 * wq) % q == 0 and (d0 + d1 * wq) % q == 0:
@@ -960,45 +1059,49 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
             ng, nf = eval_norms(c0, c1, d0, d1)
             if (ng if side == 0 else nf) % q != 0:
                 continue
-            f_id = factor_ideals(c0, c1, d0, d1, 1, nf // q if side == 1 else nf, f_lim, lib=lib, rho_steps=rho_st)
+            f_id = factor_ideals(c0, c1, d0, d1, 1, nf // q if side == 1 else nf, cur_f_lim, lib=lib, rho_steps=rho_st)
             if f_id is None:
                 continue
             if side == 1 and any(k == rk for k, _, _ in f_id):
                 continue
-            g_id = factor_ideals(c0, c1, d0, d1, 0, ng // q if side == 0 else ng, g_lim, lib=lib, rho_steps=rho_st)
+            g_id = factor_ideals(c0, c1, d0, d1, 0, ng // q if side == 0 else ng, cur_g_lim, lib=lib, rho_steps=rho_st)
             if g_id is None:
                 continue
             if side == 0 and any(k == rk for k, _, _ in g_id):
                 continue
             missing = [k for k, _, _ in g_id + f_id if k not in logs]
             if len(missing) == 0:
-                cands.insert(0, (0, 0, c0, c1, d0, d1, g_id, f_id, missing))
-                break
+                return _finish(c0, c1, d0, d1, g_id, f_id, missing)
             if len(missing) <= max_miss and not any(m in failed or m in visiting for m in missing):
                 mkey = tuple(sorted(missing))
                 if mkey in seen_sets:
                     continue
                 seen_sets.add(mkey)
                 max_m = max(k[1] for k in missing)
-                cands.append((max_m, len(missing), c0, c1, d0, d1, g_id, f_id, missing))
-        cands.sort(key=lambda x: (x[1], x[0]))
-        for _, _, c0, c1, d0, d1, g_id, f_id, missing in cands[:max_try]:
-            try:
-                for mk in sorted(missing, key=lambda m: m[1], reverse=True):
-                    descend_ideal(mk, logs, sm_w2, sm_w6, lib, depth + 1, visiting, failed, deadline)
-            except RuntimeError:
-                continue
-            # Compute log(rk) from g_log - f_log - sm == 0 (mod R)
-            gl = sum(exp * W4_POW[jp] * logs[k] for k, jp, exp in g_id) % R
-            fl = sum(exp * W4_POW[jp] * logs[k] for k, jp, exp in f_id) % R
-            s2, s6 = sm_lf_26(c0, c1, d0, d1)
-            sm = (s2 * sm_w2 + s6 * sm_w6) % R
-            # Target ideal rk has canonical j_pow = 0 (since we built the lattice directly for (wq, rq))
-            val = ((fl + sm - gl) % R) if side == 0 else ((gl - fl - sm) % R)
-            logs[rk] = val
-            visiting.remove(rk)
-            print(f"{'  ' * depth}[5B] solved side={side} q={q} (2^{math.log2(q):.1f}) via {len(missing)} child(ren)", file=sys.stderr, flush=True)
-            return val
+                all_cands.append((len(missing), max_m.bit_length(), max_m, mkey, c0, c1, d0, d1, g_id, f_id, missing))
+        # Early exit from box probing if we already have >= 3 single-child candidates on a non-tiny box
+        if bi >= 1 and sum(1 for c in all_cands if c[0] == 1) >= 3:
+            break
+    # Pass 2: try the globally best candidates (fewest missing children, then smallest max child)
+    all_cands.sort(key=lambda x: (x[0], x[1], x[2]))
+    tried_now = 0
+    for n_miss, _, _, mkey, c0, c1, d0, d1, g_id, f_id, missing in all_cands:
+        if (deadline is not None and time.time() > deadline) or (cancel_ev is not None and cancel_ev.is_set()):
+            break
+        if tried_now >= max_try:
+            break
+        if mkey in tried_keys:
+            continue
+        if any(m in failed or m in visiting for m in missing):
+            continue
+        tried_keys.add(mkey)
+        tried_now += 1
+        try:
+            for mk in sorted(missing, key=lambda m: m[1], reverse=True):
+                descend_ideal(mk, logs, sm_w2, sm_w6, lib, depth + 1, visiting, failed, deadline, nthreads, cancel_ev)
+        except RuntimeError:
+            continue
+        return _finish(c0, c1, d0, d1, g_id, f_id, missing)
     visiting.remove(rk)
     if depth <= 2 and (deadline is None or time.time() <= deadline):
         failed.add(rk)
@@ -1007,12 +1110,22 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
 
 def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True):
     """Compute virtual log of h in G_T relative to the table basis, and return (e, log_prod)."""
+    attempt = 0
     while True:
+        attempt += 1
         e, v, f_ideals = find_initial_split(h, gamma, lib, max_p_bits=max_p_bits, use_metal=use_metal)
+        missing_roots = []
+        seen_roots = set()
+        for rk, _, _ in sorted(f_ideals, key=lambda x: x[0][1], reverse=True):
+            if rk not in logs and rk not in seen_roots:
+                seen_roots.add(rk)
+                missing_roots.append(rk)
+        split_budget = 35.0 if attempt <= 3 else 120.0
+        root_budget = 14.0 if attempt <= 3 else 60.0
+        dl_split = time.time() + split_budget
         try:
-            for rk, _, _ in sorted(f_ideals, key=lambda x: x[0][1], reverse=True):
-                if rk not in logs:
-                    descend_ideal(rk, logs, sm_w2, sm_w6, lib, deadline=time.time() + 180.0)
+            for rk in missing_roots:
+                descend_ideal(rk, logs, sm_w2, sm_w6, lib, deadline=min(dl_split, time.time() + root_budget))
             break
         except (RuntimeError, TimeoutError) as ex:
             print(f"[5B] {ex}; retrying with a fresh 5A split...", file=sys.stderr, flush=True)
@@ -1043,7 +1156,7 @@ def _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, table_path: Path, max_p_bits=
     return lg_gamma
 
 
-def solve_target(qx, qy, table_path: Path, max_p_bits=45, use_metal=True):
+def solve_target(qx, qy, table_path: Path, max_p_bits=45, use_metal=True, use_metal_5a=False):
     Q = (qx, qy)
     assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
     logs, sm_w2, sm_w6 = load_table(table_path)
@@ -1053,7 +1166,7 @@ def solve_target(qx, qy, table_path: Path, max_p_bits=45, use_metal=True):
     tau = tate_pairing(Q, T_pair)
     assert gamma != ((1, 0), (0, 0)), "degenerate pairing"
     lg_gamma = _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, table_path, max_p_bits=max_p_bits)
-    e1, lp1 = log_in_gt(tau, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=max_p_bits, use_metal=use_metal)
+    e1, lp1 = log_in_gt(tau, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=max_p_bits, use_metal=use_metal_5a)
     d = ((lp1 * pow(lg_gamma, -1, R)) - e1) % R
     assert ec_mul(d, (GX, GY)) == Q, "recovered d failed d*G == Q!"
     return d
@@ -1069,11 +1182,13 @@ def main():
     p1.add_argument("qy")
     p1.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
     p1.add_argument("--max-p-bits", type=int, default=41)
-    p1.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU acceleration (Stage 5A & Stage 5B 4D sieve)")
+    p1.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU Stage 5B 4D sieve")
+    p1.add_argument("--metal-5a", action="store_true", help="Also enable Metal GPU Stage 5A pre-filter")
     p2 = sub.add_parser("serve")
     p2.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
     p2.add_argument("--max-p-bits", type=int, default=41)
-    p2.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU acceleration (Stage 5A & Stage 5B 4D sieve)")
+    p2.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU Stage 5B 4D sieve")
+    p2.add_argument("--metal-5a", action="store_true", help="Also enable Metal GPU Stage 5A pre-filter")
     a = ap.parse_args()
 
     if a.cmd == "selftest":
@@ -1091,6 +1206,8 @@ def main():
         T_pair = find_twist_point()
         gamma = tate_pairing((GX, GY), T_pair)
         lg_gamma = _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, a.table, max_p_bits=a.max_p_bits)
+        if hasattr(lib, "mnt4_warmup"):
+            lib.mnt4_warmup()
         print("ready", flush=True)
         for line in sys.stdin:
             parts = line.strip().split()
@@ -1100,14 +1217,14 @@ def main():
             Q = (qx, qy)
             assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
             tau = tate_pairing(Q, T_pair)
-            e1, lp1 = log_in_gt(tau, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=a.max_p_bits, use_metal=a.metal)
+            e1, lp1 = log_in_gt(tau, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=a.max_p_bits, use_metal=a.metal_5a)
             d = ((lp1 * pow(lg_gamma, -1, R)) - e1) % R
             assert ec_mul(d, (GX, GY)) == Q, "recovered d failed d*G == Q!"
             print(f"{d:032x}", flush=True)
         return
 
     t0 = time.time()
-    d = solve_target(int(a.qx, 16), int(a.qy, 16), a.table, max_p_bits=a.max_p_bits, use_metal=a.metal)
+    d = solve_target(int(a.qx, 16), int(a.qy, 16), a.table, max_p_bits=a.max_p_bits, use_metal=a.metal, use_metal_5a=a.metal_5a)
     print(f"[mnt4-126] SOLVED in {time.time() - t0:.2f}s: d={d:032x}", file=sys.stderr)
     print(f"{d:032x}")
 

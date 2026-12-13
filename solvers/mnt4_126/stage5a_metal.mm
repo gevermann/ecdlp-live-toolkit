@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 struct SplitPrimeHost {
@@ -86,6 +87,7 @@ static size_t g_out_cap = 0;
 static size_t g_pg_cap = 0;
 static size_t g_pf_cap = 0;
 static size_t g_s4d_out_cap = 0;
+static std::mutex g_s4d_mtx;
 static uint32_t g_n_primes = 0;
 static uint32_t g_n_combos = 0;
 static bool g_metal_tried = false;
@@ -368,6 +370,7 @@ extern "C" int mnt4_metal_sieve_4d(const int64_t *B_flat,
     if (!g_metal_ok || !g_pso_sieve4d || max_out <= 0) return -1;
     int L0 = 2 * H0;
     if (L0 <= 0 || L0 > 1024 || n_pg <= 0 || n_pg > 4096 || H2 <= 0 || H3 <= 0) return -1;
+    std::lock_guard<std::mutex> lock(g_s4d_mtx);
     @autoreleasepool {
         size_t need_pg = (size_t)n_pg * sizeof(ProjIdealGPUHost);
         if (need_pg > g_pg_cap) {
