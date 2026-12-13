@@ -25,20 +25,21 @@ On `ecdlp.live` (`v4.15.1+`), wall-clock `solveMs` is stamped on POST body arriv
 
 ## 2. Blackwell (`sm_120`) CUDA Microarchitecture (`solvers/pre80/pre80.cu`)
 
-`pre80.cu` implements Bernstein–Lange precomputed Pollard's rho over $p = 2^{80} - 65$ (`a = -3`, negation map $\pm P$) and reaches **`30.41 Gsteps/s`** on a single RTX 5090 (`28.63 Gs/s` at `W=4`):
+`pre80.cu` implements Bernstein–Lange precomputed Pollard's rho over $p = 2^{80} - 65$ (`a = -3`, negation map $\pm P$) and reaches **`60.32 Gsteps/s`** in `bench` on a single RTX 5090 at `--T 87040 --W 4` (600 W card, idle box). `build` is a different workload (it also detects and writes DPs) and runs at `27.9 Gs/s` per GPU at `T=65536, W=4`, vs `17.8 Gs/s` at `W=8`:
 
 ### 2.1 3×32-Bit Inline PTX Crandall Arithmetic
 - Field elements are represented as 3×32-bit limbs `(a, b, c)` with $c < 2^{16}$.
 - **`fmul`:** 3×3 schoolbook multiply using `mul.lo`/`mad.lo.cc`/`madc.hi.cc` with strict early-clobber (`=&r`) constraints, followed by funnel-shift (`__funnelshift_r`) split at bit 80 and 5-IMAD Crandall folding ($2^{80} \equiv 65 \pmod p$).
-- **`fsqr`:** Dedicated 6-product PTX squaring (11 multiplies vs 18 in `fmul`), accelerating both $\lambda^2$ and the 91-op addition-chain `finv` (81 `fsqr` + 10 `fmul` for $p - 2 = 2^7(2^{73} - 1) + 61$).
+- **`fsqr`:** Dedicated 6-product PTX squaring (11 multiplies vs 18 in `fmul`), accelerating $\lambda^2$. The 91-op addition-chain `finv` (81 `fsqr` + 10 `fmul` for $p - 2 = 2^7(2^{73} - 1) + 61$) is no longer on the production path — `kinv_t` replaced it — and remains as the `fieldtest` reference.
 
-### 2.2 32-Group Parallel `block_inv80`
+### 2.2 Product-Tree `block_inv80` + Kaliski Inversion
 - A 128-thread block (4 warps × 32 lanes) batches all `128 × W` walkers into a single block-cooperative Montgomery inversion.
-- Rather than reducing to 1 serial `finv` on lane 0 (161-op serial critical path), each of the **32 lanes of warp 0** multiplies its 4-element column group (`3` muls), runs `finv` **in parallel across all 32 lanes** (`91` ops wall time, zero warp divergence, zero shuffle tree), and unwinds (`6` muls) → **100-op critical path** (+45% throughput on `W=4`, +23% on `W=8`).
+- Lane `L` of warp 0 inverts the four values of threads `L`, `L+32`, `L+64`, `L+96` with a **product tree**: 2 dependent products up, one inversion, 2 down — `4` dependent `fmul`s instead of the `8` of a serial prefix chain.
+- The single inversion is `kinv_t`, a **3×32-bit Kaliski** (binary extended-GCD) inversion in the swapped frame with a `2^-k mod p` fixup table, replacing the 91-op Fermat addition chain.
 
 ### 2.3 Zero-Spill Register Packing & GPU P0 Clock Keepalive
 - Local prefix products `s_lpre[128 * W]` live in shared memory instead of registers.
-- Per-walker `(off, len)` is bit-packed into one `u32` (12-bit `off` + 20-bit `len`, checking `len >= pr.maxlen` before wrap), and `Dx`/`Dy` are loaded only inside `__noinline__ restart_reg`, eliminating spills in `k_serve80<4, 0>` (0 B stack, 0 B spills; selected via `--W 4`, default `--W 8`).
+- Per-walker `(off, len)` is bit-packed into one `u32` (12-bit `off` + 20-bit `len`, checking `len >= pr.maxlen` before wrap), and `Dx`/`Dy` are loaded only inside `__noinline__ restart_reg`, eliminating spills in `k_serve80<4, 0>` (0 B stack, 0 B spills; `--W 4` is the default for `serve`, `selftest`, `bench` and `build`).
 - While `serve` waits on `stdin`, `poll(&pfd, 1, 50)` launches a tiny 1-block `k_keepalive80` kernel every 50 ms so NVIDIA boost clocks never drop to P8 idle before `T0`.
 
 ### 2.4 First-Passage Queueing Geometry (`T × W`)
@@ -46,7 +47,7 @@ With a `23.9 GiB` (`25.7 GB`) table ($N_T = 3.21\times 10^9$ entries, `DPB=16`, 
 
 $$P(T_{\text{solve}} > t) = \exp\!\left(-\lambda\left(t - \frac{1 - e^{-\mu t}}{\mu}\right)\right), \quad \lambda = \frac{R}{\mu_{\text{coll}}}, \quad \mu = \frac{R}{K L}.$$
 
-In the short-time regime ($\mu t \ll 1$), median solve time scales as $p_{50} \propto \sqrt{K} / R$ (independent of $L$ for fixed $N_T$). Over-parallelizing (`T=87040, W=8`, 696k walkers/GPU) inflates the DP-arrival transient (`667 ms` on 4 GPUs), whereas under-parallelizing (`T=21760, W=4`, 1 block/SM) exposes the `block_inv80` barrier stall (`8.37 Gs/s`). On RTX 5090 (170 SMs), **`--T 87040 --W 4`** (`28.63 Gs/s`, 4 blocks/SM) minimizes $\sqrt{K}/R$, giving **`148 ms` mean / `55 ms` min** in `selftest` (synthetic keys, warm GPUs) across 8× RTX 5090s. The best live solve so far is `701 ms` wall-clock / `230 ms` compute; live runs add beacon fetch, Q derivation, cold-start and network time.
+In the short-time regime ($\mu t \ll 1$), median solve time scales as $p_{50} \propto \sqrt{K} / R$ (independent of $L$ for fixed $N_T$). Over-parallelizing (`T=87040, W=8`, 696k walkers/GPU) inflated the DP-arrival transient (`667 ms` on 4 GPUs) on the earlier kernel, whereas under-parallelizing (`T=21760, W=4`, 1 block/SM) exposes the `block_inv80` barrier stall (`8.37 Gs/s`). On RTX 5090 (170 SMs), **`--T 87040 --W 4`** (`60.32 Gs/s` in `bench`, 4 blocks/SM) minimizes $\sqrt{K}/R$, giving **`67.5 ms` mean** in `selftest` over 40 random solves (synthetic keys, warm GPUs, sidecar present) across 8× RTX 5090s. The `148 ms` previously quoted here was the earlier kernel without a sidecar. The best live solve so far is `701 ms` wall-clock / `230 ms` compute; live runs add beacon fetch, Q derivation, cold-start and network time.
 
 ### 2.5 12-Byte `(full_x, scalar)` Sidecar (`~50 ms → ~6 ms` Replay)
 - Standard `pre80.bin` stores 8 bytes/entry (`(mid32 << 32) | id`). Because walkers hit table trails in proportion to trail length (size-biased mean $2L \approx 131\text{k}$ steps), replaying the table trail on CPU takes ~45–60 ms (up to ~150 ms p99).

@@ -1,9 +1,9 @@
 // Multi-GPU CUDA precomputed (Bernstein-Lange) Pollard rho for ecdlp-80 (p = 2^80 - 65).
-// Walk- and table-compatible with solvers/pre80/pre80.metal + pre80.m (pre80.bin).
+// 100% walk- and table-compatible with solvers/pre80/pre80.metal + pre80.m (pre80.bin).
 // Blackwell (sm_120) optimized:
 //   - 3x32-bit Crandall PTX (mad.lo.cc.u32 / madc.hi.cc.u32) fmul & fsqr (~2x faster ALU)
-//   - Shared-memory lpre[128*W] eliminates register spills in k_serve80<8>
-//   - 2-level Block-Cooperative Inversion (1 finv per 128*W = 1024 walkers)
+//   - Shared-memory lpre[128*W] eliminates register spills in k_serve80<4> (W=4 is the default)
+//   - Product-tree block_inv80: 1 Kaliski kinv_t per warp-0 lane, 4 walkers each (128*W per block)
 //   - Binary-search on-GPU VRAM table lookup + multi-GPU serve + pre-ready warmup
 //   - Built-in GPU `build` (multi-session; refuses to overwrite an existing shard) + `finalize` + `selftest`
 //
@@ -15,7 +15,7 @@
 //   pre80 finalize <raw_or_dir_files...> <out_table>
 //   pre80 selftest <table> [--devs 0,1,...]
 //   pre80 mkq <table>
-//   pre80 serve <table> [--devs 0,1,...] [--T 87040] [--W 8]
+//   pre80 serve <table> [--devs 0,1,...] [--T 87040] [--W 4]
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -32,8 +32,25 @@
 #include <cuda_runtime.h>
 #include "field80_host.inc"
 
+
 typedef uint32_t u32;
 typedef unsigned long long u64c;
+
+// Tunables come from the environment. atoi() reports no error: it maps "12abc" to 12 and, cast to
+// u32, "-5" to ~4 billion -- which for PRE80_ITERS is indistinguishable from a hang, and for
+// PRE80_T yields T=0. Parse strictly and refuse anything out of range.
+static u32 env_u32(const char *name, u32 def, u32 lo, u32 hi) {
+  const char *v = getenv(name);
+  if (!v || !*v) return def;
+  char *end = NULL;
+  errno = 0;
+  const unsigned long x = strtoul(v, &end, 10);
+  if (errno != 0 || end == v || *end != '\0' || v[0] == '-' || x < lo || x > hi) {
+    fprintf(stderr, "%s must be an integer in [%u, %u]; got \"%s\"\n", name, lo, hi, v);
+    exit(1);
+  }
+  return (u32)x;
+}
 
 static u64 splitmix_r(u64 *st) {
   u64 z = (*st += 0x9E3779B97F4A7C15ULL);
@@ -49,9 +66,10 @@ static u64 splitmix_r(u64 *st) {
 #define DEAD 0xFFFFFFFFu
 
 #define CK(e) do { cudaError_t _e = (e); if (_e != cudaSuccess) { \
-  fprintf(stderr, "pre80: CUDA %s @%d: %s\n", #e, __LINE__, cudaGetErrorString(_e)); exit(2); } } while (0)
+  fprintf(stderr, "pre80_cuda: CUDA %s @%d: %s\n", #e, __LINE__, cudaGetErrorString(_e)); exit(2); } } while (0)
 
 static u128 Dpt_x, Dpt_y, DELTA, GAMMA, BETA;
+static u128 KT80[161];   /* 2^-k mod p for the Kaliski fix-up, 80 <= k <= 160 */
 static u128 alpha_s(u32 s) { u64 st = 0xA1FA80000ULL + s * 7919ULL; u64 h = splitmix_r(&st), l = splitmix_r(&st); return (((u128)h << 64) | l) % N; }
 static u64 dpmask = (1u << DPB) - 1u;
 
@@ -62,13 +80,50 @@ static void setup_curve() {
   for (int k = 0; k < R; k++) { Ma[k] = rndn_det(); Mb[k] = 0; pt M = mul(Ma[k], G); Mx[k] = M.x; My[k] = M.y; }
   DELTA = rndn_det(); GAMMA = rndn_det(); BETA = rndn_det();
   pt D = mul(DELTA, G); Dpt_x = D.x; Dpt_y = D.y;
+  for (int k = 80; k <= 160; k++) { u128 t = 1; for (int i = 0; i < k; i++) t = addm(t, t); KT80[k] = invm(t); }
+}
+/* Host replay inversion: Kaliski almost-inverse (multi-bit shifts, 64-bit tail) and one fix-up product by
+ * KT80[k] = 2^-k mod p.  Same result as the Fermat invm(); EPYC 7642: Fermat 780, this 351 ns; M6: 140 ns.
+ * The table-side replay after a hit is ~131k serial steps, each one point add with one inversion, so this is
+ * most of the replay time. */
+static inline int ctz128h(u128 v) { u64 lo = (u64)v; return lo ? __builtin_ctzll(lo) : 64 + __builtin_ctzll((u64)(v >> 64)); }
+static u128 invm_kal(u128 x) {           /* x in [1, p) */
+  /* Branchy multi-bit Kaliski while u or v needs more than 64 bits, then a branch-free tail on 64-bit u, v in the
+   * swapped frame (u' = |u-v| >> tz, v' = min(u,v), r' = r+s, s' = (u<v ? r : s) << tz, flip on u<v) with mask
+   * selects (gcc turns ternaries on 128-bit values into branches).  EPYC 7642: 510 -> 351 ns, M6: 311 -> 140 ns. */
+  u128 u = P, v = x, r = 0, s = 1;
+  int k = ctz128h(v); v >>= k;
+  while ((u >> 64) | (v >> 64)) {
+    if (u > v) { const u128 d = u - v; const int tz = ctz128h(d); u = d >> tz; r += s; s <<= tz; k += tz; }
+    else { const u128 d = v - u; const int tz = ctz128h(d); v = d >> tz; s += r; r <<= tz; k += tz; }
+  }
+  u64 uu = (u64)u, vv = (u64)v, flip = 0;
+  u64 rl = (u64)r, rh = (u64)(r >> 64), sl = (u64)s, sh = (u64)(s >> 64);
+  while (uu != vv) {
+    const u64 m = -(u64)(uu < vv);
+    const u64 d = ((uu - vv) ^ m) - m;           /* |u - v| */
+    const int tz = __builtin_ctzll(d);
+    const u64 hl = (rl & m) | (sl & ~m), hh = (rh & m) | (sh & ~m);
+    vv ^= (uu ^ vv) & m;                         /* min(u, v) */
+    uu = d >> tz;
+    const u128 msum = (((u128)rh << 64) | rl) + (((u128)sh << 64) | sl);
+    const u128 hs = (((u128)hh << 64) | hl) << tz;
+    rl = (u64)msum; rh = (u64)(msum >> 64); sl = (u64)hs; sh = (u64)(hs >> 64);
+    flip ^= m; k += tz;
+  }
+  u128 rr = flip ? (((u128)sh << 64) | sl) : (((u128)rh << 64) | rl);
+  rr <<= 1; k += 1;
+  if (rr >= P) rr -= P;
+  return mulm(P - rr, KT80[k]);
 }
 static int fstep(u128 *x, u128 *y, u128 *a, u128 *b) {
   unsigned j = hidx(*x);
   for (int t = 0; t < R; t++, j = (j + 1) & (R - 1)) {
     if (Mx[j] == *x) return 0;
-    pt W = add((pt){*x, *y, 0}, (pt){Mx[j], My[j], 0});
-    if (W.inf) return 0;
+    /* affine add of distinct-x points (the equal-x case returned above) with the fast inversion */
+    const u128 l = mulm(subm(My[j], *y), invm_kal(subm(Mx[j], *x)));
+    const u128 x3 = subm(subm(mulm(l, l), *x), Mx[j]);
+    pt W = {x3, subm(mulm(l, subm(*x, x3)), *y), 0};
     u128 na = addn(*a, Ma[j]), nb = addn(*b, Mb[j]), ny = W.y; canon(&ny, &na, &nb);
     if (hidx(W.x) != j) { *x = W.x; *y = ny; *a = na; *b = nb; return 1; }
   }
@@ -181,26 +236,28 @@ __device__ __forceinline__ fe fsub(fe x, fe y) {
 
 __device__ __forceinline__ fe fmul(fe x, fe y) {
   u32 r0, r1, r2, r3, r4;
-  // 3x3 schoolbook multiply in 32-bit IMAD PTX (x.c, y.c < 2^16 -> product < 2^160)
-  asm("mul.lo.u32      %0, %5, %8;\n\t"
-      "mul.hi.u32      %1, %5, %8;\n\t"
-      "mad.lo.cc.u32   %1, %5, %9, %1;\n\t"
-      "madc.hi.u32     %2, %5, %9, 0;\n\t"
-      "mad.lo.cc.u32   %2, %5, %10, %2;\n\t"
-      "madc.hi.u32     %3, %5, %10, 0;\n\t"
-      "mad.lo.cc.u32   %1, %6, %8, %1;\n\t"
-      "madc.hi.cc.u32  %2, %6, %8, %2;\n\t"
-      "madc.hi.cc.u32  %3, %6, %9, %3;\n\t"
-      "addc.u32        %4, 0, 0;\n\t"
-      "mad.lo.cc.u32   %2, %6, %9, %2;\n\t"
-      "madc.lo.cc.u32  %3, %6, %10, %3;\n\t"
-      "madc.hi.u32     %4, %6, %10, %4;\n\t"
-      "mad.lo.cc.u32   %2, %7, %8, %2;\n\t"
-      "madc.hi.cc.u32  %3, %7, %8, %3;\n\t"
-      "addc.u32        %4, %4, 0;\n\t"
-      "mad.lo.cc.u32   %3, %7, %9, %3;\n\t"
-      "madc.hi.u32     %4, %7, %9, %4;\n\t"
-      "mad.lo.u32      %4, %7, %10, %4;"
+  // 3x3 schoolbook product with 64-bit wide multiplies: even-word products land in aligned pairs, the
+  // odd-word and small (x.c / y.c) ones are added with three carry chains (x.c, y.c < 2^16 -> < 2^160)
+  asm("{\n\t.reg .u64 e0, e1, o1, o1b, m, o3;\n\t.reg .u32 l, h;\n\t"
+      "mul.wide.u32 e0, %5, %8;\n\t"
+      "mul.wide.u32 e1, %6, %9;\n\t"
+      "mul.lo.u32 %4, %7, %10;\n\t"
+      "mul.wide.u32 o1, %5, %9;\n\t"
+      "mul.wide.u32 o1b, %6, %8;\n\t"
+      "mul.wide.u32 m, %5, %10;\n\t"
+      "mad.wide.u32 m, %7, %8, m;\n\t"
+      "mul.wide.u32 o3, %6, %10;\n\t"
+      "mad.wide.u32 o3, %7, %9, o3;\n\t"
+      "mov.b64 {%0, %1}, e0;\n\t"
+      "mov.b64 {%2, %3}, e1;\n\t"
+      "mov.b64 {l, h}, o1;\n\t"
+      "add.cc.u32 %1, %1, l;\n\taddc.cc.u32 %2, %2, h;\n\t"
+      "mov.b64 {l, h}, o3;\n\t"
+      "addc.cc.u32 %3, %3, l;\n\taddc.u32 %4, %4, h;\n\t"
+      "mov.b64 {l, h}, o1b;\n\t"
+      "add.cc.u32 %1, %1, l;\n\taddc.cc.u32 %2, %2, h;\n\taddc.cc.u32 %3, %3, 0;\n\taddc.u32 %4, %4, 0;\n\t"
+      "mov.b64 {l, h}, m;\n\t"
+      "add.cc.u32 %2, %2, l;\n\taddc.cc.u32 %3, %3, h;\n\taddc.u32 %4, %4, 0;\n\t}"
       : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3), "=&r"(r4)
       : "r"(x.a), "r"(x.b), "r"(x.c), "r"(y.a), "r"(y.b), "r"(y.c));
   // Split at bit 80: lo = (r0, r1, r2 & 0xFFFF), hi = (r2>>16 | r3<<16, r3>>16 | r4<<16, r4>>16)
@@ -232,6 +289,62 @@ __device__ __forceinline__ fe fmul(fe x, fe y) {
         : "+r"(r0), "+r"(r1), "+r"(lo2) : "r"(ov2));
   }
   return red1(r0, r1, lo2);
+}
+__device__ __forceinline__ fe fmul_lz(fe x, fe y) {
+  u32 r0, r1, r2, r3, r4;
+  // 3x3 schoolbook product with 64-bit wide multiplies: even-word products land in aligned pairs, the
+  // odd-word and small (x.c / y.c) ones are added with three carry chains (x.c, y.c < 2^16 -> < 2^160)
+  asm("{\n\t.reg .u64 e0, e1, o1, o1b, m, o3;\n\t.reg .u32 l, h;\n\t"
+      "mul.wide.u32 e0, %5, %8;\n\t"
+      "mul.wide.u32 e1, %6, %9;\n\t"
+      "mul.lo.u32 %4, %7, %10;\n\t"
+      "mul.wide.u32 o1, %5, %9;\n\t"
+      "mul.wide.u32 o1b, %6, %8;\n\t"
+      "mul.wide.u32 m, %5, %10;\n\t"
+      "mad.wide.u32 m, %7, %8, m;\n\t"
+      "mul.wide.u32 o3, %6, %10;\n\t"
+      "mad.wide.u32 o3, %7, %9, o3;\n\t"
+      "mov.b64 {%0, %1}, e0;\n\t"
+      "mov.b64 {%2, %3}, e1;\n\t"
+      "mov.b64 {l, h}, o1;\n\t"
+      "add.cc.u32 %1, %1, l;\n\taddc.cc.u32 %2, %2, h;\n\t"
+      "mov.b64 {l, h}, o3;\n\t"
+      "addc.cc.u32 %3, %3, l;\n\taddc.u32 %4, %4, h;\n\t"
+      "mov.b64 {l, h}, o1b;\n\t"
+      "add.cc.u32 %1, %1, l;\n\taddc.cc.u32 %2, %2, h;\n\taddc.cc.u32 %3, %3, 0;\n\taddc.u32 %4, %4, 0;\n\t"
+      "mov.b64 {l, h}, m;\n\t"
+      "add.cc.u32 %2, %2, l;\n\taddc.cc.u32 %3, %3, h;\n\taddc.u32 %4, %4, 0;\n\t}"
+      : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3), "=&r"(r4)
+      : "r"(x.a), "r"(x.b), "r"(x.c), "r"(y.a), "r"(y.b), "r"(y.c));
+  // Split at bit 80: lo = (r0, r1, r2 & 0xFFFF), hi = (r2>>16 | r3<<16, r3>>16 | r4<<16, r4>>16)
+  u32 hi0 = __funnelshift_r(r2, r3, 16);
+  u32 hi1 = __funnelshift_r(r3, r4, 16);
+  u32 hi2 = r4 >> 16;
+  u32 lo2 = r2 & 0xFFFFu;
+  u32 c65 = 65u;
+  asm("mad.lo.cc.u32   %0, %3, %6, %0;\n\t"
+      "madc.hi.cc.u32  %1, %3, %6, %1;\n\t"
+      "madc.hi.u32     %2, %4, %6, %2;\n\t"
+      "mad.lo.cc.u32   %1, %4, %6, %1;\n\t"
+      "madc.lo.u32     %2, %5, %6, %2;"
+      : "+r"(r0), "+r"(r1), "+r"(lo2)
+      : "r"(hi0), "r"(hi1), "r"(hi2), "r"(c65));
+  // Fold overflow above bit 80 (lo2 >> 16 <= 67)
+  u32 ov = (lo2 >> 16) * 65u;
+  lo2 &= 0xFFFFu;
+  asm("add.cc.u32  %0, %0, %3;\n\t"
+      "addc.cc.u32 %1, %1, 0;\n\t"
+      "addc.u32    %2, %2, 0;"
+      : "+r"(r0), "+r"(r1), "+r"(lo2) : "r"(ov));
+  if (lo2 >= 0x10000u) {
+    u32 ov2 = (lo2 >> 16) * 65u;
+    lo2 &= 0xFFFFu;
+    asm("add.cc.u32  %0, %0, %3;\n\t"
+        "addc.cc.u32 %1, %1, 0;\n\t"
+        "addc.u32    %2, %2, 0;"
+        : "+r"(r0), "+r"(r1), "+r"(lo2) : "r"(ov2));
+  }
+  return {r0, r1, lo2};   // < 2^80, not necessarily < p: only for values that feed further products
 }
 
 __device__ __forceinline__ fe fsqr(fe x) {
@@ -296,34 +409,219 @@ __device__ __noinline__ fe finv(fe x) { // x^(p-2), p-2 = 2^7*(2^73-1) + 61
   fe e73 = fmul(fsqr(e72), x);
   return fmul(sqrn(e73, 7), fmul(sqrn(e4, 2), x));
 }
+// Kaliski almost-inverse for p = 2^80 - 65 on 3x32-bit limbs.  Measured on 2^20 random inputs: 57 loop
+// iterations mean, 64 for the slowest lane of a 32-lane warp, r and s never wider than 81 bits, k in [91, 140].
+// Each iteration is ~30 simple integer ops with a short dependency chain, so a whole inversion has far less
+// latency than the Fermat chain (~89 dependent squarings/products of ~35 dependent IMADs each).
+__device__ const u32 d_kt80[81 * 3] = {   // 2^-k mod p, k = 80..160
+  0xc0fc0f90u, 0x0fc0fc0fu, 0x0000c0fcu,
+  0xe07e07c8u, 0x07e07e07u, 0x0000607eu,
+  0xf03f03e4u, 0x03f03f03u, 0x0000303fu,
+  0xf81f81f2u, 0x81f81f81u, 0x0000181fu,
+  0xfc0fc0f9u, 0xc0fc0fc0u, 0x00000c0fu,
+  0x7e07e05cu, 0xe07e07e0u, 0x00008607u,
+  0x3f03f02eu, 0xf03f03f0u, 0x00004303u,
+  0x1f81f817u, 0xf81f81f8u, 0x00002181u,
+  0x0fc0fbebu, 0xfc0fc0fcu, 0x000090c0u,
+  0x07e07dd5u, 0x7e07e07eu, 0x0000c860u,
+  0x03f03ecau, 0x3f03f03fu, 0x0000e430u,
+  0x81f81f65u, 0x1f81f81fu, 0x00007218u,
+  0xc0fc0f92u, 0x0fc0fc0fu, 0x0000b90cu,
+  0xe07e07c9u, 0x07e07e07u, 0x00005c86u,
+  0xf03f03c4u, 0x03f03f03u, 0x0000ae43u,
+  0xf81f81e2u, 0x81f81f81u, 0x00005721u,
+  0xfc0fc0f1u, 0xc0fc0fc0u, 0x00002b90u,
+  0x7e07e058u, 0x607e07e0u, 0x000095c8u,
+  0x3f03f02cu, 0x303f03f0u, 0x00004ae4u,
+  0x1f81f816u, 0x181f81f8u, 0x00002572u,
+  0x0fc0fc0bu, 0x0c0fc0fcu, 0x000012b9u,
+  0x07e07de5u, 0x8607e07eu, 0x0000895cu,
+  0x03f03ed2u, 0x4303f03fu, 0x0000c4aeu,
+  0x81f81f69u, 0x2181f81fu, 0x00006257u,
+  0xc0fc0f94u, 0x90c0fc0fu, 0x0000b12bu,
+  0xe07e07cau, 0xc8607e07u, 0x00005895u,
+  0xf03f03e5u, 0xe4303f03u, 0x00002c4au,
+  0xf81f81d2u, 0x72181f81u, 0x00009625u,
+  0xfc0fc0e9u, 0xb90c0fc0u, 0x00004b12u,
+  0x7e07e054u, 0x5c8607e0u, 0x0000a589u,
+  0x3f03f02au, 0xae4303f0u, 0x000052c4u,
+  0x1f81f815u, 0x572181f8u, 0x00002962u,
+  0x0fc0fbeau, 0x2b90c0fcu, 0x000094b1u,
+  0x07e07df5u, 0x95c8607eu, 0x00004a58u,
+  0x03f03edau, 0x4ae4303fu, 0x0000a52cu,
+  0x81f81f6du, 0x2572181fu, 0x00005296u,
+  0xc0fc0f96u, 0x12b90c0fu, 0x0000a94bu,
+  0xe07e07cbu, 0x895c8607u, 0x000054a5u,
+  0xf03f03c5u, 0xc4ae4303u, 0x0000aa52u,
+  0xf81f81c2u, 0x62572181u, 0x0000d529u,
+  0xfc0fc0e1u, 0xb12b90c0u, 0x00006a94u,
+  0x7e07e050u, 0x5895c860u, 0x0000b54au,
+  0x3f03f028u, 0x2c4ae430u, 0x00005aa5u,
+  0x1f81f814u, 0x96257218u, 0x00002d52u,
+  0x0fc0fc0au, 0x4b12b90cu, 0x000016a9u,
+  0x07e07e05u, 0xa5895c86u, 0x00000b54u,
+  0x03f03ee2u, 0x52c4ae43u, 0x000085aau,
+  0x81f81f71u, 0x29625721u, 0x000042d5u,
+  0xc0fc0f98u, 0x94b12b90u, 0x0000a16au,
+  0x607e07ccu, 0x4a5895c8u, 0x000050b5u,
+  0x303f03e6u, 0xa52c4ae4u, 0x0000285au,
+  0x181f81f3u, 0x52962572u, 0x0000142du,
+  0x0c0fc0d9u, 0xa94b12b9u, 0x00008a16u,
+  0x8607e04cu, 0x54a5895cu, 0x0000c50bu,
+  0x4303f026u, 0xaa52c4aeu, 0x00006285u,
+  0x2181f813u, 0xd5296257u, 0x00003142u,
+  0x90c0fbe9u, 0x6a94b12bu, 0x000098a1u,
+  0xc8607dd4u, 0xb54a5895u, 0x0000cc50u,
+  0xe4303eeau, 0x5aa52c4au, 0x00006628u,
+  0x72181f75u, 0x2d529625u, 0x00003314u,
+  0xb90c0f9au, 0x16a94b12u, 0x0000998au,
+  0x5c8607cdu, 0x0b54a589u, 0x00004cc5u,
+  0xae4303c6u, 0x85aa52c4u, 0x0000a662u,
+  0x572181e3u, 0x42d52962u, 0x00005331u,
+  0x2b90c0d1u, 0xa16a94b1u, 0x0000a998u,
+  0x95c86048u, 0x50b54a58u, 0x0000d4ccu,
+  0x4ae43024u, 0x285aa52cu, 0x00006a66u,
+  0x25721812u, 0x142d5296u, 0x00003533u,
+  0x12b90c09u, 0x8a16a94bu, 0x00001a99u,
+  0x895c85e4u, 0xc50b54a5u, 0x00008d4cu,
+  0xc4ae42f2u, 0x6285aa52u, 0x000046a6u,
+  0x62572179u, 0x3142d529u, 0x00002353u,
+  0xb12b909cu, 0x98a16a94u, 0x000091a9u,
+  0x5895c84eu, 0xcc50b54au, 0x000048d4u,
+  0x2c4ae427u, 0x66285aa5u, 0x0000246au,
+  0x962571f3u, 0x33142d52u, 0x00009235u,
+  0x4b12b8d9u, 0x998a16a9u, 0x0000c91au,
+  0xa5895c4cu, 0x4cc50b54u, 0x0000e48du,
+  0x52c4ae26u, 0xa66285aau, 0x00007246u,
+  0x29625713u, 0x533142d5u, 0x00003923u,
+  0x94b12b69u, 0xa998a16au, 0x00009c91u,
+};
+__device__ __forceinline__ void shr3v(u32 &a, u32 &b, u32 &c, int &tz) {   // (a,b,c) != 0 -> shift right to odd
+  int base = 0;
+  if (a == 0u) { a = b; b = c; c = 0u; base = 32; if (a == 0u) { a = b; b = 0u; base = 64; } }
+  const int t = __ffs(a) - 1;
+  a = __funnelshift_r(a, b, t); b = __funnelshift_r(b, c, t); c >>= t;
+  tz = base + t;
+}
+__device__ __forceinline__ void shl3(u32 &a, u32 &b, u32 &c, int tz) {     // result known to fit in 96 bits
+  if (tz >= 32) { c = b; b = a; a = 0u; tz -= 32; if (tz >= 32) { c = b; b = 0u; tz -= 32; } }
+  c = __funnelshift_l(b, c, tz); b = __funnelshift_l(a, b, tz); a <<= tz;
+}
+// kinv: Kaliski in a swapped frame.  The invariant p = u*s + v*r is symmetric under (u,v,r,s) -> (v,u,s,r), so
+// instead of updating u or v (and r or s) depending on which is larger, every iteration produces
+//   u' = |u - v| >> tz,  v' = (u < v ? u : v),  r' = r + s,  s' = (u < v ? r : s) << tz
+// and a parity bit records the frame (the original r at the end is flip ? s : r): 9 selects instead of 18.
+// tz is taken from the low word of u - v (same trailing zeros as |u - v|) through I2F (float exponent of the lowest
+// set bit; ~20 cycles vs ~30 for FLO), computed before any branch so in-order issue overlaps it with the borrow
+// chain.  The inner loop is a single basic block whose only exit is "low word of u - v == 0", which covers both
+// termination (u == v) and the rare tz >= 32 (probability ~2^-32 per iteration); both are handled outside it.
+// Single-warp latency on an RTX 5090: 4.9k cycles per inversion, vs 9.9k for the straightforward Kaliski loop and
+// 15.8k for the Fermat chain.
+__device__ __noinline__ fe kinv_t(fe x, const u32 *ktab);
+__device__ __noinline__ fe kinv(fe x) { return kinv_t(x, d_kt80); }
+__device__ __noinline__ fe kinv_t(fe x, const u32 *ktab) {
+  u32 u0 = P0_C, u1 = P1_C, u2 = P2_C, v0 = x.a, v1 = x.b, v2 = x.c;
+  u32 r0 = 0u, r1 = 0u, r2 = 0u, s0 = 1u, s1 = 0u, s2 = 0u, flip = 0u;
+  int k; shr3v(v0, v1, v2, k);
+  for (;;) {
+    u32 lw = u0 - v0;
+    while (lw != 0u) {   // unrolled 2x: lets the compiler rename r <- r + s instead of 3 MOVs per step (+2.3%)
+      {
+        const int tz = __clz(__brev(lw));   // BREV + FLO.SH: 2 instructions (the I2F form needs 4)
+        u32 a1, a2, bw, b0, b1, b2;
+        u32 a0;
+        asm("sub.cc.u32 %0, %4, %7;\n\tsubc.cc.u32 %1, %5, %8;\n\tsubc.cc.u32 %2, %6, %9;\n\tsubc.u32 %3, 0, 0;"
+            : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(bw) : "r"(u0), "r"(u1), "r"(u2), "r"(v0), "r"(v1), "r"(v2));
+        asm("sub.cc.u32 %0, %3, %6;\n\tsubc.cc.u32 %1, %4, %7;\n\tsubc.u32 %2, %5, %8;"
+            : "=r"(b0), "=r"(b1), "=r"(b2) : "r"(v0), "r"(v1), "r"(v2), "r"(u0), "r"(u1), "r"(u2));
+        const bool lt = bw != 0u;
+        const u32 d0 = lt ? b0 : a0, d1 = lt ? b1 : a1, d2 = lt ? b2 : a2;
+        u32 m0, m1, m2;
+        asm("add.cc.u32 %0, %3, %6;\n\taddc.cc.u32 %1, %4, %7;\n\taddc.u32 %2, %5, %8;"
+            : "=r"(m0), "=r"(m1), "=r"(m2) : "r"(r0), "r"(r1), "r"(r2), "r"(s0), "r"(s1), "r"(s2));
+        const u32 h0 = lt ? r0 : s0, h1 = lt ? r1 : s1, h2 = lt ? r2 : s2;
+        v0 = lt ? u0 : v0; v1 = lt ? u1 : v1; v2 = lt ? u2 : v2;
+        flip ^= bw;
+        u0 = __funnelshift_r(d0, d1, tz); u1 = __funnelshift_r(d1, d2, tz); u2 = d2 >> tz;
+        s2 = __funnelshift_l(h1, h2, tz); s1 = __funnelshift_l(h0, h1, tz); s0 = h0 << tz;
+        r0 = m0; r1 = m1; r2 = m2;
+        k += tz;
+        lw = u0 - v0;
+      }
+      if (lw == 0u) break;
+      {
+        const int tz = __clz(__brev(lw));   // BREV + FLO.SH: 2 instructions (the I2F form needs 4)
+        u32 a1, a2, bw, b0, b1, b2;
+        u32 a0;
+        asm("sub.cc.u32 %0, %4, %7;\n\tsubc.cc.u32 %1, %5, %8;\n\tsubc.cc.u32 %2, %6, %9;\n\tsubc.u32 %3, 0, 0;"
+            : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(bw) : "r"(u0), "r"(u1), "r"(u2), "r"(v0), "r"(v1), "r"(v2));
+        asm("sub.cc.u32 %0, %3, %6;\n\tsubc.cc.u32 %1, %4, %7;\n\tsubc.u32 %2, %5, %8;"
+            : "=r"(b0), "=r"(b1), "=r"(b2) : "r"(v0), "r"(v1), "r"(v2), "r"(u0), "r"(u1), "r"(u2));
+        const bool lt = bw != 0u;
+        const u32 d0 = lt ? b0 : a0, d1 = lt ? b1 : a1, d2 = lt ? b2 : a2;
+        u32 m0, m1, m2;
+        asm("add.cc.u32 %0, %3, %6;\n\taddc.cc.u32 %1, %4, %7;\n\taddc.u32 %2, %5, %8;"
+            : "=r"(m0), "=r"(m1), "=r"(m2) : "r"(r0), "r"(r1), "r"(r2), "r"(s0), "r"(s1), "r"(s2));
+        const u32 h0 = lt ? r0 : s0, h1 = lt ? r1 : s1, h2 = lt ? r2 : s2;
+        v0 = lt ? u0 : v0; v1 = lt ? u1 : v1; v2 = lt ? u2 : v2;
+        flip ^= bw;
+        u0 = __funnelshift_r(d0, d1, tz); u1 = __funnelshift_r(d1, d2, tz); u2 = d2 >> tz;
+        s2 = __funnelshift_l(h1, h2, tz); s1 = __funnelshift_l(h0, h1, tz); s0 = h0 << tz;
+        r0 = m0; r1 = m1; r2 = m2;
+        k += tz;
+        lw = u0 - v0;
+      }
+    }
+    // low words equal: either u == v (done) or a shift count >= 32 (rare)
+    if (u1 == v1 && u2 == v2) break;
+    {
+      u32 a0, a1, a2, bw, b0, b1, b2;
+      asm("sub.cc.u32 %0, %4, %7;\n\tsubc.cc.u32 %1, %5, %8;\n\tsubc.cc.u32 %2, %6, %9;\n\tsubc.u32 %3, 0, 0;"
+          : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(bw) : "r"(u0), "r"(u1), "r"(u2), "r"(v0), "r"(v1), "r"(v2));
+      asm("sub.cc.u32 %0, %3, %6;\n\tsubc.cc.u32 %1, %4, %7;\n\tsubc.u32 %2, %5, %8;"
+          : "=r"(b0), "=r"(b1), "=r"(b2) : "r"(v0), "r"(v1), "r"(v2), "r"(u0), "r"(u1), "r"(u2));
+      const bool lt = bw != 0u;
+      u32 d0 = lt ? b0 : a0, d1 = lt ? b1 : a1, d2 = lt ? b2 : a2;
+      u32 m0, m1, m2;
+      asm("add.cc.u32 %0, %3, %6;\n\taddc.cc.u32 %1, %4, %7;\n\taddc.u32 %2, %5, %8;"
+          : "=r"(m0), "=r"(m1), "=r"(m2) : "r"(r0), "r"(r1), "r"(r2), "r"(s0), "r"(s1), "r"(s2));
+      u32 h0 = lt ? r0 : s0, h1 = lt ? r1 : s1, h2 = lt ? r2 : s2;
+      v0 = lt ? u0 : v0; v1 = lt ? u1 : v1; v2 = lt ? u2 : v2;
+      flip ^= bw;
+      int tz; shr3v(d0, d1, d2, tz); shl3(h0, h1, h2, tz);
+      u0 = d0; u1 = d1; u2 = d2; s0 = h0; s1 = h1; s2 = h2; r0 = m0; r1 = m1; r2 = m2;
+      k += tz;
+    }
+  }
+  // u == v: the original algorithm's last step doubles r (the original r is s in a flipped frame)
+  if (flip) { r0 = s0; r1 = s1; r2 = s2; }
+  r2 = __funnelshift_l(r1, r2, 1); r1 = __funnelshift_l(r0, r1, 1); r0 <<= 1; k += 1;
+  const u32 hi = r2 >> 16; r2 &= 0xFFFFu;
+  asm("add.cc.u32 %0, %0, %3;\n\taddc.cc.u32 %1, %1, 0;\n\taddc.u32 %2, %2, 0;" : "+r"(r0), "+r"(r1), "+r"(r2) : "r"(hi * 65u));
+  fe r = red1(r0, r1, r2);
+  fe pr = fsub({0u, 0u, 0u}, r);
+  const u32 *kt = ktab + (k - 80) * 3;
+  return fmul(pr, {kt[0], kt[1], kt[2]});
+}
+
 __device__ __forceinline__ bool iszero(fe x) { return (x.a | x.b | x.c) == 0u; }
 __device__ __forceinline__ bool gthalf(fe y) { return y.c > H2_C || (y.c == H2_C && (y.b > H1_C || (y.b == H1_C && y.a > H0_C))); }
 
-// 32-group Parallel Block-Cooperative Inversion across 128 threads (4 warps x 32 lanes):
-// All 32 lanes of warp 0 invert their 4-element column group in parallel (3 + 91 + 6 = 100 ops
-// critical path vs 161 ops for 16x8 serial-lane-0, zero shuffle tree, 384B less SMEM!).
-__device__ __forceinline__ fe block_inv80(fe acc) {
+// Block-cooperative batch inversion across 128 threads (4 warps x 32 lanes), one inversion per lane of warp 0.
+__device__ __forceinline__ fe block_inv80(fe acc, const u32 *s_kt) {
+  // Lane L of warp 0 inverts the 4 values of threads L, L+32, L+64, L+96 with a product tree: 2 dependent products up,
+  // one inversion, 2 down (4 dependent fmuls instead of the 8 of a serial prefix chain; ~200 cycles each).
   __shared__ fe s_val[128];
-  __shared__ fe s_pre[128];
   const u32 tid = threadIdx.x;
   s_val[tid] = acc;
   __syncthreads();
   if (tid < 32u) {
-    fe p = {1u, 0u, 0u};
-    #pragma unroll
-    for (int j = 0; j < 4; j++) {
-      u32 idx = tid + (u32)j * 32u;
-      s_pre[idx] = p;
-      p = fmul(p, s_val[idx]);
-    }
-    fe inv = finv(p);
-    #pragma unroll
-    for (int j = 3; j >= 0; j--) {
-      u32 idx = tid + (u32)j * 32u;
-      fe orig = s_val[idx];
-      s_val[idx] = fmul(inv, s_pre[idx]);
-      inv = fmul(inv, orig);
-    }
+    const fe v0 = s_val[tid], v1 = s_val[tid + 32u], v2 = s_val[tid + 64u], v3 = s_val[tid + 96u];
+    const fe p01 = fmul_lz(v0, v1), p23 = fmul_lz(v2, v3);
+    const fe inv = kinv_t(fmul(p01, p23), s_kt);
+    const fe i01 = fmul_lz(inv, p23), i23 = fmul_lz(inv, p01);
+    s_val[tid] = fmul_lz(i01, v1); s_val[tid + 32u] = fmul_lz(i01, v0);
+    s_val[tid + 64u] = fmul_lz(i23, v3); s_val[tid + 96u] = fmul_lz(i23, v2);
   }
   __syncthreads();
   return s_val[tid];
@@ -352,7 +650,7 @@ __device__ __noinline__ WState restart_reg(u32 *S, u32 NW, u32 w, const u32 *Mt,
   }
   fe dd = fsub(Dx, nx);
   if (iszero(dd)) return {nx, cy, DEAD, 0u};
-  fe l = fmul(fsub(Dy, ny), finv(dd));
+  fe l = fmul(fsub(Dy, ny), kinv(dd));
   fe x3 = fsub(fsub(fsqr(l), nx), Dx);
   fe y3 = fsub(fmul(l, fsub(nx, x3)), ny);
   NXA[w] = x3.a; NXB[w] = x3.b; NXC[w] = x3.c; NYA[w] = y3.a; NYB[w] = y3.b; NYC[w] = y3.c;
@@ -466,6 +764,13 @@ k_serve80(u32 *__restrict__ S, const u32 *__restrict__ Mt, const u32 *__restrict
           Hit80 *__restrict__ hits, Params pr) {
   __shared__ fe s_lpre[128 * W];
   __shared__ u32 s_stop;
+  // kinv's 2^-k fix-up table: a shared copy in serve mode, the global one is a far load at the end of kinv (+0.7%).
+  // Build mode keeps the global table: the extra address register made k_serve80<4,1> spill.
+  __shared__ u32 s_kt[BUILD_MODE ? 1 : 81 * 3];
+  if (!BUILD_MODE) {
+    for (u32 q = threadIdx.x; q < 81u * 3u; q += blockDim.x) s_kt[q] = d_kt80[q];
+    __syncthreads();
+  }
   const u32 tid = threadIdx.x;
   const u32 gid = blockIdx.x * blockDim.x + tid;
   const bool active = (gid < pr.T);
@@ -491,13 +796,15 @@ k_serve80(u32 *__restrict__ S, const u32 *__restrict__ Mt, const u32 *__restrict
     }
     fe acc = {1u, 0u, 0u};
     u32 skip_mask = 0u;
+    int first_i = -1;   // lowest walker with a product: its prefix is 1, so neither pass multiplies by it
     if (active) {
       #pragma unroll
       for (int i = 0; i < W; i++) {
         u32 off = lst[i] & 0xFFFu;
         if (off == PACK_DEAD) { skip_mask |= (1u << i); continue; }
         u32 k = ((lx[i].b >> 8) + off) & 2047u;
-        fe mx = {__ldg(&Mt[k * 6]), __ldg(&Mt[k * 6 + 1]), __ldg(&Mt[k * 6 + 2])};
+        const uint2 m01 = __ldg(reinterpret_cast<const uint2 *>(Mt + k * 6));   // rows are 24 B, 8-byte aligned
+        fe mx = {m01.x, m01.y, __ldg(&Mt[k * 6 + 2])};
         fe dd = fsub(mx, lx[i]);
         if (iszero(dd)) {
           skip_mask |= (1u << i);
@@ -505,11 +812,11 @@ k_serve80(u32 *__restrict__ S, const u32 *__restrict__ Mt, const u32 *__restrict
           lx[i] = ns.x; ly[i] = ns.y; lst[i] = pack_st(ns.off, ns.len);
           continue;
         }
-        s_lpre[i * 128 + tid] = acc;
-        acc = fmul(acc, dd);
+        if (first_i < 0) { first_i = i; acc = dd; }
+        else { s_lpre[i * 128 + tid] = acc; acc = fmul_lz(acc, dd); }
       }
     }
-    fe inv = block_inv80(acc);
+    fe inv = block_inv80(acc, BUILD_MODE ? d_kt80 : s_kt);
     if (!active) continue;
     #pragma unroll
     for (int i = W - 1; i >= 0; i--) {
@@ -519,10 +826,14 @@ k_serve80(u32 *__restrict__ S, const u32 *__restrict__ Mt, const u32 *__restrict
       u32 off = st & 0xFFFu;
       fe x = lx[i], y = ly[i];
       u32 k = ((x.b >> 8) + off) & 2047u;
-      fe mx = {__ldg(&Mt[k * 6]), __ldg(&Mt[k * 6 + 1]), __ldg(&Mt[k * 6 + 2])};
-      fe my = {__ldg(&Mt[k * 6 + 3]), __ldg(&Mt[k * 6 + 4]), __ldg(&Mt[k * 6 + 5])};
+      const uint2 m01 = __ldg(reinterpret_cast<const uint2 *>(Mt + k * 6));
+      const uint2 m23 = __ldg(reinterpret_cast<const uint2 *>(Mt + k * 6 + 2));
+      const uint2 m45 = __ldg(reinterpret_cast<const uint2 *>(Mt + k * 6 + 4));
+      fe mx = {m01.x, m01.y, m23.x};
+      fe my = {m23.y, m45.x, m45.y};
       fe dd = fsub(mx, x);
-      fe di = fmul(inv, s_lpre[i * 128 + tid]); inv = fmul(inv, dd);
+      fe di = inv;
+      if (i != first_i) { di = fmul_lz(inv, s_lpre[i * 128 + tid]); inv = fmul_lz(inv, dd); }
       fe lam = fmul(fsub(my, y), di);
       fe x3 = fsub(fsub(fsqr(lam), x), mx);
       if (((x3.b >> 8) & 2047u) == k) {
@@ -597,6 +908,20 @@ k_serve80(u32 *__restrict__ S, const u32 *__restrict__ Mt, const u32 *__restrict
 static void launch_serve80(u32 grid, u32 blk, u32 *dS, const u32 *dM,
                            const u32 *dToff, const u64 *dTent, volatile u32 *dHitCnt,
                            const volatile u32 *dStop, Hit80 *dHits, Params pr) {
+  // Shared-memory carveout: by default the driver gives this kernel the maximum shared memory, which leaves
+  // L1 too small for the 48 KB step table Mt (read twice per step, random rows).  Asking for 50% keeps 4
+  // blocks/SM resident at W<=4 and gives the rest to L1: W=4 kernel 29.4 -> 38.9 Gsteps/s on an RTX 5090.
+  // W=8 needs the larger shared setting (4 x 17 KB) and keeps the default.  PRE80_CARVE overrides (percent).
+  // Function attributes are per device: set once per device (idempotent, so racing threads are harmless).
+  static std::atomic<unsigned long long> carve_mask{0};
+  int cdev = 0; cudaGetDevice(&cdev);
+  if (!(carve_mask.load() & (1ull << (cdev & 63)))) {
+    carve_mask.fetch_or(1ull << (cdev & 63));
+    const int cv = (int)env_u32("PRE80_CARVE", 50u, 0u, 100u);
+    cudaFuncSetAttribute(k_serve80<1, 0>, cudaFuncAttributePreferredSharedMemoryCarveout, cv);
+    cudaFuncSetAttribute(k_serve80<2, 0>, cudaFuncAttributePreferredSharedMemoryCarveout, cv);
+    cudaFuncSetAttribute(k_serve80<4, 0>, cudaFuncAttributePreferredSharedMemoryCarveout, cv);
+  }
   if (pr.W == 1u) k_serve80<1, 0><<<grid, blk>>>(dS, dM, NULL, dToff, dTent, dHitCnt, dStop, dHits, pr);
   else if (pr.W == 2u) k_serve80<2, 0><<<grid, blk>>>(dS, dM, NULL, dToff, dTent, dHitCnt, dStop, dHits, pr);
   else if (pr.W == 4u) k_serve80<4, 0><<<grid, blk>>>(dS, dM, NULL, dToff, dTent, dHitCnt, dStop, dHits, pr);
@@ -607,8 +932,9 @@ __global__ void k_ftest80(const u32 *in, u32 *out, int n) {
   int i = (int)(blockIdx.x * blockDim.x + threadIdx.x);
   if (i >= n) return;
   fe a = {in[i * 6], in[i * 6 + 1], in[i * 6 + 2]}, b = {in[i * 6 + 3], in[i * 6 + 4], in[i * 6 + 5]};
-  fe r[5] = {fmul(a, b), fsub(a, b), fadd(a, b), finv(a), fsqr(a)};
-  for (int j = 0; j < 5; j++) { out[i * 15 + j * 3] = r[j].a; out[i * 15 + j * 3 + 1] = r[j].b; out[i * 15 + j * 3 + 2] = r[j].c; }
+  const fe q = fmul_lz(a, b);   // lazy product, then a lazy product of a lazy (possibly non-canonical) value
+  fe r[8] = {fmul(a, b), fsub(a, b), fadd(a, b), finv(a), fsqr(a), kinv(a), q, fmul_lz(q, q)};
+  for (int j = 0; j < 8; j++) { out[i * 24 + j * 3] = r[j].a; out[i * 24 + j * 3 + 1] = r[j].b; out[i * 24 + j * 3 + 2] = r[j].c; }
 }
 
 // ---- table + optional sidecar (12 bytes/entry: full 80-bit scalar a + x byte 2 -> <1ms replay!) ----
@@ -648,7 +974,7 @@ static int load_table(const char *path) {
     if (sbytes == h_tn * sizeof(SideRec)) {
       h_side = (SideRec *)malloc(sbytes);
       if (h_side && fread(h_side, sizeof(SideRec), h_tn, sf) == h_tn) {
-        fprintf(stderr, "pre80: loaded sidecar %s (%.2f GB) -> instant table lookup!\n", spath, (double)sbytes / 1e9);
+        fprintf(stderr, "pre80_cuda: loaded sidecar %s (%.2f GB) -> instant table lookup!\n", spath, (double)sbytes / 1e9);
       } else { free(h_side); h_side = nullptr; }
     }
     fclose(sf);
@@ -661,6 +987,11 @@ struct DevCtx {
   u32 *dB, *dS, *dM, *dToff, *dHitCnt, *dSink;
   u64 *dTent;
   Hit80 *dHits, *hHits;
+  // second hit buffer + pinned counters: the solve loop keeps one launch queued ahead (no idle gap per launch)
+  u32 *dHitCnt2, *hCnt;
+  Hit80 *dHits2;
+  cudaStream_t cs;     // non-blocking stream for hit copies while the next launch runs
+  cudaEvent_t ev[2];
 };
 
 static void init_dev(DevCtx &c, int dev, u32 T, u32 W, u32 woff, const u32 *hM) {
@@ -678,6 +1009,12 @@ static void init_dev(DevCtx &c, int dev, u32 T, u32 W, u32 woff, const u32 *hM) 
   CK(cudaMalloc(&c.dSink, sizeof(u32))); CK(cudaMemset(c.dSink, 0, sizeof(u32)));
   CK(cudaMalloc(&c.dHits, 1024 * sizeof(Hit80)));
   CK(cudaMallocHost(&c.hHits, 1024 * sizeof(Hit80)));
+  CK(cudaMalloc(&c.dHitCnt2, sizeof(u32)));
+  CK(cudaMalloc(&c.dHits2, 1024 * sizeof(Hit80)));
+  CK(cudaHostAlloc(&c.hCnt, 2 * sizeof(u32), cudaHostAllocDefault));
+  CK(cudaStreamCreateWithFlags(&c.cs, cudaStreamNonBlocking));
+  CK(cudaEventCreateWithFlags(&c.ev[0], cudaEventDisableTiming));
+  CK(cudaEventCreateWithFlags(&c.ev[1], cudaEventDisableTiming));
 
   u32 *hB = (u32 *)malloc((size_t)c.NW * 6 * 4);
   u128 base = addn(BETA, mulnn(GAMMA, woff));
@@ -723,15 +1060,45 @@ static u128 solve_multi(std::vector<DevCtx> &ctxs, pt Q_in, volatile u32 *hStop,
       CK(cudaDeviceSynchronize());
       double init_ms = (now_s() - t_init0) * 1e3;
       double t_gpu0 = now_s();
-      Params pr = {c.T, c.W, 64u, (u32)dpmask, MAXLEN, 1024u, 0xFFFFFFFFu, c.woff};
+      // 256 iterations per launch (PRE80_ITERS overrides): the kernel still exits within 16 iterations of a
+      // table hit (it polls the device hit counter), so a larger launch only amortises the host round trip.
+      // Measured on one 600 W RTX 5090, 25.7 GB table, T=87040 W=4: 64 -> 256 iters = 581 -> 542 ms mean solve.
+      static const u32 serve_iters = env_u32("PRE80_ITERS", 256u, 1u, 1u << 24);
+      Params pr = {c.T, c.W, serve_iters, (u32)dpmask, MAXLEN, 1024u, 0xFFFFFFFFu, c.woff};
+      // No host-mapped stop flag in the kernel: thread 0 of every block polling it over PCIe every 16
+      // iterations cost ~1.3 ms per 64-iteration launch (2.09 vs 0.86 ms; mean solve 1290 -> 581 ms on one
+      // 5090).  Other GPUs stop at their next launch boundary once `found` is set (<= one launch, ~2 ms).
+      (void)dStop;
+      // Double-buffered launches: launch b+1 is queued before the hit counter of launch b is read, so the GPU
+      // never waits on the host round trip (memset + launch + counter copy cost ~58 us per 1.7 ms launch, 3.3%
+      // of GPU time).  Each launch has its own counter and hit buffer.  A launch still in flight when the
+      // answer is found just finishes in the background; the next solve's work queues behind it.
+      u32 *cnt[2] = {c.dHitCnt, c.dHitCnt2};
+      Hit80 *hbuf[2] = {c.dHits, c.dHits2};
+      auto enqueue = [&](int b) {
+        CK(cudaMemsetAsync(cnt[b], 0, sizeof(u32), 0));
+        launch_serve80(grid, blk, c.dS, c.dM, c.dToff, c.dTent, cnt[b], nullptr, hbuf[b], pr);
+        CK(cudaMemcpyAsync(&c.hCnt[b], cnt[b], sizeof(u32), cudaMemcpyDeviceToHost, 0));
+        CK(cudaEventRecord(c.ev[b], 0));
+      };
+      // PRE80_SINGLEBUF=1 restores the old one-launch-at-a-time loop. The double-buffered path has since been
+      // validated across 8 GPUs (15/15 correct scalars, each checked with d*G == Q).
+      static const bool single = env_u32("PRE80_SINGLEBUF", 0u, 0u, 1u) != 0u;
+      int cur = 0;
+      bool first = true;
+      enqueue(0);
       while (!found.load(std::memory_order_relaxed)) {
-        CK(cudaMemset(c.dHitCnt, 0, sizeof(u32)));
-        launch_serve80(grid, blk, c.dS, c.dM, c.dToff, c.dTent, c.dHitCnt, dStop, c.dHits, pr);
-        u32 n = 0;
-        CK(cudaMemcpy(&n, c.dHitCnt, sizeof(u32), cudaMemcpyDeviceToHost));
+        if (!single) enqueue(cur ^ 1);
+        else if (!first) enqueue(cur);
+        first = false;
+        CK(cudaEventSynchronize(c.ev[cur]));
+        const int b = cur;
+        if (!single) cur ^= 1;
+        u32 n = c.hCnt[b];
         if (n > 1024u) n = 1024u;
         if (n) {
-          CK(cudaMemcpy(c.hHits, c.dHits, n * sizeof(Hit80), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpyAsync(c.hHits, hbuf[b], n * sizeof(Hit80), cudaMemcpyDeviceToHost, c.cs));
+          CK(cudaStreamSynchronize(c.cs));
           for (u32 h = 0; h < n && !found.load(std::memory_order_relaxed); h++) {
             double t_rep0 = now_s();
             u128 x = fromlimbs(c.hHits[h].xa, c.hHits[h].xb, c.hHits[h].xc);
@@ -759,7 +1126,7 @@ static u128 solve_multi(std::vector<DevCtx> &ctxs, pt Q_in, volatile u32 *hStop,
                 if (found.exchange(1) == 0) {
                   ans_d = cand;
                   if (hStop) *hStop = 1u;
-                  fprintf(stderr, "pre80[dev %d]: init=%.1fms gpu=%.1fms replay=%.1fms total=%.1fms\n",
+                  fprintf(stderr, "pre80_cuda[dev %d]: init=%.1fms gpu=%.1fms replay=%.1fms total=%.1fms\n",
                           c.dev, init_ms, (t_rep0 - t_gpu0) * 1e3, rep_ms, (now_s() - ts) * 1e3);
                 }
                 return;
@@ -778,10 +1145,10 @@ static u128 solve_multi(std::vector<DevCtx> &ctxs, pt Q_in, volatile u32 *hStop,
 int main(int argc, char **argv) {
   setvbuf(stderr, NULL, _IOLBF, 0);
   if (argc < 2) {
-    fprintf(stderr, "usage: pre80 fieldtest|bench [dev]\n"
-                    "       pre80 build <out.raw> <start_sess> <num_sess> [dev]\n"
-                    "       pre80 finalize <in1.raw> [in2.raw ...] <out.bin>\n"
-                    "       pre80 selftest|serve <table> [--devs 0,1,...] [--T 87040] [--W 8]\n");
+    fprintf(stderr, "usage: pre80_cuda fieldtest|bench [dev]\n"
+                    "       pre80_cuda build <out.raw> <start_sess> <num_sess> [dev]\n"
+                    "       pre80_cuda finalize <in1.raw> [in2.raw ...] <out.bin>\n"
+                    "       pre80_cuda selftest|serve <table> [--devs 0,1,...] [--T 87040] [--W 4]\n");
     return 1;
   }
   setup_curve();
@@ -791,30 +1158,49 @@ int main(int argc, char **argv) {
     int dev = argc > 2 ? atoi(argv[2]) : 0;
     CK(cudaSetDevice(dev));
     const int n = 1 << 16;
-    u32 *in, *out; CK(cudaMallocManaged(&in, n * 6 * 4)); CK(cudaMallocManaged(&out, n * 15 * 4));
+    u32 *in, *out; CK(cudaMallocManaged(&in, n * 6 * 4)); CK(cudaMallocManaged(&out, n * 24 * 4));
     u128 *va = (u128 *)malloc(n * 16), *vb = (u128 *)malloc(n * 16); u64 st = 12345;
     for (int i = 0; i < n; i++) {
       va[i] = ((((u128)splitmix_r(&st)) << 64) | splitmix_r(&st)) % P;
       vb[i] = ((((u128)splitmix_r(&st)) << 64) | splitmix_r(&st)) % P;
       if (i < 4) { va[i] = i < 2 ? P - 1 - i : i; vb[i] = i & 1 ? P - 1 : 0; }
+      // inputs whose Kaliski run has a shift count >= 32 inside the loop (found by search; ~1 in 1e8 inputs),
+      // and powers of two that need a >= 32-bit initial shift: they exercise kinv's out-of-line path
+      static const u32 rare[15 * 3] = {
+        0xae665b55u, 0x72b1624au, 0x0000296eu, 0xb81882d8u, 0x71c9effdu, 0x00001371u, 0x06bde07du, 0x8f424720u, 0x0000dd58u,
+        0xa846142au, 0x0a0c730cu, 0x00006445u, 0x66fbf64du, 0xcd9996a0u, 0x000002c9u, 0x85f0ac5fu, 0x20bf7f74u, 0x0000b9d5u,
+        0xfe39e76cu, 0xde1c98e7u, 0x0000f49cu, 0xd019d2f2u, 0xa0927151u, 0x0000dafeu, 0xc184464fu, 0xde0f24a3u, 0x0000d833u,
+        0xaaaaaa95u, 0x519bba14u, 0x00002e49u, 0xf83b5e31u, 0x5d85f1fbu, 0x00000cc4u, 0x55471eafu, 0x39c77e00u, 0x00007f3eu,
+        0u, 1u, 0u, 0u, 0u, 1u, 0u, 0u, 0x8000u};
+      if (i >= 4 && i < 19) va[i] = fromlimbs(rare[(i - 4) * 3], rare[(i - 4) * 3 + 1], rare[(i - 4) * 3 + 2]);
       if (!va[i]) va[i] = 1;
       tolimbs(va[i], in + i * 6); tolimbs(vb[i], in + i * 6 + 3);
     }
     k_ftest80<<<(n + 255) / 256, 256>>>(in, out, n); CK(cudaDeviceSynchronize());
     int bad = 0;
     for (int i = 0; i < n; i++) {
-      u128 ex[5] = {mulm(va[i], vb[i]), subm(va[i], vb[i]), addm(va[i], vb[i]), invm(va[i]), mulm(va[i], va[i])};
-      for (int j = 0; j < 5; j++) if (fromlimbs(out[i * 15 + j * 3], out[i * 15 + j * 3 + 1], out[i * 15 + j * 3 + 2]) != ex[j]) bad++;
+      const u128 m = mulm(va[i], vb[i]);
+      u128 ex[6] = {m, subm(va[i], vb[i]), addm(va[i], vb[i]), invm(va[i]), mulm(va[i], va[i]), invm(va[i])};
+      for (int j = 0; j < 6; j++) if (fromlimbs(out[i * 24 + j * 3], out[i * 24 + j * 3 + 1], out[i * 24 + j * 3 + 2]) != ex[j]) bad++;
+      // fmul_lz: below 2^80 and congruent mod p (not necessarily < p)
+      const u128 lq = fromlimbs(out[i * 24 + 18], out[i * 24 + 19], out[i * 24 + 20]);
+      const u128 lq2 = fromlimbs(out[i * 24 + 21], out[i * 24 + 22], out[i * 24 + 23]);
+      if ((lq >> 80) || (lq2 >> 80) || lq % P != m || lq2 % P != mulm(m, m)) bad++;
     }
-    printf("pre80 fieldtest: %d mismatches -> %s\n", bad, bad ? "BROKEN" : "ok");
+    int badk = 0;   /* host replay inversion vs the Fermat reference */
+    for (int i = 0; i < n; i++) if (invm_kal(va[i]) != invm(va[i])) badk++;
+    for (u128 e = 1; e < 70; e++) { if (invm_kal(e) != invm(e)) badk++; if (invm_kal(P - e) != invm(P - e)) badk++; }
+    if (badk) fprintf(stderr, "pre80_cuda fieldtest: host invm_kal %d mismatches\n", badk);
+    bad += badk;
+    printf("pre80_cuda fieldtest: %d mismatches -> %s\n", bad, bad ? "BROKEN" : "ok");
     return bad != 0;
   }
 
   if (!strcmp(argv[1], "bench")) {
     int dev = argc > 2 ? atoi(argv[2]) : 0;
-    u32 T = getenv("PRE80_T") ? (u32)atoi(getenv("PRE80_T")) : 87040u;
-    u32 W = getenv("PRE80_W") ? (u32)atoi(getenv("PRE80_W")) : 8u;
-    if (W != 1u && W != 2u && W != 4u && W != 8u) W = 8u;
+    u32 T = env_u32("PRE80_T", 87040u, 1u, 1u << 24);
+    u32 W = env_u32("PRE80_W", 4u, 1u, 8u);
+    if (W != 1u && W != 2u && W != 4u && W != 8u) W = 4u;
     CK(cudaSetDevice(dev));
     u32 *hM = (u32 *)malloc((R + 1) * 6 * 4);
     for (int k = 0; k < R; k++) { tolimbs(Mx[k], hM + k * 6); tolimbs(My[k], hM + k * 6 + 3); }
@@ -849,19 +1235,27 @@ int main(int argc, char **argv) {
     CK(cudaDeviceSynchronize());
     double el = now_s() - t0;
     double steps = (double)launches * (double)pr.iters * (double)NW;
-    printf("pre80 bench (dev=%d T=%u W=%u): %.2f Gsteps/s (%.2f ms/launch)\n",
+    printf("pre80_cuda bench (dev=%d T=%u W=%u): %.2f Gsteps/s (%.2f ms/launch)\n",
            dev, T, W, steps / el / 1e9, el * 1e3 / launches);
     return 0;
   }
 
   if (!strcmp(argv[1], "build")) {
-    if (argc < 5) { fprintf(stderr, "usage: pre80 build <out.raw> <start_sess> <num_sess> [dev]\n"); return 1; }
+    if (argc < 5) { fprintf(stderr, "usage: pre80_cuda build <out.raw> <start_sess> <num_sess> [dev]\n"); return 1; }
     const char *raw_path = argv[2];
     u32 start_s = (u32)atoi(argv[3]), num_s = (u32)atoi(argv[4]);
     int dev = argc > 5 ? atoi(argv[5]) : 0;
     if (start_s + num_s > 16u) { fprintf(stderr, "session range exceeds 16\n"); return 1; }
     CK(cudaSetDevice(dev));
-    const u32 T = 32768u, W = 8u, NW = T * W; // NW = 262,144 = exact 18-bit w space!
+    // NW = 262,144 = exact 18-bit w space.  Walks depend only on (session, w, j), so any T x W = 2^18 builds the same
+    // table.  Default W=4 (T=65536): 27.9 vs 17.8 Gsteps/s for W=8 (T=32768, 256 blocks, spills) on an RTX 5090.
+    const u32 W = env_u32("PRE80_BUILD_W", 4u, 4u, 8u);
+    if (W != 4u && W != 8u) { fprintf(stderr, "PRE80_BUILD_W must be 4 or 8\n"); return 1; }
+    const u32 NW = 1u << 18, T = NW / W;
+    {
+      const int cv = (int)env_u32("PRE80_CARVE", 50u, 0u, 100u);
+      if (W == 4u) cudaFuncSetAttribute(k_serve80<4, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, cv);
+    }
     const u32 cap = 1u << 21; // 2M DP buffer per launch
     u32 *hM = (u32 *)malloc((R + 1) * 6 * 4);
     for (int k = 0; k < R; k++) { tolimbs(Mx[k], hM + k * 6); tolimbs(My[k], hM + k * 6 + 3); }
@@ -915,7 +1309,8 @@ int main(int argc, char **argv) {
       fprintf(stderr, "[dev %d] session %u started (%u walkers x %u trails, sidecar scalars ON)\n", dev, s, NW, JMAX);
       for (int iter = 0; ; iter++) {
         CK(cudaMemset(dHitCnt, 0, sizeof(u32)));
-        k_serve80<8, 1><<<grid, blk>>>(dS, dM, dMa, NULL, NULL, dHitCnt, NULL, dHits, pr);
+        if (W == 4u) k_serve80<4, 1><<<grid, blk>>>(dS, dM, dMa, NULL, NULL, dHitCnt, NULL, dHits, pr);
+        else k_serve80<8, 1><<<grid, blk>>>(dS, dM, dMa, NULL, NULL, dHitCnt, NULL, dHits, pr);
         u32 n = 0;
         CK(cudaMemcpy(&n, dHitCnt, sizeof(u32), cudaMemcpyDeviceToHost));
         if (n > cap) { fprintf(stderr, "[dev %d] WARNING DP buffer overflow %u > %u\n", dev, n, cap); n = cap; }
@@ -964,7 +1359,7 @@ int main(int argc, char **argv) {
   }
 
   if (!strcmp(argv[1], "finalize")) {
-    if (argc < 4) { fprintf(stderr, "usage: pre80 finalize <in1.raw> [in2.raw ...] <out.bin>\n"); return 1; }
+    if (argc < 4) { fprintf(stderr, "usage: pre80_cuda finalize <in1.raw> [in2.raw ...] <out.bin>\n"); return 1; }
     int n_in = argc - 3;
     const char *out_path = argv[argc - 1];
     u64 n = 0;
@@ -1081,8 +1476,13 @@ int main(int argc, char **argv) {
   if (!strcmp(argv[1], "serve") || !strcmp(argv[1], "selftest")) {
     bool is_test = !strcmp(argv[1], "selftest");
     const char *tbl = argv[2];
+    // Parse the per-solve tunables now so a bad value fails here, not after loading ~25 GB.
+    (void)env_u32("PRE80_ITERS", 256u, 1u, 1u << 24);
+    (void)env_u32("PRE80_SINGLEBUF", 0u, 0u, 1u);
     std::vector<int> devs;
-    u32 T = 87040u, W = 8u;
+    // Default W=4: with the current kernel, selftest on one RTX 5090 averages 322 ms at W=4 vs 616 ms at W=8
+    // (W=8 spills registers and needs the max-shared carveout).  gpu_sweep_runner.py passes no --W.
+    u32 T = 87040u, W = 4u;
     for (int i = 3; i < argc; i++) {
       if (!strcmp(argv[i], "--devs") && i + 1 < argc) {
         char *s = strdup(argv[++i]);
@@ -1091,11 +1491,11 @@ int main(int argc, char **argv) {
       } else if (!strcmp(argv[i], "--T") && i + 1 < argc) T = (u32)atoi(argv[++i]);
       else if (!strcmp(argv[i], "--W") && i + 1 < argc) W = (u32)atoi(argv[++i]);
     }
-    if (W != 1u && W != 2u && W != 4u && W != 8u) W = 8u;
+    if (W != 1u && W != 2u && W != 4u && W != 8u) W = 4u;
     if (devs.empty()) devs.push_back(0);
     double t0 = now_s();
     if (!load_table(tbl)) { fprintf(stderr, "cannot load %s\n", tbl); return 1; }
-    fprintf(stderr, "pre80: loaded %llu entries from %s in %.2fs\n", (unsigned long long)h_tn, tbl, now_s() - t0);
+    fprintf(stderr, "pre80_cuda: loaded %llu entries from %s in %.2fs\n", (unsigned long long)h_tn, tbl, now_s() - t0);
     u32 *hM = (u32 *)malloc((R + 1) * 6 * 4);
     for (int k = 0; k < R; k++) { tolimbs(Mx[k], hM + k * 6); tolimbs(My[k], hM + k * 6 + 3); }
     tolimbs(Dpt_x, hM + R * 6); tolimbs(Dpt_y, hM + R * 6 + 3);
@@ -1107,7 +1507,7 @@ int main(int argc, char **argv) {
     for (auto &th : ith) th.join();
     free(h_toff); h_toff = nullptr;
     free(h_tent); h_tent = nullptr;
-    fprintf(stderr, "pre80: %zu GPUs pre-warmed (NW=%u/GPU) in %.2fs\n", devs.size(), T * W, now_s() - t0);
+    fprintf(stderr, "pre80_cuda: %zu GPUs pre-warmed (NW=%u/GPU) in %.2fs\n", devs.size(), T * W, now_s() - t0);
 
     CK(cudaSetDevice(ctxs[0].dev));
     u32 *hStop = nullptr;
@@ -1117,7 +1517,7 @@ int main(int argc, char **argv) {
     if (is_test) {
       u64 st = 0x805E1F7E57ULL;
       double sum = 0;
-      int ntrials = 10;
+      int ntrials = (int)env_u32("PRE80_NTRIALS", 10u, 1u, 1000000u);   // 10 Qs: se ~20%; use 400 to rank changes
       for (int i = 0; i < ntrials; i++) {
         u128 d_true = ((((u128)splitmix_r(&st)) << 64) | splitmix_r(&st)) % N;
         if (!d_true) d_true = 1;
@@ -1146,7 +1546,7 @@ int main(int argc, char **argv) {
       if (scanf("%63s %63s", qx, qy) != 2) break;
       double ms = 0;
       u128 ans_d = solve_multi(ctxs, (pt){hex(qx), hex(qy), 0}, hStop, &ms);
-      fprintf(stderr, "pre80: solved in %.1f ms\n", ms);
+      fprintf(stderr, "pre80_cuda: solved in %.1f ms\n", ms);
       if (ans_d) { phex(stdout, ans_d); printf("\n"); } else printf("error\n");
       fflush(stdout);
     }

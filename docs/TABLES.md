@@ -174,6 +174,25 @@ in the same pass.
 
 ## 2. `ecdlp-80` GPU Table + 12-Byte Sidecar (`25.7 GB` + `38.5 GB`)
 
+> **The published table and its sidecar are a matched pair.** A sidecar is positional: it is valid
+> **only** for the exact table it was finalized from, and pairing one with a different table silently
+> returns wrong scalars. Download both and keep the sidecar named after the table it belongs to,
+> since `serve` looks for `<table>.sidecar` beside it.
+>
+> | file | size | entries | sha256 |
+> |---|---|---|---|
+> | `pre_ecdlp80_24gb_sc.bin` | `25,713,844,476` B | `3,205,841,947` | `84a66f31…` |
+> | `pre_ecdlp80_24gb_sc.bin.sidecar` | `38,470,103,364` B | same | `db14145c…` |
+>
+> Verified on 8x RTX 5090: 15/15 correct scalars, every answer checked with `d*G == Q`. Without a
+> sidecar, host-side serial replay is the floor (`13.0 ms` median vs `3.9 ms` with one, measured
+> paired on identical targets on an idle box). Verify both against `SHA256SUMS.txt`.
+>
+> An earlier table, `pre_ecdlp80_24gb.bin` (`3,205,841,934` entries), was published without a sidecar
+> and has been removed now that this pair supersedes it. Both revisions of `pre80.cu` could read it;
+> it was dropped to avoid shipping two near-identical tables where only one has a valid sidecar.
+
+
 Compiled from `solvers/pre80/pre80.cu`:
 ```bash
 nvcc -O3 -std=c++17 -arch=sm_120 -I solvers/pre80 solvers/pre80/pre80.cu -o runner/bin/pre80 -lpthread
@@ -181,7 +200,7 @@ nvcc -O3 -std=c++17 -arch=sm_120 -I solvers/pre80 solvers/pre80/pre80.cu -o runn
 ```
 
 ### Fast Multi-GPU Build with CUDA MPS
-Each session covers `262,144` walkers × `1,024` trails ≈ `267M` DPs (`~2.0 GiB` table + `~3.2 GB` sidecar). Because 1 session uses `256` blocks (`T=32768, W=8`), running **2–3 concurrent sessions per RTX 5090 under CUDA MPS** saturates all 170 SMs (`~20–23.5 Gs/s` per GPU):
+Each session covers `262,144` walkers × `1,024` trails ≈ `267M` DPs (`~2.0 GiB` table + `~3.2 GB` sidecar). 1 session now uses `512` blocks (`T=65536, W=4`, the default), which already covers all 170 SMs at ~3 blocks/SM and reaches `~27.9 Gs/s` per GPU on its own — so CUDA MPS and concurrent sessions per GPU are **no longer needed to saturate** an RTX 5090. Give each GPU its own session and add sessions only to use more GPUs:
 
 ```bash
 # Enable CUDA MPS for concurrent multi-session execution per GPU
@@ -208,7 +227,7 @@ echo quit | nvidia-cuda-mps-control || true
 ./runner/bin/pre80 selftest runner/tables/pre80_24gb.bin --devs 0,1,2,3,4,5 --T 87040 --W 4 && \
 rm -rf /dev/shm/pre80_shards
 ```
-Expected `selftest` output on 8× RTX 5090: **`mean ~148 ms`** (`init ~0.1 ms`, `gpu ~50–250 ms`, `replay ~3–12 ms`). Live solves are slower (beacon, derivation and network add to this). Point `daily.py` at the table with `PRE80_TABLE=/path/to/pre80_24gb.bin` (or `PRE80_TABLE=tables/pre80_24gb.bin` when running from `runner/`), or save it as `runner/tables/pre80.bin`.
+Expected `selftest` output on 8× RTX 5090 with the sidecar present: **`mean ~67.5 ms`** over 40 random solves (`init ~0.1 ms`, `gpu ~50–250 ms`, `replay ~3–5 ms`). Without a sidecar the mean roughly doubles: host-side serial replay becomes the floor. Live solves are slower (beacon, derivation and network add to this). Point `daily.py` at the table with `PRE80_TABLE=/path/to/pre80_24gb.bin` (or `PRE80_TABLE=tables/pre80_24gb.bin` when running from `runner/`), or save it as `runner/tables/pre80.bin`.
 
 ---
 

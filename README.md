@@ -136,8 +136,8 @@ SM=120 bash tests/test_cuda_e2e.sh   # change SM=89 for RTX 4090
 ```bash
 mkdir -p runner/bin runner/tables
 nvcc -O3 -std=c++17 -arch=sm_120 -I solvers/pre80 solvers/pre80/pre80.cu -o runner/bin/pre80 -lpthread
-./runner/bin/pre80 fieldtest 0     # verifies 65,536 random fmul/fsqr/fadd/fsub/finv ops -> 0 mismatches
-./runner/bin/pre80 bench 0         # walk-only Gsteps/s, no table lookup (~30.4 Gs/s on RTX 5090)
+./runner/bin/pre80 fieldtest 0     # verifies 65,536 random fmul/fmul_lz/fsqr/fadd/fsub/finv/kinv ops (and host invm_kal) -> 0 mismatches
+./runner/bin/pre80 bench 0         # walk-only Gsteps/s, no table lookup (~60.3 Gs/s on a 600 W RTX 5090)
 ```
 Then build the `ecdlp-80` table + 12-byte sidecar (see [docs/TABLES.md](docs/TABLES.md)) and run:
 ```bash
@@ -176,7 +176,7 @@ python3 runner/daily.py --curves ecdlp-80
 ---
 
 ## Documentation
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — The low-latency submission pipeline, Blackwell `sm_120` CUDA optimizations, 32-group parallel `block_inv80`, 12-byte sidecar design, walker geometry, and the 1 GiB blocked Bloom filter for `eccp-109`.
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — The low-latency submission pipeline, Blackwell `sm_120` CUDA optimizations, product-tree `block_inv80` with Kaliski inversion, 12-byte sidecar design, walker geometry, and the 1 GiB blocked Bloom filter for `eccp-109`.
 - **[docs/TABLES.md](docs/TABLES.md)** — Exact commands to build, merge, and verify precomputed tables for every curve.
 - **[CREDITS.md](CREDITS.md)** — Acknowledgments and upstream references.
 - **[LICENSE](LICENSE)** — MIT License.
