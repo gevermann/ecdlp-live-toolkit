@@ -1409,11 +1409,20 @@ def _parse_gpus(gpus_arg):
     return []
 
 
-def _worker_base_cmd(a, cmd_name, per_thr):
+def _parse_max_p_bits(val):
+    if isinstance(val, int):
+        return [val]
+    parts = [int(x.strip()) for x in str(val).split(",") if x.strip()]
+    if not parts:
+        raise ValueError("empty --max-p-bits")
+    return parts
+
+
+def _worker_base_cmd(a, cmd_name, per_thr, max_p_bits):
     cmd = [
         sys.executable, "-u", str(Path(__file__).resolve()), cmd_name,
         "--table", str(a.table),
-        "--max-p-bits", str(a.max_p_bits),
+        "--max-p-bits", str(max_p_bits),
         "--threads", str(per_thr),
     ]
     if a.metal:
@@ -1434,6 +1443,7 @@ def _run_portfolio_solve(a):
     total_cpus = a.threads if a.threads else _effective_cpus()
     per_thr = max(1, total_cpus // n_workers)
     gpus = _parse_gpus(a.gpus)
+    pbits_list = _parse_max_p_bits(a.max_p_bits)
     procs = []
     res_q = queue.Queue()
 
@@ -1442,7 +1452,8 @@ def _run_portfolio_solve(a):
         env["MNT4_THREADS"] = str(per_thr)
         if gpus:
             env["CUDA_VISIBLE_DEVICES"] = gpus[wi % len(gpus)]
-        cmd = _worker_base_cmd(a, "solve", per_thr) + [a.qx, a.qy]
+        wb = pbits_list[wi % len(pbits_list)]
+        cmd = _worker_base_cmd(a, "solve", per_thr, wb) + [a.qx, a.qy]
         p = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=sys.stderr, text=True, env=env, bufsize=1,
         )
@@ -1572,6 +1583,7 @@ def _run_portfolio_serve(a):
     total_cpus = a.threads if a.threads else _effective_cpus()
     per_thr = max(1, total_cpus // n_workers)
     gpus = _parse_gpus(a.gpus)
+    pbits_list = _parse_max_p_bits(a.max_p_bits)
     procs = []
     ready_q = queue.Queue()
     msg_q = queue.Queue()
@@ -1581,7 +1593,8 @@ def _run_portfolio_serve(a):
         env["MNT4_THREADS"] = str(per_thr)
         if gpus:
             env["CUDA_VISIBLE_DEVICES"] = gpus[wi % len(gpus)]
-        cmd = _worker_base_cmd(a, "serve", per_thr) + ["--worker-protocol"]
+        wb = pbits_list[wi % len(pbits_list)]
+        cmd = _worker_base_cmd(a, "serve", per_thr, wb) + ["--worker-protocol"]
         p = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
             text=True, env=env, bufsize=1,
@@ -1607,7 +1620,7 @@ def _run_portfolio_serve(a):
         for _ in range(n_workers):
             ready_q.get()
         print(
-            f"[mnt4-126] PORTFOLIO({n_workers}) serve ready (gpus={gpus or ['cpu']}, threads/worker={per_thr})",
+            f"[mnt4-126] PORTFOLIO({n_workers}) serve ready (gpus={gpus or ['cpu']}, threads/worker={per_thr}, max_p_bits={[pbits_list[i % len(pbits_list)] for i in range(n_workers)]})",
             file=sys.stderr, flush=True,
         )
         print("ready", flush=True)
@@ -1686,7 +1699,7 @@ def main():
     p1.add_argument("qx")
     p1.add_argument("qy")
     p1.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
-    p1.add_argument("--max-p-bits", type=int, default=41)
+    p1.add_argument("--max-p-bits", type=str, default="41", help="Stage-5A max ideal bits (int or comma-separated per-worker list)")
     p1.add_argument("--threads", type=int, default=None, help="Cap CPU threads for this solver")
     p1.add_argument("--portfolio", type=int, default=1, help="Run N parallel independent-seed workers and take first solution")
     p1.add_argument("--gpus", type=str, default=None, help="Comma-separated CUDA GPU IDs for portfolio workers (e.g. 0,1,2,3)")
@@ -1695,7 +1708,7 @@ def main():
     p1.add_argument("--split-candidates", type=int, default=None, help="Best-of-K Stage 5A splits to evaluate")
     p2 = sub.add_parser("serve")
     p2.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
-    p2.add_argument("--max-p-bits", type=int, default=41)
+    p2.add_argument("--max-p-bits", type=str, default="41", help="Stage-5A max ideal bits (int or comma-separated per-worker list)")
     p2.add_argument("--threads", type=int, default=None, help="Cap CPU threads for this solver")
     p2.add_argument("--portfolio", type=int, default=1, help="Run N warm parallel independent-seed workers and take first solution")
     p2.add_argument("--gpus", type=str, default=None, help="Comma-separated CUDA GPU IDs for portfolio workers (e.g. 0,1,2,3)")
@@ -1721,6 +1734,7 @@ def main():
         if a.portfolio > 1:
             _run_portfolio_serve(a)
             return
+        a.max_p_bits = _parse_max_p_bits(a.max_p_bits)[0]
         if a.worker_protocol:
             _serve_worker_protocol(a)
             return
@@ -1753,6 +1767,7 @@ def main():
         _run_portfolio_solve(a)
         return
 
+    a.max_p_bits = _parse_max_p_bits(a.max_p_bits)[0]
     t0 = time.time()
     d = solve_target(
         int(a.qx, 16), int(a.qy, 16), a.table,
