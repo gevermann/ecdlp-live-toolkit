@@ -43,6 +43,11 @@ static const u128 MR3 = ((u128)0x2ULL<<64)|0x50b392374c219c85ULL;   /* 2^384 mod
    (SB*2^DPBITS/2r, a floor no thread count can touch) shrink with it. */
 static u128 invm(u128 a){
   if(a>=P) a%=P;
+  /* 0 has no inverse. Without this the first `while(!(u&1))` spins forever on u=0;
+     returning 0 turns a hang into a wrong answer, which is far easier to notice.
+     No hot-path cost: it is hoisted out of the loop. Every current call site already
+     passes a nonzero value, so this is defensive only. */
+  if(a==0) return 0;
   u128 u=a, v=P, x1=1, x2=0;
   while(u!=1 && v!=1){
     while(!(u&1)){ u>>=1; x1 = (x1&1)? (x1+P)>>1 : x1>>1; }

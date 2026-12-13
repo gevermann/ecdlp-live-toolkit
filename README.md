@@ -18,6 +18,7 @@ The best live results below come from the public leaderboard (`ecdlp.live/api/le
 | **`ss-36`** | CPU (`pre.c`) | `4 MB` | `< 1 ms` solve | `227 ms` wall (daily #1 on its day) |
 | **`ecdlp-52`** | CPU (`pre.c`) | `512 MB` | `1–6 ms` solve | **`187 ms`** wall (all-time #1) |
 | **`ss-52`** | CPU (`pre.c`) | `512 MB` | `8–9 ms` solve | `238 ms` wall (daily #1 on its day) |
+| **`ss-68`** | CPU (`pre.c` + `field68.inc`, Montgomery) | `512 MB` (`67.1M` DPs) | `43 ms` mean solve (12-core M6, `SB=32`); `116 ms` mean (4-vCPU Xeon) | *first attempt 2026-12-13; curve went live that day* |
 | **`ecdlp-64`** | 64-core CPU (`pre.c`); CUDA port `pre64.cu` | `2.0 GiB` (`268M` DPs) | `11–40 ms` (64-core CPU); `~35 Gsteps/s` (`pre64.cu`, 1× RTX 5090) | `431 ms` wall / `11 ms` compute, CPU (daily #1 on its day) |
 | **`ecdlp-80`** | CUDA `sm_120` (`pre80.cu`) + 12-byte sidecar | `25.7 GB` (`3.21B` DPs) + `38.5 GB` sidecar | `30.4 Gsteps/s` per RTX 5090; `148 ms` mean `selftest` on 8× 5090 | `701 ms` wall / `230 ms` compute (daily #1 and first solve that day; all-time #3) |
 | **`ecdlp-96`** | CUDA (`pre96.cu`) | `5.7 GiB` (`~765M` DPs) | `hosttest96` passes (field, EC, walk, 64/64 end-to-end solves) | `1,668 s` wall (all-time #6 of 13) |
@@ -47,7 +48,7 @@ ecdlp-live-toolkit/
 ├── tools/
 │   └── drand_pubsub/        # Go libp2p GossipSub subscriber with full BLS12-381 verification
 ├── solvers/
-│   ├── small/               # pre.c (CPU 36/52/64 + ss36/52) & pre64.cu (CUDA RTX 5090)
+│   ├── small/               # pre.c (CPU 36/52/64 + ss36/52/68) & pre64.cu (CUDA RTX 5090)
 │   ├── pre80/               # pre80.cu (PTX field arithmetic, 32-group inversion, 12-byte sidecar) & Metal port
 │   ├── pre96/               # pre96.cu + hosttest96.c (ecdlp-96)
 │   ├── bn96/                # 6-fold GLV CUDA walker, dpserver, and midnight submitter (fork of eccp109/)
@@ -95,6 +96,7 @@ cc -O3 -DSS=36   solvers/small/pre.c -lpthread -o runner/bin/pre_ss36
 cc -O3 -DBITS=52 solvers/small/pre.c -lpthread -o runner/bin/pre52
 cc -O3 -DSS=52   solvers/small/pre.c -lpthread -o runner/bin/pre_ss52
 cc -O3 -DBITS=64 solvers/small/pre.c -lpthread -o runner/bin/pre64
+cc -O3 -DSS=68   solvers/small/pre.c -lpthread -o runner/bin/pre_ss68
 ```
 *(Download prebuilt tables from **[huggingface.co/datasets/gevermann/ecdlp-live-tables](https://huggingface.co/datasets/gevermann/ecdlp-live-tables)** or build them from scratch per [docs/TABLES.md](docs/TABLES.md). Note: `ecdlp-36` and `ss-36` also have a built-in pure-Python BSGS fallback if no table is present.)*
 
@@ -114,8 +116,8 @@ make -C solvers/eccp109 test
 
 **4. Run the daily runner** (`ECDLP_HANDLE` is required; 1–15 chars of `A-Z a-z 0-9 _`):
 ```bash
-ECDLP_HANDLE="your_handle" python3 runner/daily.py --curves ecdlp-36,ss-36,ecdlp-52,ss-52 --dry-run   # verify only
-ECDLP_HANDLE="your_handle" python3 runner/daily.py --curves ecdlp-36,ss-36,ecdlp-52,ss-52
+ECDLP_HANDLE="your_handle" python3 runner/daily.py --curves ecdlp-36,ss-36,ecdlp-52,ss-52,ss-68 --dry-run   # verify only
+ECDLP_HANDLE="your_handle" python3 runner/daily.py --curves ecdlp-36,ss-36,ecdlp-52,ss-52,ss-68
 ```
 Optional environment variables: `ECDLP_TABLES_DIR` (default `runner/tables`), `PRE<bits>_ARGS` (solver args; pass `PRE64_ARGS="0"` if using `pre64.cu` as `runner/bin/pre64`), `ECDLP_STAGGER` (per-curve POST delay for a backup runner on the same handle), `ECDLP_PAUSE_PRE80=1` (pause a background `pre80 build` while the runner is active).
 

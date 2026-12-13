@@ -1,6 +1,7 @@
 // Bernstein-Lange precomputed rho for the small ecdlp.live curves. Pick the curve at compile time:
 //   -DBITS=36 | -DBITS=52 | -DBITS=64 (default)   ecdlp-36 / ecdlp-52 / ecdlp-64
-//   -DSS=36   | -DSS=52                           ss-36 / ss-52
+//   -DSS=36   | -DSS=52   | -DSS=68               ss-36 / ss-52 / ss-68
+//   ss-68's field is wider than 64 bits, so -DSS=68 pulls in field68.inc (Montgomery, R = 2^128).
 //   pre build <table> <log2 T> [threads<=16]  precompute ~T distinguished points from walks with known logs
 //   pre serve <table> [threads]               load table, print "ready", then read "Qx Qy" lines (hex), print d (decimal)
 // Walk: r-adding with M_k = c_k G (independent of Q), DP when low DPBITS bits of x are zero.
@@ -288,6 +289,16 @@ static void *solve_worker(void *vp){
 }
 /* parse a hex coordinate into a field element (and into Montgomery form where the field uses it) */
 static fe fe_hex(const char*t){
+  /* Reject before accumulating: r*16 would wrap silently past 2*sizeof(fe) digits.
+     derive_q never emits an over-long coordinate, so this only catches a malformed
+     stdin line -- but it catches it loudly instead of solving for the wrong Q.
+     The bound is also exactly to_mont's precondition under FE128 (input < R = 2^128). */
+  size_t nd=strlen(t);
+  if(nd > 2*sizeof(fe)){
+    fprintf(stderr,"fe_hex: \"%s\" has %zu hex digits, too many for a %zu-byte field element\n",
+            t,nd,sizeof(fe));
+    exit(1);
+  }
   fe r=0; for(const char*c=t; *c; c++){ int d=*c; r = r*16 + (fe)(d<='9'? d-'0' : (d|32)-'a'+10); }
 #ifdef FE128
   return to_mont(r);
