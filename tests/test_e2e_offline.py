@@ -132,6 +132,51 @@ def test_small_c_pre_build_and_serve(qs, tmp):
     print(f"[PASS] Stage 3: pre.c compile + build + serve solved ecdlp-36 & ss-36 ({time.time() - t0:.2f}s)")
 
 
+def test_small_c_ss68_field128_and_input_guards(qs, tmp):
+    """Cover pre.c's only 128-bit field path (-DSS=68 -> field68.inc, Montgomery R=2^128).
+
+    ss-68 cannot be solved in CI: n is ~2^60, so a solve needs W*2^DPBITS ~ 2^40, and
+    shrinking the table makes the search exponentially *longer*, not shorter. What is
+    cheap is `build`, whose closing `replay check 8/8` re-walks stored entries and
+    compares key32 -- that exercises to_mont, mulm, addm, subm, the batched inversion,
+    the DP predicate and key32 over the real 68-bit prime. Under the sanitizers job it
+    is also the only ASan/UBSan coverage the FE128 path gets.
+
+    Then assert the fe_hex input guards reject malformed coordinates *fast*. A bad
+    coordinate used to parse to a wrong Q and `serve` searched forever for a DP that
+    cannot exist: no error, no exit, and daily.py's PreServer blocks on readline() with
+    no timeout, so the curve is silently lost for the night. The timeouts below are the
+    point of the test: a regression hangs, and a hang must fail rather than pass slowly.
+    """
+    t0 = time.time()
+    src = str(ROOT / "solvers" / "small" / "pre.c")
+    exe, tbl = tmp / "pre_ss68", tmp / "pre_ss68.bin"
+    subprocess.run(["cc", "-O3", "-DSS=68", "-DDPBITS=5", src, "-lpthread", "-o", str(exe)], check=True)
+    r = subprocess.run([str(exe), "build", str(tbl), "12", "4"], check=True, timeout=600,
+                       capture_output=True, text=True)
+    out = r.stdout + r.stderr          # pre.c writes build progress to stderr
+    assert "replay check 8/8" in out, f"ss-68 build did not self-verify: {out!r}"
+
+    for bad, why in [("zzzz", "non-hex bytes"),
+                     ("f" * 33, "33 digits in a 16-byte element")]:
+        r = subprocess.run([str(exe), "serve", str(tbl), "2"], input=f"{bad} 1\n", timeout=60,
+                           capture_output=True, text=True)
+        assert r.returncode != 0, f"fe_hex accepted {why} ({bad[:8]}...) instead of rejecting it"
+        assert "fe_hex" in r.stderr, f"fe_hex rejected {why} without saying why: {r.stderr!r}"
+
+    # A 0x prefix is legal -- the strtoull this replaced accepted it, and rejecting it
+    # would be a silent behaviour change for anyone driving `serve` by hand. Here a
+    # *timeout* is the pass: the coordinate parsed, and a 2^12 table cannot solve a
+    # 68-bit curve, so serve legitimately searches. Only a parse error is a failure.
+    try:
+        err = subprocess.run([str(exe), "serve", str(tbl), "2"], input="0x19 0x1\n", timeout=15,
+                             capture_output=True, text=True).stderr
+    except subprocess.TimeoutExpired as e:
+        err = e.stderr.decode() if isinstance(e.stderr, bytes) else (e.stderr or "")
+    assert "fe_hex" not in err, f"fe_hex wrongly rejected a 0x-prefixed coordinate: {err!r}"
+    print(f"[PASS] Stage 3b: ss-68 FE128 build self-check + fe_hex input guards ({time.time() - t0:.2f}s)")
+
+
 def test_distributed_rho109_e2e(qs, tmp):
     t0 = time.time()
     src_dir = ROOT / "solvers" / "eccp109" / "src"
@@ -330,6 +375,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="ecdlp_e2e_") as td:
         tmp = Path(td)
         test_small_c_pre_build_and_serve(qs, tmp)
+        test_small_c_ss68_field128_and_input_guards(qs, tmp)
         test_distributed_rho109_e2e(qs, tmp)
         test_eccp109_certicom_planted_e2e(tmp)
     test_offline_signing(qs)

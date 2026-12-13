@@ -18,7 +18,7 @@ The best live results below come from the public leaderboard (`ecdlp.live/api/le
 | **`ss-36`** | CPU (`pre.c`) | `4 MB` | `< 1 ms` solve | `227 ms` wall (daily #1 on its day) |
 | **`ecdlp-52`** | CPU (`pre.c`) | `512 MB` | `1–6 ms` solve | **`187 ms`** wall (all-time #1) |
 | **`ss-52`** | CPU (`pre.c`) | `512 MB` | `8–9 ms` solve | `238 ms` wall (daily #1 on its day) |
-| **`ss-68`** | CPU (`pre.c` + `field68.inc`, Montgomery) | `512 MB` (`67.1M` DPs) | `43 ms` mean solve (12-core M6, `SB=32`); `116 ms` mean (4-vCPU Xeon) | *first attempt 2026-12-13; curve went live that day* |
+| **`ss-68`** | CPU (`pre.c` + `field68.inc`, Montgomery `R=2^128`) | `2.0 GB` (`268M` DPs, `DPBITS=12`) | `98.7 ms` mean / `80.2 ms` median (4 vCPU, 150 targets, 95% CI `87.9-110.7`) | *first attempt 2026-12-13; curve went live that day* |
 | **`ecdlp-64`** | 64-core CPU (`pre.c`); CUDA port `pre64.cu` | `2.0 GiB` (`268M` DPs) | `11–40 ms` (64-core CPU); `~35 Gsteps/s` (`pre64.cu`, 1× RTX 5090) | `431 ms` wall / `11 ms` compute, CPU (daily #1 on its day) |
 | **`ecdlp-80`** | CUDA `sm_120` (`pre80.cu`) + 12-byte sidecar | `25.7 GB` (`3.21B` DPs) + `38.5 GB` sidecar | `30.4 Gsteps/s` per RTX 5090; `148 ms` mean `selftest` on 8× 5090 | `701 ms` wall / `230 ms` compute (daily #1 and first solve that day; all-time #3) |
 | **`ecdlp-96`** | CUDA (`pre96.cu`) | `5.7 GiB` (`~765M` DPs) | `hosttest96` passes (field, EC, walk, 64/64 end-to-end solves) | `1,668 s` wall (all-time #6 of 13) |
@@ -116,10 +116,12 @@ make -C solvers/eccp109 test
 
 **4. Run the daily runner** (`ECDLP_HANDLE` is required; 1–15 chars of `A-Z a-z 0-9 _`):
 ```bash
-ECDLP_HANDLE="your_handle" python3 runner/daily.py --curves ecdlp-36,ss-36,ecdlp-52,ss-52,ss-68 --dry-run   # verify only
-ECDLP_HANDLE="your_handle" python3 runner/daily.py --curves ecdlp-36,ss-36,ecdlp-52,ss-52,ss-68
+ECDLP_HANDLE="your_handle" python3 runner/daily.py --curves ecdlp-36,ss-36,ecdlp-52,ss-52 --dry-run   # verify only
+ECDLP_HANDLE="your_handle" python3 runner/daily.py --curves ecdlp-36,ss-36,ecdlp-52,ss-52
+# add ,ss-68 once you have its table: a 2 GB download, or a ~2 h build (see docs/TABLES.md).
+# Without the table the run exits 1 even under --dry-run -- there is no BSGS fallback above ss-36.
 ```
-Optional environment variables: `ECDLP_TABLES_DIR` (default `runner/tables`), `PRE<bits>_ARGS` (solver args; pass `PRE64_ARGS="0"` if using `pre64.cu` as `runner/bin/pre64`), `ECDLP_STAGGER` (per-curve POST delay for a backup runner on the same handle), `ECDLP_PAUSE_PRE80=1` (pause a background `pre80 build` while the runner is active).
+Optional environment variables: `ECDLP_TABLES_DIR` (default `runner/tables`), `PRE64_ARGS` / `PRE_SS68_ARGS` / etc. -- `<BINARY NAME>_ARGS`, so solver args can be overridden per curve (pass `PRE64_ARGS="0"` if using `pre64.cu` as `runner/bin/pre64`), `ECDLP_STAGGER` (per-curve POST delay for a backup runner on the same handle), `ECDLP_PAUSE_PRE80=1` (pause a background `pre80 build` while the runner is active).
 
 ---
 

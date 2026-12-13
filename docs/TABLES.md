@@ -3,10 +3,27 @@
 Precomputed Bernstein–Lange tables are excluded from git due to size (`4 MB` to `64 GB`).
 
 - **Download prebuilt tables (CPU 36/52/64-bit, `ss-68`, `ecdlp-80` 24 GB + `bn-96` 1B GPU tables):** **[huggingface.co/datasets/gevermann/ecdlp-live-tables](https://huggingface.co/datasets/gevermann/ecdlp-live-tables)** (MIT license, verified `SHA256SUMS.txt`).
-  The `ss-68` table there is `pre_ss68.bin`, sha256 `b73068989e73e74d5026aba74a018b7c62f19e48eda821a02ef1f25de136715c`,
-  512 MiB, 2^26 entries at the `DPBITS=14` / `SB=32` defaults in `solvers/small/pre.c`. A binary built
-  from this repo with `-DSS=68` and no overrides solves against it; if you override `DPBITS` you must
-  rebuild the table too, since a table is only meaningful to a binary whose walk produced it.
+
+  **Two `ss-68` tables are published, and they need different builds.** The default changed:
+
+  | file | size | entries | build it with | sha256 |
+  |---|---|---|---|---|
+  | `pre_ss68_d12_t28.bin` | 2.0 GiB | 2^28, `DPBITS=12` | `-DSS=68` (**the default**) | `f554131d532447c5315951258e32297895964ebf49217d2fa564f618f7d2119e` |
+  | `pre_ss68.bin` | 512 MiB | 2^26, `DPBITS=14` | `-DSS=68 -DDPBITS=14` | `b73068989e73e74d5026aba74a018b7c62f19e48eda821a02ef1f25de136715c` |
+
+  The 2 GiB table is what `runner/` serves in production, and `-DSS=68` with no overrides now matches it
+  (`DPBITS=12`, `SB=16`). Rename it to `pre_ss68.bin` in your tables directory -- the runner derives the
+  filename from the binary name.
+
+  **A binary and a table must agree on `DPBITS`.** They are not interchangeable and a mismatch is *silent*:
+  `serve` loads the table, prints `ready`, and then searches forever for distinguished points its walk will
+  never produce. There is no error and no timeout, and `runner/daily.py` blocks on `readline()`, so the curve
+  is simply lost for the night. `pre build`'s closing `replay check 8/8` cannot catch this -- it replays a
+  table the same binary just built, so it only ever tests new code against itself. Use
+  `tools/check_tables.py`, which solves a real archived target against the pair the box will actually use.
+
+  **`SB` is not part of this.** It is purely solve-side (walkers per thread), so any `SB` reads any table;
+  only `DPBITS` and the walk lineage have to match. Retuning `SB` never requires rebuilding a table.
 - **Or regenerate from scratch:** this guide shows how to build and verify every table locally.
 
 ---
@@ -45,8 +62,10 @@ cc -O3 -DSS=68   solvers/small/pre.c -lpthread -o runner/bin/pre_ss68
 # 2.0 GiB table (2^28 entries) for ecdlp-64 (much longer; a 16-core+ Linux box is recommended)
 ./runner/bin/pre64    build runner/tables/pre64.bin    28 16
 
-# 512 MB table (2^26 entries) for ss-68 (~2.1 h on 8 threads of an M6)
-./runner/bin/pre_ss68 build runner/tables/pre_ss68.bin 26 8
+# 2.0 GiB table (2^28 entries) for ss-68 at the DPBITS=12 default (~2.1 h on 16 threads)
+./runner/bin/pre_ss68 build runner/tables/pre_ss68.bin 28 16
+# ...or the older 512 MB table, which needs a binary built with -DSS=68 -DDPBITS=14
+# ./runner/bin/pre_ss68 build runner/tables/pre_ss68.bin 26 8
 ```
 
 Table size trades build work against the *search* part of the solve, because the two multiply out to the group

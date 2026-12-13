@@ -319,5 +319,5 @@ def rehearse(curves, seconds_ahead=25, handle="rehearsal"):
 
 if __name__ == "__main__":
     import sys
-    cs = sys.argv[1].split(",") if len(sys.argv) > 1 else ["ecdlp-36", "ss-36", "ecdlp-52", "ss-52", "ecdlp-64"]
+    cs = sys.argv[1].split(",") if len(sys.argv) > 1 else ["ecdlp-36", "ss-36", "ecdlp-52", "ss-52", "ss-68", "ecdlp-64"]
     rehearse(cs, int(sys.argv[2]) if len(sys.argv) > 2 else 25)

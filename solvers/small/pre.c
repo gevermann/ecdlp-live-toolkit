@@ -121,7 +121,19 @@ static u64 mix(u64 z){ z+=0x9E3779B97F4A7C15ULL; z=(z^(z>>30))*0xBF58476D1CE4E5B
 static pt G;
 #define R 2048
 #ifndef DPBITS
+#if defined(SS) && SS==68
+/* ss-68 has the widest search of the CPU curves (n ~ 2^60), so it wants more coverage:
+   W*2^DPBITS at 2^28 entries and DPBITS=12 is 2^40, against 2^40 for 2^26/DPBITS=14 --
+   same coverage, but a shorter DP-arrival transient (SB*2^DPBITS/2r has no thread count
+   in it, so it is a floor more cores cannot lower). Measured head-to-head on 4 vCPU over
+   150 identical targets: mean 139 ms at 2^26/DPBITS=14 vs 98.7 ms here (paired +40.4 ms,
+   95% CI +22.5..+57.7). This default matches the published pre_ss68_d12_t28.bin; build
+   with -DDPBITS=14 for the older 512 MB pre_ss68.bin. A binary and a table MUST agree on
+   DPBITS -- a mismatch does not error, it searches forever. See docs/TABLES.md. */
+#define DPBITS 12
+#else
 #define DPBITS 14
+#endif
 #endif
 #define MAXLEN (DPBITS>=1 ? (20u<<DPBITS) : 0)
 static fe Mx[R], My[R];
@@ -220,7 +232,11 @@ static void check_hit(fe xdp, u64 a){   // Q-walk point Q + aG reached DP xdp
 #if BITS == 64
 #define SB 16
 #elif defined(SS) && SS==68
-#define SB 32              /* measured over 80 real targets: best tail (p95 98 ms vs 114 at SB=64) */
+/* SB is purely solve-side (walkers per thread): ANY SB reads ANY table, unlike DPBITS.
+   16 measured best on 4 vCPU at DPBITS=12 over 2x200 targets, ~7% over SB=32. The older
+   SB=32 figure (p95 98 ms vs 114 at SB=64) was measured on 12 cores at DPBITS=14, so if
+   you run this curve on a wide box with the old table, 32 may still be the better pick. */
+#define SB 16
 #else
 #define SB 64
 #endif
@@ -289,17 +305,31 @@ static void *solve_worker(void *vp){
 }
 /* parse a hex coordinate into a field element (and into Montgomery form where the field uses it) */
 static fe fe_hex(const char*t){
-  /* Reject before accumulating: r*16 would wrap silently past 2*sizeof(fe) digits.
-     derive_q never emits an over-long coordinate, so this only catches a malformed
-     stdin line -- but it catches it loudly instead of solving for the wrong Q.
-     The bound is also exactly to_mont's precondition under FE128 (input < R = 2^128). */
+  /* Validate before accumulating. Two ways this used to go wrong, both silent:
+     r*16 wraps past 2*sizeof(fe) digits, and a non-hex byte mapped to a garbage
+     nibble -- so "0x..." (which the strtoull this replaced accepted) parsed as
+     a different Q and `serve` then searched forever for a DP that cannot exist.
+     A wrong Q is unrecoverable and looks exactly like a slow solve, so both are
+     fatal here. The length bound doubles as to_mont's precondition under FE128
+     (input < R = 2^128). daily.py never sends either form; this is for the human
+     at a terminal, which is precisely who cannot debug an unexplained hang. */
+  const char*orig=t;
+  if(t[0]=='0' && (t[1]=='x' || t[1]=='X')) t += 2;   /* strtoull(.,0,16) took this; keep it */
   size_t nd=strlen(t);
-  if(nd > 2*sizeof(fe)){
-    fprintf(stderr,"fe_hex: \"%s\" has %zu hex digits, too many for a %zu-byte field element\n",
-            t,nd,sizeof(fe));
+  if(nd == 0 || nd > 2*sizeof(fe)){
+    fprintf(stderr,"fe_hex: \"%s\" has %zu hex digits; need 1..%zu for a %zu-byte field element\n",
+            orig,nd,2*sizeof(fe),sizeof(fe));
     exit(1);
   }
-  fe r=0; for(const char*c=t; *c; c++){ int d=*c; r = r*16 + (fe)(d<='9'? d-'0' : (d|32)-'a'+10); }
+  fe r=0;
+  for(const char*c=t; *c; c++){
+    int d=*c, v;
+    if(d>='0' && d<='9')            v = d-'0';
+    else if((d|32)>='a' && (d|32)<='f') v = (d|32)-'a'+10;
+    else { fprintf(stderr,"fe_hex: \"%s\" has non-hex byte '%c' at offset %ld\n",
+                   orig,d,(long)(c-orig)); exit(1); }
+    r = r*16 + (fe)v;
+  }
 #ifdef FE128
   return to_mont(r);
 #else
