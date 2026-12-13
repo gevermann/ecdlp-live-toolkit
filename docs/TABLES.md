@@ -7,7 +7,7 @@ Precomputed Bernstein–Lange tables are excluded from git due to size (`4 MB` t
 
 ---
 
-## 1. Small & Medium CPU Tables (`ecdlp-36`, `ss-36`, `ecdlp-52`, `ss-52`, `ecdlp-64`)
+## 1. Small & Medium CPU Tables (`ecdlp-36`, `ss-36`, `ecdlp-52`, `ss-52`, `ecdlp-64`, `ss-68`)
 
 Compiled from `solvers/small/pre.c` (run from repo root):
 ```bash
@@ -17,12 +17,10 @@ cc -O3 -DSS=36   solvers/small/pre.c -lpthread -o runner/bin/pre_ss36
 cc -O3 -DBITS=52 solvers/small/pre.c -lpthread -o runner/bin/pre52
 cc -O3 -DSS=52   solvers/small/pre.c -lpthread -o runner/bin/pre_ss52
 cc -O3 -DBITS=64 solvers/small/pre.c -lpthread -o runner/bin/pre64
+cc -O3 -DSS=68   solvers/small/pre.c -lpthread -o runner/bin/pre_ss68
 ```
 
 > **Note:** In `pre.c`, the 32-bit entry ID packs `(thread_id << 28) | j`, so `build` uses at most 16 threads (larger values are clamped to 16). `serve` uses up to 64 threads (clamped to 64).
-
-cc -O3 -DSS=68   solvers/small/pre.c -lpthread -o runner/bin/pre_ss68
-```
 
 > **`ss-68` is the one curve here whose field is wider than 64 bits.** p = `0xc9a5eb21bf1ad0167` is 68 bits and has
 > no `2^k - c` form (`2^68 mod p` is 66 bits), so Crandall reduction does not apply. `solvers/small/field68.inc`
@@ -42,7 +40,7 @@ cc -O3 -DSS=68   solvers/small/pre.c -lpthread -o runner/bin/pre_ss68
 
 # 2.0 GiB table (2^28 entries) for ecdlp-64 (much longer; a 16-core+ Linux box is recommended)
 ./runner/bin/pre64    build runner/tables/pre64.bin    28 16
-```
+
 # 512 MB table (2^26 entries) for ss-68 (~2.1 h on 8 threads of an M6)
 ./runner/bin/pre_ss68 build runner/tables/pre_ss68.bin 26 8
 ```
