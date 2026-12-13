@@ -373,7 +373,25 @@ def test_mnt4_126_offline():
     d = 0x1854B4B8F8B9B5310421BC60115E8FF2
     Q = (0x019076CC31A70759D928F78803BB6A82, 0x1852CC956106C2DEA300AFCE9CFF7E41)
     assert C.mul(d, C.G) == Q, "mnt4-126: d*G != Q for round 34743412"
-    print(f"[PASS] Stage 7: mnt4-126 Tate pairing bilinearity + round 34743412 d*G==Q ({time.time() - t0:.2f}s)")
+    # Unit-test NUMA affinity planner on a synthetic 2-NUMA, 4-GPU, 16-thread (8 physical cores) topology
+    sys.path.insert(0, str(ROOT / "solvers" / "mnt4_126"))
+    import solve_mnt4 as m4
+    assert m4._parse_cpulist("0-3,8-11") == [0, 1, 2, 3, 8, 9, 10, 11]
+    assert m4._parse_max_p_bits("38,40,41") == [38, 40, 41]
+    gpu_map = {
+        "0": [0, 1, 2, 3, 8, 9, 10, 11],
+        "1": [0, 1, 2, 3, 8, 9, 10, 11],
+        "2": [4, 5, 6, 7, 12, 13, 14, 15],
+        "3": [4, 5, 6, 7, 12, 13, 14, 15],
+    }
+    def fake_cores(cpus):
+        s = set(cpus)
+        return [(c, [c, c + 8]) for c in sorted(cpus) if c < 8 and (c + 8) in s]
+    aff_smt = m4._plan_worker_affinities(4, ["0", "1", "2", "3"], no_smt=False, _gpu_map=gpu_map, _allowed=list(range(16)), _cores_fn=fake_cores)
+    assert aff_smt == [[0, 1, 8, 9], [2, 3, 10, 11], [4, 5, 12, 13], [6, 7, 14, 15]], f"unexpected SMT aff: {aff_smt}"
+    aff_nosmt = m4._plan_worker_affinities(4, ["0", "1", "2", "3"], no_smt=True, _gpu_map=gpu_map, _allowed=list(range(16)), _cores_fn=fake_cores)
+    assert aff_nosmt == [[0, 1], [2, 3], [4, 5], [6, 7]], f"unexpected no_smt aff: {aff_nosmt}"
+    print(f"[PASS] Stage 7: mnt4-126 Tate pairing + round 34743412 + NUMA planner ({time.time() - t0:.2f}s)")
 
 
 def main():
