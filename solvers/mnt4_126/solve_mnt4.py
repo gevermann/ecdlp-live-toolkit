@@ -1172,12 +1172,14 @@ def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True, 
                 n_workers = min(len(missing_roots), 4 if eff_cpus >= 24 else 2)
                 thr_per_worker = max(4, eff_cpus // n_workers)
                 cancel_ev = threading.Event()
+                shared_failed = set()
                 first_err = None
 
                 def _run_root(rk_target):
                     dl = min(dl_split, time.time() + root_budget)
                     return descend_ideal(
                         rk_target, logs, sm_w2, sm_w6, lib,
+                        failed=shared_failed,
                         deadline=dl, nthreads=thr_per_worker, cancel_ev=cancel_ev,
                     )
 

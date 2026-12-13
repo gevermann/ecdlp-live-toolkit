@@ -1156,7 +1156,7 @@ static inline bool is_f_deg1_split(u64 p) {
     return false;
 }
 
-static bool is_smooth_u256(u64 v[4], u64 max_p, int side, u32 rho_steps, int max_cof_bits = 253, bool do_td = true) {
+static bool is_smooth_u256(u64 v[4], u64 max_p, int side, u32 rho_steps, int max_cof_bits = 253, bool do_td = true, u32 rho256_cap = 0) {
     if (is_zero256(v)) return false;
     u64 tmp[4];
     if (do_td) {
@@ -1201,7 +1201,8 @@ static bool is_smooth_u256(u64 v[4], u64 max_p, int side, u32 rho_steps, int max
             ok = pollard_rho128_mont(nu, rho_steps, fu);
             f[0] = (u64)fu; f[1] = (u64)(fu >> 64);
         } else {
-            ok = mnt4_pollard_rho256(n, rho_steps, f);
+            u32 r256 = (rho256_cap > 0 && rho256_cap < rho_steps) ? rho256_cap : rho_steps;
+            ok = mnt4_pollard_rho256(n, r256, f);
         }
         if (!ok) return false;
         u64 qv[4];
@@ -1213,25 +1214,40 @@ static bool is_smooth_u256(u64 v[4], u64 max_p, int side, u32 rho_steps, int max
     return true;
 }
 
+static inline bool is_g_deg1_split(u64 p) {
+    if (p <= 29) return true;
+    if (powmod64(29 % p, (p - 1) >> 1, p) != 1) return false;
+    i64 s29 = sqrt_mod64(29, p);
+    if (s29 < 0) return false;
+    u64 inv2 = (p + 1) >> 1;
+    u64 w0 = mulmod64((1ULL + (u64)s29) % p, inv2, p);
+    u64 w1 = (p + 1ULL - w0) % p;
+    i64 xm = X_PARAM % (i64)p;
+    u64 xp = (u64)(xm < 0 ? xm + (i64)p : xm);
+    u64 ws[2] = {w0, w1};
+    for (int wi = 0; wi < 2; wi++) {
+        u64 tl = (u64)(((u128)17 + (u128)5 * (p - ws[wi])) % p);
+        u64 val = mulmod64(xp, tl, p);
+        if (val == 0 || powmod64(val, (p - 1) >> 1, p) == 1) return true;
+    }
+    return false;
+}
+
 #ifdef USE_GMP
-static mpz_t g_pb_65k;
+static mpz_t g_pb_f5b, g_pb_g5b;
 static std::once_flag g_pb_65k_once;
-static void init_pb_65k() {
-    std::call_once(g_pb_65k_once, []() {
-    const u32 LIM = 1048576;
-    std::vector<u8> is_p(LIM + 1, 1);
-    is_p[0] = is_p[1] = 0;
-    for (u32 i = 2; i * i <= LIM; i++)
-        if (is_p[i]) for (u32 j = i * i; j <= LIM; j += i) is_p[j] = 0;
+static void build_prod_tree(const std::vector<u32> &ps, mpz_t out) {
     std::vector<mpz_t*> lvl;
-    for (u32 p = 2; p <= LIM; p++) {
-        if (!is_p[p]) continue;
+    lvl.reserve((ps.size() + 1) / 2);
+    for (size_t i = 0; i < ps.size(); i += 2) {
         mpz_t *z = new mpz_t[1];
-        mpz_init_set_ui(*z, p);
+        mpz_init_set_ui(*z, ps[i]);
+        if (i + 1 < ps.size()) mpz_mul_ui(*z, *z, ps[i + 1]);
         lvl.push_back(z);
     }
     while (lvl.size() > 1) {
         std::vector<mpz_t*> nxt;
+        nxt.reserve((lvl.size() + 1) / 2);
         for (size_t i = 0; i < lvl.size(); i += 2) {
             if (i + 1 < lvl.size()) {
                 mpz_mul(*lvl[i], *lvl[i], *lvl[i + 1]);
@@ -1241,8 +1257,32 @@ static void init_pb_65k() {
         }
         lvl.swap(nxt);
     }
-    mpz_init_set(g_pb_65k, *lvl[0]);
+    mpz_init_set(out, *lvl[0]);
     mpz_clear(*lvl[0]); delete[] lvl[0];
+}
+static void init_pb_65k() {
+    std::call_once(g_pb_65k_once, []() {
+        const u32 LIM = 1048576;
+        std::vector<u8> is_p(LIM + 1, 1);
+        is_p[0] = is_p[1] = 0;
+        for (u32 i = 2; i * i <= LIM; i++)
+            if (is_p[i]) for (u32 j = i * i; j <= LIM; j += i) is_p[j] = 0;
+        std::vector<u32> pf, pg;
+        pf.reserve(25000);
+        pg.reserve(45000);
+        for (u32 p = 2; p <= LIM; p++) {
+            if (!is_p[p]) continue;
+            if (p <= 16384) {
+                pf.push_back(p);
+                pg.push_back(p);
+            } else {
+                if (is_f_deg1_split(p)) pf.push_back(p);
+                if (is_g_deg1_split(p)) pg.push_back(p);
+            }
+        }
+        pg.push_back(56341039u);
+        build_prod_tree(pf, g_pb_f5b);
+        build_prod_tree(pg, g_pb_g5b);
     });
 }
 
@@ -1262,7 +1302,7 @@ struct Bernstein5BPool {
     }
 };
 
-static void bernstein_strip_65k(std::vector<std::array<u64, 4>> &vals, Bernstein5BPool &pool) {
+static void bernstein_strip_pb(std::vector<std::array<u64, 4>> &vals, const mpz_t pb, Bernstein5BPool &pool) {
     size_t m = vals.size();
     if (m == 0) return;
     pool.ensure(m);
@@ -1285,7 +1325,7 @@ static void bernstein_strip_65k(std::vector<std::array<u64, 4>> &vals, Bernstein
         pos += nn;
     }
     auto *cr = pool.ra.get(), *nr = pool.rb.get();
-    mpz_mod(cr[0].z, g_pb_65k, tree[lo.back()].z);
+    mpz_mod(cr[0].z, pb, tree[lo.back()].z);
     for (int lvl = (int)lo.size() - 2; lvl >= 0; lvl--) {
         size_t off = lo[lvl], len = ll[lvl];
         for (size_t i = 0; i < len; i++) mpz_mod(nr[i].z, cr[i >> 1].z, tree[off + i].z);
@@ -1320,12 +1360,13 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
     if (nthreads <= 0) nthreads = (int)std::max(1u, std::thread::hardware_concurrency());
     std::vector<std::vector<int>> keep(nthreads);
     std::atomic<int> total_hits{0};
+    std::atomic<int> next_idx{0};
     auto worker = [&](int tid) {
         auto &loc = keep[tid];
 #ifdef USE_GMP
         if (max_p_f >= 1048576 && max_p_g >= 1048576 && nc >= 64) {
-            // Fast 2-stage Bernstein P_1M strip + no-TD smoothness check (reusing mpz pool)
-            constexpr int CHUNK = 512;
+            // Fast 2-stage side-specific Bernstein P_1M strip + dual-side pre-filter + score-ordered work-stealing
+            constexpr int CHUNK = 256;
             Bernstein5BPool bpool;
             bpool.ensure(CHUNK);
             std::vector<int> c_idx;
@@ -1335,49 +1376,76 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
             int pg_bits = max_p_g ? (64 - __builtin_clzll(max_p_g)) : 32;
             int cof_f = std::min(185, 4 * pf_bits + 8);
             int cof_g = std::min(185, 4 * pg_bits + 8);
-            auto process_chunk = [&]() {
-                if (c_idx.empty()) return;
-                bernstein_strip_65k(c_nf, bpool);
+            while (max_hits <= 0 || total_hits.load(std::memory_order_relaxed) < max_hits) {
+                int base = next_idx.fetch_add(CHUNK, std::memory_order_relaxed);
+                if (base >= nc) break;
+                int end = std::min(base + CHUNK, nc);
+                c_idx.clear(); c_nf.clear(); c_ng.clear();
+                for (int idx = base; idx < end; idx++) {
+                    i64 c0 = in_coords[idx*4], c1 = in_coords[idx*4+1], d0 = in_coords[idx*4+2], d1 = in_coords[idx*4+3];
+                    u64 ng[4], nf[4], tmp[4];
+                    eval_norms_u256(c0, c1, d0, d1, ng, nf);
+                    if (q > 1) {
+                        if (side == 1) {
+                            if (divmod_u256_u64(nf, q, tmp) != 0) continue;
+                            for (int i = 0; i < 4; i++) nf[i] = tmp[i];
+                        } else {
+                            if (divmod_u256_u64(ng, q, tmp) != 0) continue;
+                            for (int i = 0; i < 4; i++) ng[i] = tmp[i];
+                        }
+                    }
+                    c_idx.push_back(idx);
+                    c_nf.push_back({nf[0], nf[1], nf[2], nf[3]});
+                    c_ng.push_back({ng[0], ng[1], ng[2], ng[3]});
+                }
+                if (c_idx.empty()) continue;
+                bernstein_strip_pb(c_nf, g_pb_f5b, bpool);
                 std::vector<int> g_idx;
-                std::vector<std::array<u64, 4>> g_vals;
+                std::vector<std::array<u64, 4>> g_vals, f_keep;
+                g_idx.reserve(c_idx.size()); g_vals.reserve(c_idx.size()); f_keep.reserve(c_idx.size());
+                // Pass 1: cheap bitlen + single-prime rejection on f-side (ZERO Pollard-rho yet!)
                 for (size_t i = 0; i < c_idx.size(); i++) {
-                    if (max_hits > 0 && total_hits.load(std::memory_order_relaxed) >= max_hits) break;
                     u64 nf_v[4] = {c_nf[i][0], c_nf[i][1], c_nf[i][2], c_nf[i][3]};
-                    if (!is_smooth_u256(nf_v, max_p_f, 1, rho_steps, cof_f, false)) continue;
+                    if (is_zero256(nf_v)) continue;
+                    int blf = bitlen256(nf_v);
+                    if (blf > cof_f) continue;
+                    if (!is_one256(nf_v) && is_prime_u256(nf_v)) {
+                        if ((nf_v[1] | nf_v[2] | nf_v[3]) != 0 || nf_v[0] > max_p_f) continue;
+                        if (nf_v[0] > 65536 && !is_f_deg1_split(nf_v[0])) continue;
+                        nf_v[0] = 1; nf_v[1] = nf_v[2] = nf_v[3] = 0;
+                    }
                     g_idx.push_back(c_idx[i]);
                     g_vals.push_back(c_ng[i]);
+                    f_keep.push_back({nf_v[0], nf_v[1], nf_v[2], nf_v[3]});
                 }
-                if (!g_idx.empty() && (max_hits <= 0 || total_hits.load(std::memory_order_relaxed) < max_hits)) {
-                    bernstein_strip_65k(g_vals, bpool);
-                    for (size_t i = 0; i < g_idx.size(); i++) {
-                        if (max_hits > 0 && total_hits.load(std::memory_order_relaxed) >= max_hits) break;
-                        u64 ng_v[4] = {g_vals[i][0], g_vals[i][1], g_vals[i][2], g_vals[i][3]};
-                        if (!is_smooth_u256(ng_v, max_p_g, 0, rho_steps, cof_g, false)) continue;
-                        loc.push_back(g_idx[i]);
-                        total_hits.fetch_add(1, std::memory_order_relaxed);
+                if (g_idx.empty() || (max_hits > 0 && total_hits.load(std::memory_order_relaxed) >= max_hits)) continue;
+                // Pass 2: side-specific Bernstein strip on g-side (includes 56341039)
+                bernstein_strip_pb(g_vals, g_pb_g5b, bpool);
+                // Pass 3: cheap bitlen + single-prime rejection on g-side, THEN Pollard-rho on smaller side first
+                for (size_t i = 0; i < g_idx.size(); i++) {
+                    if (max_hits > 0 && total_hits.load(std::memory_order_relaxed) >= max_hits) break;
+                    u64 ng_v[4] = {g_vals[i][0], g_vals[i][1], g_vals[i][2], g_vals[i][3]};
+                    if (is_zero256(ng_v)) continue;
+                    int blg = bitlen256(ng_v);
+                    if (blg > cof_g) continue;
+                    if (!is_one256(ng_v) && is_prime_u256(ng_v)) {
+                        if ((ng_v[1] | ng_v[2] | ng_v[3]) != 0 || ng_v[0] > max_p_g) continue;
+                        ng_v[0] = 1; ng_v[1] = ng_v[2] = ng_v[3] = 0;
+                        blg = 1;
                     }
-                }
-                c_idx.clear(); c_nf.clear(); c_ng.clear();
-            };
-            for (int idx = tid; idx < nc && (max_hits <= 0 || total_hits.load(std::memory_order_relaxed) < max_hits); idx += nthreads) {
-                i64 c0 = in_coords[idx*4], c1 = in_coords[idx*4+1], d0 = in_coords[idx*4+2], d1 = in_coords[idx*4+3];
-                u64 ng[4], nf[4], tmp[4];
-                eval_norms_u256(c0, c1, d0, d1, ng, nf);
-                if (q > 1) {
-                    if (side == 1) {
-                        if (divmod_u256_u64(nf, q, tmp) != 0) continue;
-                        for (int i = 0; i < 4; i++) nf[i] = tmp[i];
+                    u64 nf_v[4] = {f_keep[i][0], f_keep[i][1], f_keep[i][2], f_keep[i][3]};
+                    int blf = bitlen256(nf_v);
+                    if (blf <= blg) {
+                        if (!is_one256(nf_v) && !is_smooth_u256(nf_v, max_p_f, 1, rho_steps, cof_f, false)) continue;
+                        if (!is_one256(ng_v) && !is_smooth_u256(ng_v, max_p_g, 0, rho_steps, cof_g, false)) continue;
                     } else {
-                        if (divmod_u256_u64(ng, q, tmp) != 0) continue;
-                        for (int i = 0; i < 4; i++) ng[i] = tmp[i];
+                        if (!is_one256(ng_v) && !is_smooth_u256(ng_v, max_p_g, 0, rho_steps, cof_g, false)) continue;
+                        if (!is_one256(nf_v) && !is_smooth_u256(nf_v, max_p_f, 1, rho_steps, cof_f, false)) continue;
                     }
+                    loc.push_back(g_idx[i]);
+                    total_hits.fetch_add(1, std::memory_order_relaxed);
                 }
-                c_idx.push_back(idx);
-                c_nf.push_back({nf[0], nf[1], nf[2], nf[3]});
-                c_ng.push_back({ng[0], ng[1], ng[2], ng[3]});
-                if ((int)c_idx.size() >= CHUNK) process_chunk();
             }
-            process_chunk();
             return;
         }
 #endif

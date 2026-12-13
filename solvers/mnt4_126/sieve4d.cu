@@ -336,7 +336,7 @@ extern "C" int mnt4_cuda_sieve_4d(
     init_cuda_s4d();
     if (!g_cuda_ok || 2 * H0 > 1024 || n_pg <= 0 || n_pg > 4096) return -1;
 
-    std::lock_guard<std::mutex> lk(g_cuda_mtx);
+    std::unique_lock<std::mutex> lk(g_cuda_mtx);
 
     if ((size_t)n_pg > g_pg_cap) {
         if (g_d_pg) cudaFree(g_d_pg);
@@ -414,6 +414,7 @@ extern "C" int mnt4_cuda_sieve_4d(
         double nf_d = std::fabs(f0 * f0 + f0 * f1 - 7.0 * f1 * f1);
         hc[i] = {g_h_out[i].score, ng_d, nf_d, c0, c1, d0, d1};
     }
+    lk.unlock();
     std::sort(hc.begin(), hc.end(), [](const HostCand &a, const HostCand &b) {
         if (a.score != b.score) return a.score > b.score;
         if (a.ng_d != b.ng_d) return a.ng_d < b.ng_d;
