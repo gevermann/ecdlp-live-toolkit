@@ -675,20 +675,32 @@ def _effective_cpus():
     return n
 
 
-def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True):
+def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True, cancel_ev=None):
     if nprocs is None:
         nprocs = _effective_cpus()
     t0 = time.time()
     max_p = 1 << max_p_bits
     gamma_arr = (ctypes.c_uint64 * 8)(*_pack_fp4(gamma))
-    if (
+    use_cuda_5a = (
         use_metal
+        and hasattr(lib, "mnt4_cuda_5a_available")
+        and lib.mnt4_cuda_5a_available() == 1
+        and hasattr(lib, "mnt4_gen_bases")
+        and hasattr(lib, "mnt4_cuda_enum_score")
+        and hasattr(lib, "mnt4_bernstein_check")
+    )
+    use_metal_5a = (
+        not use_cuda_5a
+        and use_metal
         and hasattr(lib, "mnt4_metal_available")
         and lib.mnt4_metal_available() == 1
         and hasattr(lib, "mnt4_gen_bases")
         and hasattr(lib, "mnt4_metal_enum_score")
         and hasattr(lib, "mnt4_bernstein_check")
-    ):
+    )
+    if use_cuda_5a or use_metal_5a:
+        tag = "5A-CUDA" if use_cuda_5a else "5A-Metal"
+        enum_fn = lib.mnt4_cuda_enum_score if use_cuda_5a else lib.mnt4_metal_enum_score
         steps = 2048
         max_bases = nprocs * steps
         max_gpu = 65536
@@ -697,16 +709,24 @@ def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True
         total_evals = 0
         total_gpu = 0
         while True:
+            if cancel_ev is not None and cancel_ev.is_set():
+                return None
             seeds = [secrets.randbelow(R - 1) + 1 for _ in range(nprocs)]
             starts = []
             for se in seeds:
                 starts.extend(_pack_fp4(fp4_mul(h, fp4_pow(gamma, se))))
             starts_arr = (ctypes.c_uint64 * (8 * nprocs))(*starts)
             n_bases = lib.mnt4_gen_bases(starts_arr, gamma_arr, nprocs, steps, max_bases, bases_buf)
-            n_gpu = lib.mnt4_metal_enum_score(
-                bases_buf, n_bases, ctypes.c_float(278.0), ctypes.c_float(242.0), max_gpu, gpu_buf,
+            if cancel_ev is not None and cancel_ev.is_set():
+                return None
+            max_nb_f = 278.0
+            max_rem_f = 236.0 if use_cuda_5a else 242.0
+            n_gpu = enum_fn(
+                bases_buf, n_bases, ctypes.c_float(max_nb_f), ctypes.c_float(max_rem_f), max_gpu, gpu_buf,
             )
-            total_evals += n_bases * 36
+            if n_gpu < 0:
+                break
+            total_evals += n_bases * 128
             total_gpu += n_gpu
             hit = lib.mnt4_bernstein_check(gpu_buf, n_gpu, ctypes.c_uint64(max_p), nprocs)
             if hit >= 0:
@@ -720,14 +740,14 @@ def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True
                     if phi_gt_deg3(v) == fp4_pow(fp4_mul(h, fp4_pow(gamma, e)), E_MOD):
                         max_q = max((rk[1] for rk, _, _ in ideals), default=0)
                         print(
-                            f"[5A-Metal] split found in {time.time() - t0:.2f}s ({total_evals:,} GPU combos -> {total_gpu:,} survivors, "
+                            f"[{tag}] split found in {time.time() - t0:.2f}s ({total_evals:,} GPU combos -> {total_gpu:,} survivors, "
                             f"nf=2^{nf.bit_length()}, {len(ideals)} ideals, max_q=2^{math.log2(max_q):.1f})",
                             file=sys.stderr, flush=True,
                         )
                         return (e, v, ideals)
             el = time.time() - t0
             print(
-                f"[5A-Metal] {total_evals:,} GPU combos ({total_evals / el:,.0f}/s, {total_gpu:,} survivors)...",
+                f"[{tag}] {total_evals:,} GPU combos ({total_evals / el:,.0f}/s, {total_gpu:,} survivors)...",
                 file=sys.stderr, flush=True,
             )
     if hasattr(lib, "mnt4_stage5a_gmp"):
@@ -736,6 +756,8 @@ def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True
         total_vecs = 0
         trials_per_thr = 16384
         while True:
+            if cancel_ev is not None and cancel_ev.is_set():
+                return None
             seeds = [secrets.randbelow(R - 1) + 1 for _ in range(nprocs)]
             starts = []
             for se in seeds:
@@ -922,6 +944,16 @@ def load_sieve_lib(use_metal=True):
         lib.mnt4_cuda_sieve4d_available.restype = ctypes.c_int
         if lib.mnt4_cuda_sieve4d_available() == 1:
             print("[mnt4-126] CUDA 4D sieve active", file=sys.stderr, flush=True)
+    if hasattr(lib, "mnt4_cuda_5a_available"):
+        lib.mnt4_cuda_5a_available.argtypes = []
+        lib.mnt4_cuda_5a_available.restype = ctypes.c_int
+        lib.mnt4_cuda_enum_score.argtypes = [
+            ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_float, ctypes.c_float,
+            ctypes.c_int, ctypes.POINTER(ctypes.c_int64),
+        ]
+        lib.mnt4_cuda_enum_score.restype = ctypes.c_int
+        if lib.mnt4_cuda_5a_available() == 1:
+            print("[mnt4-126] CUDA Stage-5A & batch-rho active", file=sys.stderr, flush=True)
     lib.mnt4_sieve_init(16384)
     return lib
 
@@ -1150,20 +1182,27 @@ def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True, 
     if split_candidates is None:
         split_candidates = 1
     attempt = 0
+    prefetched_split = None
     while True:
         attempt += 1
         t_5a = time.time()
         best = None
-        for ci in range(max(1, split_candidates)):
-            e, v, f_ideals = find_initial_split(h, gamma, lib, max_p_bits=max_p_bits, use_metal=use_metal)
+        if prefetched_split is not None:
+            e, v, f_ideals = prefetched_split
+            prefetched_split = None
             missing_roots = _extract_missing_roots(f_ideals, logs)
-            cost = _split_descent_cost(missing_roots)
-            if best is None or cost < best[0]:
-                best = (cost, e, v, f_ideals, missing_roots)
-            max_q = max((rk[1] for rk in missing_roots), default=0)
-            # Accept immediately if already cheap or if extra 5A probing exceeded 3s
-            if (len(missing_roots) <= 3 and max_q <= (1 << 37)) or (time.time() - t_5a >= 3.0):
-                break
+            best = (_split_descent_cost(missing_roots), e, v, f_ideals, missing_roots)
+        else:
+            for ci in range(max(1, split_candidates)):
+                e, v, f_ideals = find_initial_split(h, gamma, lib, max_p_bits=max_p_bits, use_metal=use_metal)
+                missing_roots = _extract_missing_roots(f_ideals, logs)
+                cost = _split_descent_cost(missing_roots)
+                if best is None or cost < best[0]:
+                    best = (cost, e, v, f_ideals, missing_roots)
+                max_q = max((rk[1] for rk in missing_roots), default=0)
+                # Accept immediately if already cheap or if extra 5A probing exceeded 3s
+                if (len(missing_roots) <= 3 and max_q <= (1 << 37)) or (time.time() - t_5a >= 3.0):
+                    break
         _, e, v, f_ideals, missing_roots = best
         if split_candidates > 1:
             print(
@@ -1173,11 +1212,29 @@ def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True, 
         split_budget = 35.0 if attempt <= 3 else 120.0
         root_budget = 14.0 if attempt <= 3 else 60.0
         dl_split = time.time() + split_budget
+
+        # Speculative background Stage-5A pre-fetcher: overlap Split #(attempt+1) with Stage-5B
+        eff_cpus = _effective_cpus()
+        spec_stop = threading.Event()
+        spec_box = [None]
+        spec_thr = None
+        spec_cpus = max(4, eff_cpus // 4) if eff_cpus >= 16 else 0
+        if spec_cpus > 0 and len(missing_roots) > 0:
+            def _spec_5a():
+                res = find_initial_split(
+                    h, gamma, lib, max_p_bits=max_p_bits,
+                    nprocs=spec_cpus, use_metal=use_metal, cancel_ev=spec_stop,
+                )
+                if res is not None:
+                    spec_box[0] = res
+            spec_thr = threading.Thread(target=_spec_5a, daemon=True)
+            spec_thr.start()
+
         try:
-            eff_cpus = _effective_cpus()
-            if len(missing_roots) > 1 and eff_cpus >= 8:
-                n_workers = min(len(missing_roots), 4 if eff_cpus >= 24 else 2)
-                thr_per_worker = max(4, eff_cpus // n_workers)
+            avail_5b = max(4, eff_cpus - spec_cpus)
+            if len(missing_roots) > 1 and avail_5b >= 8:
+                n_workers = min(len(missing_roots), 4 if avail_5b >= 24 else 2)
+                thr_per_worker = max(4, avail_5b // n_workers)
                 cancel_ev = threading.Event()
                 shared_failed = set()
                 first_err = None
@@ -1203,10 +1260,17 @@ def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True, 
                     raise first_err
             else:
                 for rk in missing_roots:
-                    descend_ideal(rk, logs, sm_w2, sm_w6, lib, deadline=min(dl_split, time.time() + root_budget))
+                    descend_ideal(rk, logs, sm_w2, sm_w6, lib, deadline=min(dl_split, time.time() + root_budget), nthreads=avail_5b)
+            spec_stop.set()
             break
         except (RuntimeError, TimeoutError) as ex:
             print(f"[5B] {ex}; retrying with a fresh 5A split...", file=sys.stderr, flush=True)
+            if spec_thr is not None:
+                if spec_box[0] is not None:
+                    prefetched_split = spec_box[0]
+                    print("[5A] using speculatively pre-fetched split (0.00s wait)", file=sys.stderr, flush=True)
+                else:
+                    spec_stop.set()
     fl = sum(exp * W4_POW[jp] * logs[rk] for rk, jp, exp in f_ideals) % R
     s2, s6 = sm_lf_26_deg3(v)
     lg_prod = (fl + s2 * sm_w2 + s6 * sm_w6) % R
