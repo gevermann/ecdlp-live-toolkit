@@ -986,6 +986,24 @@ def load_sieve_lib(use_metal=True):
         lib.mnt4_cuda_sieve4d_available.restype = ctypes.c_int
         if lib.mnt4_cuda_sieve4d_available() == 1:
             print("[mnt4-126] CUDA 4D sieve active", file=sys.stderr, flush=True)
+    if hasattr(lib, "mnt4_cuda_rho128_available"):
+        lib.mnt4_cuda_rho128_available.argtypes = []
+        lib.mnt4_cuda_rho128_available.restype = ctypes.c_int
+        lib.mnt4_cuda_rho128_batch.argtypes = [
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_int, ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.mnt4_cuda_rho128_batch.restype = ctypes.c_int
+        if lib.mnt4_cuda_rho128_available() == 1:
+            # Warm up CUDA rho128 streams & kernel before serve prints ready
+            _nlo = (ctypes.c_uint64 * 1)(15)
+            _nhi = (ctypes.c_uint64 * 1)(0)
+            _flo = (ctypes.c_uint64 * 1)(0)
+            _fhi = (ctypes.c_uint64 * 1)(0)
+            _ok = (ctypes.c_uint8 * 1)(0)
+            lib.mnt4_cuda_rho128_batch(_nlo, _nhi, 1, 64, _flo, _fhi, _ok)
     if hasattr(lib, "mnt4_cuda_5a_available"):
         lib.mnt4_cuda_5a_available.argtypes = []
         lib.mnt4_cuda_5a_available.restype = ctypes.c_int
@@ -1225,7 +1243,7 @@ def _split_descent_cost(missing_roots):
     return cost
 
 
-def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True, split_candidates=None, cancel_ev=None):
+def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True, split_candidates=None, cancel_ev=None, root_budget_sec=14.0):
     """Compute virtual log of h in G_T relative to the table basis, and return (e, log_prod)."""
     if split_candidates is None:
         split_candidates = 1
@@ -1262,8 +1280,8 @@ def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True, 
                 f"[5A] selected best split: {len(missing_roots)} missing roots (cost={best[0]})",
                 file=sys.stderr, flush=True,
             )
-        split_budget = 35.0 if attempt <= 3 else 120.0
-        root_budget = 14.0 if attempt <= 3 else 60.0
+        split_budget = max(25.0, root_budget_sec * 2.5) if attempt <= 3 else 120.0
+        root_budget = root_budget_sec if attempt <= 3 else 60.0
         dl_split = time.time() + split_budget
 
         # Speculative background Stage-5A pre-fetcher: overlap Split #(attempt+1) with Stage-5B
@@ -1409,6 +1427,119 @@ def _parse_gpus(gpus_arg):
     return []
 
 
+def _parse_cpulist(spec):
+    cpus = []
+    for part in spec.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            cpus.extend(range(int(lo), int(hi) + 1))
+        else:
+            cpus.append(int(part))
+    return cpus
+
+
+def _group_physical_cores(cpus):
+    """Group logical CPUs into physical cores as [(primary, [all_siblings]), ...] in core order."""
+    cpu_set = set(cpus)
+    seen = set()
+    cores = []
+    for c in sorted(cpus):
+        if c in seen:
+            continue
+        sibs = [c]
+        p = Path(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list")
+        if p.exists():
+            try:
+                raw = [s for s in _parse_cpulist(p.read_text()) if s in cpu_set]
+                if raw:
+                    sibs = sorted(raw)
+            except Exception:
+                pass
+        for s in sibs:
+            seen.add(s)
+        cores.append((sibs[0], sibs))
+    return cores
+
+
+def _gpu_local_cpulist(gpu_id):
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index,pci.bus_id", "--format=csv,noheader"],
+            stderr=subprocess.DEVNULL, text=True, timeout=3,
+        )
+        for line in out.splitlines():
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) == 2 and parts[0] == str(gpu_id):
+                bus = parts[1].lower()
+                if len(bus) > 12 and bus.startswith("0000"):
+                    bus = bus[4:]
+                p = Path(f"/sys/bus/pci/devices/{bus}/local_cpulist")
+                if p.exists():
+                    return _parse_cpulist(p.read_text())
+    except Exception:
+        pass
+    return None
+
+
+def _plan_worker_affinities(n_workers, gpus, no_smt=False):
+    """Return list of CPU lists (one per worker) pinned to each GPU's local NUMA node in disjoint core slices."""
+    if not hasattr(os, "sched_setaffinity"):
+        return [None] * n_workers
+    try:
+        allowed = sorted(os.sched_getaffinity(0))
+    except Exception:
+        return [None] * n_workers
+    allowed_set = set(allowed)
+    # Map each worker to its NUMA domain's available CPUs
+    dom_by_w = []
+    for wi in range(n_workers):
+        loc = _gpu_local_cpulist(gpus[wi % len(gpus)]) if gpus else None
+        if loc:
+            loc = [c for c in loc if c in allowed_set]
+        dom_by_w.append(tuple(sorted(loc)) if loc else tuple(allowed))
+
+    # Group workers sharing the same NUMA domain and split physical cores disjointly
+    dom_workers = {}
+    for wi, dom in enumerate(dom_by_w):
+        dom_workers.setdefault(dom, []).append(wi)
+
+    aff = [None] * n_workers
+    for dom, widxs in dom_workers.items():
+        cores = _group_physical_cores(list(dom))
+        if not cores:
+            continue
+        k = len(widxs)
+        for slot, wi in enumerate(widxs):
+            lo = (slot * len(cores)) // k
+            hi = ((slot + 1) * len(cores)) // k
+            if hi <= lo:
+                hi = min(len(cores), lo + 1)
+            chosen = []
+            for prim, sibs in cores[lo:hi]:
+                if no_smt:
+                    chosen.append(prim)
+                else:
+                    chosen.extend(sibs)
+            if chosen:
+                aff[wi] = sorted(chosen)
+    return aff
+
+
+def _apply_cpu_affinity():
+    spec = os.environ.get("MNT4_CPU_AFFINITY", "").strip()
+    if not spec or not hasattr(os, "sched_setaffinity"):
+        return
+    try:
+        cpus = _parse_cpulist(spec)
+        if cpus:
+            os.sched_setaffinity(0, set(cpus))
+    except Exception:
+        pass
+
+
 def _parse_max_p_bits(val):
     if isinstance(val, int):
         return [val]
@@ -1419,11 +1550,13 @@ def _parse_max_p_bits(val):
 
 
 def _worker_base_cmd(a, cmd_name, per_thr, max_p_bits):
+    rb = a.root_budget if a.root_budget is not None else 9.0
     cmd = [
         sys.executable, "-u", str(Path(__file__).resolve()), cmd_name,
         "--table", str(a.table),
         "--max-p-bits", str(max_p_bits),
         "--threads", str(per_thr),
+        "--root-budget", str(rb),
     ]
     if a.metal:
         cmd.append("--metal")
@@ -1444,16 +1577,21 @@ def _run_portfolio_solve(a):
     per_thr = max(1, total_cpus // n_workers)
     gpus = _parse_gpus(a.gpus)
     pbits_list = _parse_max_p_bits(a.max_p_bits)
+    affinities = _plan_worker_affinities(n_workers, gpus, no_smt=a.no_smt)
     procs = []
     res_q = queue.Queue()
 
     for wi in range(n_workers):
         env = os.environ.copy()
-        env["MNT4_THREADS"] = str(per_thr)
+        w_aff = affinities[wi]
+        w_thr = min(per_thr, len(w_aff)) if (w_aff and a.no_smt) else (len(w_aff) if (w_aff and not a.threads) else per_thr)
+        env["MNT4_THREADS"] = str(w_thr)
+        if w_aff:
+            env["MNT4_CPU_AFFINITY"] = ",".join(str(c) for c in w_aff)
         if gpus:
             env["CUDA_VISIBLE_DEVICES"] = gpus[wi % len(gpus)]
         wb = pbits_list[wi % len(pbits_list)]
-        cmd = _worker_base_cmd(a, "solve", per_thr, wb) + [a.qx, a.qy]
+        cmd = _worker_base_cmd(a, "solve", w_thr, wb) + [a.qx, a.qy]
         p = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=sys.stderr, text=True, env=env, bufsize=1,
         )
@@ -1564,6 +1702,7 @@ def _serve_worker_protocol(a):
                 tau, gamma, logs, sm_w2, sm_w6, lib,
                 max_p_bits=a.max_p_bits, use_metal=a.metal_5a,
                 split_candidates=a.split_candidates, cancel_ev=ev,
+                root_budget_sec=(a.root_budget if a.root_budget is not None else 9.0),
             )
             d = ((lp1 * pow(lg_gamma, -1, R)) - e1) % R
             assert ec_mul(d, (GX, GY)) == Q, "recovered d failed d*G == Q!"
@@ -1584,17 +1723,22 @@ def _run_portfolio_serve(a):
     per_thr = max(1, total_cpus // n_workers)
     gpus = _parse_gpus(a.gpus)
     pbits_list = _parse_max_p_bits(a.max_p_bits)
+    affinities = _plan_worker_affinities(n_workers, gpus, no_smt=a.no_smt)
     procs = []
     ready_q = queue.Queue()
     msg_q = queue.Queue()
 
     for wi in range(n_workers):
         env = os.environ.copy()
-        env["MNT4_THREADS"] = str(per_thr)
+        w_aff = affinities[wi]
+        w_thr = min(per_thr, len(w_aff)) if (w_aff and a.no_smt) else (len(w_aff) if (w_aff and not a.threads) else per_thr)
+        env["MNT4_THREADS"] = str(w_thr)
+        if w_aff:
+            env["MNT4_CPU_AFFINITY"] = ",".join(str(c) for c in w_aff)
         if gpus:
             env["CUDA_VISIBLE_DEVICES"] = gpus[wi % len(gpus)]
         wb = pbits_list[wi % len(pbits_list)]
-        cmd = _worker_base_cmd(a, "serve", per_thr, wb) + ["--worker-protocol"]
+        cmd = _worker_base_cmd(a, "serve", w_thr, wb) + ["--worker-protocol"]
         p = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
             text=True, env=env, bufsize=1,
@@ -1703,6 +1847,8 @@ def main():
     p1.add_argument("--threads", type=int, default=None, help="Cap CPU threads for this solver")
     p1.add_argument("--portfolio", type=int, default=1, help="Run N parallel independent-seed workers and take first solution")
     p1.add_argument("--gpus", type=str, default=None, help="Comma-separated CUDA GPU IDs for portfolio workers (e.g. 0,1,2,3)")
+    p1.add_argument("--no-smt", action="store_true", help="Pin portfolio workers to physical cores only (disable SMT siblings)")
+    p1.add_argument("--root-budget", type=float, default=None, help="Per-root Stage-5B timeout in seconds (default 14s single, 9s portfolio)")
     p1.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU Stage 5B 4D sieve")
     p1.add_argument("--metal-5a", action="store_true", help="Also enable Metal/CUDA GPU Stage 5A pre-filter")
     p1.add_argument("--split-candidates", type=int, default=None, help="Best-of-K Stage 5A splits to evaluate")
@@ -1712,6 +1858,8 @@ def main():
     p2.add_argument("--threads", type=int, default=None, help="Cap CPU threads for this solver")
     p2.add_argument("--portfolio", type=int, default=1, help="Run N warm parallel independent-seed workers and take first solution")
     p2.add_argument("--gpus", type=str, default=None, help="Comma-separated CUDA GPU IDs for portfolio workers (e.g. 0,1,2,3)")
+    p2.add_argument("--no-smt", action="store_true", help="Pin portfolio workers to physical cores only (disable SMT siblings)")
+    p2.add_argument("--root-budget", type=float, default=None, help="Per-root Stage-5B timeout in seconds (default 14s single, 9s portfolio)")
     p2.add_argument("--worker-protocol", action="store_true", help=argparse.SUPPRESS)
     p2.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU Stage 5B 4D sieve")
     p2.add_argument("--metal-5a", action="store_true", help="Also enable Metal/CUDA GPU Stage 5A pre-filter")
@@ -1727,6 +1875,7 @@ def main():
         print("[PASS] Tate pairing bilinearity in G_T <= F_{p^4}^* verified")
         return
 
+    _apply_cpu_affinity()
     if a.threads:
         os.environ["MNT4_THREADS"] = str(a.threads)
 
@@ -1757,6 +1906,7 @@ def main():
             e1, lp1 = log_in_gt(
                 tau, gamma, logs, sm_w2, sm_w6, lib,
                 max_p_bits=a.max_p_bits, use_metal=a.metal_5a, split_candidates=a.split_candidates,
+                root_budget_sec=(a.root_budget if a.root_budget is not None else 14.0),
             )
             d = ((lp1 * pow(lg_gamma, -1, R)) - e1) % R
             assert ec_mul(d, (GX, GY)) == Q, "recovered d failed d*G == Q!"
