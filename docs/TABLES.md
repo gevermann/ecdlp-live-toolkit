@@ -174,6 +174,21 @@ in the same pass.
 
 ## 2. `ecdlp-80` GPU Table + 12-Byte Sidecar (`25.7 GB` + `38.5 GB`)
 
+> **Published tables, and which sidecar goes with which.** A sidecar is valid **only** for the exact
+> table it was finalized from: it is positional, so pairing one with a different table silently
+> returns wrong scalars. Two `ecdlp-80` tables are published, and they are *not* interchangeable:
+>
+> | file | entries | sidecar |
+> |---|---|---|
+> | `pre_ecdlp80_24gb.bin` (`25,713,844,372` B) | `3,205,841,934` | **none published** |
+> | `pre_ecdlp80_24gb_sc.bin` (`25,713,844,476` B) | `3,205,841,947` | `pre_ecdlp80_24gb_sc.bin.sidecar` |
+>
+> Both are readable by this repo's `pre80.cu` (verified: 15/15 correct scalars each, every answer
+> checked with `d·G == Q`). Prefer the `_sc` pair — without a sidecar, host-side replay is the floor.
+> Download the table and its sidecar together and keep the `.sidecar` suffix on the table's own name,
+> since `serve` looks for `<table>.sidecar` beside it. Verify both against `SHA256SUMS.txt`.
+
+
 Compiled from `solvers/pre80/pre80.cu`:
 ```bash
 nvcc -O3 -std=c++17 -arch=sm_120 -I solvers/pre80 solvers/pre80/pre80.cu -o runner/bin/pre80 -lpthread
@@ -181,7 +196,7 @@ nvcc -O3 -std=c++17 -arch=sm_120 -I solvers/pre80 solvers/pre80/pre80.cu -o runn
 ```
 
 ### Fast Multi-GPU Build with CUDA MPS
-Each session covers `262,144` walkers × `1,024` trails ≈ `267M` DPs (`~2.0 GiB` table + `~3.2 GB` sidecar). Because 1 session uses `256` blocks (`T=32768, W=8`), running **2–3 concurrent sessions per RTX 5090 under CUDA MPS** saturates all 170 SMs (`~20–23.5 Gs/s` per GPU):
+Each session covers `262,144` walkers × `1,024` trails ≈ `267M` DPs (`~2.0 GiB` table + `~3.2 GB` sidecar). 1 session now uses `512` blocks (`T=65536, W=4`, the default), which already covers all 170 SMs at ~3 blocks/SM and reaches `~27.9 Gs/s` per GPU on its own — so CUDA MPS and concurrent sessions per GPU are **no longer needed to saturate** an RTX 5090. Give each GPU its own session and add sessions only to use more GPUs:
 
 ```bash
 # Enable CUDA MPS for concurrent multi-session execution per GPU

@@ -176,7 +176,7 @@ python3 runner/daily.py --curves ecdlp-80
 ---
 
 ## Documentation
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — The low-latency submission pipeline, Blackwell `sm_120` CUDA optimizations, 32-group parallel `block_inv80`, 12-byte sidecar design, walker geometry, and the 1 GiB blocked Bloom filter for `eccp-109`.
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — The low-latency submission pipeline, Blackwell `sm_120` CUDA optimizations, product-tree `block_inv80` with Kaliski inversion, 12-byte sidecar design, walker geometry, and the 1 GiB blocked Bloom filter for `eccp-109`.
 - **[docs/TABLES.md](docs/TABLES.md)** — Exact commands to build, merge, and verify precomputed tables for every curve.
 - **[CREDITS.md](CREDITS.md)** — Acknowledgments and upstream references.
 - **[LICENSE](LICENSE)** — MIT License.
