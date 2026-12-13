@@ -2,12 +2,33 @@
 
 Precomputed Bernstein–Lange tables are excluded from git due to size (`4 MB` to `64 GB`).
 
-- **Download prebuilt tables (CPU 36/52/64-bit + `bn-96` 1B GPU table):** **[huggingface.co/datasets/gevermann/ecdlp-live-tables](https://huggingface.co/datasets/gevermann/ecdlp-live-tables)** (MIT license, verified `SHA256SUMS.txt`).
+- **Download prebuilt tables (CPU 36/52/64-bit, `ss-68`, `ecdlp-80` 24 GB + `bn-96` 1B GPU tables):** **[huggingface.co/datasets/gevermann/ecdlp-live-tables](https://huggingface.co/datasets/gevermann/ecdlp-live-tables)** (MIT license, verified `SHA256SUMS.txt`).
+
+  **Two `ss-68` tables are published, and they need different builds.** The default changed:
+
+  | file | size | entries | build it with | sha256 |
+  |---|---|---|---|---|
+  | `pre_ss68_d12_t28.bin` | 2.0 GiB | 2^28, `DPBITS=12` | `-DSS=68` (**the default**) | `f554131d532447c5315951258e32297895964ebf49217d2fa564f618f7d2119e` |
+  | `pre_ss68.bin` | 512 MiB | 2^26, `DPBITS=14` | `-DSS=68 -DDPBITS=14` | `b73068989e73e74d5026aba74a018b7c62f19e48eda821a02ef1f25de136715c` |
+
+  The 2 GiB table is what `runner/` serves in production, and `-DSS=68` with no overrides now matches it
+  (`DPBITS=12`, `SB=16`). Rename it to `pre_ss68.bin` in your tables directory -- the runner derives the
+  filename from the binary name.
+
+  **A binary and a table must agree on `DPBITS`.** They are not interchangeable and a mismatch is *silent*:
+  `serve` loads the table, prints `ready`, and then searches forever for distinguished points its walk will
+  never produce. There is no error and no timeout, and `runner/daily.py` blocks on `readline()`, so the curve
+  is simply lost for the night. `pre build`'s closing `replay check 8/8` cannot catch this -- it replays a
+  table the same binary just built, so it only ever tests new code against itself. Use
+  `tools/check_tables.py`, which solves a real archived target against the pair the box will actually use.
+
+  **`SB` is not part of this.** It is purely solve-side (walkers per thread), so any `SB` reads any table;
+  only `DPBITS` and the walk lineage have to match. Retuning `SB` never requires rebuilding a table.
 - **Or regenerate from scratch:** this guide shows how to build and verify every table locally.
 
 ---
 
-## 1. Small & Medium CPU Tables (`ecdlp-36`, `ss-36`, `ecdlp-52`, `ss-52`, `ecdlp-64`)
+## 1. Small & Medium CPU Tables (`ecdlp-36`, `ss-36`, `ecdlp-52`, `ss-52`, `ecdlp-64`, `ss-68`)
 
 Compiled from `solvers/small/pre.c` (run from repo root):
 ```bash
@@ -17,9 +38,17 @@ cc -O3 -DSS=36   solvers/small/pre.c -lpthread -o runner/bin/pre_ss36
 cc -O3 -DBITS=52 solvers/small/pre.c -lpthread -o runner/bin/pre52
 cc -O3 -DSS=52   solvers/small/pre.c -lpthread -o runner/bin/pre_ss52
 cc -O3 -DBITS=64 solvers/small/pre.c -lpthread -o runner/bin/pre64
+cc -O3 -DSS=68   solvers/small/pre.c -lpthread -o runner/bin/pre_ss68
 ```
 
 > **Note:** In `pre.c`, the 32-bit entry ID packs `(thread_id << 28) | j`, so `build` uses at most 16 threads (larger values are clamped to 16). `serve` uses up to 64 threads (clamped to 64).
+
+> **`ss-68` is the one curve here whose field is wider than 64 bits.** p = `0xc9a5eb21bf1ad0167` is 68 bits and has
+> no `2^k - c` form (`2^68 mod p` is 66 bits), so Crandall reduction does not apply. `solvers/small/field68.inc`
+> supplies a Montgomery field (R = 2^128) and `pre.c` switches its element type to `u128` via `FE128`. Elements are
+> held in Montgomery form, so the walk, the DP predicate and the 32-bit table key all run on the Montgomery
+> representative; that is self-consistent, and only the boundaries (curve setup, parsing Q) convert. Measured cost
+> of the wider field: **148 M steps/s against 377 M/s for the u64 Crandall path**, on 8 threads of an Apple M6.
 
 ```bash
 # 4 MB tables (2^19 entries) for ecdlp-36 / ss-36 (~20 s each on a 12-core Apple Silicon Mac)
@@ -32,7 +61,40 @@ cc -O3 -DBITS=64 solvers/small/pre.c -lpthread -o runner/bin/pre64
 
 # 2.0 GiB table (2^28 entries) for ecdlp-64 (much longer; a 16-core+ Linux box is recommended)
 ./runner/bin/pre64    build runner/tables/pre64.bin    28 16
+
+# 2.0 GiB table (2^28 entries) for ss-68 at the DPBITS=12 default (~2.1 h on 16 threads)
+./runner/bin/pre_ss68 build runner/tables/pre_ss68.bin 28 16
+# ...or the older 512 MB table, which needs a binary built with -DSS=68 -DDPBITS=14
+# ./runner/bin/pre_ss68 build runner/tables/pre_ss68.bin 26 8
 ```
+
+Table size trades build work against the *search* part of the solve, because the two multiply out to the group
+order: `build_steps = W * 2^DPBITS` and `search_steps = n / (W * 2^DPBITS)`, so
+**`build_steps * search_steps = n`**. The 2^26-entry `ss-68` table took 7332 s (2.04 h) at 150 M steps/s and
+leaves a ~1.0M-step search.
+
+But search is **not** the whole solve, and for a small curve it is not even the larger half. With `P = threads * SB`
+walks running in parallel, every walk must travel ~`2^DPBITS` steps before it can yield its first distinguished
+point, so the solve also pays a DP-arrival transient. In wall-clock:
+
+        wall  =  n / (W * 2^DPBITS * r * T)  +  SB * 2^DPBITS / (2 * r)
+                 \______ search, falls with cores and table ______/      \___ transient, a FLOOR ___/
+
+The second term has no `T` in it: **more cores cannot reduce it.** Measured on `ss-68` at `SB=64` it was 46 ms of a
+75 ms mean. Two changes cut it: a binary-EEA inverse in `field68.inc` (one correction multiply instead of a
+~100-multiply Fermat chain), which raises `r`, and then a smaller `SB`, which the cheaper inverse makes affordable.
+
+Measured over 80 random targets against the 2^26 table, 8 threads on an Apple M6, all 80 recovered correctly:
+
+| `SB` | mean | median | p90 | p95 | max |
+|---|---|---|---|---|---|
+| 32 (now the default) | **43 ms** | 39 ms | 79 ms | 98 ms | 117 ms |
+| 64 | 46 ms | 37 ms | 87 ms | 114 ms | 134 ms |
+
+`SB=32` is chosen on the **tail**, not the mean: a record is one draw, so p95 and max matter more than the average.
+Going to 2^27 entries would cost 4.1 h of build to shave ~5 ms off the search term alone, which is noise beside the
+~164 ms drand beacon, so 2^26 is the sensible stopping point.
+
 `build` automatically replays 8 evenly spaced entries at completion and exits `0` only if `replay check 8/8` passes.
 
 ### `replay check 8/8` is not a table validity check

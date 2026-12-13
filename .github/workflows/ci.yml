@@ -99,10 +99,10 @@ jobs:
       - name: pre96 -Werror (advisory)
         continue-on-error: true
         run: make -C solvers/pre96 CFLAGS="-O2 -std=gnu11 -Wall -Wextra -Werror"
-      - name: solvers/small/pre.c -Werror, all 5 variants (advisory)
+      - name: solvers/small/pre.c -Werror, all 6 variants (advisory)
         continue-on-error: true
         run: |
-          for f in "-DBITS=36" "-DSS=36" "-DBITS=52" "-DSS=52" "-DBITS=64"; do
+          for f in "-DBITS=36" "-DSS=36" "-DBITS=52" "-DSS=52" "-DBITS=64" "-DSS=68"; do
             echo "== cc $f"
             cc -O2 -Wall -Wextra -Werror $f solvers/small/pre.c -lpthread -o /tmp/pre_check
           done

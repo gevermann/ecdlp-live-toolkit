@@ -1,6 +1,7 @@
 // Bernstein-Lange precomputed rho for the small ecdlp.live curves. Pick the curve at compile time:
 //   -DBITS=36 | -DBITS=52 | -DBITS=64 (default)   ecdlp-36 / ecdlp-52 / ecdlp-64
-//   -DSS=36   | -DSS=52                           ss-36 / ss-52
+//   -DSS=36   | -DSS=52   | -DSS=68               ss-36 / ss-52 / ss-68
+//   ss-68's field is wider than 64 bits, so -DSS=68 pulls in field68.inc (Montgomery, R = 2^128).
 //   pre build <table> <log2 T> [threads<=16]  precompute ~T distinguished points from walks with known logs
 //   pre serve <table> [threads]               load table, print "ready", then read "Qx Qy" lines (hex), print d (decimal)
 // Walk: r-adding with M_k = c_k G (independent of Q), DP when low DPBITS bits of x are zero.
@@ -53,9 +54,16 @@ static const u64 P = 0x000fffffffffff53ULL, C = 173, N = 0x000ffffff93b7551ULL, 
 static const u64 P = 0xffffffffbULL, C = 5, N = 0xffff911cbULL, GX=2, GY=0x3f3f2025cULL, AA=0xffffffffbULL-3;
 #define KB 36
 #define HSHIFT 22
+#elif defined(SS) && SS==68
+#define FE128 1
+#define HSHIFT 40
+#include "field68.inc"
+static const u64 N = 0xeefd8873d903557ULL;                                  /* 60-bit prime subgroup, n*216 = p+1 */
+static const u128 GXC = 25, GYC = ((u128)0x5ULL<<64)|0xff68a210bab86a18ULL;  /* y^2 = x^3 + x */
 #else
-#error "unsupported curve: use -DBITS=36|52|64 or -DSS=36|52"
+#error "unsupported curve: use -DBITS=36|52|64 or -DSS=36|52|68"
 #endif
+#ifndef FE128
 static inline u64 mulm(u64 a, u64 b){      /* Crandall reduction for p = 2^KB - C, intermediate kept in 128 bits */
   const u64 MK = (1ULL<<KB)-1;
   u128 t = (u128)a*b; u128 r = (u128)((u64)t & MK) + (u128)(u64)(t>>KB)*C;
@@ -65,11 +73,22 @@ static inline u64 mulm(u64 a, u64 b){      /* Crandall reduction for p = 2^KB - 
 static inline u64 addm(u64 a, u64 b){ u64 s=a+b; return s>=P? s-P : s; }
 static inline u64 subm(u64 a, u64 b){ return a>=b? a-b : a+P-b; }
 #endif
-#if BITS==64 && !defined(SS)
-static const u64 A = P - 3;
-#else
-static const u64 A = AA;
 #endif
+#ifdef FE128
+typedef u128 fe;                 /* field element, held in Montgomery form (see field68.inc) */
+#define FE_ONE MONE
+static fe A, THREE;              /* set in setup(): to_mont(1), to_mont(3) */
+#else
+typedef u64 fe;
+#define FE_ONE 1
+#if BITS==64 && !defined(SS)
+static const fe A = P - 3;
+#else
+static const fe A = AA;
+#endif
+#define THREE 3
+#endif
+#ifndef FE128
 static inline u64 invm(u64 a){
   if(a>=P) a%=P;
   if(a<=1) return a;
@@ -83,17 +102,18 @@ static inline u64 invm(u64 a){
   }
   return u==1 ? x1 : x2;
 }
+#endif
 static inline u64 addn(u64 a, u64 b){ u128 s=(u128)a+b; return s>=N? (u64)(s-N) : (u64)s; }
 static inline u64 subn(u64 a, u64 b){ return a>=b? a-b : (u64)((u128)a+N-b); }
 static u64 mulnn(u64 a, u64 b){ return (u64)((u128)a*b % N); }
-typedef struct { u64 x,y; int inf; } pt;
+typedef struct { fe x,y; int inf; } pt;
 static pt add(pt p, pt q){
   if(p.inf) return q; if(q.inf) return p;
-  u64 l;
+  fe l;
   if(p.x==q.x){ if(addm(p.y,q.y)==0) return (pt){0,0,1};
-    l = mulm(addm(mulm(3,mulm(p.x,p.x)),A), invm(addm(p.y,p.y)));
+    l = mulm(addm(mulm(THREE,mulm(p.x,p.x)),A), invm(addm(p.y,p.y)));
   } else l = mulm(subm(q.y,p.y), invm(subm(q.x,p.x)));
-  u64 x = subm(subm(mulm(l,l),p.x),q.x);
+  fe x = subm(subm(mulm(l,l),p.x),q.x);
   return (pt){x, subm(mulm(l,subm(p.x,x)),p.y), 0};
 }
 static pt mul(u64 k, pt p){ pt r={0,0,1}; while(k){ if(k&1) r=add(r,p); p=add(p,p); k>>=1;} return r; }
@@ -101,24 +121,42 @@ static u64 mix(u64 z){ z+=0x9E3779B97F4A7C15ULL; z=(z^(z>>30))*0xBF58476D1CE4E5B
 static pt G;
 #define R 2048
 #ifndef DPBITS
+#if defined(SS) && SS==68
+/* ss-68 has the widest search of the CPU curves (n ~ 2^60), so it wants more coverage:
+   W*2^DPBITS at 2^28 entries and DPBITS=12 is 2^40, against 2^40 for 2^26/DPBITS=14 --
+   same coverage, but a shorter DP-arrival transient (SB*2^DPBITS/2r has no thread count
+   in it, so it is a floor more cores cannot lower). Measured head-to-head on 4 vCPU over
+   150 identical targets: mean 139 ms at 2^26/DPBITS=14 vs 98.7 ms here (paired +40.4 ms,
+   95% CI +22.5..+57.7). This default matches the published pre_ss68_d12_t28.bin; build
+   with -DDPBITS=14 for the older 512 MB pre_ss68.bin. A binary and a table MUST agree on
+   DPBITS -- a mismatch does not error, it searches forever. See docs/TABLES.md. */
+#define DPBITS 12
+#else
 #define DPBITS 14
 #endif
+#endif
 #define MAXLEN (DPBITS>=1 ? (20u<<DPBITS) : 0)
-static u64 Mx[R], My[R], Mc[R], DELTA;
-static inline unsigned hidx(u64 x){ return (unsigned)(x>>HSHIFT) & (R-1); }
-static inline u64 key32(u64 x){ return (x>>DPBITS) & 0xffffffffULL; }
+static fe Mx[R], My[R];
+static u64 Mc[R], DELTA;
+static inline unsigned hidx(fe x){ return (unsigned)(x>>HSHIFT) & (R-1); }
+static inline u64 key32(fe x){ return (u64)((x>>DPBITS) & 0xffffffffULL); }
 static u64 base_of(unsigned t){ return mix(0xB45E0000ULL + t) % N; }
 static void setup(void){
+#ifdef FE128
+  A = to_mont(1); THREE = to_mont(3);
+  G = (pt){to_mont(GXC), to_mont(GYC), 0};
+#else
   G=(pt){GX,GY,0};
+#endif
   for(int k=0;k<R;k++){ Mc[k]=mix(0x5EED640000ULL+k+(BITS==64? 0 : ((u64)BITS<<32)) + SSOFF)%N; pt M=mul(Mc[k],G); Mx[k]=M.x; My[k]=M.y; }
   DELTA = mix(0xDE17A64ULL) % N;
 }
 // single step with log tracking (reference; used to replay trails)
-static int step1(u64*x,u64*y,u64*a){ unsigned k=hidx(*x); if(Mx[k]==*x) return 0; pt W=add((pt){*x,*y,0},(pt){Mx[k],My[k],0}); if(W.inf) return 0; *x=W.x; *y=W.y; *a=addn(*a,Mc[k]); return 1; }
+static int step1(fe*x,fe*y,u64*a){ unsigned k=hidx(*x); if(Mx[k]==*x) return 0; pt W=add((pt){*x,*y,0},(pt){Mx[k],My[k],0}); if(W.inf) return 0; *x=W.x; *y=W.y; *a=addn(*a,Mc[k]); return 1; }
 static atomic_int done;
 // replay trail (t,j): returns its DP x and log (early-exits if another thread solved)
-static int replay(u64 id, u64*xdp, u64*log){
-  unsigned t=id>>28; u64 j=id&0xFFFFFFF; u64 a=addn(base_of(t), mulnn(j,DELTA)); pt S=mul(a,G); u64 x=S.x,y=S.y;
+static int replay(u64 id, fe*xdp, u64*log){
+  unsigned t=id>>28; u64 j=id&0xFFFFFFF; u64 a=addn(base_of(t), mulnn(j,DELTA)); pt S=mul(a,G); fe x=S.x,y=S.y;
   for(u64 s=0; s<MAXLEN; s++){
     if((s&63)==0 && atomic_load_explicit(&done, memory_order_relaxed)) return 0;
     if(!step1(&x,&y,&a)) return 0;
@@ -133,20 +171,21 @@ typedef struct { unsigned t; u64 *ent; atomic_ullong n; } bargs;
 #define BB 1024
 static void *build_worker(void *vp){
   bargs *ba=vp; unsigned t=ba->t;
-  u64 *x=malloc(BB*8),*y=malloc(BB*8),*pre=malloc(BB*8),*id=malloc(BB*8); uint32_t *len=calloc(BB,4);
+  fe *x=malloc(BB*sizeof(fe)),*y=malloc(BB*sizeof(fe)),*pre=malloc(BB*sizeof(fe));
+  u64 *id=malloc(BB*8); uint32_t *len=calloc(BB,4);
   pt cur=mul(base_of(t),G), D=mul(DELTA,G); u64 j=0;
   for(int i=0;i<BB;i++){ x[i]=cur.x; y[i]=cur.y; id[i]=((u64)t<<28)|j; j++; cur=add(cur,D); }
   u64 local=0, bn=0;
   while(bn < target_per_thread){
-    u64 acc=1;
-    for(int i=0;i<BB;i++){ pre[i]=acc; u64 dd=subm(Mx[hidx(x[i])],x[i]); if(!dd) dd=1; acc=mulm(acc,dd); }
-    u64 inv=invm(acc);
+    fe acc=FE_ONE;
+    for(int i=0;i<BB;i++){ pre[i]=acc; fe dd=subm(Mx[hidx(x[i])],x[i]); if(!dd) dd=FE_ONE; acc=mulm(acc,dd); }
+    fe inv=invm(acc);
     for(int i=BB-1;i>=0;i--){
-      unsigned k=hidx(x[i]); u64 dd=subm(Mx[k],x[i]); int restart=0;
+      unsigned k=hidx(x[i]); fe dd=subm(Mx[k],x[i]); int restart=0;
       if(!dd){ restart=1; }
       else {
-        u64 di=mulm(inv,pre[i]); inv=mulm(inv,dd);
-        u64 l=mulm(subm(My[k],y[i]),di); u64 x3=subm(subm(mulm(l,l),x[i]),Mx[k]);
+        fe di=mulm(inv,pre[i]); inv=mulm(inv,dd);
+        fe l=mulm(subm(My[k],y[i]),di); fe x3=subm(subm(mulm(l,l),x[i]),Mx[k]);
         y[i]=subm(mulm(l,subm(x[i],x3)),y[i]); x[i]=x3; len[i]++;
         if((x3 & ((1u<<DPBITS)-1))==0){ if(bn < target_per_thread){ ba->ent[bn++] = (key32(x3)<<32) | id[i]; atomic_store_explicit(&ba->n, bn, memory_order_relaxed); } restart=1; }
         else if(len[i] > MAXLEN) restart=1;
@@ -157,7 +196,6 @@ static void *build_worker(void *vp){
   }
   return 0;
 }
-static int cmpu64(const void*a,const void*b){ u64 x=*(u64*)a, y=*(u64*)b; return x<y?-1:x>y; }
 static void radix_sort(u64 *a, u64 n){ u64 *b=malloc(n*8); for(int sh=0; sh<64; sh+=16){ u64 *cnt=calloc(65537,8);
   for(u64 i=0;i<n;i++) cnt[((a[i]>>sh)&0xFFFF)+1]++; for(int i=0;i<65536;i++) cnt[i+1]+=cnt[i];
   for(u64 i=0;i<n;i++) b[cnt[(a[i]>>sh)&0xFFFF]++]=a[i]; u64*tmp=a; a=b; b=tmp; free(cnt);} free(b); }
@@ -177,23 +215,33 @@ static void build_pref(void){
   }
   pref[1u<<PBITS] = (uint32_t)ntab;
 }
-static void check_hit(u64 xdp, u64 a){   // Q-walk point Q + aG reached DP xdp
+static void check_hit(fe xdp, u64 a){   // Q-walk point Q + aG reached DP xdp
   u64 k=key32(xdp);
   u64 lo = pref ? pref[k>>PSHIFT] : 0, hi = pref ? pref[(k>>PSHIFT)+1] : ntab;
   while(lo<hi){ u64 m=(lo+hi)/2; if((tab[m]>>32) < k) lo=m+1; else hi=m; }
   atomic_fetch_add(&slookups,1);
   for(u64 i=lo; i<ntab && (tab[i]>>32)==k && !done; i++){
-    u64 x2, L; if(!replay(tab[i]&0xFFFFFFFFULL, &x2, &L) || x2!=xdp){ atomic_fetch_add(&sfalse,1); continue; }
+    fe x2; u64 L; if(!replay(tab[i]&0xFFFFFFFFULL, &x2, &L) || x2!=xdp){ atomic_fetch_add(&sfalse,1); continue; }
     for(int s=0;s<2;s++){ u64 d = s? subn(subn(0,L),a) : subn(L,a);   // Q + aG = ±LG
       pt T=mul(d,G); if(!T.inf && T.x==Q.x && T.y==Q.y){ pthread_mutex_lock(&mu); if(!done){ answer=d; done=1; } pthread_mutex_unlock(&mu); return; } }
   }
 }
+#ifndef SB                 /* batch width for the solve-side prefix-product inversion; overridable
+                              because it sets the DP-arrival transient, SB*2^DPBITS/2r */
 #if BITS == 64
+#define SB 16
+#elif defined(SS) && SS==68
+/* SB is purely solve-side (walkers per thread): ANY SB reads ANY table, unlike DPBITS.
+   16 measured best on 4 vCPU at DPBITS=12 over 2x200 targets, ~7% over SB=32. The older
+   SB=32 figure (p95 98 ms vs 114 at SB=64) was measured on 12 cores at DPBITS=14, so if
+   you run this curve on a wide box with the old table, 32 may still be the better pick. */
 #define SB 16
 #else
 #define SB 64
 #endif
-static u64 init_a[64][SB], init_x[64][SB], init_y[64][SB];
+#endif
+static u64 init_a[64][SB];
+static fe init_x[64][SB], init_y[64][SB];
 static void precompute_init(int T){
   if(T > 64) T = 64;
   for(int t=0;t<T;t++){
@@ -209,28 +257,29 @@ static void precompute_init(int T){
 static void *solve_worker(void *vp){
   int tid = (int)(intptr_t)vp;
   u64 rng = mix(0xA5A5A5A55A5A5A5AULL ^ ((u64)tid * 0x9E3779B97F4A7C15ULL) ^ (u64)time(NULL));
-  u64 x[SB],y[SB],a[SB],pre[SB];
+  fe x[SB],y[SB],pre[SB];
+  u64 a[SB];
   // Batched Q + P_init[tid][i]: 1 single invm() instead of SB calls to mul(a,G)!
   {
-    u64 acc=1;
+    fe acc=FE_ONE;
     for(int i=0;i<SB;i++){
       a[i]=init_a[tid][i];
       pre[i]=acc;
-      u64 dd=subm(init_x[tid][i], Q.x);
-      if(!dd) dd=1;
+      fe dd=subm(init_x[tid][i], Q.x);
+      if(!dd) dd=FE_ONE;
       acc=mulm(acc,dd);
     }
-    u64 inv=invm(acc);
+    fe inv=invm(acc);
     for(int i=SB-1;i>=0;i--){
-      u64 dd=subm(init_x[tid][i], Q.x);
+      fe dd=subm(init_x[tid][i], Q.x);
       if(!dd){
         rng = mix(rng + 0x9E3779B97F4A7C15ULL);
         a[i] = (rng % (N - 1)) + 1;
         pt S=add(Q,mul(a[i],G)); x[i]=S.x; y[i]=S.y;
       } else {
-        u64 di=mulm(inv,pre[i]); inv=mulm(inv,dd);
-        u64 l=mulm(subm(init_y[tid][i], Q.y), di);
-        u64 x3=subm(subm(mulm(l,l), Q.x), init_x[tid][i]);
+        fe di=mulm(inv,pre[i]); inv=mulm(inv,dd);
+        fe l=mulm(subm(init_y[tid][i], Q.y), di);
+        fe x3=subm(subm(mulm(l,l), Q.x), init_x[tid][i]);
         y[i]=subm(mulm(l, subm(Q.x, x3)), Q.y);
         x[i]=x3;
       }
@@ -238,20 +287,53 @@ static void *solve_worker(void *vp){
   }
   u64 local=0;
   while(!done){
-    u64 acc=1;
-    for(int i=0;i<SB;i++){ pre[i]=acc; u64 dd=subm(Mx[hidx(x[i])],x[i]); if(!dd) dd=1; acc=mulm(acc,dd); }
-    u64 inv=invm(acc);
+    fe acc=FE_ONE;
+    for(int i=0;i<SB;i++){ pre[i]=acc; fe dd=subm(Mx[hidx(x[i])],x[i]); if(!dd) dd=FE_ONE; acc=mulm(acc,dd); }
+    fe inv=invm(acc);
     for(int i=SB-1;i>=0;i--){
-      unsigned k=hidx(x[i]); u64 dd=subm(Mx[k],x[i]);
+      unsigned k=hidx(x[i]); fe dd=subm(Mx[k],x[i]);
       if(!dd){ rng = mix(rng + 0x9E3779B97F4A7C15ULL); a[i] = (rng % (N - 1)) + 1; pt S=add(Q,mul(a[i],G)); x[i]=S.x; y[i]=S.y; continue; }
-      u64 di=mulm(inv,pre[i]); inv=mulm(inv,dd);
-      u64 l=mulm(subm(My[k],y[i]),di); u64 x3=subm(subm(mulm(l,l),x[i]),Mx[k]);
+      fe di=mulm(inv,pre[i]); inv=mulm(inv,dd);
+      fe l=mulm(subm(My[k],y[i]),di); fe x3=subm(subm(mulm(l,l),x[i]),Mx[k]);
       y[i]=subm(mulm(l,subm(x[i],x3)),y[i]); x[i]=x3; a[i]=addn(a[i],Mc[k]);
       if((x3 & ((1u<<DPBITS)-1))==0) check_hit(x3,a[i]);
     }
     local+=SB; if(local>=(1u<<16)){ atomic_fetch_add(&ssteps,local); local=0; }
   }
   return 0;
+}
+/* parse a hex coordinate into a field element (and into Montgomery form where the field uses it) */
+static fe fe_hex(const char*t){
+  /* Validate before accumulating. Two ways this used to go wrong, both silent:
+     r*16 wraps past 2*sizeof(fe) digits, and a non-hex byte mapped to a garbage
+     nibble -- so "0x..." (which the strtoull this replaced accepted) parsed as
+     a different Q and `serve` then searched forever for a DP that cannot exist.
+     A wrong Q is unrecoverable and looks exactly like a slow solve, so both are
+     fatal here. The length bound doubles as to_mont's precondition under FE128
+     (input < R = 2^128). daily.py never sends either form; this is for the human
+     at a terminal, which is precisely who cannot debug an unexplained hang. */
+  const char*orig=t;
+  if(t[0]=='0' && (t[1]=='x' || t[1]=='X')) t += 2;   /* strtoull(.,0,16) took this; keep it */
+  size_t nd=strlen(t);
+  if(nd == 0 || nd > 2*sizeof(fe)){
+    fprintf(stderr,"fe_hex: \"%s\" has %zu hex digits; need 1..%zu for a %zu-byte field element\n",
+            orig,nd,2*sizeof(fe),sizeof(fe));
+    exit(1);
+  }
+  fe r=0;
+  for(const char*c=t; *c; c++){
+    int d=*c, v;
+    if(d>='0' && d<='9')            v = d-'0';
+    else if((d|32)>='a' && (d|32)<='f') v = (d|32)-'a'+10;
+    else { fprintf(stderr,"fe_hex: \"%s\" has non-hex byte '%c' at offset %ld\n",
+                   orig,d,(long)(c-orig)); exit(1); }
+    r = r*16 + (fe)v;
+  }
+#ifdef FE128
+  return to_mont(r);
+#else
+  return r;
+#endif
 }
 static double now(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec+t.tv_nsec/1e9; }
 
@@ -283,7 +365,7 @@ int main(int argc,char**argv){
     FILE*f=fopen(argv[2],"wb"); if(!f){ perror(argv[2]); return 1; }
     if(fwrite(all,8,m,f)!=m || fflush(f)!=0 || fclose(f)!=0){ perror("write table"); return 1; }
     // sanity: replay 8 evenly spaced entries
-    int ok=0; for(int i=0;i<8;i++){ u64 e=all[(m/8)*i], xd, L; if(replay(e&0xFFFFFFFFULL,&xd,&L) && key32(xd)==(e>>32) && mul(L,G).x==xd) ok++; }
+    int ok=0; for(int i=0;i<8;i++){ u64 e=all[(m/8)*i], L; fe xd; if(replay(e&0xFFFFFFFFULL,&xd,&L) && key32(xd)==(e>>32) && mul(L,G).x==xd) ok++; }
     fprintf(stderr,"built %llu entries in %.0fs, replay check %d/8\n",(unsigned long long)m,now()-t0,ok);
     return ok==8? 0 : 1;
   }
@@ -300,10 +382,17 @@ int main(int argc,char**argv){
   for(u64 i=1;i<ntab;i++) if(tab[i]<tab[i-1]){ fprintf(stderr,"table not sorted\n"); return 1; }
   build_pref();
   precompute_init(T);
-  fprintf(stderr,"loaded %llu entries\n",(unsigned long long)ntab); printf("ready\n"); fflush(stdout);
+  /* Name the one parameter that has to match the table. A binary and a table built at
+     different DPBITS do not error: serve prints ready and then searches forever for a DP
+     its walk cannot produce. Until serve replays stored entries before declaring ready,
+     this line is what an operator greps when a solve never returns -- compare it against
+     the DPBITS the table was built at (docs/TABLES.md pins it per published table). */
+  fprintf(stderr,"loaded %llu entries, DPBITS=%d SB=%d (table must match DPBITS)\n",
+          (unsigned long long)ntab,(int)DPBITS,(int)SB);
+  printf("ready\n"); fflush(stdout);
   char qx[64], qy[64];
   while(scanf("%63s %63s",qx,qy)==2){
-    Q=(pt){strtoull(qx,0,16),strtoull(qy,0,16),0}; done=0; ssteps=0; slookups=0; sfalse=0;
+    Q=(pt){fe_hex(qx),fe_hex(qy),0}; done=0; ssteps=0; slookups=0; sfalse=0;
     double t0=now(); pthread_t th[64]; for(int i=0;i<T;i++) pthread_create(&th[i],0,solve_worker,(void*)(intptr_t)i); for(int i=0;i<T;i++) pthread_join(th[i],0);
     fprintf(stderr,"solved in %.3fs, ~%.1fM steps, %llu DP lookups, %llu false key matches\n",now()-t0,ssteps/1e6,(unsigned long long)slookups,(unsigned long long)sfalse);
     printf("%llu\n",(unsigned long long)answer); fflush(stdout);

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """ecdlp.live daily runner: wait for 00:00 UTC, derive the new keys, solve ecdlp-36/52/64/80 and
-ss-36/52 from precomputed tables, submit each on success.
+ss-36/52/68 from precomputed tables, submit each on success.
 
 Usage: ECDLP_HANDLE=<handle> daily.py [--now] [--date YYYY-MM-DD] [--curves ecdlp-36,...] [--dry-run]
        daily.py --rehearse [--curves ...]
@@ -21,8 +21,8 @@ API = 'https://ecdlp.live'
 HANDLE = os.environ.get('ECDLP_HANDLE', '').strip()
 GENESIS = 1692803367
 UA = {'User-Agent': 'ecdlp-live-toolkit/0.1', 'content-type': 'application/json'}
-ALL = ['ecdlp-36', 'ss-36', 'ecdlp-52', 'ss-52', 'ecdlp-64', 'ecdlp-80']
-SMALL = ['ecdlp-36', 'ss-36', 'ecdlp-52', 'ss-52', 'ecdlp-64']
+ALL = ['ecdlp-36', 'ss-36', 'ecdlp-52', 'ss-52', 'ss-68', 'ecdlp-64', 'ecdlp-80']
+SMALL = ['ecdlp-36', 'ss-36', 'ecdlp-52', 'ss-52', 'ss-68', 'ecdlp-64']
 # Optional per-curve pre-POST delay in ms (e.g. ECDLP_STAGGER="ecdlp-36:55,ss-36:55,ecdlp-52:25").
 # Only useful if you run a backup machine on the same handle: delay the backup so it cannot commit
 # first and get your faster primary's submission rejected with 409 (see docs/ARCHITECTURE.md).
@@ -36,13 +36,41 @@ CPU_THREADS = os.cpu_count() or 8
 # ECDLP_PAUSE_PRE80=1: SIGSTOP every process named pre80 (e.g. a table build) during the run.
 PAUSE_PRE80 = os.environ.get('ECDLP_PAUSE_PRE80') == '1'
 
+# The curves whose solve is long enough to still be running when the tiny ones have finished.
+# ss-68 joined ecdlp-64 here: both are ~100 ms, so when both run they must share the machine.
+HEAVY = ('ecdlp-64', 'ss-68')
+# Set from --curves in main(); small_threads needs to know which curves actually contend.
+RUNNING = list(SMALL)
+
 def small_threads(cid):
     """Per-curve serve thread count so concurrent small solves don't oversubscribe the CPU.
-    The tiny curves finish in ~1-2 ms and free their cores at once, leaving ecdlp-64 (the ~100 ms
-    one) effectively the whole machine; the sum at the drop stays ~CPU_THREADS."""
+    The tiny curves finish in ~1-2 ms and free their cores at once, leaving the heavy curves
+    effectively the whole machine; the sum at the drop stays ~CPU_THREADS.
+
+    Two heavy curves cannot each have the whole machine. With ss-68 and ecdlp-64 both asking
+    for CPU_THREADS, a 12-core box oversubscribes 28 threads onto 12 cores at the drop and
+    both curves miss their measured times, so they split the cores instead. A box running
+    only one heavy curve is unaffected -- in particular ecdlp-64 alone still gets exactly
+    what it got before this curve existed.
+
+    The split costs less than the oversubscription it avoids, including on the small box
+    where it halves each curve's threads. Measured on 4 vCPU with both curves solving the
+    same round concurrently, 120 targets each, interleaved passes so box drift cannot be
+    mistaken for an effect (split = 2+2, which this function returns; before = 4+4, which
+    it used to):
+
+        ss-68     split 176.1 ms [154-199]  before 217.7 ms [191-247]  diff -41.6 [-78,-6]
+        ecdlp-64  split 267.9 ms [230-308]  before 278.4 ms [245-316]  diff -10.5 [-63,+43]
+
+    95% bootstrap CIs. ss-68 clearly gains; ecdlp-64 is indistinguishable, i.e. it does not
+    pay for ss-68's gain even though it gives up half its threads. Re-measure before adding
+    a third heavy curve -- this balance is not something the model predicts."""
     if cid in ('ecdlp-36', 'ss-36'): return 1
     if cid in ('ecdlp-52', 'ss-52'): return min(2, CPU_THREADS)
-    if cid == 'ecdlp-64': return CPU_THREADS if CPU_THREADS <= 4 else max(2, CPU_THREADS - 2)
+    if cid in HEAVY:
+        n = max(1, len([c for c in RUNNING if c in HEAVY]))
+        if n == 1: return CPU_THREADS if CPU_THREADS <= 4 else max(2, CPU_THREADS - 2)
+        return max(2, CPU_THREADS // n)
     return CPU_THREADS
 
 SSD_TABLES = Path(os.environ.get('ECDLP_TABLES_DIR', str(BASE / 'tables')))
@@ -68,18 +96,21 @@ class PreServer:
             if self.p.stdout.readline().strip() != 'ready': self.p.kill(); self.p = None
             return
         bits = cid.split('-')[1]; name = f'pre{bits}' if cid.startswith('ecdlp') else f'pre_ss{bits}'; exe = BIN / name
+        override = None   # bound in both branches: nice_fn below reads it
         if bits == '80':   # GPU table solver, table via PRE80_TABLE override or tables/pre80.bin
             table = Path(os.environ['PRE80_TABLE']) if os.environ.get('PRE80_TABLE') else (SSD_TABLES / 'pre80.bin')
             args = os.environ['PRE80_ARGS'].split() if os.environ.get('PRE80_ARGS') else []
             env, self.base = {'PRE80_METAL': str(BASE.parent / 'solvers' / 'pre80' / 'pre80.metal')}, 16
         else:
             table = SSD_TABLES / f'{name}.bin'
-            override = os.environ.get(f'PRE{bits}_ARGS') if cid.startswith('ecdlp') else None
+            override = os.environ.get(f'{name.upper()}_ARGS')  # PRE64_ARGS, PRE_SS68_ARGS, ...
             args = override.split() if override else [str(small_threads(cid))]
             env, self.base = {}, 10
         if not (exe.exists() and table.exists()): return
         (BASE / 'logs').mkdir(parents=True, exist_ok=True)
-        nice_fn = _nice10 if (cid == 'ecdlp-64' and not os.environ.get('PRE64_ARGS')) else None
+        # Yield to the tiny curves' first milliseconds. Both heavy curves, or ss-68's un-niced
+        # threads would preempt the niced threads of the curve we are #1 on.
+        nice_fn = _nice10 if (cid in HEAVY and not override) else None
         self.p = subprocess.Popen([str(exe), 'serve', str(table)] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=open(BASE / 'logs' / f'{name}.err', 'a'), text=True, env={**os.environ, **env},
                                   preexec_fn=nice_fn)
@@ -372,6 +403,8 @@ def main():
     ap.add_argument('--rehearse', action='store_true', help='time the beacon/sign path against a live 3s round; submit nothing')
     a = ap.parse_args()
     curves = [c for c in a.curves.split(',') if c]
+    global RUNNING
+    RUNNING = list(curves)
     sys.setswitchinterval(0.0001)   # 100us GIL round-robin so parallel derive/sign/submit threads never stall at T0
     if a.rehearse:
         valid = [c for c in curves if c in derive_q.CURVES and c in ECDLP_CURVES]
