@@ -45,7 +45,7 @@ NVCC ?= nvcc
 SM ?= 89
 CUDA_HOME ?= /usr/local/cuda
 ifeq ($(USE_CUDA),1)
-  CUDA_OBJS := sieve4d_cuda.o
+  CUDA_OBJS := sieve4d_cuda.o rho_cuda.o stage5a_cuda.o
   CUDA_FLAGS := -DUSE_CUDA -L$(CUDA_HOME)/lib64 -lcudart
 endif
 
@@ -55,8 +55,14 @@ all: $(LIB)
 sieve4d_cuda.o: sieve4d.cu
 	$(NVCC) -O3 -std=c++17 -arch=sm_$(SM) -Xcompiler -fPIC -c -o $@ sieve4d.cu
 
+rho_cuda.o: rho_cuda.cu
+	$(NVCC) -O3 -std=c++17 -arch=sm_$(SM) -Xcompiler -fPIC -c -o $@ rho_cuda.cu
+
+stage5a_cuda.o: stage5a_cuda.cu
+	$(NVCC) -O3 -std=c++17 -arch=sm_$(SM) -Xcompiler -fPIC -c -o $@ stage5a_cuda.cu
+
 $(LIB): sieve_cpu.cpp $(METAL_SRCS) $(CUDA_OBJS)
 	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -shared -o $@ sieve_cpu.cpp $(METAL_SRCS) $(CUDA_OBJS) $(GMP_FLAGS) $(METAL_FLAGS) $(CUDA_FLAGS)
 
 clean:
-	rm -f libsieve_mnt4.dylib libsieve_mnt4.so sieve4d_cuda.o
+	rm -f libsieve_mnt4.dylib libsieve_mnt4.so sieve4d_cuda.o rho_cuda.o stage5a_cuda.o
