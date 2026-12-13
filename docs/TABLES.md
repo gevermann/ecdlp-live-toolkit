@@ -97,6 +97,36 @@ Going to 2^27 entries would cost 4.1 h of build to shave ~5 ms off the search te
 
 `build` automatically replays 8 evenly spaced entries at completion and exits `0` only if `replay check 8/8` passes.
 
+### `replay check 8/8` is not a table validity check
+
+It replays entries of a table the *same binary* just built, so it only tests new code
+against itself. It cannot tell you that a binary's walk still matches a table shipped
+earlier.
+
+A table is only meaningful to a binary whose walk built it. Change the walk — a
+different `DPBITS`, `HSHIFT`, `R`, or r-adding table — and the old table becomes
+unreadable. **`serve` does not report this.** It loads the table, prints `ready`, then
+searches forever for distinguished points its walk cannot produce: no error, no exit,
+no timeout. `runner/daily.py`'s `PreServer` also waits on `readline()` with no timeout,
+so the only symptom is that the curve silently produces nothing at T0.
+
+So treat a solver binary and its table as one versioned artifact. Never rebuild one
+without the other, and after deploying or rebuilding either, run:
+
+```bash
+python3 tools/check_tables.py --root ~/ecdlp-auto
+```
+
+That solves a real archived target against the table the box will actually use, under a
+timeout, and exits non-zero if any pair is unusable — the check that does catch a
+lineage mismatch. `tests/test_table_lineage.py` is the regression test for the trap
+itself; it manufactures two lineages from one source via `-DDPBITS`.
+
+Adding a new curve is therefore a two-artifact change: build and install **only** that
+curve's binary, with a table built from the same source, and leave the other binaries
+alone. Rebuilding all of them from current source requires rebuilding all their tables
+in the same pass.
+
 ---
 
 ## 2. `ecdlp-80` GPU Table + 12-Byte Sidecar (`25.7 GB` + `38.5 GB`)
