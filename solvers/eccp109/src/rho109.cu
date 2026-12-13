@@ -428,6 +428,14 @@ __device__ __forceinline__ u32 d_exp_digit3(fe e, u32 i) {
   return v & 7u;
 }
 #ifdef W109_R116
+/* ECCp-109's Montgomery constant n0 = -p^-1 mod 2^29, from the constant bank.  With n0 as a compile-time
+ * immediate, nvcc 12.8 (sm_120) follows every m*p_i IMAD.WIDE.U32 with a no-op "IADD3 hi, hi, UR(=0)":
+ * 16 per Montgomery product, ~175 in the walk loop.  A non-immediate n0 removes them
+ * (d_mm_lazy microbenchmark 330 -> 350 G/s; walk-kernel static code 1848 -> 1680 instructions).
+ * The ECCp-109-specialised kernels and d_finv_eccp109 use this; generic kernels read dC.n0. */
+__constant__ u32 d_cN0 = 0x110f3157u;
+#endif
+#ifdef W109_R116
 /* Previous inversion (kept as d_finv_eccp109_bgcd; -DW109_FINV_OLD): branchless 4x32-bit PTX CTZ-BGCD for ECCp-109 (36 regs, 0 spills,
  * ~4.50 G-invs/s on RTX 5090). Input: x_hat = x*2^116 mod p in [0, 2p).
  * Output: x^-1*2^116 mod p in [0, p); 0 -> 0. */
@@ -705,7 +713,7 @@ __device__ __noinline__ fe d_finv_eccp109(fe x) {
                          ((u32)(rlo >> 58) | ((u32)rhi << 6)) & W109_M29, (u32)(rhi >> 23));
   const u32 *t = d_kal_T[k - 109u];
   const fe T = fe_make(__ldg(t), __ldg(t + 1), __ldg(t + 2), __ldg(t + 3));
-  return d_f_mred(d_mm_lazy(a29, T, P29, 0x110f3157u), P29);
+  return d_f_mred(d_mm_lazy(a29, T, P29, d_cN0), P29);
 }
 #endif
 #endif
@@ -1046,7 +1054,7 @@ __global__ void k_pwalk_fast_109(u32 *__restrict__ S,
   const fe PH  = fe_make(0x16cfdaccu, 0x0d6d4879u, 0x0f256701u, 0x001bd579u);
   const fe N   = fe_make(0x13a75ae5u, 0x0b049c4du, 0x79792b38u, 0x00001bd5u);
   const fe ONE = fe_make(0x0d4ab925u, 0x147ec438u, 0x1b0bb45eu, 0x0008d67eu);
-  const u32 N0 = 0x110f3157u;
+  const u32 N0 = d_cN0;   /* not an immediate: see d_cN0 */
   const u64 dpm = ((u64)dC.dpm_hi << 32) | (u64)dC.dpm_lo;
   const u32 llo = dC.lim_lo, lhi = dC.lim_hi, llo10 = llo & 1023u;
   u32 *const sACC = smem;
@@ -1235,7 +1243,7 @@ __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_109(u32 *__restrict__
   const fe PH  = fe_make(0x16cfdaccu, 0x0d6d4879u, 0x0f256701u, 0x001bd579u);
   const fe N   = fe_make(0x13a75ae5u, 0x0b049c4du, 0x79792b38u, 0x00001bd5u);
   const fe ONE = fe_make(0x0d4ab925u, 0x147ec438u, 0x1b0bb45eu, 0x0008d67eu);
-  const u32 N0 = 0x110f3157u;
+  const u32 N0 = d_cN0;   /* not an immediate: see d_cN0 */
 
   fe X[K], Y[K], A[K];
   #pragma unroll UNR
@@ -1458,7 +1466,7 @@ __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_noa_109(u32 *__restri
   const fe P2  = fe_make(0x1b3f6b32u, 0x15b521e6u, 0x1c959c05u, 0x006f55e5u);
   const fe PH  = fe_make(0x16cfdaccu, 0x0d6d4879u, 0x0f256701u, 0x001bd579u);
   const fe ONE = fe_make(0x0d4ab925u, 0x147ec438u, 0x1b0bb45eu, 0x0008d67eu);
-  const u32 N0 = 0x110f3157u;
+  const u32 N0 = d_cN0;   /* not an immediate: see d_cN0 */
 
   fe X[K], Y[K];
   u32 M[K]; /* bits [12:0]=k, [13]=OFFNZ, [14]=SPEC */
