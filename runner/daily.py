@@ -21,8 +21,8 @@ API = 'https://ecdlp.live'
 HANDLE = os.environ.get('ECDLP_HANDLE', '').strip()
 GENESIS = 1692803367
 UA = {'User-Agent': 'ecdlp-live-toolkit/0.1', 'content-type': 'application/json'}
-ALL = ['ecdlp-36', 'ss-36', 'ecdlp-52', 'ss-52', 'ecdlp-64', 'ecdlp-80']
-SMALL = ['ecdlp-36', 'ss-36', 'ecdlp-52', 'ss-52', 'ecdlp-64']
+ALL = ['ecdlp-36', 'ss-36', 'ecdlp-52', 'ss-52', 'ss-68', 'ecdlp-64', 'ecdlp-80']
+SMALL = ['ecdlp-36', 'ss-36', 'ecdlp-52', 'ss-52', 'ss-68', 'ecdlp-64']
 # Optional per-curve pre-POST delay in ms (e.g. ECDLP_STAGGER="ecdlp-36:55,ss-36:55,ecdlp-52:25").
 # Only useful if you run a backup machine on the same handle: delay the backup so it cannot commit
 # first and get your faster primary's submission rejected with 409 (see docs/ARCHITECTURE.md).
