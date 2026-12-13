@@ -1283,7 +1283,8 @@ static void init_pb_65k() {
                 if (is_g_deg1_split(p)) pg.push_back(p);
             }
         }
-        // Include fixed g-side prime factor 56341039 (> LIM) of |X_PARAM| so g-side cofactors strip it in O(1)
+        // Deliberately outside the sieve range [2..LIM]: 56341039 is a fixed prime factor of |X_PARAM|
+        // that frequently divides g-side norms, so including it in g_pb_g5b strips it in O(1).
         pg.push_back(56341039u);
         build_prod_tree(pf, g_pb_f5b);
         build_prod_tree(pg, g_pb_g5b);
@@ -1488,25 +1489,43 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
                     std::vector<u8> ok(gn, 0);
                     int rc = mnt4_cuda_rho128_batch(n_lo.data(), n_hi.data(), gn, rho_steps, f_lo.data(), f_hi.data(), ok.data());
                     if (rc == gn) {
-                        for (int gi = 0; gi < gn; gi++) {
-                            if (!ok[gi]) continue;
-                            Surv5B s = all_surv[gpu_map[gi]];
-                            u64 fv[4] = {f_lo[gi], f_hi[gi], 0, 0};
-                            u64 *target = gpu_side[gi] ? s.nf : s.ng;
-                            u64 qv[4];
-                            div_u256(target, fv, qv);
-                            int sd = gpu_side[gi];
-                            u64 mp = sd ? max_p_f : max_p_g;
-                            int cf = sd ? cof_f : cof_g;
-                            if (!is_smooth_u256(fv, mp, sd, rho_steps, cf, false)) continue;
-                            if (!is_smooth_u256(qv, mp, sd, rho_steps, cf, false)) continue;
-                            target[0] = 1; target[1] = target[2] = target[3] = 0;
-                            if (is_one256(s.nf) && is_one256(s.ng)) {
-                                out_idx.push_back(s.idx);
-                            } else {
-                                gpu_pass.push_back(s);
+                        std::atomic<int> thits{(int)out_idx.size()};
+                        int nt_v = std::min(nthreads, std::max(1, gn / 16));
+                        std::vector<std::vector<int>> v_done(nt_v);
+                        std::vector<std::vector<Surv5B>> v_pass(nt_v);
+                        auto ver1 = [&](int tid) {
+                            auto &ld = v_done[tid];
+                            auto &lp = v_pass[tid];
+                            for (int gi = tid; gi < gn && (max_hits <= 0 || thits.load(std::memory_order_relaxed) < max_hits); gi += nt_v) {
+                                if (!ok[gi]) continue;
+                                Surv5B s = all_surv[gpu_map[gi]];
+                                u64 fv[4] = {f_lo[gi], f_hi[gi], 0, 0};
+                                u64 *target = gpu_side[gi] ? s.nf : s.ng;
+                                u64 qv[4];
+                                div_u256(target, fv, qv);
+                                int sd = gpu_side[gi];
+                                u64 mp = sd ? max_p_f : max_p_g;
+                                int cf = sd ? cof_f : cof_g;
+                                if (!is_smooth_u256(fv, mp, sd, rho_steps, cf, false)) continue;
+                                if (!is_smooth_u256(qv, mp, sd, rho_steps, cf, false)) continue;
+                                target[0] = 1; target[1] = target[2] = target[3] = 0;
+                                if (is_one256(s.nf) && is_one256(s.ng)) {
+                                    ld.push_back(s.idx);
+                                    thits.fetch_add(1, std::memory_order_relaxed);
+                                } else {
+                                    lp.push_back(s);
+                                }
                             }
+                        };
+                        if (nt_v == 1) {
+                            ver1(0);
+                        } else {
+                            std::vector<std::thread> vths;
+                            for (int t = 0; t < nt_v; t++) vths.emplace_back(ver1, t);
+                            for (auto &t : vths) t.join();
                         }
+                        for (const auto &v : v_done) out_idx.insert(out_idx.end(), v.begin(), v.end());
+                        for (const auto &v : v_pass) gpu_pass.insert(gpu_pass.end(), v.begin(), v.end());
                     } else {
                         cpu_only = all_surv;
                     }
@@ -1534,20 +1553,35 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
                         std::vector<u8> ok2(gn2, 0);
                         int rc2 = mnt4_cuda_rho128_batch(n2_lo.data(), n2_hi.data(), gn2, rho_steps, f2_lo.data(), f2_hi.data(), ok2.data());
                         if (rc2 == gn2) {
-                            for (int gi = 0; gi < gn2; gi++) {
-                                if (!ok2[gi]) continue;
-                                Surv5B s = gpu_pass[g2_map[gi]];
-                                u64 fv[4] = {f2_lo[gi], f2_hi[gi], 0, 0};
-                                u64 *target = g2_side[gi] ? s.nf : s.ng;
-                                u64 qv[4];
-                                div_u256(target, fv, qv);
-                                int sd = g2_side[gi];
-                                u64 mp = sd ? max_p_f : max_p_g;
-                                int cf = sd ? cof_f : cof_g;
-                                if (!is_smooth_u256(fv, mp, sd, rho_steps, cf, false)) continue;
-                                if (!is_smooth_u256(qv, mp, sd, rho_steps, cf, false)) continue;
-                                out_idx.push_back(s.idx);
+                            std::atomic<int> thits2{(int)out_idx.size()};
+                            int nt_v2 = std::min(nthreads, std::max(1, gn2 / 16));
+                            std::vector<std::vector<int>> v2_done(nt_v2);
+                            auto ver2 = [&](int tid) {
+                                auto &ld = v2_done[tid];
+                                for (int gi = tid; gi < gn2 && (max_hits <= 0 || thits2.load(std::memory_order_relaxed) < max_hits); gi += nt_v2) {
+                                    if (!ok2[gi]) continue;
+                                    Surv5B s = gpu_pass[g2_map[gi]];
+                                    u64 fv[4] = {f2_lo[gi], f2_hi[gi], 0, 0};
+                                    u64 *target = g2_side[gi] ? s.nf : s.ng;
+                                    u64 qv[4];
+                                    div_u256(target, fv, qv);
+                                    int sd = g2_side[gi];
+                                    u64 mp = sd ? max_p_f : max_p_g;
+                                    int cf = sd ? cof_f : cof_g;
+                                    if (!is_smooth_u256(fv, mp, sd, rho_steps, cf, false)) continue;
+                                    if (!is_smooth_u256(qv, mp, sd, rho_steps, cf, false)) continue;
+                                    ld.push_back(s.idx);
+                                    thits2.fetch_add(1, std::memory_order_relaxed);
+                                }
+                            };
+                            if (nt_v2 == 1) {
+                                ver2(0);
+                            } else {
+                                std::vector<std::thread> vths2;
+                                for (int t = 0; t < nt_v2; t++) vths2.emplace_back(ver2, t);
+                                for (auto &t : vths2) t.join();
                             }
+                            for (const auto &v : v2_done) out_idx.insert(out_idx.end(), v.begin(), v.end());
                         } else {
                             cpu_only.insert(cpu_only.end(), gpu_pass.begin(), gpu_pass.end());
                         }
@@ -1936,10 +1970,12 @@ static inline float approx_nf_deg3_bits(const i64 v[8]) {
     return (nf < 2.0) ? 999.0f : (float)std::log2(nf);
 }
 
-// 12-thread C++ Stage-5A with exact GMP Bernstein product/remainder tree (B=262,144)
+// Multi-thread C++ Stage-5A with exact GMP Bernstein product/remainder tree (B=262,144) and
+// cooperative cancellation (cancel_flag != nullptr && *cancel_flag != 0 aborts within <5ms).
 // Returns 1 if a max_p-smooth split is found (writing step, tid, v[0..7] into out_buf), else 0.
-extern "C" int mnt4_stage5a_gmp(const u64 *h_starts, const u64 *gamma_u64, int nthreads,
-                                int trials_per_thread, u64 max_p, i64 *out_buf, u64 *out_vecs_tested) {
+extern "C" int mnt4_stage5a_gmp_cancelable(const u64 *h_starts, const u64 *gamma_u64, int nthreads,
+                                           int trials_per_thread, u64 max_p, i64 *out_buf,
+                                           u64 *out_vecs_tested, const volatile int *cancel_flag) {
     init_sp_primes();
     init_minkowski_emb();
     init_pb_gmp();
@@ -1955,6 +1991,9 @@ extern "C" int mnt4_stage5a_gmp(const u64 *h_starts, const u64 *gamma_u64, int n
     Fp2 w_neg_xt = mul_w(neg_xt);
 
     std::atomic<bool> found{false};
+    auto should_stop = [&]() -> bool {
+        return found.load(std::memory_order_relaxed) || (cancel_flag && *cancel_flag != 0);
+    };
     std::atomic<u64> total_vecs{0};
     int pbits = max_p ? (64 - __builtin_clzll(max_p)) : 44;
     int cof_lim = std::min(166, 4 * pbits);
@@ -1978,7 +2017,7 @@ extern "C" int mnt4_stage5a_gmp(const u64 *h_starts, const u64 *gamma_u64, int n
 
         auto flush_batch = [&]() {
             size_t m = batch.size();
-            if (m == 0 || found.load(std::memory_order_relaxed)) { batch.clear(); return; }
+            if (m == 0 || should_stop()) { batch.clear(); return; }
             if (m > MAX_M) m = MAX_M;
             total_vecs.fetch_add(m, std::memory_order_relaxed);
             // Build flat product tree in GMP
@@ -2014,7 +2053,7 @@ extern "C" int mnt4_stage5a_gmp(const u64 *h_starts, const u64 *gamma_u64, int n
                 std::swap(cur_r, nxt_r);
             }
             // Check leaves
-            for (size_t i = 0; i < m && !found.load(std::memory_order_relaxed); i++) {
+            for (size_t i = 0; i < m && !should_stop(); i++) {
                 mpz_set(x_tmp, tree_pool[i].z);
                 if (mpz_cmp_ui(x_tmp, 1) <= 0) continue;
                 mpz_gcd(g_tmp, x_tmp, cur_r[i].z);
@@ -2045,7 +2084,7 @@ extern "C" int mnt4_stage5a_gmp(const u64 *h_starts, const u64 *gamma_u64, int n
         constexpr int MB = 64;
         Fp4 curs[MB];
         u128 norms[MB], pref[MB];
-        for (int base = 0; base < trials_per_thread && !found.load(std::memory_order_relaxed); base += MB) {
+        for (int base = 0; base < trials_per_thread && !should_stop(); base += MB) {
             int nb = std::min(MB, trials_per_thread - base);
             u128 acc = 1;
             for (int q = 0; q < nb; q++) {
@@ -2070,7 +2109,7 @@ extern "C" int mnt4_stage5a_gmp(const u64 *h_starts, const u64 *gamma_u64, int n
                     inv_norms[q] = 0;
                 }
             }
-            for (int q = 0; q < nb && !found.load(std::memory_order_relaxed); q++) {
+            for (int q = 0; q < nb && !should_stop(); q++) {
                 if (norms[q] == 0) continue;
                 int step = base + q;
                 Fp2 c = fp2_conj(curs[q].u1);
@@ -2163,6 +2202,11 @@ extern "C" int mnt4_stage5a_gmp(const u64 *h_starts, const u64 *gamma_u64, int n
     for (auto &t : ths) t.join();
     if (out_vecs_tested) *out_vecs_tested = total_vecs.load();
     return found.load() ? 1 : 0;
+}
+
+extern "C" int mnt4_stage5a_gmp(const u64 *h_starts, const u64 *gamma_u64, int nthreads,
+                                int trials_per_thread, u64 max_p, i64 *out_buf, u64 *out_vecs_tested) {
+    return mnt4_stage5a_gmp_cancelable(h_starts, gamma_u64, nthreads, trials_per_thread, max_p, out_buf, out_vecs_tested, nullptr);
 }
 
 // Generate (mu, w*mu, mu*xtau, w*mu*xtau) columns in parallel via Montgomery batch inversion.

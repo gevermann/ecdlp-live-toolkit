@@ -23,6 +23,7 @@ import json
 import math
 import multiprocessing as mp
 import os
+import queue
 import secrets
 import struct
 import subprocess
@@ -672,6 +673,14 @@ def _effective_cpus():
                     n = min(n, max(1, (qv + pv - 1) // pv))
     except Exception:
         pass
+    try:
+        env_t = os.environ.get("MNT4_THREADS", "").strip()
+        if env_t:
+            v = int(env_t)
+            if v > 0:
+                return v
+    except Exception:
+        pass
     return n
 
 
@@ -755,6 +764,7 @@ def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True
         vecs_out = ctypes.c_uint64(0)
         total_vecs = 0
         trials_per_thr = 16384
+        has_cancel_c = hasattr(lib, "mnt4_stage5a_gmp_cancelable")
         while True:
             if cancel_ev is not None and cancel_ev.is_set():
                 return None
@@ -763,10 +773,34 @@ def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True
             for se in seeds:
                 starts.extend(_pack_fp4(fp4_mul(h, fp4_pow(gamma, se))))
             starts_arr = (ctypes.c_uint64 * (8 * nprocs))(*starts)
-            ok = lib.mnt4_stage5a_gmp(
-                starts_arr, gamma_arr, nprocs, trials_per_thr,
-                ctypes.c_uint64(max_p), out_buf, ctypes.byref(vecs_out),
-            )
+            if has_cancel_c and cancel_ev is not None:
+                c_cancel = ctypes.c_int(0)
+                call_done = threading.Event()
+
+                def _watch_cancel():
+                    while not call_done.is_set():
+                        if cancel_ev.wait(timeout=0.01):
+                            c_cancel.value = 1
+                            return
+
+                wthr = threading.Thread(target=_watch_cancel, daemon=True)
+                wthr.start()
+                try:
+                    ok = lib.mnt4_stage5a_gmp_cancelable(
+                        starts_arr, gamma_arr, nprocs, trials_per_thr,
+                        ctypes.c_uint64(max_p), out_buf, ctypes.byref(vecs_out),
+                        ctypes.byref(c_cancel),
+                    )
+                finally:
+                    call_done.set()
+                    wthr.join(timeout=0.1)
+                if cancel_ev.is_set() and not ok:
+                    return None
+            else:
+                ok = lib.mnt4_stage5a_gmp(
+                    starts_arr, gamma_arr, nprocs, trials_per_thr,
+                    ctypes.c_uint64(max_p), out_buf, ctypes.byref(vecs_out),
+                )
             total_vecs += vecs_out.value
             if ok:
                 step, tid = int(out_buf[0]), int(out_buf[1])
@@ -903,6 +937,14 @@ def load_sieve_lib(use_metal=True):
             ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_uint64),
         ]
         lib.mnt4_stage5a_gmp.restype = ctypes.c_int
+    if hasattr(lib, "mnt4_stage5a_gmp_cancelable"):
+        lib.mnt4_stage5a_gmp_cancelable.argtypes = [
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        lib.mnt4_stage5a_gmp_cancelable.restype = ctypes.c_int
     if hasattr(lib, "mnt4_gen_vecs"):
         lib.mnt4_gen_vecs.argtypes = [
             ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
@@ -1174,16 +1216,24 @@ def _extract_missing_roots(f_ideals, logs):
 def _split_descent_cost(missing_roots):
     if not missing_roots:
         return 0
-    return sum(max(1, rk[1].bit_length() - 26) for rk in missing_roots) + 3 * len(missing_roots)
+    cost = 3 * len(missing_roots)
+    for rk in missing_roots:
+        bits = rk[1].bit_length()
+        cost += max(1, bits - 26)
+        if bits > 36:
+            cost += 1 << (bits - 36)
+    return cost
 
 
-def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True, split_candidates=None):
+def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True, split_candidates=None, cancel_ev=None):
     """Compute virtual log of h in G_T relative to the table basis, and return (e, log_prod)."""
     if split_candidates is None:
         split_candidates = 1
     attempt = 0
     prefetched_split = None
     while True:
+        if cancel_ev is not None and cancel_ev.is_set():
+            raise RuntimeError("cancelled")
         attempt += 1
         t_5a = time.time()
         best = None
@@ -1194,7 +1244,10 @@ def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True, 
             best = (_split_descent_cost(missing_roots), e, v, f_ideals, missing_roots)
         else:
             for ci in range(max(1, split_candidates)):
-                e, v, f_ideals = find_initial_split(h, gamma, lib, max_p_bits=max_p_bits, use_metal=use_metal)
+                res = find_initial_split(h, gamma, lib, max_p_bits=max_p_bits, use_metal=use_metal, cancel_ev=cancel_ev)
+                if res is None:
+                    raise RuntimeError("cancelled")
+                e, v, f_ideals = res
                 missing_roots = _extract_missing_roots(f_ideals, logs)
                 cost = _split_descent_cost(missing_roots)
                 if best is None or cost < best[0]:
@@ -1232,38 +1285,61 @@ def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True, 
 
         try:
             avail_5b = max(4, eff_cpus - spec_cpus)
-            if len(missing_roots) > 1 and avail_5b >= 8:
-                n_workers = min(len(missing_roots), 4 if avail_5b >= 24 else 2)
-                thr_per_worker = max(4, avail_5b // n_workers)
-                cancel_ev = threading.Event()
-                shared_failed = set()
-                first_err = None
+            root_cancel = threading.Event()
+            fwd_done = threading.Event()
+            fwd_thr = None
+            if cancel_ev is not None:
+                def _fwd_cancel():
+                    while not fwd_done.is_set():
+                        if cancel_ev.wait(timeout=0.01):
+                            root_cancel.set()
+                            spec_stop.set()
+                            return
+                fwd_thr = threading.Thread(target=_fwd_cancel, daemon=True)
+                fwd_thr.start()
+            try:
+                if len(missing_roots) > 1 and avail_5b >= 8:
+                    n_workers = min(len(missing_roots), 4 if avail_5b >= 24 else 2)
+                    thr_per_worker = max(4, avail_5b // n_workers)
+                    shared_failed = set()
+                    first_err = None
 
-                def _run_root(rk_target):
-                    dl = min(dl_split, time.time() + root_budget)
-                    return descend_ideal(
-                        rk_target, logs, sm_w2, sm_w6, lib,
-                        failed=shared_failed,
-                        deadline=dl, nthreads=thr_per_worker, cancel_ev=cancel_ev,
-                    )
+                    def _run_root(rk_target):
+                        dl = min(dl_split, time.time() + root_budget)
+                        return descend_ideal(
+                            rk_target, logs, sm_w2, sm_w6, lib,
+                            failed=shared_failed,
+                            deadline=dl, nthreads=thr_per_worker, cancel_ev=root_cancel,
+                        )
 
-                with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                    futs = [pool.submit(_run_root, rk) for rk in missing_roots]
-                    for fut in as_completed(futs):
-                        try:
-                            fut.result()
-                        except (RuntimeError, TimeoutError) as ex:
-                            if first_err is None or (str(first_err).startswith("cancelled at ") and not str(ex).startswith("cancelled at ")):
-                                first_err = ex
-                            cancel_ev.set()
-                if first_err is not None:
-                    raise first_err
-            else:
-                for rk in missing_roots:
-                    descend_ideal(rk, logs, sm_w2, sm_w6, lib, deadline=min(dl_split, time.time() + root_budget), nthreads=avail_5b)
+                    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                        futs = [pool.submit(_run_root, rk) for rk in missing_roots]
+                        for fut in as_completed(futs):
+                            try:
+                                fut.result()
+                            except (RuntimeError, TimeoutError) as ex:
+                                if first_err is None or (str(first_err).startswith("cancelled at ") and not str(ex).startswith("cancelled at ")):
+                                    first_err = ex
+                                root_cancel.set()
+                    if first_err is not None:
+                        raise first_err
+                else:
+                    for rk in missing_roots:
+                        descend_ideal(
+                            rk, logs, sm_w2, sm_w6, lib,
+                            deadline=min(dl_split, time.time() + root_budget),
+                            nthreads=avail_5b, cancel_ev=root_cancel,
+                        )
+            finally:
+                fwd_done.set()
+                if fwd_thr is not None:
+                    fwd_thr.join(timeout=0.1)
             spec_stop.set()
             break
         except (RuntimeError, TimeoutError) as ex:
+            if cancel_ev is not None and cancel_ev.is_set():
+                spec_stop.set()
+                raise RuntimeError("cancelled")
             print(f"[5B] {ex}; retrying with a fresh 5A split...", file=sys.stderr, flush=True)
             if spec_thr is not None:
                 if spec_box[0] is not None:
@@ -1317,6 +1393,290 @@ def solve_target(qx, qy, table_path: Path, max_p_bits=45, use_metal=True, use_me
     return d
 
 
+def _parse_gpus(gpus_arg):
+    if gpus_arg:
+        return [g.strip() for g in gpus_arg.split(",") if g.strip()]
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+            stderr=subprocess.DEVNULL, text=True, timeout=3,
+        )
+        ids = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        if ids:
+            return ids
+    except Exception:
+        pass
+    return []
+
+
+def _worker_base_cmd(a, cmd_name, per_thr):
+    cmd = [
+        sys.executable, "-u", str(Path(__file__).resolve()), cmd_name,
+        "--table", str(a.table),
+        "--max-p-bits", str(a.max_p_bits),
+        "--threads", str(per_thr),
+    ]
+    if a.metal:
+        cmd.append("--metal")
+    if a.metal_5a:
+        cmd.append("--metal-5a")
+    if a.split_candidates is not None:
+        cmd.extend(["--split-candidates", str(a.split_candidates)])
+    return cmd
+
+
+def _run_portfolio_solve(a):
+    t0 = time.time()
+    qx, qy = int(a.qx, 16), int(a.qy, 16)
+    Q = (qx, qy)
+    assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
+    n_workers = max(1, int(a.portfolio))
+    total_cpus = a.threads if a.threads else _effective_cpus()
+    per_thr = max(1, total_cpus // n_workers)
+    gpus = _parse_gpus(a.gpus)
+    procs = []
+    res_q = queue.Queue()
+
+    for wi in range(n_workers):
+        env = os.environ.copy()
+        env["MNT4_THREADS"] = str(per_thr)
+        if gpus:
+            env["CUDA_VISIBLE_DEVICES"] = gpus[wi % len(gpus)]
+        cmd = _worker_base_cmd(a, "solve", per_thr) + [a.qx, a.qy]
+        p = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=sys.stderr, text=True, env=env, bufsize=1,
+        )
+        procs.append(p)
+
+        def _reader(proc, idx):
+            try:
+                for line in proc.stdout:
+                    s = line.strip()
+                    if len(s) == 32:
+                        try:
+                            d = int(s, 16)
+                            res_q.put((idx, d))
+                            return
+                        except ValueError:
+                            pass
+            finally:
+                res_q.put((idx, None))
+
+        threading.Thread(target=_reader, args=(p, wi), daemon=True).start()
+
+    winner_d = None
+    winner_i = -1
+    finished = 0
+    try:
+        while finished < n_workers:
+            idx, d = res_q.get()
+            if d is None:
+                finished += 1
+                continue
+            if ec_mul(d, (GX, GY)) == Q:
+                winner_d = d
+                winner_i = idx
+                break
+            finished += 1
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
+        for p in procs:
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+    if winner_d is None:
+        raise RuntimeError("all portfolio workers exited without a valid solution")
+    print(
+        f"[mnt4-126] PORTFOLIO({n_workers}) SOLVED by worker {winner_i} in {time.time() - t0:.2f}s: d={winner_d:032x}",
+        file=sys.stderr, flush=True,
+    )
+    print(f"{winner_d:032x}", flush=True)
+
+
+def _serve_worker_protocol(a):
+    logs, sm_w2, sm_w6 = load_table(a.table)
+    lib = load_sieve_lib(use_metal=a.metal)
+    T_pair = find_twist_point()
+    gamma = tate_pairing((GX, GY), T_pair)
+    lg_gamma = _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, a.table, max_p_bits=a.max_p_bits)
+    if hasattr(lib, "mnt4_warmup"):
+        lib.mnt4_warmup()
+
+    req_q = queue.Queue()
+    cancel_lock = threading.Lock()
+    cancel_events = {}
+
+    def _stdin_reader():
+        for line in sys.stdin:
+            parts = line.strip().split()
+            if not parts:
+                continue
+            if parts[0] == "CANCEL" and len(parts) >= 2:
+                rid = parts[1]
+                with cancel_lock:
+                    ev = cancel_events.get(rid)
+                    if ev is not None:
+                        ev.set()
+            elif parts[0] == "REQ" and len(parts) >= 4:
+                rid, qx_s, qy_s = parts[1], parts[2], parts[3]
+                ev = threading.Event()
+                with cancel_lock:
+                    cancel_events[rid] = ev
+                req_q.put((rid, int(qx_s, 16), int(qy_s, 16), ev))
+        with cancel_lock:
+            for ev in cancel_events.values():
+                ev.set()
+        req_q.put(None)
+
+    threading.Thread(target=_stdin_reader, daemon=True).start()
+    print("ready", flush=True)
+
+    while True:
+        item = req_q.get()
+        if item is None:
+            break
+        rid, qx, qy, ev = item
+        if ev.is_set():
+            print(f"CANCELLED {rid}", flush=True)
+            with cancel_lock:
+                cancel_events.pop(rid, None)
+            continue
+        Q = (qx, qy)
+        assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
+        tau = tate_pairing(Q, T_pair)
+        try:
+            e1, lp1 = log_in_gt(
+                tau, gamma, logs, sm_w2, sm_w6, lib,
+                max_p_bits=a.max_p_bits, use_metal=a.metal_5a,
+                split_candidates=a.split_candidates, cancel_ev=ev,
+            )
+            d = ((lp1 * pow(lg_gamma, -1, R)) - e1) % R
+            assert ec_mul(d, (GX, GY)) == Q, "recovered d failed d*G == Q!"
+            print(f"OK {rid} {d:032x}", flush=True)
+        except RuntimeError as ex:
+            if str(ex) == "cancelled" or ev.is_set():
+                print(f"CANCELLED {rid}", flush=True)
+            else:
+                print(f"ERR {rid} {ex}", flush=True)
+        finally:
+            with cancel_lock:
+                cancel_events.pop(rid, None)
+
+
+def _run_portfolio_serve(a):
+    n_workers = max(1, int(a.portfolio))
+    total_cpus = a.threads if a.threads else _effective_cpus()
+    per_thr = max(1, total_cpus // n_workers)
+    gpus = _parse_gpus(a.gpus)
+    procs = []
+    ready_q = queue.Queue()
+    msg_q = queue.Queue()
+
+    for wi in range(n_workers):
+        env = os.environ.copy()
+        env["MNT4_THREADS"] = str(per_thr)
+        if gpus:
+            env["CUDA_VISIBLE_DEVICES"] = gpus[wi % len(gpus)]
+        cmd = _worker_base_cmd(a, "serve", per_thr) + ["--worker-protocol"]
+        p = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
+            text=True, env=env, bufsize=1,
+        )
+        procs.append(p)
+
+        def _reader(proc, idx):
+            try:
+                for line in proc.stdout:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    if s == "ready":
+                        ready_q.put(idx)
+                    else:
+                        msg_q.put((idx, s))
+            finally:
+                msg_q.put((idx, "EOF"))
+
+        threading.Thread(target=_reader, args=(p, wi), daemon=True).start()
+
+    try:
+        for _ in range(n_workers):
+            ready_q.get()
+        print(
+            f"[mnt4-126] PORTFOLIO({n_workers}) serve ready (gpus={gpus or ['cpu']}, threads/worker={per_thr})",
+            file=sys.stderr, flush=True,
+        )
+        print("ready", flush=True)
+
+        req_seq = 0
+        for line in sys.stdin:
+            parts = line.strip().split()
+            if len(parts) < 2:
+                continue
+            qx_s, qy_s = parts[0], parts[1]
+            qx, qy = int(qx_s, 16), int(qy_s, 16)
+            Q = (qx, qy)
+            assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
+            req_seq += 1
+            rid = str(req_seq)
+            t0 = time.time()
+            for p in procs:
+                if p.poll() is None:
+                    p.stdin.write(f"REQ {rid} {qx_s} {qy_s}\n")
+                    p.stdin.flush()
+
+            winner_d = None
+            winner_i = -1
+            done_workers = set()
+            while len(done_workers) < n_workers:
+                idx, msg = msg_q.get()
+                toks = msg.split()
+                if not toks:
+                    continue
+                if toks[0] == "EOF":
+                    done_workers.add(idx)
+                    continue
+                if len(toks) >= 2 and toks[1] != rid:
+                    continue
+                if toks[0] == "OK" and len(toks) >= 3:
+                    d = int(toks[2], 16)
+                    if winner_d is None and ec_mul(d, (GX, GY)) == Q:
+                        winner_d = d
+                        winner_i = idx
+                        print(
+                            f"[mnt4-126] PORTFOLIO({n_workers}) target #{rid} solved by worker {winner_i} in {time.time() - t0:.2f}s",
+                            file=sys.stderr, flush=True,
+                        )
+                        print(f"{winner_d:032x}", flush=True)
+                        for j, p in enumerate(procs):
+                            if j != winner_i and p.poll() is None:
+                                p.stdin.write(f"CANCEL {rid}\n")
+                                p.stdin.flush()
+                    done_workers.add(idx)
+                elif toks[0] in ("CANCELLED", "ERR"):
+                    done_workers.add(idx)
+            if winner_d is None:
+                raise RuntimeError(f"all portfolio workers failed on target #{rid}")
+    finally:
+        for p in procs:
+            try:
+                if p.stdin:
+                    p.stdin.close()
+            except Exception:
+                pass
+            if p.poll() is None:
+                p.terminate()
+        for p in procs:
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1327,14 +1687,21 @@ def main():
     p1.add_argument("qy")
     p1.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
     p1.add_argument("--max-p-bits", type=int, default=41)
+    p1.add_argument("--threads", type=int, default=None, help="Cap CPU threads for this solver")
+    p1.add_argument("--portfolio", type=int, default=1, help="Run N parallel independent-seed workers and take first solution")
+    p1.add_argument("--gpus", type=str, default=None, help="Comma-separated CUDA GPU IDs for portfolio workers (e.g. 0,1,2,3)")
     p1.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU Stage 5B 4D sieve")
-    p1.add_argument("--metal-5a", action="store_true", help="Also enable Metal GPU Stage 5A pre-filter")
+    p1.add_argument("--metal-5a", action="store_true", help="Also enable Metal/CUDA GPU Stage 5A pre-filter")
     p1.add_argument("--split-candidates", type=int, default=None, help="Best-of-K Stage 5A splits to evaluate")
     p2 = sub.add_parser("serve")
     p2.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
     p2.add_argument("--max-p-bits", type=int, default=41)
+    p2.add_argument("--threads", type=int, default=None, help="Cap CPU threads for this solver")
+    p2.add_argument("--portfolio", type=int, default=1, help="Run N warm parallel independent-seed workers and take first solution")
+    p2.add_argument("--gpus", type=str, default=None, help="Comma-separated CUDA GPU IDs for portfolio workers (e.g. 0,1,2,3)")
+    p2.add_argument("--worker-protocol", action="store_true", help=argparse.SUPPRESS)
     p2.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU Stage 5B 4D sieve")
-    p2.add_argument("--metal-5a", action="store_true", help="Also enable Metal GPU Stage 5A pre-filter")
+    p2.add_argument("--metal-5a", action="store_true", help="Also enable Metal/CUDA GPU Stage 5A pre-filter")
     p2.add_argument("--split-candidates", type=int, default=None, help="Best-of-K Stage 5A splits to evaluate")
     a = ap.parse_args()
 
@@ -1347,7 +1714,16 @@ def main():
         print("[PASS] Tate pairing bilinearity in G_T <= F_{p^4}^* verified")
         return
 
+    if a.threads:
+        os.environ["MNT4_THREADS"] = str(a.threads)
+
     if a.cmd == "serve":
+        if a.portfolio > 1:
+            _run_portfolio_serve(a)
+            return
+        if a.worker_protocol:
+            _serve_worker_protocol(a)
+            return
         logs, sm_w2, sm_w6 = load_table(a.table)
         lib = load_sieve_lib(use_metal=a.metal)
         T_pair = find_twist_point()
@@ -1371,6 +1747,10 @@ def main():
             d = ((lp1 * pow(lg_gamma, -1, R)) - e1) % R
             assert ec_mul(d, (GX, GY)) == Q, "recovered d failed d*G == Q!"
             print(f"{d:032x}", flush=True)
+        return
+
+    if a.portfolio > 1:
+        _run_portfolio_solve(a)
         return
 
     t0 = time.time()
