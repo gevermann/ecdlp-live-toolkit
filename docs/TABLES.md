@@ -47,10 +47,32 @@ cc -O3 -DSS=68   solvers/small/pre.c -lpthread -o runner/bin/pre_ss68
 ./runner/bin/pre_ss68 build runner/tables/pre_ss68.bin 26 8
 ```
 
-Table size is a pure time-for-latency trade, because build work and solve work multiply out to the group order:
-`build_steps = W * 2^DPBITS` and `solve_steps = n / (W * 2^DPBITS)`, so **`build_steps * solve_steps = n`**. For
-`ss-68` (n = 2^60) a 2^26-entry table costs ~2.1 h to build and leaves a ~8 ms mean solve; 2^27 costs 4.3 h to save
-4 ms, which is noise beside the ~164 ms drand beacon, so 2^26 is the sensible stopping point.
+Table size trades build work against the *search* part of the solve, because the two multiply out to the group
+order: `build_steps = W * 2^DPBITS` and `search_steps = n / (W * 2^DPBITS)`, so
+**`build_steps * search_steps = n`**. The 2^26-entry `ss-68` table took 7332 s (2.04 h) at 150 M steps/s and
+leaves a ~1.0M-step search.
+
+But search is **not** the whole solve, and for a small curve it is not even the larger half. With `P = threads * SB`
+walks running in parallel, every walk must travel ~`2^DPBITS` steps before it can yield its first distinguished
+point, so the solve also pays a DP-arrival transient. In wall-clock:
+
+        wall  =  n / (W * 2^DPBITS * r * T)  +  SB * 2^DPBITS / (2 * r)
+                 \______ search, falls with cores and table ______/      \___ transient, a FLOOR ___/
+
+The second term has no `T` in it: **more cores cannot reduce it.** Measured on `ss-68` at `SB=64` it was 46 ms of a
+75 ms mean. Two changes cut it: a binary-EEA inverse in `field68.inc` (one correction multiply instead of a
+~100-multiply Fermat chain), which raises `r`, and then a smaller `SB`, which the cheaper inverse makes affordable.
+
+Measured over 80 random targets against the 2^26 table, 8 threads on an Apple M6, all 80 recovered correctly:
+
+| `SB` | mean | median | p90 | p95 | max |
+|---|---|---|---|---|---|
+| 32 (now the default) | **43 ms** | 39 ms | 79 ms | 98 ms | 117 ms |
+| 64 | 46 ms | 37 ms | 87 ms | 114 ms | 134 ms |
+
+`SB=32` is chosen on the **tail**, not the mean: a record is one draw, so p95 and max matter more than the average.
+Going to 2^27 entries would cost 4.1 h of build to shave ~5 ms off the search term alone, which is noise beside the
+~164 ms drand beacon, so 2^26 is the sensible stopping point.
 
 `build` automatically replays 8 evenly spaced entries at completion and exits `0` only if `replay check 8/8` passes.
 

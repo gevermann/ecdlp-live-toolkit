@@ -34,9 +34,20 @@ static inline u128 addm(u128 a, u128 b){ u128 s=a+b; return s>=P? s-P : s; }
 static inline u128 subm(u128 a, u128 b){ return a>=b? a-b : a+P-b; }
 static inline u128 to_mont(u128 a){ return mulm(a, MR2); }
 static inline u128 of_mont(u128 a){ return mulm(a, 1); }
-/* Fermat inverse; Montgomery mul is domain preserving so this returns (a^-1)*R mod P directly. */
+static const u128 MR3 = ((u128)0x2ULL<<64)|0x50b392374c219c85ULL;   /* 2^384 mod P */
+
+/* Binary extended Euclid on the Montgomery representative, then one correction multiply.
+   eea(a*R) = (a*R)^-1 = a^-1 * R^-1, and mulm(that, R3) = a^-1 * R^-1 * R^3 * R^-1 = a^-1 * R,
+   which is a^-1 in Montgomery form. This replaces a ~100-multiply Fermat chain with ~140 cheap
+   shift/subtract steps plus one mulm, which is what lets SB drop and the DP-arrival transient
+   (SB*2^DPBITS/2r, a floor no thread count can touch) shrink with it. */
 static u128 invm(u128 a){
-  u128 r=MONE, e=P-2;
-  while(e){ if(e&1) r=mulm(r,a); a=mulm(a,a); e>>=1; }
-  return r;
+  if(a>=P) a%=P;
+  u128 u=a, v=P, x1=1, x2=0;
+  while(u!=1 && v!=1){
+    while(!(u&1)){ u>>=1; x1 = (x1&1)? (x1+P)>>1 : x1>>1; }
+    while(!(v&1)){ v>>=1; x2 = (x2&1)? (x2+P)>>1 : x2>>1; }
+    if(u>=v){ u-=v; x1 = subm(x1,x2); } else { v-=u; x2 = subm(x2,x1); }
+  }
+  return mulm(u==1? x1 : x2, MR3);
 }

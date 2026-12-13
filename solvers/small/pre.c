@@ -214,10 +214,15 @@ static void check_hit(fe xdp, u64 a){   // Q-walk point Q + aG reached DP xdp
       pt T=mul(d,G); if(!T.inf && T.x==Q.x && T.y==Q.y){ pthread_mutex_lock(&mu); if(!done){ answer=d; done=1; } pthread_mutex_unlock(&mu); return; } }
   }
 }
+#ifndef SB                 /* batch width for the solve-side prefix-product inversion; overridable
+                              because it sets the DP-arrival transient, SB*2^DPBITS/2r */
 #if BITS == 64
 #define SB 16
+#elif defined(SS) && SS==68
+#define SB 32              /* measured over 80 real targets: best tail (p95 98 ms vs 114 at SB=64) */
 #else
 #define SB 64
+#endif
 #endif
 static u64 init_a[64][SB];
 static fe init_x[64][SB], init_y[64][SB];
