@@ -2,7 +2,11 @@
 
 Precomputed Bernstein–Lange tables are excluded from git due to size (`4 MB` to `64 GB`).
 
-- **Download prebuilt tables (CPU 36/52/64-bit + `bn-96` 1B GPU table):** **[huggingface.co/datasets/gevermann/ecdlp-live-tables](https://huggingface.co/datasets/gevermann/ecdlp-live-tables)** (MIT license, verified `SHA256SUMS.txt`).
+- **Download prebuilt tables (CPU 36/52/64-bit, `ss-68`, `ecdlp-80` 24 GB + `bn-96` 1B GPU tables):** **[huggingface.co/datasets/gevermann/ecdlp-live-tables](https://huggingface.co/datasets/gevermann/ecdlp-live-tables)** (MIT license, verified `SHA256SUMS.txt`).
+  The `ss-68` table there is `pre_ss68.bin`, sha256 `b73068989e73e74d5026aba74a018b7c62f19e48eda821a02ef1f25de136715c`,
+  512 MiB, 2^26 entries at the `DPBITS=14` / `SB=32` defaults in `solvers/small/pre.c`. A binary built
+  from this repo with `-DSS=68` and no overrides solves against it; if you override `DPBITS` you must
+  rebuild the table too, since a table is only meaningful to a binary whose walk produced it.
 - **Or regenerate from scratch:** this guide shows how to build and verify every table locally.
 
 ---
