@@ -3,7 +3,8 @@
 //   -DSS=36   | -DSS=52   | -DSS=68               ss-36 / ss-52 / ss-68
 //   ss-68's field is wider than 64 bits, so -DSS=68 pulls in field68.inc (Montgomery, R = 2^128).
 //   pre build <table> <log2 T> [threads<=16]  precompute ~T distinguished points from walks with known logs
-//   pre serve <table> [threads]               load table, print "ready", then read "Qx Qy" lines (hex), print d (decimal)
+//   pre serve <table> [threads]               load table, self-check it against this binary's walk,
+//                                             print "ready", then read "Qx Qy" lines (hex), print d (decimal)
 // Walk: r-adding with M_k = c_k G (independent of Q), DP when low DPBITS bits of x are zero.
 // Table entry: (key32 << 32) | (thread << 28 | j), key32 = (x >> DPBITS) & 0xffffffff; start scalar of trail (t,j) = base_t + j*delta.
 #include <stdio.h>
@@ -129,7 +130,7 @@ static pt G;
    150 identical targets: mean 139 ms at 2^26/DPBITS=14 vs 98.7 ms here (paired +40.4 ms,
    95% CI +22.5..+57.7). This default matches the published pre_ss68_d12_t28.bin; build
    with -DDPBITS=14 for the older 512 MB pre_ss68.bin. A binary and a table MUST agree on
-   DPBITS -- a mismatch does not error, it searches forever. See docs/TABLES.md. */
+   DPBITS -- serve refuses to start on a mismatch (see SELFCHECK). See docs/TABLES.md. */
 #define DPBITS 12
 #else
 #define DPBITS 14
@@ -239,6 +240,11 @@ static void check_hit(fe xdp, u64 a){   // Q-walk point Q + aG reached DP xdp
 #else
 #define SB 64
 #endif
+#endif
+#ifndef SELFCHECK           /* entries `serve` replays before declaring itself ready; 0 disables.
+                               Deliberately compile-time, not an env var: a bypass someone exports
+                               in a cron file and forgets would quietly restore the silent hang. */
+#define SELFCHECK 8
 #endif
 static u64 init_a[64][SB];
 static fe init_x[64][SB], init_y[64][SB];
@@ -382,13 +388,41 @@ int main(int argc,char**argv){
   for(u64 i=1;i<ntab;i++) if(tab[i]<tab[i-1]){ fprintf(stderr,"table not sorted\n"); return 1; }
   build_pref();
   precompute_init(T);
-  /* Name the one parameter that has to match the table. A binary and a table built at
-     different DPBITS do not error: serve prints ready and then searches forever for a DP
-     its walk cannot produce. Until serve replays stored entries before declaring ready,
-     this line is what an operator greps when a solve never returns -- compare it against
-     the DPBITS the table was built at (docs/TABLES.md pins it per published table). */
-  fprintf(stderr,"loaded %llu entries, DPBITS=%d SB=%d (table must match DPBITS)\n",
+  fprintf(stderr,"loaded %llu entries, DPBITS=%d SB=%d\n",
           (unsigned long long)ntab,(int)DPBITS,(int)SB);
+#if SELFCHECK > 0
+  /* Refuse to serve a table this binary's walk did not produce.
+     A mismatched binary/table pair does not error on its own: serve loads the table, prints
+     ready, and then searches forever for distinguished points its walk cannot generate. There
+     is no error, no exit and no timeout, and runner/daily.py blocks on readline() with no
+     timeout either, so the curve is silently lost for the night. `build`'s closing replay check
+     cannot catch it, because it replays a table the same binary just built -- it only ever
+     tests new code against itself.
+     Each entry packs (key32(DP) << 32 | trail id), and a trail id is a seed: replay() re-walks
+     that trail deterministically and returns the DP it lands on. If this binary's DPBITS, walk
+     function, field constants or Montgomery R differ from whatever built the table, the
+     replayed DP will not match the stored key32. Costs SELFCHECK trail walks of ~2^DPBITS steps
+     -- microseconds against a multi-second table load. */
+  {
+    u64 ns = ntab < (u64)SELFCHECK ? ntab : (u64)SELFCHECK;
+    u64 stride = ntab / ns;                      /* ns >= 1 whenever ntab >= 1, so stride >= 1 */
+    for(u64 i=0; i<ns; i++){
+      u64 e = tab[i*stride], L; fe xd;
+      if(replay(e & 0xFFFFFFFFULL, &xd, &L) && key32(xd) == (e>>32) && mul(L,G).x == xd) continue;
+      fprintf(stderr,
+        "FATAL: %s was not built by this binary's walk.\n"
+        "  entry %llu (of %llu) replayed to a different distinguished point.\n"
+        "  This binary: DPBITS=%d. A binary and a table MUST agree on DPBITS.\n"
+        "  Either rebuild the table with this binary, or rebuild the binary with the DPBITS\n"
+        "  the table was built at (docs/TABLES.md pins it per published table).\n"
+        "  Refusing to start: serving this pair would hang forever instead of failing.\n",
+        argv[2], (unsigned long long)(i*stride), (unsigned long long)ntab, (int)DPBITS);
+      return 1;
+    }
+    fprintf(stderr,"table self-check %llu/%llu entries replayed\n",
+            (unsigned long long)ns,(unsigned long long)ns);
+  }
+#endif
   printf("ready\n"); fflush(stdout);
   char qx[64], qy[64];
   while(scanf("%63s %63s",qx,qy)==2){
