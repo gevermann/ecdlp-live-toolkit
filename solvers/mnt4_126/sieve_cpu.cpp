@@ -1238,7 +1238,8 @@ static inline bool is_g_deg1_split(u64 p) {
 
 #ifdef USE_GMP
 static mpz_t g_pb_f5b, g_pb_g5b;
-static std::once_flag g_pb_65k_once;
+static constexpr u64 PB_1M_LIM = 1048576ULL;
+static std::once_flag g_pb_5b_1m_once;
 static void build_prod_tree(const std::vector<u32> &ps, mpz_t out) {
     std::vector<mpz_t*> lvl;
     lvl.reserve((ps.size() + 1) / 2);
@@ -1264,8 +1265,8 @@ static void build_prod_tree(const std::vector<u32> &ps, mpz_t out) {
     mpz_clear(*lvl[0]); delete[] lvl[0];
 }
 static void init_pb_5b_1m() {
-    std::call_once(g_pb_65k_once, []() {
-        const u32 LIM = 1048576;
+    std::call_once(g_pb_5b_1m_once, []() {
+        const u32 LIM = (u32)PB_1M_LIM;
         std::vector<u8> is_p(LIM + 1, 1);
         is_p[0] = is_p[1] = 0;
         for (u32 i = 2; i * i <= LIM; i++)
@@ -1364,20 +1365,23 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
 #endif
     if (nthreads <= 0) nthreads = (int)std::max(1u, std::thread::hardware_concurrency());
 #if defined(USE_GMP) && defined(USE_CUDA)
-    if (mnt4_cuda_rho128_available() == 1 && max_p_f >= 1048576 && max_p_g >= 1048576 && nc >= 256) {
-        // Single-pass CPU-Bernstein + single fused CUDA-batch-Pollard-rho across BOTH f & g sides.
-        // RTX 5090 executes ~20k rho128 threads in parallel in one ~16ms launch, so fusing all
-        // <=126-bit f & g cofactors across [0, nc) into ONE launch avoids 4x serial launch latency.
+    if (mnt4_cuda_rho128_available() == 1 && max_p_f >= PB_1M_LIM && max_p_g >= PB_1M_LIM && nc >= 256) {
+        // Production callers pass nc <= 8192 (max_out <= 8192); cap batches at FUSED_BATCH_NC=16384
+        // so all <=126-bit f+g cofactors fit in one ~16ms RTX 5090 launch while bounding GPU memory
+        // and preserving early max_hits exit for arbitrarily large nc.
         struct Surv5B { int idx; u64 nf[4]; u64 ng[4]; };
         int pf_bits = max_p_f ? (64 - __builtin_clzll(max_p_f)) : 32;
         int pg_bits = max_p_g ? (64 - __builtin_clzll(max_p_g)) : 32;
         int cof_f = std::min(185, 4 * pf_bits + 8);
         int cof_g = std::min(185, 4 * pg_bits + 8);
         std::vector<int> out_idx;
+        constexpr int FUSED_BATCH_NC = 16384;
 
+        for (int b_start = 0; b_start < nc && (max_hits <= 0 || (int)out_idx.size() < max_hits); b_start += FUSED_BATCH_NC) {
+        int b_end = std::min(b_start + FUSED_BATCH_NC, nc);
         std::vector<std::vector<Surv5B>> per_surv(nthreads);
         std::vector<std::vector<int>> per_done(nthreads);
-        std::atomic<int> next_i{0};
+        std::atomic<int> next_i{b_start};
         auto pre_worker = [&](int tid) {
             constexpr int CHUNK = 256;
             Bernstein5BPool bpool;
@@ -1389,8 +1393,8 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
             auto &done = per_done[tid];
             while (true) {
                 int base = next_i.fetch_add(CHUNK, std::memory_order_relaxed);
-                if (base >= nc) break;
-                int end = std::min(base + CHUNK, nc);
+                if (base >= b_end) break;
+                int end = std::min(base + CHUNK, b_end);
                 c_idx.clear(); c_nf.clear(); c_ng.clear();
                 for (int idx = base; idx < end; idx++) {
                     i64 c0 = in_coords[idx*4], c1 = in_coords[idx*4+1], d0 = in_coords[idx*4+2], d1 = in_coords[idx*4+3];
@@ -1532,6 +1536,7 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
             }
             for (const auto &v : v_done) out_idx.insert(out_idx.end(), v.begin(), v.end());
         }
+        }
 
         std::sort(out_idx.begin(), out_idx.end());
         int out_n = 0;
@@ -1549,7 +1554,7 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
     auto worker = [&](int tid) {
         auto &loc = keep[tid];
 #ifdef USE_GMP
-        if (max_p_f >= 1048576 && max_p_g >= 1048576 && nc >= 64) {
+        if (max_p_f >= PB_1M_LIM && max_p_g >= PB_1M_LIM && nc >= 64) {
             // Fast 2-stage side-specific Bernstein P_1M strip + dual-side pre-filter + score-ordered work-stealing
             constexpr int CHUNK = 256;
             Bernstein5BPool bpool;
@@ -1901,7 +1906,7 @@ extern "C" int mnt4_stage5a_gmp_cancelable(const u64 *h_starts, const u64 *gamma
                                            u64 *out_vecs_tested, const volatile int *cancel_flag) {
     init_sp_primes();
     init_minkowski_emb();
-    const bool use_1m_pb = (max_p >= 1048576ULL);
+    const bool use_1m_pb = (max_p >= PB_1M_LIM);
     if (use_1m_pb) init_pb_5b_1m();
     else init_pb_gmp();
     auto ld128 = [](const u64 *p) -> u128 { return (u128)p[0] | ((u128)p[1] << 64); };
@@ -2282,8 +2287,8 @@ extern "C" int mnt4_bernstein_check(const i64 *in_vecs, int n_vecs, u64 max_p, i
             std::vector<mpz_t*> rems(1);
             rems[0] = new mpz_t[1];
             mpz_init(*rems[0]);
-            if (max_p >= 1048576ULL) init_pb_5b_1m();
-            mpz_mod(*rems[0], (max_p >= 1048576ULL) ? g_pb_f5b : g_pb_262k, *tree.back()[0]);
+            if (max_p >= PB_1M_LIM) init_pb_5b_1m();
+            mpz_mod(*rems[0], (max_p >= PB_1M_LIM) ? g_pb_f5b : g_pb_262k, *tree.back()[0]);
             for (int lvl = (int)tree.size() - 2; lvl >= 0; lvl--) {
                 const auto &cur_lvl = tree[lvl];
                 std::vector<mpz_t*> nrems(cur_lvl.size());
