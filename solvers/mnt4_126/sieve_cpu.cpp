@@ -1238,7 +1238,8 @@ static inline bool is_g_deg1_split(u64 p) {
 
 #ifdef USE_GMP
 static mpz_t g_pb_f5b, g_pb_g5b;
-static std::once_flag g_pb_65k_once;
+static constexpr u64 PB_1M_LIM = 1048576ULL;
+static std::once_flag g_pb_5b_1m_once;
 static void build_prod_tree(const std::vector<u32> &ps, mpz_t out) {
     std::vector<mpz_t*> lvl;
     lvl.reserve((ps.size() + 1) / 2);
@@ -1263,9 +1264,9 @@ static void build_prod_tree(const std::vector<u32> &ps, mpz_t out) {
     mpz_init_set(out, *lvl[0]);
     mpz_clear(*lvl[0]); delete[] lvl[0];
 }
-static void init_pb_65k() {
-    std::call_once(g_pb_65k_once, []() {
-        const u32 LIM = 1048576;
+static void init_pb_5b_1m() {
+    std::call_once(g_pb_5b_1m_once, []() {
+        const u32 LIM = (u32)PB_1M_LIM;
         std::vector<u8> is_p(LIM + 1, 1);
         is_p[0] = is_p[1] = 0;
         for (u32 i = 2; i * i <= LIM; i++)
@@ -1360,254 +1361,181 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
                                     u32 rho_steps, int max_hits, int nthreads, i64 *out_coords) {
     init_sp_primes();
 #ifdef USE_GMP
-    init_pb_65k();
+    init_pb_5b_1m();
 #endif
     if (nthreads <= 0) nthreads = (int)std::max(1u, std::thread::hardware_concurrency());
 #if defined(USE_GMP) && defined(USE_CUDA)
-    if (mnt4_cuda_rho128_available() == 1 && max_p_f >= 1048576 && max_p_g >= 1048576 && nc >= 256) {
-        // Hybrid CPU-Bernstein + CUDA-batch-Pollard-rho in score-ordered batches with early max_hits exit
+    if (mnt4_cuda_rho128_available() == 1 && max_p_f >= PB_1M_LIM && max_p_g >= PB_1M_LIM && nc >= 256) {
+        // Production callers pass nc <= 8192 (max_out <= 8192); cap batches at FUSED_BATCH_NC=16384
+        // so all <=126-bit f+g cofactors fit in one ~16ms RTX 5090 launch while bounding GPU memory
+        // and preserving early max_hits exit for arbitrarily large nc.
         struct Surv5B { int idx; u64 nf[4]; u64 ng[4]; };
         int pf_bits = max_p_f ? (64 - __builtin_clzll(max_p_f)) : 32;
         int pg_bits = max_p_g ? (64 - __builtin_clzll(max_p_g)) : 32;
         int cof_f = std::min(185, 4 * pf_bits + 8);
         int cof_g = std::min(185, 4 * pg_bits + 8);
         std::vector<int> out_idx;
-        constexpr int BATCH_NC = 2048;
+        constexpr int FUSED_BATCH_NC = 16384;
 
-        for (int b_start = 0; b_start < nc && (max_hits <= 0 || (int)out_idx.size() < max_hits); b_start += BATCH_NC) {
-            int b_end = std::min(b_start + BATCH_NC, nc);
-            std::vector<std::vector<Surv5B>> per_surv(nthreads);
-            std::vector<std::vector<int>> per_done(nthreads);
-            std::atomic<int> next_i{b_start};
-            auto pre_worker = [&](int tid) {
-                constexpr int CHUNK = 256;
-                Bernstein5BPool bpool;
-                bpool.ensure(CHUNK);
-                std::vector<int> c_idx;
-                std::vector<std::array<u64, 4>> c_nf, c_ng;
-                c_idx.reserve(CHUNK); c_nf.reserve(CHUNK); c_ng.reserve(CHUNK);
-                auto &surv = per_surv[tid];
-                auto &done = per_done[tid];
-                while (true) {
-                    int base = next_i.fetch_add(CHUNK, std::memory_order_relaxed);
-                    if (base >= b_end) break;
-                    int end = std::min(base + CHUNK, b_end);
-                    c_idx.clear(); c_nf.clear(); c_ng.clear();
-                    for (int idx = base; idx < end; idx++) {
-                        i64 c0 = in_coords[idx*4], c1 = in_coords[idx*4+1], d0 = in_coords[idx*4+2], d1 = in_coords[idx*4+3];
-                        u64 ng[4], nf[4], tmp[4];
-                        eval_norms_u256(c0, c1, d0, d1, ng, nf);
-                        if (q > 1) {
-                            if (side == 1) {
-                                if (divmod_u256_u64(nf, q, tmp) != 0) continue;
-                                for (int i = 0; i < 4; i++) nf[i] = tmp[i];
-                            } else {
-                                if (divmod_u256_u64(ng, q, tmp) != 0) continue;
-                                for (int i = 0; i < 4; i++) ng[i] = tmp[i];
-                            }
-                        }
-                        c_idx.push_back(idx);
-                        c_nf.push_back({nf[0], nf[1], nf[2], nf[3]});
-                        c_ng.push_back({ng[0], ng[1], ng[2], ng[3]});
-                    }
-                    if (c_idx.empty()) continue;
-                    bernstein_strip_pb(c_nf, g_pb_f5b, bpool);
-                    std::vector<int> g_idx;
-                    std::vector<std::array<u64, 4>> g_vals, f_keep;
-                    g_idx.reserve(c_idx.size()); g_vals.reserve(c_idx.size()); f_keep.reserve(c_idx.size());
-                    for (size_t i = 0; i < c_idx.size(); i++) {
-                        u64 nf_v[4] = {c_nf[i][0], c_nf[i][1], c_nf[i][2], c_nf[i][3]};
-                        if (is_zero256(nf_v) || bitlen256(nf_v) > cof_f) continue;
-                        if (!is_one256(nf_v) && is_prime_u256(nf_v)) {
-                            if ((nf_v[1] | nf_v[2] | nf_v[3]) != 0 || nf_v[0] > max_p_f) continue;
-                            if (nf_v[0] > 65536 && !is_f_deg1_split(nf_v[0])) continue;
-                            nf_v[0] = 1; nf_v[1] = nf_v[2] = nf_v[3] = 0;
-                        }
-                        g_idx.push_back(c_idx[i]);
-                        g_vals.push_back(c_ng[i]);
-                        f_keep.push_back({nf_v[0], nf_v[1], nf_v[2], nf_v[3]});
-                    }
-                    if (g_idx.empty()) continue;
-                    bernstein_strip_pb(g_vals, g_pb_g5b, bpool);
-                    for (size_t i = 0; i < g_idx.size(); i++) {
-                        u64 ng_v[4] = {g_vals[i][0], g_vals[i][1], g_vals[i][2], g_vals[i][3]};
-                        if (is_zero256(ng_v) || bitlen256(ng_v) > cof_g) continue;
-                        if (!is_one256(ng_v) && is_prime_u256(ng_v)) {
-                            if ((ng_v[1] | ng_v[2] | ng_v[3]) != 0 || ng_v[0] > max_p_g) continue;
-                            ng_v[0] = 1; ng_v[1] = ng_v[2] = ng_v[3] = 0;
-                        }
-                        u64 nf_v[4] = {f_keep[i][0], f_keep[i][1], f_keep[i][2], f_keep[i][3]};
-                        if (is_one256(nf_v) && is_one256(ng_v)) {
-                            done.push_back(g_idx[i]);
+        for (int b_start = 0; b_start < nc && (max_hits <= 0 || (int)out_idx.size() < max_hits); b_start += FUSED_BATCH_NC) {
+        int b_end = std::min(b_start + FUSED_BATCH_NC, nc);
+        std::vector<std::vector<Surv5B>> per_surv(nthreads);
+        std::vector<std::vector<int>> per_done(nthreads);
+        std::atomic<int> next_i{b_start};
+        auto pre_worker = [&](int tid) {
+            constexpr int CHUNK = 256;
+            Bernstein5BPool bpool;
+            bpool.ensure(CHUNK);
+            std::vector<int> c_idx;
+            std::vector<std::array<u64, 4>> c_nf, c_ng;
+            c_idx.reserve(CHUNK); c_nf.reserve(CHUNK); c_ng.reserve(CHUNK);
+            auto &surv = per_surv[tid];
+            auto &done = per_done[tid];
+            while (true) {
+                int base = next_i.fetch_add(CHUNK, std::memory_order_relaxed);
+                if (base >= b_end) break;
+                int end = std::min(base + CHUNK, b_end);
+                c_idx.clear(); c_nf.clear(); c_ng.clear();
+                for (int idx = base; idx < end; idx++) {
+                    i64 c0 = in_coords[idx*4], c1 = in_coords[idx*4+1], d0 = in_coords[idx*4+2], d1 = in_coords[idx*4+3];
+                    u64 ng[4], nf[4], tmp[4];
+                    eval_norms_u256(c0, c1, d0, d1, ng, nf);
+                    if (q > 1) {
+                        if (side == 1) {
+                            if (divmod_u256_u64(nf, q, tmp) != 0) continue;
+                            for (int i = 0; i < 4; i++) nf[i] = tmp[i];
                         } else {
-                            Surv5B s;
-                            s.idx = g_idx[i];
-                            for (int k = 0; k < 4; k++) { s.nf[k] = nf_v[k]; s.ng[k] = ng_v[k]; }
-                            surv.push_back(s);
+                            if (divmod_u256_u64(ng, q, tmp) != 0) continue;
+                            for (int i = 0; i < 4; i++) ng[i] = tmp[i];
                         }
                     }
+                    c_idx.push_back(idx);
+                    c_nf.push_back({nf[0], nf[1], nf[2], nf[3]});
+                    c_ng.push_back({ng[0], ng[1], ng[2], ng[3]});
                 }
-            };
-            std::vector<std::thread> ths;
-            for (int t = 0; t < nthreads; t++) ths.emplace_back(pre_worker, t);
-            for (auto &t : ths) t.join();
-
-            for (const auto &v : per_done) out_idx.insert(out_idx.end(), v.begin(), v.end());
-            std::vector<Surv5B> all_surv;
-            for (const auto &v : per_surv) all_surv.insert(all_surv.end(), v.begin(), v.end());
-            std::sort(all_surv.begin(), all_surv.end(), [](const Surv5B &a, const Surv5B &b) { return a.idx < b.idx; });
-
-            if (!all_surv.empty() && (max_hits <= 0 || (int)out_idx.size() < max_hits)) {
-                std::vector<int> gpu_map;
-                std::vector<u8> gpu_side;
-                std::vector<u64> n_lo, n_hi;
-                std::vector<Surv5B> cpu_only;
-                gpu_map.reserve(all_surv.size());
-                gpu_side.reserve(all_surv.size());
-                n_lo.reserve(all_surv.size());
-                n_hi.reserve(all_surv.size());
-
-                for (size_t i = 0; i < all_surv.size(); i++) {
-                    const auto &s = all_surv[i];
-                    int blf = is_one256(s.nf) ? 999 : bitlen256(s.nf);
-                    int blg = is_one256(s.ng) ? 999 : bitlen256(s.ng);
-                    if (blf <= blg && blf <= 126) {
-                        gpu_map.push_back((int)i); gpu_side.push_back(1);
-                        n_lo.push_back(s.nf[0]); n_hi.push_back(s.nf[1]);
-                    } else if (blg <= 126) {
-                        gpu_map.push_back((int)i); gpu_side.push_back(0);
-                        n_lo.push_back(s.ng[0]); n_hi.push_back(s.ng[1]);
+                if (c_idx.empty()) continue;
+                bernstein_strip_pb(c_nf, g_pb_f5b, bpool);
+                std::vector<int> g_idx;
+                std::vector<std::array<u64, 4>> g_vals, f_keep;
+                g_idx.reserve(c_idx.size()); g_vals.reserve(c_idx.size()); f_keep.reserve(c_idx.size());
+                for (size_t i = 0; i < c_idx.size(); i++) {
+                    u64 nf_v[4] = {c_nf[i][0], c_nf[i][1], c_nf[i][2], c_nf[i][3]};
+                    if (is_zero256(nf_v) || bitlen256(nf_v) > cof_f) continue;
+                    if (!is_one256(nf_v) && is_prime_u256(nf_v)) {
+                        if ((nf_v[1] | nf_v[2] | nf_v[3]) != 0 || nf_v[0] > max_p_f) continue;
+                        if (nf_v[0] > 65536 && !is_f_deg1_split(nf_v[0])) continue;
+                        nf_v[0] = 1; nf_v[1] = nf_v[2] = nf_v[3] = 0;
+                    }
+                    g_idx.push_back(c_idx[i]);
+                    g_vals.push_back(c_ng[i]);
+                    f_keep.push_back({nf_v[0], nf_v[1], nf_v[2], nf_v[3]});
+                }
+                if (g_idx.empty()) continue;
+                bernstein_strip_pb(g_vals, g_pb_g5b, bpool);
+                for (size_t i = 0; i < g_idx.size(); i++) {
+                    u64 ng_v[4] = {g_vals[i][0], g_vals[i][1], g_vals[i][2], g_vals[i][3]};
+                    if (is_zero256(ng_v) || bitlen256(ng_v) > cof_g) continue;
+                    if (!is_one256(ng_v) && is_prime_u256(ng_v)) {
+                        if ((ng_v[1] | ng_v[2] | ng_v[3]) != 0 || ng_v[0] > max_p_g) continue;
+                        ng_v[0] = 1; ng_v[1] = ng_v[2] = ng_v[3] = 0;
+                    }
+                    u64 nf_v[4] = {f_keep[i][0], f_keep[i][1], f_keep[i][2], f_keep[i][3]};
+                    if (is_one256(nf_v) && is_one256(ng_v)) {
+                        done.push_back(g_idx[i]);
                     } else {
-                        cpu_only.push_back(s);
+                        Surv5B s;
+                        s.idx = g_idx[i];
+                        for (int k = 0; k < 4; k++) { s.nf[k] = nf_v[k]; s.ng[k] = ng_v[k]; }
+                        surv.push_back(s);
                     }
-                }
-
-                std::vector<Surv5B> gpu_pass;
-                if (!gpu_map.empty()) {
-                    int gn = (int)gpu_map.size();
-                    std::vector<u64> f_lo(gn), f_hi(gn);
-                    std::vector<u8> ok(gn, 0);
-                    int rc = mnt4_cuda_rho128_batch(n_lo.data(), n_hi.data(), gn, rho_steps, f_lo.data(), f_hi.data(), ok.data());
-                    if (rc == gn) {
-                        std::atomic<int> thits{(int)out_idx.size()};
-                        int nt_v = std::min(nthreads, std::max(1, gn / 16));
-                        std::vector<std::vector<int>> v_done(nt_v);
-                        std::vector<std::vector<Surv5B>> v_pass(nt_v);
-                        auto ver1 = [&](int tid) {
-                            auto &ld = v_done[tid];
-                            auto &lp = v_pass[tid];
-                            for (int gi = tid; gi < gn && (max_hits <= 0 || thits.load(std::memory_order_relaxed) < max_hits); gi += nt_v) {
-                                if (!ok[gi]) continue;
-                                Surv5B s = all_surv[gpu_map[gi]];
-                                u64 fv[4] = {f_lo[gi], f_hi[gi], 0, 0};
-                                u64 *target = gpu_side[gi] ? s.nf : s.ng;
-                                u64 qv[4];
-                                div_u256(target, fv, qv);
-                                int sd = gpu_side[gi];
-                                u64 mp = sd ? max_p_f : max_p_g;
-                                int cf = sd ? cof_f : cof_g;
-                                if (!is_smooth_u256(fv, mp, sd, rho_steps, cf, false)) continue;
-                                if (!is_smooth_u256(qv, mp, sd, rho_steps, cf, false)) continue;
-                                target[0] = 1; target[1] = target[2] = target[3] = 0;
-                                if (is_one256(s.nf) && is_one256(s.ng)) {
-                                    ld.push_back(s.idx);
-                                    thits.fetch_add(1, std::memory_order_relaxed);
-                                } else {
-                                    lp.push_back(s);
-                                }
-                            }
-                        };
-                        if (nt_v == 1) {
-                            ver1(0);
-                        } else {
-                            std::vector<std::thread> vths;
-                            for (int t = 0; t < nt_v; t++) vths.emplace_back(ver1, t);
-                            for (auto &t : vths) t.join();
-                        }
-                        for (const auto &v : v_done) out_idx.insert(out_idx.end(), v.begin(), v.end());
-                        for (const auto &v : v_pass) gpu_pass.insert(gpu_pass.end(), v.begin(), v.end());
-                    } else {
-                        cpu_only = all_surv;
-                    }
-                }
-
-                if (!gpu_pass.empty() && (max_hits <= 0 || (int)out_idx.size() < max_hits)) {
-                    std::vector<int> g2_map;
-                    std::vector<u8> g2_side;
-                    std::vector<u64> n2_lo, n2_hi;
-                    for (size_t i = 0; i < gpu_pass.size(); i++) {
-                        const auto &s = gpu_pass[i];
-                        if (!is_one256(s.nf) && bitlen256(s.nf) <= 126) {
-                            g2_map.push_back((int)i); g2_side.push_back(1);
-                            n2_lo.push_back(s.nf[0]); n2_hi.push_back(s.nf[1]);
-                        } else if (!is_one256(s.ng) && bitlen256(s.ng) <= 126) {
-                            g2_map.push_back((int)i); g2_side.push_back(0);
-                            n2_lo.push_back(s.ng[0]); n2_hi.push_back(s.ng[1]);
-                        } else {
-                            cpu_only.push_back(s);
-                        }
-                    }
-                    if (!g2_map.empty()) {
-                        int gn2 = (int)g2_map.size();
-                        std::vector<u64> f2_lo(gn2), f2_hi(gn2);
-                        std::vector<u8> ok2(gn2, 0);
-                        int rc2 = mnt4_cuda_rho128_batch(n2_lo.data(), n2_hi.data(), gn2, rho_steps, f2_lo.data(), f2_hi.data(), ok2.data());
-                        if (rc2 == gn2) {
-                            std::atomic<int> thits2{(int)out_idx.size()};
-                            int nt_v2 = std::min(nthreads, std::max(1, gn2 / 16));
-                            std::vector<std::vector<int>> v2_done(nt_v2);
-                            auto ver2 = [&](int tid) {
-                                auto &ld = v2_done[tid];
-                                for (int gi = tid; gi < gn2 && (max_hits <= 0 || thits2.load(std::memory_order_relaxed) < max_hits); gi += nt_v2) {
-                                    if (!ok2[gi]) continue;
-                                    Surv5B s = gpu_pass[g2_map[gi]];
-                                    u64 fv[4] = {f2_lo[gi], f2_hi[gi], 0, 0};
-                                    u64 *target = g2_side[gi] ? s.nf : s.ng;
-                                    u64 qv[4];
-                                    div_u256(target, fv, qv);
-                                    int sd = g2_side[gi];
-                                    u64 mp = sd ? max_p_f : max_p_g;
-                                    int cf = sd ? cof_f : cof_g;
-                                    if (!is_smooth_u256(fv, mp, sd, rho_steps, cf, false)) continue;
-                                    if (!is_smooth_u256(qv, mp, sd, rho_steps, cf, false)) continue;
-                                    ld.push_back(s.idx);
-                                    thits2.fetch_add(1, std::memory_order_relaxed);
-                                }
-                            };
-                            if (nt_v2 == 1) {
-                                ver2(0);
-                            } else {
-                                std::vector<std::thread> vths2;
-                                for (int t = 0; t < nt_v2; t++) vths2.emplace_back(ver2, t);
-                                for (auto &t : vths2) t.join();
-                            }
-                            for (const auto &v : v2_done) out_idx.insert(out_idx.end(), v.begin(), v.end());
-                        } else {
-                            cpu_only.insert(cpu_only.end(), gpu_pass.begin(), gpu_pass.end());
-                        }
-                    }
-                }
-
-                if (!cpu_only.empty() && (max_hits <= 0 || (int)out_idx.size() < max_hits)) {
-                    std::atomic<int> thits{(int)out_idx.size()};
-                    std::vector<std::vector<int>> ck(nthreads);
-                    auto cworker = [&](int tid) {
-                        auto &loc = ck[tid];
-                        for (size_t i = tid; i < cpu_only.size() && (max_hits <= 0 || thits.load(std::memory_order_relaxed) < max_hits); i += nthreads) {
-                            u64 nf_v[4], ng_v[4];
-                            for (int k = 0; k < 4; k++) { nf_v[k] = cpu_only[i].nf[k]; ng_v[k] = cpu_only[i].ng[k]; }
-                            if (!is_one256(nf_v) && !is_smooth_u256(nf_v, max_p_f, 1, rho_steps, cof_f, false, 2048u)) continue;
-                            if (!is_one256(ng_v) && !is_smooth_u256(ng_v, max_p_g, 0, rho_steps, cof_g, false, 2048u)) continue;
-                            loc.push_back(cpu_only[i].idx);
-                            thits.fetch_add(1, std::memory_order_relaxed);
-                        }
-                    };
-                    std::vector<std::thread> cths;
-                    for (int t = 0; t < nthreads; t++) cths.emplace_back(cworker, t);
-                    for (auto &t : cths) t.join();
-                    for (const auto &v : ck) out_idx.insert(out_idx.end(), v.begin(), v.end());
                 }
             }
+        };
+        std::vector<std::thread> ths;
+        for (int t = 0; t < nthreads; t++) ths.emplace_back(pre_worker, t);
+        for (auto &t : ths) t.join();
+
+        for (const auto &v : per_done) out_idx.insert(out_idx.end(), v.begin(), v.end());
+        std::vector<Surv5B> all_surv;
+        for (const auto &v : per_surv) all_surv.insert(all_surv.end(), v.begin(), v.end());
+        std::sort(all_surv.begin(), all_surv.end(), [](const Surv5B &a, const Surv5B &b) { return a.idx < b.idx; });
+
+        if (!all_surv.empty() && (max_hits <= 0 || (int)out_idx.size() < max_hits)) {
+            size_t ns = all_surv.size();
+            std::vector<int> f_slot(ns, -1), g_slot(ns, -1);
+            std::vector<u64> n_lo, n_hi;
+            n_lo.reserve(ns * 2);
+            n_hi.reserve(ns * 2);
+            for (size_t i = 0; i < ns; i++) {
+                const auto &s = all_surv[i];
+                if (!is_one256(s.nf) && bitlen256(s.nf) <= 126) {
+                    f_slot[i] = (int)n_lo.size();
+                    n_lo.push_back(s.nf[0]); n_hi.push_back(s.nf[1]);
+                }
+                if (!is_one256(s.ng) && bitlen256(s.ng) <= 126) {
+                    g_slot[i] = (int)n_lo.size();
+                    n_lo.push_back(s.ng[0]); n_hi.push_back(s.ng[1]);
+                }
+            }
+
+            int gn = (int)n_lo.size();
+            std::vector<u64> f_lo(gn), f_hi(gn);
+            std::vector<u8> ok(gn, 0);
+            bool gpu_ran = false;
+            if (gn > 0) {
+                int rc = mnt4_cuda_rho128_batch(n_lo.data(), n_hi.data(), gn, rho_steps, f_lo.data(), f_hi.data(), ok.data());
+                gpu_ran = (rc == gn);
+            }
+
+            std::atomic<int> thits{(int)out_idx.size()};
+            int nt_v = std::min(nthreads, std::max(1, (int)ns / 8));
+            std::vector<std::vector<int>> v_done(nt_v);
+            auto ver_fused = [&](int tid) {
+                auto &ld = v_done[tid];
+                for (size_t i = tid; i < ns && (max_hits <= 0 || thits.load(std::memory_order_relaxed) < max_hits); i += nt_v) {
+                    const auto &s = all_surv[i];
+                    int fs = f_slot[i], gs = g_slot[i];
+                    if (gpu_ran) {
+                        if (fs >= 0 && !ok[fs]) continue;
+                        if (gs >= 0 && !ok[gs]) continue;
+                    }
+                    // Verify f-side
+                    if (!is_one256(s.nf)) {
+                        if (gpu_ran && fs >= 0) {
+                            u64 fv[4] = {f_lo[fs], f_hi[fs], 0, 0}, qv[4];
+                            div_u256(s.nf, fv, qv);
+                            if (!is_smooth_u256(fv, max_p_f, 1, rho_steps, cof_f, false)) continue;
+                            if (!is_smooth_u256(qv, max_p_f, 1, rho_steps, cof_f, false)) continue;
+                        } else {
+                            u64 nf_v[4] = {s.nf[0], s.nf[1], s.nf[2], s.nf[3]};
+                            if (!is_smooth_u256(nf_v, max_p_f, 1, rho_steps, cof_f, false, 2048u)) continue;
+                        }
+                    }
+                    // Verify g-side
+                    if (!is_one256(s.ng)) {
+                        if (gpu_ran && gs >= 0) {
+                            u64 fv[4] = {f_lo[gs], f_hi[gs], 0, 0}, qv[4];
+                            div_u256(s.ng, fv, qv);
+                            if (!is_smooth_u256(fv, max_p_g, 0, rho_steps, cof_g, false)) continue;
+                            if (!is_smooth_u256(qv, max_p_g, 0, rho_steps, cof_g, false)) continue;
+                        } else {
+                            u64 ng_v[4] = {s.ng[0], s.ng[1], s.ng[2], s.ng[3]};
+                            if (!is_smooth_u256(ng_v, max_p_g, 0, rho_steps, cof_g, false, 2048u)) continue;
+                        }
+                    }
+                    ld.push_back(s.idx);
+                    thits.fetch_add(1, std::memory_order_relaxed);
+                }
+            };
+            if (nt_v == 1) {
+                ver_fused(0);
+            } else {
+                std::vector<std::thread> vths;
+                for (int t = 0; t < nt_v; t++) vths.emplace_back(ver_fused, t);
+                for (auto &t : vths) t.join();
+            }
+            for (const auto &v : v_done) out_idx.insert(out_idx.end(), v.begin(), v.end());
+        }
         }
 
         std::sort(out_idx.begin(), out_idx.end());
@@ -1626,7 +1554,7 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
     auto worker = [&](int tid) {
         auto &loc = keep[tid];
 #ifdef USE_GMP
-        if (max_p_f >= 1048576 && max_p_g >= 1048576 && nc >= 64) {
+        if (max_p_f >= PB_1M_LIM && max_p_g >= PB_1M_LIM && nc >= 64) {
             // Fast 2-stage side-specific Bernstein P_1M strip + dual-side pre-filter + score-ordered work-stealing
             constexpr int CHUNK = 256;
             Bernstein5BPool bpool;
@@ -1820,7 +1748,7 @@ static void init_pb_gmp() {
 extern "C" void mnt4_warmup() {
     init_sp_primes();
     init_minkowski_emb();
-    init_pb_65k();
+    init_pb_5b_1m();
     init_pb_gmp();
 }
 
@@ -1970,15 +1898,17 @@ static inline float approx_nf_deg3_bits(const i64 v[8]) {
     return (nf < 2.0) ? 999.0f : (float)std::log2(nf);
 }
 
-// Multi-thread C++ Stage-5A with exact GMP Bernstein product/remainder tree (B=262,144) and
-// cooperative cancellation (cancel_flag != nullptr && *cancel_flag != 0 aborts within <5ms).
+// Multi-thread C++ Stage-5A with exact GMP Bernstein product/remainder tree (f-split 1M when
+// max_p >= 1M, fallback to 262k otherwise) and cooperative cancellation (<5ms abort).
 // Returns 1 if a max_p-smooth split is found (writing step, tid, v[0..7] into out_buf), else 0.
 extern "C" int mnt4_stage5a_gmp_cancelable(const u64 *h_starts, const u64 *gamma_u64, int nthreads,
                                            int trials_per_thread, u64 max_p, i64 *out_buf,
                                            u64 *out_vecs_tested, const volatile int *cancel_flag) {
     init_sp_primes();
     init_minkowski_emb();
-    init_pb_gmp();
+    const bool use_1m_pb = (max_p >= PB_1M_LIM);
+    if (use_1m_pb) init_pb_5b_1m();
+    else init_pb_gmp();
     auto ld128 = [](const u64 *p) -> u128 { return (u128)p[0] | ((u128)p[1] << 64); };
     Fp4 gamma = {{ld128(gamma_u64), ld128(gamma_u64 + 2)}, {ld128(gamma_u64 + 4), ld128(gamma_u64 + 6)}};
     u128 absx = (u128)(-X_PARAM);
@@ -2041,9 +1971,9 @@ extern "C" int mnt4_stage5a_gmp_cancelable(const u64 *h_starts, const u64 *gamma
                 }
                 pool_pos += nn;
             }
-            // Remainder tree down using ping-pong rem_a / rem_b
+            // Remainder tree down using ping-pong rem_a / rem_b against f-split 1M (or 262k fallback) product tree
             MpzBox *cur_r = rem_a.get(), *nxt_r = rem_b.get();
-            mpz_mod(cur_r[0].z, g_pb_262k, tree_pool[lvl_off.back()].z);
+            mpz_mod(cur_r[0].z, use_1m_pb ? g_pb_f5b : g_pb_262k, tree_pool[lvl_off.back()].z);
             for (int lvl = (int)lvl_off.size() - 2; lvl >= 0; lvl--) {
                 size_t off = lvl_off[lvl];
                 size_t len = lvl_len[lvl];
@@ -2357,7 +2287,8 @@ extern "C" int mnt4_bernstein_check(const i64 *in_vecs, int n_vecs, u64 max_p, i
             std::vector<mpz_t*> rems(1);
             rems[0] = new mpz_t[1];
             mpz_init(*rems[0]);
-            mpz_mod(*rems[0], g_pb_262k, *tree.back()[0]);
+            if (max_p >= PB_1M_LIM) init_pb_5b_1m();
+            mpz_mod(*rems[0], (max_p >= PB_1M_LIM) ? g_pb_f5b : g_pb_262k, *tree.back()[0]);
             for (int lvl = (int)tree.size() - 2; lvl >= 0; lvl--) {
                 const auto &cur_lvl = tree[lvl];
                 std::vector<mpz_t*> nrems(cur_lvl.size());
