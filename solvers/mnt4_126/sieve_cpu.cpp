@@ -1263,7 +1263,7 @@ static void build_prod_tree(const std::vector<u32> &ps, mpz_t out) {
     mpz_init_set(out, *lvl[0]);
     mpz_clear(*lvl[0]); delete[] lvl[0];
 }
-static void init_pb_65k() {
+static void init_pb_5b_1m() {
     std::call_once(g_pb_65k_once, []() {
         const u32 LIM = 1048576;
         std::vector<u8> is_p(LIM + 1, 1);
@@ -1360,7 +1360,7 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
                                     u32 rho_steps, int max_hits, int nthreads, i64 *out_coords) {
     init_sp_primes();
 #ifdef USE_GMP
-    init_pb_65k();
+    init_pb_5b_1m();
 #endif
     if (nthreads <= 0) nthreads = (int)std::max(1u, std::thread::hardware_concurrency());
 #if defined(USE_GMP) && defined(USE_CUDA)
@@ -1743,7 +1743,7 @@ static void init_pb_gmp() {
 extern "C" void mnt4_warmup() {
     init_sp_primes();
     init_minkowski_emb();
-    init_pb_65k();
+    init_pb_5b_1m();
     init_pb_gmp();
 }
 
@@ -1893,15 +1893,17 @@ static inline float approx_nf_deg3_bits(const i64 v[8]) {
     return (nf < 2.0) ? 999.0f : (float)std::log2(nf);
 }
 
-// Multi-thread C++ Stage-5A with exact GMP Bernstein product/remainder tree (B=262,144) and
-// cooperative cancellation (cancel_flag != nullptr && *cancel_flag != 0 aborts within <5ms).
+// Multi-thread C++ Stage-5A with exact GMP Bernstein product/remainder tree (f-split 1M when
+// max_p >= 1M, fallback to 262k otherwise) and cooperative cancellation (<5ms abort).
 // Returns 1 if a max_p-smooth split is found (writing step, tid, v[0..7] into out_buf), else 0.
 extern "C" int mnt4_stage5a_gmp_cancelable(const u64 *h_starts, const u64 *gamma_u64, int nthreads,
                                            int trials_per_thread, u64 max_p, i64 *out_buf,
                                            u64 *out_vecs_tested, const volatile int *cancel_flag) {
     init_sp_primes();
     init_minkowski_emb();
-    init_pb_65k();
+    const bool use_1m_pb = (max_p >= 1048576ULL);
+    if (use_1m_pb) init_pb_5b_1m();
+    else init_pb_gmp();
     auto ld128 = [](const u64 *p) -> u128 { return (u128)p[0] | ((u128)p[1] << 64); };
     Fp4 gamma = {{ld128(gamma_u64), ld128(gamma_u64 + 2)}, {ld128(gamma_u64 + 4), ld128(gamma_u64 + 6)}};
     u128 absx = (u128)(-X_PARAM);
@@ -1964,9 +1966,9 @@ extern "C" int mnt4_stage5a_gmp_cancelable(const u64 *h_starts, const u64 *gamma
                 }
                 pool_pos += nn;
             }
-            // Remainder tree down using ping-pong rem_a / rem_b against f-split 1M product tree
+            // Remainder tree down using ping-pong rem_a / rem_b against f-split 1M (or 262k fallback) product tree
             MpzBox *cur_r = rem_a.get(), *nxt_r = rem_b.get();
-            mpz_mod(cur_r[0].z, g_pb_f5b, tree_pool[lvl_off.back()].z);
+            mpz_mod(cur_r[0].z, use_1m_pb ? g_pb_f5b : g_pb_262k, tree_pool[lvl_off.back()].z);
             for (int lvl = (int)lvl_off.size() - 2; lvl >= 0; lvl--) {
                 size_t off = lvl_off[lvl];
                 size_t len = lvl_len[lvl];
@@ -2280,7 +2282,8 @@ extern "C" int mnt4_bernstein_check(const i64 *in_vecs, int n_vecs, u64 max_p, i
             std::vector<mpz_t*> rems(1);
             rems[0] = new mpz_t[1];
             mpz_init(*rems[0]);
-            mpz_mod(*rems[0], g_pb_262k, *tree.back()[0]);
+            if (max_p >= 1048576ULL) init_pb_5b_1m();
+            mpz_mod(*rems[0], (max_p >= 1048576ULL) ? g_pb_f5b : g_pb_262k, *tree.back()[0]);
             for (int lvl = (int)tree.size() - 2; lvl >= 0; lvl--) {
                 const auto &cur_lvl = tree[lvl];
                 std::vector<mpz_t*> nrems(cur_lvl.size());
