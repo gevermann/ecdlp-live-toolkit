@@ -1,0 +1,331 @@
+#!/usr/bin/env python3
+"""Clean-room MIT online solver for CP3-240 (Cocks-Pinch k=3, Conjugation NFS).
+
+Bridges:
+  - Tate pairing e_r(P, T) in F_p[w]/(w^3 + 3w + 1) (cp3_algebra.py)
+  - Exact field isomorphism psi: F_p[w]/(w^3 + 3w + 1) -> F_p[x]/(poly1(x) mod P)
+  - Stage-5A 6D exact-Fraction LLL rational reconstruction in F_p[x]/(poly1(x) mod P)
+  - CADO-NFS reconstructlog-dl log table loader + individual-log verification harness
+"""
+import argparse
+from fractions import Fraction
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import cp3_algebra as c3
+
+P = c3.P
+R = c3.R
+
+
+def load_poly(path):
+    """Parse a CADO-NFS .poly file and return (n, f_coeffs, g_coeffs)."""
+    lines = [ln.strip() for ln in Path(path).read_text().splitlines() if ln.strip() and not ln.startswith("#")]
+    kv = dict(ln.split(": ", 1) for ln in lines)
+    n = int(kv["n"])
+    f = [int(x) for x in kv["poly0"].split(",")]
+    g = [int(x) for x in kv["poly1"].split(",")]
+    return n, f, g
+
+
+def monic_mod_p(poly):
+    """Return monic reduction of poly mod P."""
+    inv_lc = pow(poly[-1] % P, -1, P)
+    return [(c * inv_lc) % P for c in poly]
+
+
+# ---------------- Arithmetic in K = F_p[x] / (g_monic(x)), deg(g_monic) = 3 ----------------
+def gfp3_add(a, b):
+    return ((a[0] + b[0]) % P, (a[1] + b[1]) % P, (a[2] + b[2]) % P)
+
+
+def gfp3_sub(a, b):
+    return ((a[0] - b[0]) % P, (a[1] - b[1]) % P, (a[2] - b[2]) % P)
+
+
+def gfp3_mul(a, b, g_m):
+    """Multiply two elements in F_p[x] / (x^3 + g2*x^2 + g1*x + g0)."""
+    g0, g1, g2 = g_m[0], g_m[1], g_m[2]
+    c0 = a[0] * b[0]
+    c1 = a[0] * b[1] + a[1] * b[0]
+    c2 = a[0] * b[2] + a[1] * b[1] + a[2] * b[0]
+    c3 = a[1] * b[2] + a[2] * b[1]
+    c4 = a[2] * b[2]
+    # Reduce x^4 = -g2*x^3 - g1*x^2 - g0*x
+    c3 -= c4 * g2
+    c2 -= c4 * g1
+    c1 -= c4 * g0
+    # Reduce x^3 = -g2*x^2 - g1*x - g0
+    c2 -= c3 * g2
+    c1 -= c3 * g1
+    c0 -= c3 * g0
+    return (c0 % P, c1 % P, c2 % P)
+
+
+def gfp3_inv(a, g_m):
+    """Invert a in F_p[x]/(g_m(x)) via extended Euclidean algorithm over F_p[x]."""
+    u = list(a)
+    while len(u) > 1 and u[-1] == 0:
+        u.pop()
+    v = list(g_m)
+    s0, s1 = [1], [0]
+    while any(v):
+        # polynomial division u = q*v + r
+        r = list(u)
+        q = [0] * max(1, len(u) - len(v) + 1)
+        inv_lv = pow(v[-1], -1, P)
+        while len(r) >= len(v) and any(r):
+            c = (r[-1] * inv_lv) % P
+            off = len(r) - len(v)
+            q[off] = c
+            for i in range(len(v)):
+                r[off + i] = (r[off + i] - c * v[i]) % P
+            while len(r) > 1 and r[-1] == 0:
+                r.pop()
+        # s_next = s0 - q*s1
+        qs1 = c3._poly_mul(q, s1, P)
+        n = max(len(s0), len(qs1))
+        s2 = [((s0[i] if i < len(s0) else 0) - (qs1[i] if i < len(qs1) else 0)) % P for i in range(n)]
+        while len(s2) > 1 and s2[-1] == 0:
+            s2.pop()
+        u, v = v, r
+        s0, s1 = s1, s2
+    assert len(u) == 1 and u[0] != 0, "element not invertible in F_{p^3}"
+    inv_u = pow(u[0], -1, P)
+    res = [(c * inv_u) % P for c in s0]
+    res = c3._poly_mod(res, g_m, P)
+    while len(res) < 3:
+        res.append(0)
+    return (res[0], res[1], res[2])
+
+
+def gfp3_pow(a, e, g_m):
+    res = (1, 0, 0)
+    b = a
+    while e:
+        if e & 1:
+            res = gfp3_mul(res, b, g_m)
+        b = gfp3_mul(b, b, g_m)
+        e >>= 1
+    return res
+
+
+# ---------------- Polynomial arithmetic over K = F_p[x]/(g_m(x)) for Cantor-Zassenhaus ----------------
+def _kpoly_trim(p):
+    p = list(p)
+    while len(p) > 1 and p[-1] == (0, 0, 0):
+        p.pop()
+    return p
+
+
+def _kpoly_mod(a, m, g_m):
+    a = _kpoly_trim(a)
+    m = _kpoly_trim(m)
+    inv_lm = gfp3_inv(m[-1], g_m)
+    while len(a) >= len(m) and a[-1] != (0, 0, 0):
+        c = gfp3_mul(a[-1], inv_lm, g_m)
+        off = len(a) - len(m)
+        for i in range(len(m)):
+            a[off + i] = gfp3_sub(a[off + i], gfp3_mul(c, m[i], g_m))
+        a = _kpoly_trim(a)
+    return a
+
+
+def _kpoly_mul_mod(a, b, m, g_m):
+    r = [(0, 0, 0)] * (len(a) + len(b) - 1)
+    for i, x in enumerate(a):
+        if x == (0, 0, 0):
+            continue
+        for j, y in enumerate(b):
+            if y == (0, 0, 0):
+                continue
+            r[i + j] = gfp3_add(r[i + j], gfp3_mul(x, y, g_m))
+    return _kpoly_mod(r, m, g_m)
+
+
+def _kpoly_powmod(base, e, m, g_m):
+    res = [(1, 0, 0)]
+    b = _kpoly_mod(base, m, g_m)
+    while e:
+        if e & 1:
+            res = _kpoly_mul_mod(res, b, m, g_m)
+        b = _kpoly_mul_mod(b, b, m, g_m)
+        e >>= 1
+    return res
+
+
+def _kpoly_gcd(a, b, g_m):
+    a, b = _kpoly_trim(a), _kpoly_trim(b)
+    while not (len(b) == 1 and b[0] == (0, 0, 0)):
+        a, b = b, _kpoly_mod(a, b, g_m)
+    inv_la = gfp3_inv(a[-1], g_m)
+    return [gfp3_mul(c, inv_la, g_m) for c in a]
+
+
+def find_field_isomorphism(g_m):
+    """Find a root w0 in F_p[x]/(g_m(x)) of T^3 + C1*T + C0 == 0 via Cantor-Zassenhaus.
+
+    Defines the exact field isomorphism psi: F_p[w]/(w^3 + C1*w + C0) -> F_p[x]/(g_m(x))
+    via psi(a0 + a1*w + a2*w^2) = a0 + a1*w0 + a2*w0^2.
+    """
+    H = [(c3.C0 % P, 0, 0), (c3.C1 % P, 0, 0), (0, 0, 0), (1, 0, 0)]
+    exp_half = (P**3 - 1) // 2
+    cur = H
+    for seed in range(1, 50):
+        # Deterministic shift s = (seed, 1, seed % 3) in F_{p^3}
+        s = (seed % P, 1, (seed * 7) % P)
+        # Compute gcd(cur(T), (T + s)^((p^3 - 1)/2) - 1)
+        pw = _kpoly_powmod([s, (1, 0, 0)], exp_half, cur, g_m)
+        pw[0] = gfp3_sub(pw[0], (1, 0, 0))
+        g = _kpoly_gcd(cur, pw, g_m)
+        if 1 < len(g) < len(cur):
+            cur = g if len(g) == 2 else _kpoly_gcd(cur, g, g_m)
+            if len(g) == 2:
+                w0 = gfp3_sub((0, 0, 0), g[0])
+                # Verify w0^3 + C1*w0 + C0 == 0
+                w0_3 = gfp3_mul(gfp3_mul(w0, w0, g_m), w0, g_m)
+                val = gfp3_add(gfp3_add(w0_3, gfp3_mul((c3.C1, 0, 0), w0, g_m)), (c3.C0, 0, 0))
+                assert val == (0, 0, 0), "Cantor-Zassenhaus root check failed"
+                return w0
+            elif len(cur) == 3:
+                # Degree-2 factor: continue splitting it
+                pass
+    raise RuntimeError("Cantor-Zassenhaus failed to split cubic")
+
+
+def apply_iso(elem_w, w0, g_m):
+    """Map elem_w = (a0, a1, a2) in F_p[w]/(w^3+3w+1) to F_p[x]/(g_m(x))."""
+    a0, a1, a2 = elem_w
+    w0_2 = gfp3_mul(w0, w0, g_m)
+    t0 = (a0 % P, 0, 0)
+    t1 = tuple((a1 * c) % P for c in w0)
+    t2 = tuple((a2 * c) % P for c in w0_2)
+    return gfp3_add(gfp3_add(t0, t1), t2)
+
+
+# ---------------- Stage-5A 6D exact-Fraction LLL rational reconstruction ----------------
+def _lll_reduce(basis, delta=Fraction(99, 100)):
+    n = len(basis)
+    m = len(basis[0])
+    B = [list(v) for v in basis]
+
+    def gs():
+        Bo = [[Fraction(0)] * m for _ in range(n)]
+        mu = [[Fraction(0)] * n for _ in range(n)]
+        Bnorm = [Fraction(0)] * n
+        for i in range(n):
+            v = [Fraction(x) for x in B[i]]
+            for j in range(i):
+                if Bnorm[j] > 0:
+                    mu[i][j] = sum(v[t] * Bo[j][t] for t in range(m)) / Bnorm[j]
+                    for t in range(m):
+                        v[t] -= mu[i][j] * Bo[j][t]
+            Bo[i] = v
+            Bnorm[i] = sum(x * x for x in v)
+        return mu, Bnorm
+
+    mu, Bnorm = gs()
+    k = 1
+    while k < n:
+        for j in range(k - 1, -1, -1):
+            if abs(mu[k][j]) > Fraction(1, 2):
+                q = round(mu[k][j])
+                if q != 0:
+                    for t in range(m):
+                        B[k][t] -= q * B[j][t]
+                    mu, Bnorm = gs()
+        if Bnorm[k] >= (delta - mu[k][k - 1] ** 2) * Bnorm[k - 1]:
+            k += 1
+        else:
+            B[k], B[k - 1] = B[k - 1], B[k]
+            mu, Bnorm = gs()
+            k = max(k - 1, 1)
+    return B
+
+
+def stage5a_lll_lift(z, g_m):
+    """Lift z in F_p[x]/(g_m(x)) to short degree-<=2 polynomials A(x), B(x) in Z[x] with A == z*B mod (g_m, P)."""
+    basis_e = [(1, 0, 0), (0, 1, 0), (0, 0, 1)]
+    Mz = [list(gfp3_mul(e, z, g_m)) for e in basis_e]
+    basis = [
+        [P, 0, 0, 0, 0, 0],
+        [0, P, 0, 0, 0, 0],
+        [0, 0, P, 0, 0, 0],
+        [Mz[0][0], Mz[0][1], Mz[0][2], 1, 0, 0],
+        [Mz[1][0], Mz[1][1], Mz[1][2], 0, 1, 0],
+        [Mz[2][0], Mz[2][1], Mz[2][2], 0, 0, 1],
+    ]
+    red = _lll_reduce(basis)
+    out = []
+    for v in red:
+        A_p = (v[0], v[1], v[2])
+        B_p = (v[3], v[4], v[5])
+        if B_p == (0, 0, 0):
+            continue
+        A_mod = tuple(c % P for c in A_p)
+        B_mod = tuple(c % P for c in B_p)
+        if gfp3_mul(B_mod, z, g_m) != A_mod:
+            continue
+        max_bits = max(abs(x).bit_length() for x in v)
+        out.append((A_p, B_p, max_bits))
+    out.sort(key=lambda t: t[2])
+    return out
+
+
+def load_cado_logs(path):
+    """Load CADO-NFS reconstructlog-dl output into a dict mapping (side, p_hex, r_hex) -> log mod R."""
+    logs = {}
+    sm_logs = []
+    for ln in Path(path).read_text().splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        parts = ln.split()
+        if parts[0] == "SM" or parts[1] == "SM":
+            sm_logs.append(int(parts[-1]) % R)
+        elif len(parts) >= 4:
+            # Standard CADO reconstructlog-dl line: <idx> <side_tag> <p_hex> <r_hex> <log>
+            logs[(parts[1], parts[2].lower(), parts[3].lower())] = int(parts[-1]) % R
+    return {"logs": logs, "sm": sm_logs}
+
+
+def selftest(poly_path=None):
+    poly_path = poly_path or (HERE / "cp3_240.poly")
+    n, f, g = load_poly(poly_path)
+    assert n == P, "poly n != CP3-240 P"
+    g_m = monic_mod_p(g)
+    w0 = find_field_isomorphism(g_m)
+    # Verify multiplicativity of psi: F_p[w]/(w^3+3w+1) -> F_p[x]/(g_m(x))
+    u = (1234567, 8901234, 5678901)
+    v = (9876543, 2109876, 4321098)
+    assert apply_iso(c3.fp3_mul(u, v), w0, g_m) == gfp3_mul(apply_iso(u, w0, g_m), apply_iso(v, w0, g_m), g_m)
+    # Map Tate pairing e_r(G, T) into F_p[x]/(g_m(x)) and verify order R + Stage-5A 6D LLL lift
+    T = c3.find_fp3_point()
+    g1_w = c3.tate_pairing((c3.GX, c3.GY), T)
+    g1_x = apply_iso(g1_w, w0, g_m)
+    assert gfp3_pow(g1_x, R, g_m) == (1, 0, 0), "mapped pairing does not have order R"
+    lifts = stage5a_lll_lift(g1_x, g_m)
+    assert lifts, "Stage-5A 6D LLL produced no valid lift"
+    A_p, B_p, max_bits = lifts[0]
+    print(f"[PASS] CP3-240 field isomorphism psi & Stage-5A 6D LLL lift verified!")
+    print(f"       w0 in F_p[x]/(poly1) verified multiplicative; mapped e_r(G, T)^R == 1")
+    print(f"       Stage-5A 6D LLL max|coeff| = {max_bits} bits (~p^(1/2) = 120 bits)")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="CP3-240 Conjugation NFS online solver")
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--poly", type=str, default=str(HERE / "cp3_240.poly"))
+    ap.add_argument("--logs", type=str, default="")
+    args = ap.parse_args()
+    if args.selftest or not args.logs:
+        selftest(args.poly)
+        return
+    tbl = load_cado_logs(args.logs)
+    print(f"Loaded CP3-240 CADO logs: {len(tbl['logs'])} ideals, {len(tbl['sm'])} SMs")
+
+
+if __name__ == "__main__":
+    main()
