@@ -350,6 +350,83 @@ def lookup_ideal_log(tbl, side, ell, a, b):
     return tbl["logs"].get((side, ell, r_val)), r_val
 
 
+def eval_poly_homog(poly, a, b):
+    """Evaluate homogeneous polynomial F(a, b) = sum_i poly[i] * a^i * b^(d - i)."""
+    d = len(poly) - 1
+    acc = 0
+    a_pow = 1
+    b_pows = [1] * (d + 1)
+    for i in range(1, d + 1):
+        b_pows[i] = b_pows[i - 1] * b
+    for i, c in enumerate(poly):
+        acc += c * a_pow * b_pows[d - i]
+        a_pow *= a
+    return acc
+
+
+def descend_ideal_log(
+    side, ell, r_root, tbl, descent_fn, sm_eval_fn=None,
+    max_depth=4, memo=None, visiting=None,
+):
+    """Recursively compute log(side, ell, r_root) mod R using tbl + descent_fn.
+
+    descent_fn(side, ell, r_root) must return a list of parsed relations (a, b, p0_list, p1_list)
+    where (a - b*x) is divisible by the target ideal (side, ell, r_root).
+    Note: for a relation a - b*x, sum_{I on side 0} log(I) + SM_0(a,b) == sum_{J on side 1} log(J) + SM_1(a,b) (mod R).
+    """
+    if memo is None:
+        memo = {}
+    if visiting is None:
+        visiting = set()
+    key = (side, ell, r_root)
+    if key in tbl["logs"]:
+        return tbl["logs"][key]
+    if key in memo:
+        return memo[key]
+    if max_depth <= 0 or key in visiting:
+        return None
+    visiting.add(key)
+    try:
+        rels = descent_fn(side, ell, r_root)
+        for a, b, p0, p1 in rels:
+            # Verify target ideal occurs with multiplicity 1 on target side
+            target_primes = p0 if side == 0 else p1
+            if target_primes.count(ell) != 1:
+                continue
+            # Resolve every other prime ideal on both sides
+            side_sums = [0, 0]
+            ok = True
+            for s_idx, plist in ((0, p0), (1, p1)):
+                for p_fac in plist:
+                    if s_idx == side and p_fac == ell:
+                        continue
+                    val, r_sub = lookup_ideal_log(tbl, s_idx, p_fac, a, b)
+                    if val is None:
+                        val = descend_ideal_log(
+                            s_idx, p_fac, r_sub, tbl, descent_fn, sm_eval_fn,
+                            max_depth=max_depth - 1, memo=memo, visiting=visiting,
+                        )
+                    if val is None:
+                        ok = False
+                        break
+                    side_sums[s_idx] = (side_sums[s_idx] + val) % R
+                if not ok:
+                    break
+            if not ok:
+                continue
+            sm_delta = sm_eval_fn(a, b) % R if sm_eval_fn is not None else 0
+            # side 0 + sm_delta == side 1 (mod R)
+            if side == 0:
+                log_q = (side_sums[1] - side_sums[0] - sm_delta) % R
+            else:
+                log_q = (side_sums[0] + sm_delta - side_sums[1]) % R
+            memo[key] = log_q
+            return log_q
+        return None
+    finally:
+        visiting.remove(key)
+
+
 def verify_ecdlp_solution(d, q_pt):
     """Verify d * G == Q on CP3-240."""
     return c3.ec_mul(d % R, (c3.GX, c3.GY)) == q_pt
@@ -373,12 +450,34 @@ def selftest(poly_path=None):
     lifts = stage5a_lll_lift(g1_x, g_m)
     assert lifts, "Stage-5A 6D LLL produced no valid lift"
     A_p, B_p, max_bits = lifts[0]
-    # Verify relation parser and ECDLP verification helper
+    # Verify relation parser, recursive descent tree (2-level synthetic test), and ECDLP verification
     parsed = parse_cado_relation_line("-12345,67:2,3,b:5,d,13")
     assert parsed == (-12345, 67, [2, 3, 11], [5, 13, 19])
+    # Synthetic 2-level descent: q_top (side 1, ell=101) -> q_mid (side 0, ell=97) -> FB {5, 7, 11, 13}
+    a1, b1 = 17, 3
+    a2, b2 = 29, 5
+    def _r(a, b, p): return (a * pow(b, -1, p)) % p
+    synth_logs = {
+        (0, 5, _r(a1, b1, 5)): 111,
+        (1, 7, _r(a1, b1, 7)): 222,
+        (0, 11, _r(a2, b2, 11)): 333,
+        (1, 13, _r(a2, b2, 13)): 444,
+    }
+    # Relation 2 (for q_mid=97 on side 0): log(97) + log(11) == log(13) -> log(97) = 444 - 333 = 111
+    # Relation 1 (for q_top=101 on side 1): log(97) + log(5) == log(101) + log(7) -> log(101) = 111 + 111 - 222 = 0
+    expected_mid = (444 - 333) % R
+    expected_top = (expected_mid + 111 - 222) % R
+    def _mock_descent(s, q, r_root):
+        if (s, q) == (1, 101):
+            return [(a1, b1, [97, 5], [101, 7])]
+        if (s, q) == (0, 97):
+            return [(a2, b2, [97, 11], [13])]
+        return []
+    got_top = descend_ideal_log(1, 101, _r(a1, b1, 101), {"logs": synth_logs, "sm": []}, _mock_descent)
+    assert got_top == expected_top, f"2-level descent mismatch: {got_top} != {expected_top}"
     k_test = 0xCAFEBABE123456789ABCDEF % R
     assert verify_ecdlp_solution(k_test, c3.ec_mul(k_test, (c3.GX, c3.GY)))
-    print(f"[PASS] CP3-240 field isomorphism psi, Stage-5A 6D LLL, relation parser & verify verified!")
+    print(f"[PASS] CP3-240 field isomorphism psi, Stage-5A 6D LLL, 2-level descent tree & verify verified!")
     print(f"       w0 in F_p[x]/(poly1) verified multiplicative; mapped e_r(G, T)^R == 1")
     print(f"       Stage-5A 6D LLL max|coeff| = {max_bits} bits (~p^(1/2) = 120 bits)")
 
