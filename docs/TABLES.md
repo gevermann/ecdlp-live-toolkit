@@ -174,19 +174,23 @@ in the same pass.
 
 ## 2. `ecdlp-80` GPU Table + 12-Byte Sidecar (`25.7 GB` + `38.5 GB`)
 
-> **Published tables, and which sidecar goes with which.** A sidecar is valid **only** for the exact
-> table it was finalized from: it is positional, so pairing one with a different table silently
-> returns wrong scalars. Two `ecdlp-80` tables are published, and they are *not* interchangeable:
+> **The published table and its sidecar are a matched pair.** A sidecar is positional: it is valid
+> **only** for the exact table it was finalized from, and pairing one with a different table silently
+> returns wrong scalars. Download both and keep the sidecar named after the table it belongs to,
+> since `serve` looks for `<table>.sidecar` beside it.
 >
-> | file | entries | sidecar |
-> |---|---|---|
-> | `pre_ecdlp80_24gb.bin` (`25,713,844,372` B) | `3,205,841,934` | **none published** |
-> | `pre_ecdlp80_24gb_sc.bin` (`25,713,844,476` B) | `3,205,841,947` | `pre_ecdlp80_24gb_sc.bin.sidecar` |
+> | file | size | entries | sha256 |
+> |---|---|---|---|
+> | `pre_ecdlp80_24gb_sc.bin` | `25,713,844,476` B | `3,205,841,947` | `84a66f31…` |
+> | `pre_ecdlp80_24gb_sc.bin.sidecar` | `38,470,103,364` B | same | `db14145c…` |
 >
-> Both are readable by this repo's `pre80.cu` (verified: 15/15 correct scalars each, every answer
-> checked with `d·G == Q`). Prefer the `_sc` pair — without a sidecar, host-side replay is the floor.
-> Download the table and its sidecar together and keep the `.sidecar` suffix on the table's own name,
-> since `serve` looks for `<table>.sidecar` beside it. Verify both against `SHA256SUMS.txt`.
+> Verified on 8x RTX 5090: 15/15 correct scalars, every answer checked with `d*G == Q`. Without a
+> sidecar, host-side serial replay is the floor (`13.0 ms` median vs `3.9 ms` with one, measured
+> paired on identical targets on an idle box). Verify both against `SHA256SUMS.txt`.
+>
+> An earlier table, `pre_ecdlp80_24gb.bin` (`3,205,841,934` entries), was published without a sidecar
+> and has been removed now that this pair supersedes it. Both revisions of `pre80.cu` could read it;
+> it was dropped to avoid shipping two near-identical tables where only one has a valid sidecar.
 
 
 Compiled from `solvers/pre80/pre80.cu`:
