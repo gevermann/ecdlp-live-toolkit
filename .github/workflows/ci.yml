@@ -29,6 +29,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: python3 tests/test_e2e_offline.py
+      # A solver binary and its table are one versioned artifact: mismatch them and
+      # `serve` hangs forever instead of erroring, which `replay check 8/8` cannot see.
+      # Asserts the trap is still silent and that tools/check_tables.py still catches it.
+      - run: python3 tests/test_table_lineage.py
 
   # README Quickstart A.3: the heavy-curve host unit tests. ~45 s for all three.
   # Each one also compiles walk109.h / the .inc headers as C++17 (cxxcheck),
