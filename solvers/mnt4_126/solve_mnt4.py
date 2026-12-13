@@ -645,20 +645,62 @@ def bernstein_batch_cofactors(norms, pb):
     return out
 
 
-def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True):
+def _effective_cpus():
+    """Return usable CPU count respecting affinity/cpusets and Linux cgroup v2/v1 quotas."""
+    n = os.cpu_count() or 8
+    try:
+        if hasattr(os, "sched_getaffinity"):
+            aff = len(os.sched_getaffinity(0))
+            if aff > 0:
+                n = min(n, aff)
+    except Exception:
+        pass
+    try:
+        p2 = Path("/sys/fs/cgroup/cpu.max")
+        if p2.exists():
+            parts = p2.read_text().strip().split()
+            if len(parts) == 2 and parts[0] != "max":
+                q = max(1, (int(parts[0]) + int(parts[1]) - 1) // int(parts[1]))
+                n = min(n, q)
+        else:
+            q_p = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+            per_p = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+            if q_p.exists() and per_p.exists():
+                qv = int(q_p.read_text().strip())
+                pv = int(per_p.read_text().strip())
+                if qv > 0 and pv > 0:
+                    n = min(n, max(1, (qv + pv - 1) // pv))
+    except Exception:
+        pass
+    return n
+
+
+def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True, cancel_ev=None):
     if nprocs is None:
-        nprocs = os.cpu_count() or 8
+        nprocs = _effective_cpus()
     t0 = time.time()
     max_p = 1 << max_p_bits
     gamma_arr = (ctypes.c_uint64 * 8)(*_pack_fp4(gamma))
-    if (
+    use_cuda_5a = (
         use_metal
+        and hasattr(lib, "mnt4_cuda_5a_available")
+        and lib.mnt4_cuda_5a_available() == 1
+        and hasattr(lib, "mnt4_gen_bases")
+        and hasattr(lib, "mnt4_cuda_enum_score")
+        and hasattr(lib, "mnt4_bernstein_check")
+    )
+    use_metal_5a = (
+        not use_cuda_5a
+        and use_metal
         and hasattr(lib, "mnt4_metal_available")
         and lib.mnt4_metal_available() == 1
         and hasattr(lib, "mnt4_gen_bases")
         and hasattr(lib, "mnt4_metal_enum_score")
         and hasattr(lib, "mnt4_bernstein_check")
-    ):
+    )
+    if use_cuda_5a or use_metal_5a:
+        tag = "5A-CUDA" if use_cuda_5a else "5A-Metal"
+        enum_fn = lib.mnt4_cuda_enum_score if use_cuda_5a else lib.mnt4_metal_enum_score
         steps = 2048
         max_bases = nprocs * steps
         max_gpu = 65536
@@ -667,16 +709,24 @@ def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True
         total_evals = 0
         total_gpu = 0
         while True:
+            if cancel_ev is not None and cancel_ev.is_set():
+                return None
             seeds = [secrets.randbelow(R - 1) + 1 for _ in range(nprocs)]
             starts = []
             for se in seeds:
                 starts.extend(_pack_fp4(fp4_mul(h, fp4_pow(gamma, se))))
             starts_arr = (ctypes.c_uint64 * (8 * nprocs))(*starts)
             n_bases = lib.mnt4_gen_bases(starts_arr, gamma_arr, nprocs, steps, max_bases, bases_buf)
-            n_gpu = lib.mnt4_metal_enum_score(
-                bases_buf, n_bases, ctypes.c_float(278.0), ctypes.c_float(242.0), max_gpu, gpu_buf,
+            if cancel_ev is not None and cancel_ev.is_set():
+                return None
+            max_nb_f = 278.0
+            max_rem_f = 236.0 if use_cuda_5a else 242.0
+            n_gpu = enum_fn(
+                bases_buf, n_bases, ctypes.c_float(max_nb_f), ctypes.c_float(max_rem_f), max_gpu, gpu_buf,
             )
-            total_evals += n_bases * 36
+            if n_gpu < 0:
+                break
+            total_evals += n_bases * 128
             total_gpu += n_gpu
             hit = lib.mnt4_bernstein_check(gpu_buf, n_gpu, ctypes.c_uint64(max_p), nprocs)
             if hit >= 0:
@@ -690,14 +740,14 @@ def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True
                     if phi_gt_deg3(v) == fp4_pow(fp4_mul(h, fp4_pow(gamma, e)), E_MOD):
                         max_q = max((rk[1] for rk, _, _ in ideals), default=0)
                         print(
-                            f"[5A-Metal] split found in {time.time() - t0:.2f}s ({total_evals:,} GPU combos -> {total_gpu:,} survivors, "
+                            f"[{tag}] split found in {time.time() - t0:.2f}s ({total_evals:,} GPU combos -> {total_gpu:,} survivors, "
                             f"nf=2^{nf.bit_length()}, {len(ideals)} ideals, max_q=2^{math.log2(max_q):.1f})",
                             file=sys.stderr, flush=True,
                         )
                         return (e, v, ideals)
             el = time.time() - t0
             print(
-                f"[5A-Metal] {total_evals:,} GPU combos ({total_evals / el:,.0f}/s, {total_gpu:,} survivors)...",
+                f"[{tag}] {total_evals:,} GPU combos ({total_evals / el:,.0f}/s, {total_gpu:,} survivors)...",
                 file=sys.stderr, flush=True,
             )
     if hasattr(lib, "mnt4_stage5a_gmp"):
@@ -706,6 +756,8 @@ def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True
         total_vecs = 0
         trials_per_thr = 16384
         while True:
+            if cancel_ev is not None and cancel_ev.is_set():
+                return None
             seeds = [secrets.randbelow(R - 1) + 1 for _ in range(nprocs)]
             starts = []
             for se in seeds:
@@ -887,6 +939,21 @@ def load_sieve_lib(use_metal=True):
             shader = HERE / "stage5a.metal"
             if shader.exists():
                 lib.mnt4_metal_init(str(shader).encode())
+    if hasattr(lib, "mnt4_cuda_sieve4d_available"):
+        lib.mnt4_cuda_sieve4d_available.argtypes = []
+        lib.mnt4_cuda_sieve4d_available.restype = ctypes.c_int
+        if lib.mnt4_cuda_sieve4d_available() == 1:
+            print("[mnt4-126] CUDA 4D sieve active", file=sys.stderr, flush=True)
+    if hasattr(lib, "mnt4_cuda_5a_available"):
+        lib.mnt4_cuda_5a_available.argtypes = []
+        lib.mnt4_cuda_5a_available.restype = ctypes.c_int
+        lib.mnt4_cuda_enum_score.argtypes = [
+            ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_float, ctypes.c_float,
+            ctypes.c_int, ctypes.POINTER(ctypes.c_int64),
+        ]
+        lib.mnt4_cuda_enum_score.restype = ctypes.c_int
+        if lib.mnt4_cuda_5a_available() == 1:
+            print("[mnt4-126] CUDA Stage-5A & batch-rho active", file=sys.stderr, flush=True)
     lib.mnt4_sieve_init(16384)
     return lib
 
@@ -926,7 +993,7 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
         raise RuntimeError(f"cancelled at {rk}")
     if deadline is not None and time.time() > deadline:
         raise TimeoutError(f"timeout descending {rk}")
-    if depth > 4:
+    if depth > 5:
         raise RuntimeError(f"max depth at {rk}")
     if visiting is None:
         visiting = set()
@@ -937,68 +1004,57 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
     visiting.add(rk)
     side, q, wq, rq = rk
     if nthreads is None:
-        nthreads = os.cpu_count() or 4
+        nthreads = _effective_cpus()
     # Progressively widen sieve box with side-aware thresholds: (H0, H1, H2, H3, tg, tf, max_out, mult)
     if side == 1:
         if q < (1 << 30):
-            box_configs = [(64, 32, 32, 24, 38, 0, 2048, 16.0), (96, 48, 48, 32, 42, 0, 4096, 256.0)]
+            box_configs = [(64, 32, 32, 24, 38, 6, 2048, 256.0), (96, 48, 48, 32, 44, 8, 4096, 256.0)]
             if depth <= 2:
-                box_configs.append((160, 80, 80, 40, 48, 0, 8192, 256.0))
-                box_configs.append((160, 80, 80, 40, 48, 0, 8192, 16.0))
+                box_configs.append((160, 80, 80, 40, 50, 10, 8192, 16.0))
             if depth == 0:
-                box_configs.append((256, 96, 96, 48, 52, 0, 8192, 256.0))
+                box_configs.append((256, 96, 96, 48, 54, 12, 8192, 256.0))
         elif q < (1 << 32):
-            box_configs = [(96, 48, 48, 32, 42, 0, 4096, 256.0), (160, 80, 80, 40, 48, 0, 8192, 256.0)]
+            box_configs = [(96, 48, 48, 32, 44, 8, 4096, 256.0), (128, 64, 64, 32, 48, 10, 4096, 16.0)]
             if depth <= 2:
-                box_configs.append((160, 80, 80, 40, 48, 0, 8192, 16.0))
+                box_configs.append((160, 80, 80, 40, 52, 12, 8192, 256.0))
             if depth == 0:
-                box_configs.append((256, 96, 96, 48, 52, 0, 8192, 256.0))
-        elif q < (1 << 36):
-            box_configs = [(128, 64, 64, 32, 46, 0, 4096, 256.0), (160, 80, 80, 40, 50, 0, 8192, 256.0)]
+                box_configs.append((256, 96, 96, 48, 56, 12, 8192, 16.0))
+        elif q < (1 << 35):
+            box_configs = [(128, 64, 64, 32, 50, 10, 4096, 16.0), (160, 80, 80, 40, 54, 12, 8192, 256.0)]
             if depth <= 1:
-                box_configs.append((256, 96, 96, 48, 54, 0, 8192, 256.0))
+                box_configs.append((256, 96, 96, 48, 56, 12, 8192, 16.0))
             if depth == 0:
-                box_configs.append((256, 96, 96, 48, 54, 6, 8192, 16.0))
+                box_configs.append((256, 96, 96, 48, 56, 12, 8192, 4.0))
         else:
-            box_configs = [(128, 64, 64, 32, 46, 0, 4096, 256.0), (160, 80, 80, 40, 50, 0, 8192, 256.0)]
+            box_configs = [(128, 64, 64, 32, 50, 10, 4096, 16.0), (160, 80, 80, 40, 54, 12, 8192, 4.0)]
             if depth <= 1:
-                box_configs.append((256, 96, 96, 48, 54, 0, 8192, 256.0))
+                box_configs.append((256, 96, 96, 48, 56, 12, 8192, 16.0))
             if depth == 0:
-                box_configs.append((256, 96, 96, 48, 54, 6, 8192, 16.0))
+                box_configs.append((256, 96, 96, 48, 56, 12, 8192, 1.0))
     else:
         if q < (1 << 32):
-            box_configs = [(64, 32, 32, 24, 36, 0, 2048, 16.0), (96, 48, 48, 32, 40, 0, 4096, 16.0)]
+            box_configs = [(64, 32, 32, 24, 38, 8, 2048, 16.0), (96, 48, 48, 32, 44, 10, 4096, 16.0)]
             if depth <= 2:
-                box_configs.append((128, 64, 64, 32, 44, 0, 4096, 64.0))
-                box_configs.append((160, 80, 80, 40, 48, 0, 8192, 16.0))
+                box_configs.append((128, 64, 64, 32, 48, 12, 4096, 16.0))
+                box_configs.append((160, 80, 80, 40, 52, 12, 8192, 16.0))
             if depth == 0:
-                box_configs.append((256, 96, 96, 48, 52, 0, 8192, 16.0))
+                box_configs.append((256, 96, 96, 48, 56, 14, 8192, 16.0))
         else:
-            box_configs = [(128, 64, 64, 32, 48, 0, 4096, 16.0), (160, 80, 80, 40, 52, 0, 8192, 16.0)]
-            if depth == 0:
-                box_configs.append((256, 96, 96, 48, 56, 6, 8192, 16.0))
+            box_configs = [(128, 64, 64, 32, 50, 12, 4096, 16.0), (160, 80, 80, 40, 54, 14, 8192, 16.0)]
+            if depth <= 1:
+                box_configs.append((256, 96, 96, 48, 58, 14, 8192, 16.0))
     if side == 1:
-        if depth == 0:
-            f_lim = min(1 << 34, max(1 << 31, q // 2))
-            g_lim = min(1 << 34, max(1 << 32, q // 2))
-        elif depth == 1:
-            f_lim = min(1 << 32, max(1 << 30, q // 2))
-            g_lim = min(1 << 32, max(1 << 31, q // 2))
-        else:
-            f_lim = 1 << 30
-            g_lim = 1 << 30
+        f_lim = max(1 << 27, q // 2) if q > (1 << 30) else max(1 << 27, int(q * 0.85))
+        g_lim = max(1 << 33, q // 2) if depth <= 1 else max(1 << 30, q // 2)
     else:
-        if depth == 0:
-            g_lim = min(1 << 33, max(1 << 31, q // 2))
-            f_lim = min(1 << 33, max(1 << 31, q // 2))
-        elif depth == 1:
-            g_lim = min(1 << 31, max(1 << 30, q // 2))
-            f_lim = min(1 << 31, max(1 << 30, q // 2))
-        else:
-            g_lim = 1 << 30
-            f_lim = 1 << 30
-    max_miss = (4, 3, 2, 1, 0)[depth]
-    max_try = (6, 3, 2, 2, 1)[depth]
+        c_lim = max(1 << 27, q // 2) if q > (1 << 30) else max(1 << 27, int(q * 0.85))
+        f_lim = g_lim = c_lim
+    if depth == 5:
+        # Leaf level: only 0-child table hits can succeed, so keep bounds tight around table/extra range
+        f_lim = min(f_lim, 1 << 29)
+        g_lim = min(g_lim, 1 << 29)
+    max_miss = (4, 3, 2, 1, 1, 0)[depth]
+    max_try = (10, 4, 2, 2, 1, 1)[depth]
     seen_sets = set()
     basis_cache = {}
     all_cands = []
@@ -1015,7 +1071,7 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
         print(f"{'  ' * depth}[5B] solved side={side} q={q} (2^{math.log2(q):.1f}) via {len(missing)} child(ren)", file=sys.stderr, flush=True)
         return val
 
-    # Pass 1: probe boxes for an immediate 0-child table hit before spending time on recursion
+    # Per-box escalation: try each box's 0-child hits immediately, then its best candidates before widening
     for bi, (H0, H1, H2, H3, tg, tf, max_out, mult) in enumerate(box_configs):
         if (deadline is not None and time.time() > deadline) or (cancel_ev is not None and cancel_ev.is_set()):
             break
@@ -1037,11 +1093,11 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
             continue
         filt_buf = (ctypes.c_int64 * (4 * nc))()
         if bi == 0:
-            rho_st = 12000 if depth == 0 else 10000
-            mh = 6 if depth == 0 else 5
+            rho_st = 16000 if depth <= 1 else 12000
+            mh = 20 if depth == 0 else 16
         else:
             rho_st = 24000 if depth <= 1 else 16000
-            mh = 12 if depth <= 1 else 8
+            mh = 24 if depth <= 1 else 20
         if hasattr(lib, "mnt4_filter_5b_batch"):
             nf_ok = lib.mnt4_filter_5b_batch(
                 out_buf, nc, side, ctypes.c_uint64(q), ctypes.c_uint64(cur_f_lim), ctypes.c_uint64(cur_g_lim),
@@ -1052,6 +1108,7 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
                 out_buf, nc, side, ctypes.c_uint64(q), ctypes.c_uint64(cur_f_lim), ctypes.c_uint64(cur_g_lim),
                 rho_st, nthreads, filt_buf,
             )
+        box_cands = []
         for idx in range(nf_ok):
             c0, c1, d0, d1 = filt_buf[idx*4], filt_buf[idx*4+1], filt_buf[idx*4+2], filt_buf[idx*4+3]
             if (c0 + c1 * wq) % q == 0 and (d0 + d1 * wq) % q == 0:
@@ -1078,57 +1135,142 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
                     continue
                 seen_sets.add(mkey)
                 max_m = max(k[1] for k in missing)
-                all_cands.append((len(missing), max_m.bit_length(), max_m, mkey, c0, c1, d0, d1, g_id, f_id, missing))
-        # Early exit from box probing if we already have >= 3 single-child candidates on a non-tiny box
-        if bi >= 1 and sum(1 for c in all_cands if c[0] == 1) >= 3:
-            break
-    # Pass 2: try the globally best candidates (fewest missing children, then smallest max child)
-    all_cands.sort(key=lambda x: (x[0], x[1], x[2]))
-    tried_now = 0
-    for n_miss, _, _, mkey, c0, c1, d0, d1, g_id, f_id, missing in all_cands:
-        if (deadline is not None and time.time() > deadline) or (cancel_ev is not None and cancel_ev.is_set()):
-            break
-        if tried_now >= max_try:
-            break
-        if mkey in tried_keys:
-            continue
-        if any(m in failed or m in visiting for m in missing):
-            continue
-        tried_keys.add(mkey)
-        tried_now += 1
-        try:
-            for mk in sorted(missing, key=lambda m: m[1], reverse=True):
-                descend_ideal(mk, logs, sm_w2, sm_w6, lib, depth + 1, visiting, failed, deadline, nthreads, cancel_ev)
-        except RuntimeError:
-            continue
-        return _finish(c0, c1, d0, d1, g_id, f_id, missing)
+                box_cands.append((len(missing), max_m.bit_length(), max_m, mkey, c0, c1, d0, d1, g_id, f_id, missing))
+        box_cands.sort(key=lambda x: (x[0], x[1], x[2]))
+        tried_now = 0
+        for n_miss, _, _, mkey, c0, c1, d0, d1, g_id, f_id, missing in box_cands:
+            if (deadline is not None and time.time() > deadline) or (cancel_ev is not None and cancel_ev.is_set()):
+                break
+            if tried_now >= max_try:
+                break
+            if mkey in tried_keys:
+                continue
+            if any(m in failed or m in visiting for m in missing):
+                continue
+            tried_keys.add(mkey)
+            tried_now += 1
+            try:
+                for mk in sorted(missing, key=lambda m: m[1], reverse=True):
+                    descend_ideal(mk, logs, sm_w2, sm_w6, lib, depth + 1, visiting, failed, deadline, nthreads, cancel_ev)
+            except RuntimeError:
+                continue
+            return _finish(c0, c1, d0, d1, g_id, f_id, missing)
     visiting.remove(rk)
     if depth <= 2 and (deadline is None or time.time() <= deadline):
         failed.add(rk)
     raise RuntimeError(f"failed to descend {rk}")
 
 
-def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True):
+def _extract_missing_roots(f_ideals, logs):
+    missing_roots = []
+    seen_roots = set()
+    for rk, _, _ in sorted(f_ideals, key=lambda x: x[0][1], reverse=True):
+        if rk not in logs and rk not in seen_roots:
+            seen_roots.add(rk)
+            missing_roots.append(rk)
+    return missing_roots
+
+
+def _split_descent_cost(missing_roots):
+    if not missing_roots:
+        return 0
+    return sum(max(1, rk[1].bit_length() - 26) for rk in missing_roots) + 3 * len(missing_roots)
+
+
+def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True, split_candidates=None):
     """Compute virtual log of h in G_T relative to the table basis, and return (e, log_prod)."""
+    if split_candidates is None:
+        split_candidates = 1
     attempt = 0
+    prefetched_split = None
     while True:
         attempt += 1
-        e, v, f_ideals = find_initial_split(h, gamma, lib, max_p_bits=max_p_bits, use_metal=use_metal)
-        missing_roots = []
-        seen_roots = set()
-        for rk, _, _ in sorted(f_ideals, key=lambda x: x[0][1], reverse=True):
-            if rk not in logs and rk not in seen_roots:
-                seen_roots.add(rk)
-                missing_roots.append(rk)
+        t_5a = time.time()
+        best = None
+        if prefetched_split is not None:
+            e, v, f_ideals = prefetched_split
+            prefetched_split = None
+            missing_roots = _extract_missing_roots(f_ideals, logs)
+            best = (_split_descent_cost(missing_roots), e, v, f_ideals, missing_roots)
+        else:
+            for ci in range(max(1, split_candidates)):
+                e, v, f_ideals = find_initial_split(h, gamma, lib, max_p_bits=max_p_bits, use_metal=use_metal)
+                missing_roots = _extract_missing_roots(f_ideals, logs)
+                cost = _split_descent_cost(missing_roots)
+                if best is None or cost < best[0]:
+                    best = (cost, e, v, f_ideals, missing_roots)
+                max_q = max((rk[1] for rk in missing_roots), default=0)
+                # Accept immediately if already cheap or if extra 5A probing exceeded 3s
+                if (len(missing_roots) <= 3 and max_q <= (1 << 37)) or (time.time() - t_5a >= 3.0):
+                    break
+        _, e, v, f_ideals, missing_roots = best
+        if split_candidates > 1:
+            print(
+                f"[5A] selected best split: {len(missing_roots)} missing roots (cost={best[0]})",
+                file=sys.stderr, flush=True,
+            )
         split_budget = 35.0 if attempt <= 3 else 120.0
         root_budget = 14.0 if attempt <= 3 else 60.0
         dl_split = time.time() + split_budget
+
+        # Speculative background Stage-5A pre-fetcher: overlap Split #(attempt+1) with Stage-5B
+        eff_cpus = _effective_cpus()
+        spec_stop = threading.Event()
+        spec_box = [None]
+        spec_thr = None
+        spec_cpus = max(4, eff_cpus // 4) if eff_cpus >= 16 else 0
+        if spec_cpus > 0 and len(missing_roots) > 0:
+            def _spec_5a():
+                res = find_initial_split(
+                    h, gamma, lib, max_p_bits=max_p_bits,
+                    nprocs=spec_cpus, use_metal=use_metal, cancel_ev=spec_stop,
+                )
+                if res is not None:
+                    spec_box[0] = res
+            spec_thr = threading.Thread(target=_spec_5a, daemon=True)
+            spec_thr.start()
+
         try:
-            for rk in missing_roots:
-                descend_ideal(rk, logs, sm_w2, sm_w6, lib, deadline=min(dl_split, time.time() + root_budget))
+            avail_5b = max(4, eff_cpus - spec_cpus)
+            if len(missing_roots) > 1 and avail_5b >= 8:
+                n_workers = min(len(missing_roots), 4 if avail_5b >= 24 else 2)
+                thr_per_worker = max(4, avail_5b // n_workers)
+                cancel_ev = threading.Event()
+                shared_failed = set()
+                first_err = None
+
+                def _run_root(rk_target):
+                    dl = min(dl_split, time.time() + root_budget)
+                    return descend_ideal(
+                        rk_target, logs, sm_w2, sm_w6, lib,
+                        failed=shared_failed,
+                        deadline=dl, nthreads=thr_per_worker, cancel_ev=cancel_ev,
+                    )
+
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    futs = [pool.submit(_run_root, rk) for rk in missing_roots]
+                    for fut in as_completed(futs):
+                        try:
+                            fut.result()
+                        except (RuntimeError, TimeoutError) as ex:
+                            if first_err is None or (str(first_err).startswith("cancelled at ") and not str(ex).startswith("cancelled at ")):
+                                first_err = ex
+                            cancel_ev.set()
+                if first_err is not None:
+                    raise first_err
+            else:
+                for rk in missing_roots:
+                    descend_ideal(rk, logs, sm_w2, sm_w6, lib, deadline=min(dl_split, time.time() + root_budget), nthreads=avail_5b)
+            spec_stop.set()
             break
         except (RuntimeError, TimeoutError) as ex:
             print(f"[5B] {ex}; retrying with a fresh 5A split...", file=sys.stderr, flush=True)
+            if spec_thr is not None:
+                if spec_box[0] is not None:
+                    prefetched_split = spec_box[0]
+                    print("[5A] using speculatively pre-fetched split (0.00s wait)", file=sys.stderr, flush=True)
+                else:
+                    spec_stop.set()
     fl = sum(exp * W4_POW[jp] * logs[rk] for rk, jp, exp in f_ideals) % R
     s2, s6 = sm_lf_26_deg3(v)
     lg_prod = (fl + s2 * sm_w2 + s6 * sm_w6) % R
@@ -1156,7 +1298,7 @@ def _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, table_path: Path, max_p_bits=
     return lg_gamma
 
 
-def solve_target(qx, qy, table_path: Path, max_p_bits=45, use_metal=True, use_metal_5a=False):
+def solve_target(qx, qy, table_path: Path, max_p_bits=45, use_metal=True, use_metal_5a=False, split_candidates=None):
     Q = (qx, qy)
     assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
     logs, sm_w2, sm_w6 = load_table(table_path)
@@ -1166,7 +1308,10 @@ def solve_target(qx, qy, table_path: Path, max_p_bits=45, use_metal=True, use_me
     tau = tate_pairing(Q, T_pair)
     assert gamma != ((1, 0), (0, 0)), "degenerate pairing"
     lg_gamma = _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, table_path, max_p_bits=max_p_bits)
-    e1, lp1 = log_in_gt(tau, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=max_p_bits, use_metal=use_metal_5a)
+    e1, lp1 = log_in_gt(
+        tau, gamma, logs, sm_w2, sm_w6, lib,
+        max_p_bits=max_p_bits, use_metal=use_metal_5a, split_candidates=split_candidates,
+    )
     d = ((lp1 * pow(lg_gamma, -1, R)) - e1) % R
     assert ec_mul(d, (GX, GY)) == Q, "recovered d failed d*G == Q!"
     return d
@@ -1184,11 +1329,13 @@ def main():
     p1.add_argument("--max-p-bits", type=int, default=41)
     p1.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU Stage 5B 4D sieve")
     p1.add_argument("--metal-5a", action="store_true", help="Also enable Metal GPU Stage 5A pre-filter")
+    p1.add_argument("--split-candidates", type=int, default=None, help="Best-of-K Stage 5A splits to evaluate")
     p2 = sub.add_parser("serve")
     p2.add_argument("--table", type=Path, default=ROOT / "runner" / "tables" / "mnt4_126_fb_logs.bin")
     p2.add_argument("--max-p-bits", type=int, default=41)
     p2.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU Stage 5B 4D sieve")
     p2.add_argument("--metal-5a", action="store_true", help="Also enable Metal GPU Stage 5A pre-filter")
+    p2.add_argument("--split-candidates", type=int, default=None, help="Best-of-K Stage 5A splits to evaluate")
     a = ap.parse_args()
 
     if a.cmd == "selftest":
@@ -1217,14 +1364,21 @@ def main():
             Q = (qx, qy)
             assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
             tau = tate_pairing(Q, T_pair)
-            e1, lp1 = log_in_gt(tau, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=a.max_p_bits, use_metal=a.metal_5a)
+            e1, lp1 = log_in_gt(
+                tau, gamma, logs, sm_w2, sm_w6, lib,
+                max_p_bits=a.max_p_bits, use_metal=a.metal_5a, split_candidates=a.split_candidates,
+            )
             d = ((lp1 * pow(lg_gamma, -1, R)) - e1) % R
             assert ec_mul(d, (GX, GY)) == Q, "recovered d failed d*G == Q!"
             print(f"{d:032x}", flush=True)
         return
 
     t0 = time.time()
-    d = solve_target(int(a.qx, 16), int(a.qy, 16), a.table, max_p_bits=a.max_p_bits, use_metal=a.metal, use_metal_5a=a.metal_5a)
+    d = solve_target(
+        int(a.qx, 16), int(a.qy, 16), a.table,
+        max_p_bits=a.max_p_bits, use_metal=a.metal, use_metal_5a=a.metal_5a,
+        split_candidates=a.split_candidates,
+    )
     print(f"[mnt4-126] SOLVED in {time.time() - t0:.2f}s: d={d:032x}", file=sys.stderr)
     print(f"{d:032x}")
 

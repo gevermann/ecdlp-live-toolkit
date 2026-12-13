@@ -76,10 +76,10 @@ static inline float norm_log2_penalty(long c0, long c1, long d0, long d1) {
     float t0 = 17.0f * a12_0 - 35.0f * a12_1;
     float t1 = 12.0f * a12_1 - 5.0f * a12_0;
 
-    // X_PARAM = -20238796608802242 = -1.1234789008941501 * 2^54
-    const float NEG_X_MANT = 1.12347890f;
+    // |X_PARAM| = 8261653936315654576 = 1.7914606292... * 2^62
+    const float NEG_X_MANT = 1.79146063f;
     int eg_a = 2 * ec;
-    int eg_b = 2 * ed + 54;
+    int eg_b = 2 * ed + 62;
     int eg = max(eg_a, eg_b);
     float sa_g = exp2((float)(eg_a - eg));
     float sb_g = exp2((float)(eg_b - eg)) * NEG_X_MANT;
@@ -232,51 +232,53 @@ kernel void sieve4d_kernel(
             }
         }
 
-        if (!hit) continue;
+        if (hit) {
+            for (uint pos = tid; pos < L0; pos += 256u) {
+                uint gv = atomic_load_explicit(&sg[pos], memory_order_relaxed);
+                if (gv < P.thresh_g) continue;
+                uint fv = (eff_pf > 0u) ? atomic_load_explicit(&sf[pos], memory_order_relaxed) : 0u;
+                if (eff_pf > 0u && fv < P.thresh_f) continue;
 
-        for (uint pos = tid; pos < L0; pos += 256u) {
-            uint gv = atomic_load_explicit(&sg[pos], memory_order_relaxed);
-            if (gv < P.thresh_g) continue;
-            uint fv = (eff_pf > 0u) ? atomic_load_explicit(&sf[pos], memory_order_relaxed) : 0u;
-            if (eff_pf > 0u && fv < P.thresh_f) continue;
+                int i0 = (int)pos - P.H0;
+                if (i0 == 0 && i1 == 0 && i2 == 0 && i3 == 0) continue;
+                uint g01 = gcd_u32((uint)(i0 < 0 ? -i0 : i0), (uint)(i1 < 0 ? -i1 : i1));
+                uint g23 = gcd_u32((uint)(i2 < 0 ? -i2 : i2), (uint)(i3 < 0 ? -i3 : i3));
+                if (gcd_u32(g01, g23) != 1u) continue;
 
-            int i0 = (int)pos - P.H0;
-            if (i0 == 0 && i1 == 0 && i2 == 0 && i3 == 0) continue;
-            uint g01 = gcd_u32((uint)(i0 < 0 ? -i0 : i0), (uint)(i1 < 0 ? -i1 : i1));
-            uint g23 = gcd_u32((uint)(i2 < 0 ? -i2 : i2), (uint)(i3 < 0 ? -i3 : i3));
-            if (gcd_u32(g01, g23) != 1u) continue;
+                long c0 = (long)i0 * P.B[0] + (long)i1 * P.B[4] + (long)i2 * P.B[8]  + (long)i3 * P.B[12];
+                long c1 = (long)i0 * P.B[1] + (long)i1 * P.B[5] + (long)i2 * P.B[9]  + (long)i3 * P.B[13];
+                long d0 = (long)i0 * P.B[2] + (long)i1 * P.B[6] + (long)i2 * P.B[10] + (long)i3 * P.B[14];
+                long d1 = (long)i0 * P.B[3] + (long)i1 * P.B[7] + (long)i2 * P.B[11] + (long)i3 * P.B[15];
+                if (d0 == 0 && d1 == 0) continue;
 
-            long c0 = (long)i0 * P.B[0] + (long)i1 * P.B[4] + (long)i2 * P.B[8]  + (long)i3 * P.B[12];
-            long c1 = (long)i0 * P.B[1] + (long)i1 * P.B[5] + (long)i2 * P.B[9]  + (long)i3 * P.B[13];
-            long d0 = (long)i0 * P.B[2] + (long)i1 * P.B[6] + (long)i2 * P.B[10] + (long)i3 * P.B[14];
-            long d1 = (long)i0 * P.B[3] + (long)i1 * P.B[7] + (long)i2 * P.B[11] + (long)i3 * P.B[15];
-            if (d0 == 0 && d1 == 0) continue;
+                long nc2 = c0 * c0 + c0 * c1 - 7 * c1 * c1;
+                if (nc2 < 0) nc2 = -nc2;
+                long nd2 = d0 * d0 + d0 * d1 - 7 * d1 * d1;
+                if (nd2 < 0) nd2 = -nd2;
+                long det = c0 * d1 - c1 * d0;
+                if (det < 0) det = -det;
+                ulong gg = gcd_u64(gcd_u64((ulong)nc2, (ulong)nd2), (ulong)det);
+                if (gg > 1ul) {
+                    while ((gg & 1ul) == 0ul) gg >>= 1;
+                    while (gg % 3ul == 0ul) gg /= 3ul;
+                    while (gg % 29ul == 0ul) gg /= 29ul;
+                    if (gg > 1ul) continue;
+                }
 
-            long nc2 = c0 * c0 + c0 * c1 - 7 * c1 * c1;
-            if (nc2 < 0) nc2 = -nc2;
-            long nd2 = d0 * d0 + d0 * d1 - 7 * d1 * d1;
-            if (nd2 < 0) nd2 = -nd2;
-            long det = c0 * d1 - c1 * d0;
-            if (det < 0) det = -det;
-            ulong gg = gcd_u64(gcd_u64((ulong)nc2, (ulong)nd2), (ulong)det);
-            if (gg > 1ul) {
-                while ((gg & 1ul) == 0ul) gg >>= 1;
-                while (gg % 3ul == 0ul) gg /= 3ul;
-                while (gg % 29ul == 0ul) gg /= 29ul;
-                if (gg > 1ul) continue;
-            }
-
-            int pen = (int)norm_log2_penalty(c0, c1, d0, d1);
-            int sc = (int)gv + (int)fv - pen;
-            uint slot = atomic_fetch_add_explicit(out_cnt, 1u, memory_order_relaxed);
-            if (slot < P.max_out) {
-                out_cands[slot].score = sc;
-                out_cands[slot].pad = 0;
-                out_cands[slot].c0 = c0;
-                out_cands[slot].c1 = c1;
-                out_cands[slot].d0 = d0;
-                out_cands[slot].d1 = d1;
+                int pen = (int)norm_log2_penalty(c0, c1, d0, d1);
+                int sc = (int)gv + (int)fv - pen;
+                uint slot = atomic_fetch_add_explicit(out_cnt, 1u, memory_order_relaxed);
+                if (slot < P.max_out) {
+                    out_cands[slot].score = sc;
+                    out_cands[slot].pad = 0;
+                    out_cands[slot].c0 = c0;
+                    out_cands[slot].c1 = c1;
+                    out_cands[slot].d0 = d0;
+                    out_cands[slot].d1 = d1;
+                }
             }
         }
+        // Barrier ensures all threads finish reading sg/sf/any_hit before next i1 iteration resets them
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }

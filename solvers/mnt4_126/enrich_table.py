@@ -94,22 +94,38 @@ def iter_missing_ideals(min_p: int, max_p: int, side_filter: str, logs: dict):
         lo = hi + 1
 
 
-def try_direct_solve(rk, logs, sm_w2, sm_w6, lib, nthreads):
+def try_direct_solve(rk, logs, sm_w2, sm_w6, lib, nthreads, big_box=False):
     """Attempt a direct 0-child 4D sieve solve for rk against current logs."""
     side, q, wq, rq = rk
-    B = sm.lll_4d_q(q, wq, rq)
-    B_flat = (ctypes.c_int64 * 16)(*[B[i][j] for i in range(4) for j in range(4)])
-    max_out = 2048
+    mult = 256.0 if (side == 1 and q < (1 << 32)) else 16.0
+    B_flat = (ctypes.c_int64 * 16)()
+    if hasattr(lib, "mnt4_lll_4d_q") and lib.mnt4_lll_4d_q(
+        ctypes.c_uint64(q), ctypes.c_uint64(wq), ctypes.c_uint64(rq), ctypes.c_double(mult), B_flat
+    ) == 1:
+        pass
+    else:
+        B = sm.lll_4d_q(q, wq, rq, mult=mult)
+        B_flat = (ctypes.c_int64 * 16)(*[B[i][j] for i in range(4) for j in range(4)])
+    if big_box:
+        H0, H1, H2, H3, tg, tf, max_out = 96, 48, 48, 32, 42, (6 if side == 1 else 8), 4096
+    else:
+        H0, H1, H2, H3, tg, tf, max_out = 64, 32, 32, 24, 38, (6 if side == 1 else 8), 2048
     out_buf = (ctypes.c_int64 * (4 * max_out))()
-    nc = lib.mnt4_sieve_4d(B_flat, 64, 32, 32, 24, 38, 6 if side == 1 else 8, max_out, nthreads, out_buf)
+    nc = lib.mnt4_sieve_4d(B_flat, H0, H1, H2, H3, tg, tf, max_out, nthreads, out_buf)
     if nc == 0:
         return None
     filt_buf = (ctypes.c_int64 * (4 * nc))()
-    lim = 1 << 27
-    nf_ok = lib.mnt4_filter_5b(
-        out_buf, nc, side, ctypes.c_uint64(q), ctypes.c_uint64(lim), ctypes.c_uint64(lim),
-        12000, nthreads, filt_buf,
-    )
+    lim = 1 << 28
+    if hasattr(lib, "mnt4_filter_5b_batch"):
+        nf_ok = lib.mnt4_filter_5b_batch(
+            out_buf, nc, side, ctypes.c_uint64(q), ctypes.c_uint64(lim), ctypes.c_uint64(lim),
+            12000, 16, nthreads, filt_buf,
+        )
+    else:
+        nf_ok = lib.mnt4_filter_5b(
+            out_buf, nc, side, ctypes.c_uint64(q), ctypes.c_uint64(lim), ctypes.c_uint64(lim),
+            12000, nthreads, filt_buf,
+        )
     for idx in range(nf_ok):
         c0, c1, d0, d1 = filt_buf[idx*4], filt_buf[idx*4+1], filt_buf[idx*4+2], filt_buf[idx*4+3]
         if (c0 + c1 * wq) % q == 0 and (d0 + d1 * wq) % q == 0:
@@ -393,34 +409,68 @@ def run_harvest(a, logs, sm_w2, sm_w6, lib, extra_path: Path):
 
 
 def run_targeted(a, logs, sm_w2, sm_w6, lib, extra_path: Path):
-    """Targeted sweep over missing ideals in [min_p, max_p]."""
+    """Targeted sweep over missing ideals in [min_p, max_p] (multi-worker GPU+CPU)."""
+    has_cuda = hasattr(lib, "mnt4_cuda_sieve4d_available") and lib.mnt4_cuda_sieve4d_available() == 1
+    big_box = bool(a.big_box or has_cuda)
+    n_workers = max(1, a.workers)
+    thr_per = max(2, a.threads // n_workers)
     print(
-        f"[enrich] starting targeted sweep [{a.min_p:,}, {a.max_p:,}] side={a.side} threads={a.threads} -> {extra_path}",
+        f"[enrich] starting targeted sweep [{a.min_p:,}, {a.max_p:,}] side={a.side} "
+        f"workers={n_workers}x{thr_per}t big_box={big_box} -> {extra_path}",
         flush=True,
     )
     t0 = time.time()
-    tried = 0
-    added = 0
+    state = {"tried": 0, "added": 0, "last_p": a.min_p}
+    lock = threading.Lock()
+    stop_ev = threading.Event()
+    work_q = queue.Queue(maxsize=n_workers * 8)
+
     with open(extra_path, "ab") as ef:
-        for rk in iter_missing_ideals(a.min_p, a.max_p, a.side, logs):
-            tried += 1
-            val = try_direct_solve(rk, logs, sm_w2, sm_w6, lib, a.threads)
-            if val is not None:
-                logs[rk] = val
-                _write_record(ef, rk, val)
-                added += 1
-                if added % 25 == 0:
-                    ef.flush()
-                    el = time.time() - t0
-                    print(
-                        f"[enrich] +{added:,} ideals ({added / el:.1f}/s, tried={tried:,}, hit={100*added/tried:.1f}%, cur_p={rk[1]:,}, total={len(logs):,})",
-                        flush=True,
-                    )
-                if a.max_ideals and added >= a.max_ideals:
+        def _worker():
+            while not stop_ev.is_set():
+                rk = work_q.get()
+                if rk is None:
                     break
+                val = try_direct_solve(rk, logs, sm_w2, sm_w6, lib, thr_per, big_box=big_box)
+                with lock:
+                    state["tried"] += 1
+                    state["last_p"] = max(state["last_p"], rk[1])
+                    if val is not None and rk not in logs:
+                        logs[rk] = val
+                        _write_record(ef, rk, val)
+                        state["added"] += 1
+                        if state["added"] % 50 == 0:
+                            ef.flush()
+                            el = time.time() - t0
+                            print(
+                                f"[enrich] +{state['added']:,} ideals ({state['added']/el:.1f}/s, "
+                                f"tried={state['tried']:,}, hit={100*state['added']/state['tried']:.1f}%, "
+                                f"cur_p={state['last_p']:,}, total={len(logs):,})",
+                                flush=True,
+                            )
+                        if a.max_ideals and state["added"] >= a.max_ideals:
+                            stop_ev.set()
+
+        threads = [threading.Thread(target=_worker, daemon=True) for _ in range(n_workers)]
+        for th in threads:
+            th.start()
+        try:
+            for rk in iter_missing_ideals(a.min_p, a.max_p, a.side, logs):
+                if stop_ev.is_set():
+                    break
+                work_q.put(rk)
+        finally:
+            for _ in threads:
+                work_q.put(None)
+            for th in threads:
+                th.join()
         ef.flush()
     el = time.time() - t0
-    print(f"[enrich] done: +{added:,} ideals in {el:.1f}s ({added / max(el, 1e-6):.1f}/s, total={len(logs):,})", flush=True)
+    print(
+        f"[enrich] done: +{state['added']:,} ideals in {el:.1f}s "
+        f"({state['added'] / max(el, 1e-6):.1f}/s, total={len(logs):,})",
+        flush=True,
+    )
 
 
 def main():
@@ -436,6 +486,8 @@ def main():
     ap.add_argument("--max-p", type=int, default=1 << 27, help="Max prime (targeted mode)")
     ap.add_argument("--side", choices=("both", "0", "1"), default="both", help="Ideal side (targeted mode)")
     ap.add_argument("--threads", type=int, default=max(2, (os.cpu_count() or 8) - 2))
+    ap.add_argument("--workers", type=int, default=4, help="Concurrent worker threads (targeted mode)")
+    ap.add_argument("--big-box", action="store_true", help="Use wider (96,48,48,32) box in targeted mode")
     ap.add_argument("--metal", action="store_true", help="Use Apple Metal GPU 4D sieve (when available)")
     ap.add_argument("--max-ideals", type=int, default=0, help="Stop after adding N ideals (0 = unlimited)")
     ap.add_argument("--nice", type=int, default=15)
