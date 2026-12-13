@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -291,15 +292,21 @@ __global__ void sieve4d_kernel(
 namespace {
 std::once_flag g_cuda_once;
 int g_cuda_ok = 0;
-std::mutex g_cuda_mtx;
 
 constexpr u32 RAW_CAP = 1048576u;
-ProjIdeal *g_d_pg = nullptr;
-ProjIdeal *g_d_pf = nullptr;
-size_t g_pg_cap = 0, g_pf_cap = 0;
-Sieve4DCand *g_d_out = nullptr;
-Sieve4DCand *g_h_out = nullptr;
-u32 *g_d_cnt = nullptr;
+constexpr int S4D_SLOTS = 4;
+struct S4DSlot {
+    std::mutex mtx;
+    cudaStream_t stream = nullptr;
+    ProjIdeal *d_pg = nullptr;
+    ProjIdeal *d_pf = nullptr;
+    size_t pg_cap = 0, pf_cap = 0;
+    Sieve4DCand *d_out = nullptr;
+    Sieve4DCand *h_out = nullptr;
+    u32 *d_cnt = nullptr;
+};
+S4DSlot g_s4d_slots[S4D_SLOTS];
+std::atomic<u32> g_s4d_rr{0};
 
 void init_cuda_s4d() {
     std::call_once(g_cuda_once, []() {
@@ -308,11 +315,16 @@ void init_cuda_s4d() {
             g_cuda_ok = 0;
             return;
         }
-        if (cudaMalloc(&g_d_out, RAW_CAP * sizeof(Sieve4DCand)) != cudaSuccess ||
-            cudaMalloc(&g_d_cnt, sizeof(u32)) != cudaSuccess ||
-            cudaMallocHost(&g_h_out, RAW_CAP * sizeof(Sieve4DCand)) != cudaSuccess) {
-            g_cuda_ok = 0;
-            return;
+        for (int i = 0; i < S4D_SLOTS; i++) {
+            auto &s = g_s4d_slots[i];
+            if (cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaMalloc(&s.d_out, RAW_CAP * sizeof(Sieve4DCand)) != cudaSuccess ||
+                cudaMalloc(&s.d_cnt, sizeof(u32)) != cudaSuccess ||
+                cudaMallocHost(&s.h_out, RAW_CAP * sizeof(Sieve4DCand)) != cudaSuccess) {
+                (void)cudaGetLastError();
+                g_cuda_ok = 0;
+                return;
+            }
         }
         g_cuda_ok = 1;
     });
@@ -344,24 +356,50 @@ extern "C" int mnt4_cuda_sieve_4d(
         }
     }
 
-    std::unique_lock<std::mutex> lk(g_cuda_mtx);
-
-    if ((size_t)n_pg > g_pg_cap) {
-        if (g_d_pg) cudaFree(g_d_pg);
-        g_pg_cap = std::max<size_t>((size_t)n_pg, 4096);
-        if (cudaMalloc(&g_d_pg, g_pg_cap * sizeof(ProjIdeal)) != cudaSuccess) { g_d_pg = nullptr; g_pg_cap = 0; return -1; }
+    u32 start = g_s4d_rr.fetch_add(1, std::memory_order_relaxed);
+    S4DSlot *slot = &g_s4d_slots[start % S4D_SLOTS];
+    std::unique_lock<std::mutex> lk(slot->mtx, std::try_to_lock);
+    if (!lk.owns_lock()) {
+        for (int k = 1; k < S4D_SLOTS; k++) {
+            S4DSlot *alt = &g_s4d_slots[(start + k) % S4D_SLOTS];
+            std::unique_lock<std::mutex> alt_lk(alt->mtx, std::try_to_lock);
+            if (alt_lk.owns_lock()) {
+                slot = alt;
+                lk = std::move(alt_lk);
+                break;
+            }
+        }
+        if (!lk.owns_lock()) lk.lock();
     }
-    if (n_pf > 0 && (size_t)n_pf > g_pf_cap) {
-        if (g_d_pf) cudaFree(g_d_pf);
-        g_pf_cap = std::max<size_t>((size_t)n_pf, 2048);
-        if (cudaMalloc(&g_d_pf, g_pf_cap * sizeof(ProjIdeal)) != cudaSuccess) { g_d_pf = nullptr; g_pf_cap = 0; return -1; }
+
+    if ((size_t)n_pg > slot->pg_cap) {
+        if (slot->d_pg) cudaFree(slot->d_pg);
+        slot->d_pg = nullptr;
+        slot->pg_cap = std::max<size_t>((size_t)n_pg, 4096);
+        if (cudaMalloc(&slot->d_pg, slot->pg_cap * sizeof(ProjIdeal)) != cudaSuccess) {
+            slot->d_pg = nullptr; slot->pg_cap = 0; (void)cudaGetLastError(); return -1;
+        }
+    }
+    if (n_pf > 0 && (size_t)n_pf > slot->pf_cap) {
+        if (slot->d_pf) cudaFree(slot->d_pf);
+        slot->d_pf = nullptr;
+        slot->pf_cap = std::max<size_t>((size_t)n_pf, 2048);
+        if (cudaMalloc(&slot->d_pf, slot->pf_cap * sizeof(ProjIdeal)) != cudaSuccess) {
+            slot->d_pf = nullptr; slot->pf_cap = 0; (void)cudaGetLastError(); return -1;
+        }
     }
 
-    if (cudaMemcpy(g_d_pg, pg, (size_t)n_pg * sizeof(ProjIdeal), cudaMemcpyHostToDevice) != cudaSuccess) return -1;
+    if (cudaMemcpyAsync(slot->d_pg, pg, (size_t)n_pg * sizeof(ProjIdeal), cudaMemcpyHostToDevice, slot->stream) != cudaSuccess) {
+        (void)cudaGetLastError(); return -1;
+    }
     if (n_pf > 0 && thresh_f > 0) {
-        if (cudaMemcpy(g_d_pf, pf, (size_t)n_pf * sizeof(ProjIdeal), cudaMemcpyHostToDevice) != cudaSuccess) return -1;
+        if (cudaMemcpyAsync(slot->d_pf, pf, (size_t)n_pf * sizeof(ProjIdeal), cudaMemcpyHostToDevice, slot->stream) != cudaSuccess) {
+            (void)cudaGetLastError(); return -1;
+        }
     }
-    if (cudaMemset(g_d_cnt, 0, sizeof(u32)) != cudaSuccess) return -1;
+    if (cudaMemsetAsync(slot->d_cnt, 0, sizeof(u32), slot->stream) != cudaSuccess) {
+        (void)cudaGetLastError(); return -1;
+    }
 
     Sieve4DParams P{};
     for (int i = 0; i < 16; i++) P.B[i] = B_flat[i];
@@ -375,14 +413,15 @@ extern "C" int mnt4_cuda_sieve_4d(
     P.n_planes = (u32)(H2 + (H3 - 1) * 2 * H2);
     if (P.n_planes == 0u) return 0;
 
-    sieve4d_kernel<<<P.n_planes, 256>>>(g_d_pg, g_d_pf, P, g_d_out, g_d_cnt);
-    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+    sieve4d_kernel<<<P.n_planes, 256, 0, slot->stream>>>(slot->d_pg, slot->d_pf, P, slot->d_out, slot->d_cnt);
+    if (cudaGetLastError() != cudaSuccess) {
         (void)cudaGetLastError();
         return -1;
     }
 
     u32 raw_n = 0;
-    if (cudaMemcpy(&raw_n, g_d_cnt, sizeof(u32), cudaMemcpyDeviceToHost) != cudaSuccess) {
+    if (cudaMemcpyAsync(&raw_n, slot->d_cnt, sizeof(u32), cudaMemcpyDeviceToHost, slot->stream) != cudaSuccess ||
+        cudaStreamSynchronize(slot->stream) != cudaSuccess) {
         (void)cudaGetLastError();
         return -1;
     }
@@ -395,17 +434,24 @@ extern "C" int mnt4_cuda_sieve_4d(
     }
     if (raw_n == 0u) return 0;
 
-    if (cudaMemcpy(g_h_out, g_d_out, (size_t)raw_n * sizeof(Sieve4DCand), cudaMemcpyDeviceToHost) != cudaSuccess) {
+    if (cudaMemcpyAsync(slot->h_out, slot->d_out, (size_t)raw_n * sizeof(Sieve4DCand), cudaMemcpyDeviceToHost, slot->stream) != cudaSuccess ||
+        cudaStreamSynchronize(slot->stream) != cudaSuccess) {
         (void)cudaGetLastError();
         return -1;
     }
 
+    // Copy raw hits out of pinned slot buffer and release the GPU slot immediately so
+    // nth_element, norm computation, and dedup run lock-free across concurrent workers.
+    std::vector<Sieve4DCand> local_out(slot->h_out, slot->h_out + raw_n);
+    lk.unlock();
+
     auto cmp_score = [](const Sieve4DCand &a, const Sieve4DCand &b) {
         return a.score > b.score;
     };
+    // 4x headroom covers C4 4-way conjugates so post-dedup unique yield stays >= max_out.
     u32 keep_n = std::min<u32>(raw_n, (u32)max_out * 4u);
     if (keep_n < raw_n) {
-        std::nth_element(g_h_out, g_h_out + keep_n, g_h_out + raw_n, cmp_score);
+        std::nth_element(local_out.begin(), local_out.begin() + keep_n, local_out.end(), cmp_score);
     }
 
     struct HostCand {
@@ -416,7 +462,7 @@ extern "C" int mnt4_cuda_sieve_4d(
     std::vector<HostCand> hc(keep_n);
     constexpr double X_PARAM_D = -8261653936315654576.0;
     for (u32 i = 0; i < keep_n; i++) {
-        i64 c0 = g_h_out[i].c0, c1 = g_h_out[i].c1, d0 = g_h_out[i].d0, d1 = g_h_out[i].d1;
+        i64 c0 = local_out[i].c0, c1 = local_out[i].c1, d0 = local_out[i].d0, d1 = local_out[i].d1;
         double a02_0 = (double)c0 * c0 + 7.0 * (double)c1 * c1;
         double a02_1 = 2.0 * (double)c0 * c1 + (double)c1 * c1;
         double a12_0 = (double)d0 * d0 + 7.0 * (double)d1 * d1;
@@ -435,10 +481,10 @@ extern "C" int mnt4_cuda_sieve_4d(
         double f0 = a4_0 + m0 + t2_0;
         double f1 = a4_1 + m1 + t2_1;
         double nf_d = std::fabs(f0 * f0 + f0 * f1 - 7.0 * f1 * f1);
-        hc[i] = {g_h_out[i].score, ng_d, nf_d, c0, c1, d0, d1};
+        hc[i] = {local_out[i].score, ng_d, nf_d, c0, c1, d0, d1};
     }
-    lk.unlock();
-    // Deduplicate C4 conjugates across score buckets by sorting on (ng_d, nf_d) first, then re-sorting by score
+    // Deduplicate C4 conjugates across score buckets by sorting on (ng_d, nf_d) with 1e-6 relative
+    // tolerance (to absorb FP rounding across conjugate evaluations), then re-sorting by score.
     std::sort(hc.begin(), hc.end(), [](const HostCand &a, const HostCand &b) {
         if (a.ng_d != b.ng_d) return a.ng_d < b.ng_d;
         if (a.nf_d != b.nf_d) return a.nf_d < b.nf_d;

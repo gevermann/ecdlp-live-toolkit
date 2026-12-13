@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 
@@ -234,19 +235,30 @@ __global__ void rho128_batch_kernel(
 namespace {
 std::once_flag g_rho_once;
 int g_rho_ok = 0;
-std::mutex g_rho_mtx;
 
-u64 *g_d_nlo = nullptr, *g_d_nhi = nullptr;
-u64 *g_d_flo = nullptr, *g_d_fhi = nullptr;
-u8  *g_d_ok  = nullptr;
-size_t g_rho_cap = 0;
+constexpr int RHO_SLOTS = 4;
+struct RhoSlot {
+    std::mutex mtx;
+    cudaStream_t stream = nullptr;
+    u64 *d_nlo = nullptr, *d_nhi = nullptr;
+    u64 *d_flo = nullptr, *d_fhi = nullptr;
+    u8  *d_ok  = nullptr;
+    size_t cap = 0;
+};
+RhoSlot g_rho_slots[RHO_SLOTS];
+std::atomic<u32> g_rho_rr{0};
 
 void init_cuda_rho() {
     std::call_once(g_rho_once, []() {
         int ndev = 0;
-        if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
-            g_rho_ok = 1;
+        if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) return;
+        for (int i = 0; i < RHO_SLOTS; i++) {
+            if (cudaStreamCreateWithFlags(&g_rho_slots[i].stream, cudaStreamNonBlocking) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return;
+            }
         }
+        g_rho_ok = 1;
     });
 }
 } // namespace
@@ -263,42 +275,62 @@ extern "C" int mnt4_cuda_rho128_batch(
     init_cuda_rho();
     if (!g_rho_ok || count <= 0) return -1;
 
-    std::lock_guard<std::mutex> lk(g_rho_mtx);
-    if ((size_t)count > g_rho_cap) {
-        if (g_d_nlo) cudaFree(g_d_nlo);
-        if (g_d_nhi) cudaFree(g_d_nhi);
-        if (g_d_flo) cudaFree(g_d_flo);
-        if (g_d_fhi) cudaFree(g_d_fhi);
-        if (g_d_ok)  cudaFree(g_d_ok);
-        g_rho_cap = std::max<size_t>((size_t)count, 4096);
-        if (cudaMalloc(&g_d_nlo, g_rho_cap * sizeof(u64)) != cudaSuccess ||
-            cudaMalloc(&g_d_nhi, g_rho_cap * sizeof(u64)) != cudaSuccess ||
-            cudaMalloc(&g_d_flo, g_rho_cap * sizeof(u64)) != cudaSuccess ||
-            cudaMalloc(&g_d_fhi, g_rho_cap * sizeof(u64)) != cudaSuccess ||
-            cudaMalloc(&g_d_ok,  g_rho_cap * sizeof(u8))  != cudaSuccess) {
-            g_rho_cap = 0;
+    u32 start = g_rho_rr.fetch_add(1, std::memory_order_relaxed);
+    RhoSlot *slot = &g_rho_slots[start % RHO_SLOTS];
+    std::unique_lock<std::mutex> lk(slot->mtx, std::try_to_lock);
+    if (!lk.owns_lock()) {
+        for (int k = 1; k < RHO_SLOTS; k++) {
+            RhoSlot *alt = &g_rho_slots[(start + k) % RHO_SLOTS];
+            std::unique_lock<std::mutex> alt_lk(alt->mtx, std::try_to_lock);
+            if (alt_lk.owns_lock()) {
+                slot = alt;
+                lk = std::move(alt_lk);
+                break;
+            }
+        }
+        if (!lk.owns_lock()) lk.lock();
+    }
+
+    if ((size_t)count > slot->cap) {
+        if (slot->d_nlo) cudaFree(slot->d_nlo);
+        if (slot->d_nhi) cudaFree(slot->d_nhi);
+        if (slot->d_flo) cudaFree(slot->d_flo);
+        if (slot->d_fhi) cudaFree(slot->d_fhi);
+        if (slot->d_ok)  cudaFree(slot->d_ok);
+        slot->d_nlo = slot->d_nhi = slot->d_flo = slot->d_fhi = nullptr;
+        slot->d_ok = nullptr;
+        slot->cap = std::max<size_t>((size_t)count, 4096);
+        if (cudaMalloc(&slot->d_nlo, slot->cap * sizeof(u64)) != cudaSuccess ||
+            cudaMalloc(&slot->d_nhi, slot->cap * sizeof(u64)) != cudaSuccess ||
+            cudaMalloc(&slot->d_flo, slot->cap * sizeof(u64)) != cudaSuccess ||
+            cudaMalloc(&slot->d_fhi, slot->cap * sizeof(u64)) != cudaSuccess ||
+            cudaMalloc(&slot->d_ok,  slot->cap * sizeof(u8))  != cudaSuccess) {
+            slot->cap = 0;
             (void)cudaGetLastError();
             return -1;
         }
     }
 
-    if (cudaMemcpy(g_d_nlo, n_lo, (size_t)count * sizeof(u64), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(g_d_nhi, n_hi, (size_t)count * sizeof(u64), cudaMemcpyHostToDevice) != cudaSuccess) {
+    if (cudaMemcpyAsync(slot->d_nlo, n_lo, (size_t)count * sizeof(u64), cudaMemcpyHostToDevice, slot->stream) != cudaSuccess ||
+        cudaMemcpyAsync(slot->d_nhi, n_hi, (size_t)count * sizeof(u64), cudaMemcpyHostToDevice, slot->stream) != cudaSuccess) {
         (void)cudaGetLastError();
         return -1;
     }
 
     int block = 128;
     int grid = (count + block - 1) / block;
-    rho128_batch_kernel<<<grid, block>>>(g_d_nlo, g_d_nhi, count, max_steps, g_d_flo, g_d_fhi, g_d_ok);
-    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+    rho128_batch_kernel<<<grid, block, 0, slot->stream>>>(
+        slot->d_nlo, slot->d_nhi, count, max_steps, slot->d_flo, slot->d_fhi, slot->d_ok
+    );
+    if (cudaGetLastError() != cudaSuccess) {
         (void)cudaGetLastError();
         return -1;
     }
 
-    if (cudaMemcpy(f_lo, g_d_flo, (size_t)count * sizeof(u64), cudaMemcpyDeviceToHost) != cudaSuccess ||
-        cudaMemcpy(f_hi, g_d_fhi, (size_t)count * sizeof(u64), cudaMemcpyDeviceToHost) != cudaSuccess ||
-        cudaMemcpy(ok,   g_d_ok,  (size_t)count * sizeof(u8),  cudaMemcpyDeviceToHost) != cudaSuccess) {
+    if (cudaMemcpyAsync(f_lo, slot->d_flo, (size_t)count * sizeof(u64), cudaMemcpyDeviceToHost, slot->stream) != cudaSuccess ||
+        cudaMemcpyAsync(f_hi, slot->d_fhi, (size_t)count * sizeof(u64), cudaMemcpyDeviceToHost, slot->stream) != cudaSuccess ||
+        cudaMemcpyAsync(ok,   slot->d_ok,  (size_t)count * sizeof(u8),  cudaMemcpyDeviceToHost, slot->stream) != cudaSuccess ||
+        cudaStreamSynchronize(slot->stream) != cudaSuccess) {
         (void)cudaGetLastError();
         return -1;
     }

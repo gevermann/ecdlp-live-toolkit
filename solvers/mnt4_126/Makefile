@@ -49,20 +49,24 @@ ifeq ($(USE_CUDA),1)
   CUDA_FLAGS := -DUSE_CUDA -L$(CUDA_HOME)/lib64 -lcudart
 endif
 
-.PHONY: all clean
+BUILD_FLAGS := USE_CUDA=$(USE_CUDA) SM=$(SM) NO_METAL=$(NO_METAL)
+.PHONY: all clean FORCE
 all: $(LIB)
 
-sieve4d_cuda.o: sieve4d.cu
+.build_flags: FORCE
+	@printf '%s\n' '$(BUILD_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(BUILD_FLAGS)' > $@
+
+sieve4d_cuda.o: sieve4d.cu .build_flags
 	$(NVCC) -O3 -std=c++17 -arch=sm_$(SM) -Xcompiler -fPIC -c -o $@ sieve4d.cu
 
-rho_cuda.o: rho_cuda.cu
+rho_cuda.o: rho_cuda.cu .build_flags
 	$(NVCC) -O3 -std=c++17 -arch=sm_$(SM) -Xcompiler -fPIC -c -o $@ rho_cuda.cu
 
-stage5a_cuda.o: stage5a_cuda.cu
+stage5a_cuda.o: stage5a_cuda.cu .build_flags
 	$(NVCC) -O3 -std=c++17 -arch=sm_$(SM) -Xcompiler -fPIC -c -o $@ stage5a_cuda.cu
 
-$(LIB): sieve_cpu.cpp $(METAL_SRCS) $(CUDA_OBJS)
+$(LIB): sieve_cpu.cpp $(METAL_SRCS) $(CUDA_OBJS) .build_flags
 	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -shared -o $@ sieve_cpu.cpp $(METAL_SRCS) $(CUDA_OBJS) $(GMP_FLAGS) $(METAL_FLAGS) $(CUDA_FLAGS)
 
 clean:
-	rm -f libsieve_mnt4.dylib libsieve_mnt4.so sieve4d_cuda.o rho_cuda.o stage5a_cuda.o
+	rm -f libsieve_mnt4.dylib libsieve_mnt4.so sieve4d_cuda.o rho_cuda.o stage5a_cuda.o .build_flags
