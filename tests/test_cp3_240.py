@@ -7,10 +7,15 @@ sys.path.insert(0, str(ROOT / "solvers" / "cp3_240"))
 
 import cp3_algebra as c3  # noqa: E402
 import gen_conj_poly as gcp  # noqa: E402
+import solve_cp3 as s3  # noqa: E402
 
 
 def test_cp3_algebra_selftest():
     c3.selftest()
+
+
+def test_cp3_solver_selftest():
+    s3.selftest()
 
 
 def test_cp3_poly_file_valid():
