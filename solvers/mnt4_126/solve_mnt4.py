@@ -1125,11 +1125,11 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
     # Progressively widen sieve box with side-aware thresholds: (H0, H1, H2, H3, tg, tf, max_out, mult)
     if side == 1:
         if q < (1 << 30):
-            box_configs = [(64, 32, 32, 24, 38, 6, 2048, 256.0), (96, 48, 48, 32, 44, 8, 4096, 256.0)]
+            box_configs = [(64, 32, 32, 24, 38, 6, 4096, 256.0), (96, 48, 48, 32, 44, 8, 8192, 16.0)]
             if depth <= 2:
-                box_configs.append((160, 80, 80, 40, 50, 10, 8192, 16.0))
+                box_configs.append((160, 80, 80, 40, 50, 10, 16384, 64.0))
             if depth == 0:
-                box_configs.append((256, 96, 96, 48, 54, 12, 8192, 256.0))
+                box_configs.append((256, 96, 96, 48, 54, 12, 16384, 4.0))
         elif q < (1 << 32):
             box_configs = [(96, 48, 48, 32, 44, 8, 4096, 256.0), (128, 64, 64, 32, 48, 10, 8192, 16.0)]
             if depth <= 2:
@@ -1271,10 +1271,14 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
                         break
         box_cands.sort(key=lambda x: (x[0], x[1], x[2]))
         tried_now = 0
+        # On the smallest starter box (bi=0) at depth=0, try only the top 2 1-child hits before
+        # immediately widening to bi=1 (which costs ~35ms on GPU and often yields a 0-child hit).
+        bi_max_try = 2 if (depth == 0 and bi == 0 and len(box_configs) > 1) else max_try
+        bi_max_miss = 1 if (depth == 0 and bi == 0 and len(box_configs) > 1) else max_miss
         for n_miss, _, _, mkey, c0, c1, d0, d1, g_id, f_id, missing in box_cands:
             if (deadline is not None and time.time() > deadline) or (cancel_ev is not None and cancel_ev.is_set()):
                 break
-            if tried_now >= max_try:
+            if tried_now >= bi_max_try or n_miss > bi_max_miss:
                 break
             if mkey in tried_keys:
                 continue
