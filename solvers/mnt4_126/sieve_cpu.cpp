@@ -1443,7 +1443,7 @@ extern "C" void mnt4_add_known_prime(int side, u32 ell) {
 // Factor a <=cof_lim-bit cofactor (already stripped of <1M primes) into primes <= max_p,
 // accumulating missing-prime count and max missing prime against g_known_ell_ht.
 [[maybe_unused]] static bool smooth_and_score_u256(const u64 n_in[4], u64 max_p, int side, u32 rho_steps, int max_cof_bits,
-                                  int &miss_cnt, u64 &max_miss_p, u32 trial_lim = 2048u) {
+                                  int &miss_cnt, u64 &max_miss_p, u32 rho256_cap = 0) {
     u64 n[4] = {n_in[0], n_in[1], n_in[2], n_in[3]};
     if (is_zero256(n)) return false;
     if (is_one256(n)) return true;
@@ -1466,11 +1466,24 @@ extern "C" void mnt4_add_known_prime(int side, u32 ell) {
             }
             continue;
         }
-        if (bitlen256(cur) <= 126) {
+        int cbl = bitlen256(cur);
+        if (cbl <= 63) {
             u64 flo = 0, fhi = 0;
-            if (!mnt4_pollard_rho128(cur[0], cur[1], rho_steps, &flo, &fhi)) return false;
-            if ((flo == 1ULL && fhi == 0ULL) || (flo == cur[0] && fhi == cur[1])) return false;
-            u64 fac[4] = {flo, fhi, 0, 0}, quot[4];
+            if (!mnt4_pollard_rho128(cur[0], 0, rho_steps, &flo, &fhi)) return false;
+            if (flo <= 1ULL || flo == cur[0]) return false;
+            u64 fac[4] = {flo, 0, 0, 0}, quot[4];
+            div_u256(cur, fac, quot);
+            if (sp + 2 > 16) return false;
+            for (int i = 0; i < 4; i++) stack[sp][i] = fac[i];
+            sp++;
+            for (int i = 0; i < 4; i++) stack[sp][i] = quot[i];
+            sp++;
+        } else if (cbl <= 126) {
+            u128 nu = (u128)cur[0] | ((u128)cur[1] << 64);
+            u128 fu = 0;
+            if (!pollard_rho128_mont(nu, rho_steps, fu)) return false;
+            if (fu <= 1 || fu == nu) return false;
+            u64 fac[4] = {(u64)fu, (u64)(fu >> 64), 0, 0}, quot[4];
             div_u256(cur, fac, quot);
             if (sp + 2 > 16) return false;
             for (int i = 0; i < 4; i++) stack[sp][i] = fac[i];
@@ -1479,7 +1492,8 @@ extern "C" void mnt4_add_known_prime(int side, u32 ell) {
             sp++;
         } else {
             u64 fac[4] = {0, 0, 0, 0}, quot[4];
-            if (!mnt4_pollard_rho256(cur, rho_steps, fac)) return false;
+            u32 r256 = (rho256_cap > 0 && rho256_cap < rho_steps) ? rho256_cap : rho_steps;
+            if (!mnt4_pollard_rho256(cur, r256, fac)) return false;
             if (is_one256(fac) || (fac[0] == cur[0] && fac[1] == cur[1] && fac[2] == cur[2] && fac[3] == cur[3])) return false;
             div_u256(cur, fac, quot);
             if (sp + 2 > 16) return false;
@@ -1489,7 +1503,6 @@ extern "C" void mnt4_add_known_prime(int side, u32 ell) {
             sp++;
         }
     }
-    (void)trial_lim;
     return true;
 }
 
@@ -1516,7 +1529,7 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
         int zero_miss_cnt = 0;
         constexpr int FUSED_BATCH_NC = 16384;
 
-        for (int b_start = 0; b_start < nc && zero_miss_cnt < 4 && (use_ranking || max_hits <= 0 || (int)ranked_out.size() < max_hits); b_start += FUSED_BATCH_NC) {
+        for (int b_start = 0; b_start < nc && zero_miss_cnt < 2 && (use_ranking || max_hits <= 0 || (int)ranked_out.size() < max_hits); b_start += FUSED_BATCH_NC) {
         int b_end = std::min(b_start + FUSED_BATCH_NC, nc);
         std::vector<std::vector<Surv5B>> per_surv(nthreads);
         std::vector<std::vector<RankedHit>> per_done(nthreads);
@@ -1614,8 +1627,8 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
         for (const auto &v : per_surv) all_surv.insert(all_surv.end(), v.begin(), v.end());
         std::sort(all_surv.begin(), all_surv.end(), [](const Surv5B &a, const Surv5B &b) { return a.idx < b.idx; });
 
-        int rank_cap = use_ranking ? std::max(max_hits * 6, 128) : max_hits;
-        if (zero_miss_cnt < 4 && !all_surv.empty() && (rank_cap <= 0 || (int)ranked_out.size() < rank_cap)) {
+        int rank_cap = use_ranking ? std::max(max_hits * 2, 32) : max_hits;
+        if (zero_miss_cnt < 2 && !all_surv.empty() && (rank_cap <= 0 || (int)ranked_out.size() < rank_cap)) {
             size_t ns = all_surv.size();
             std::vector<int> f_slot(ns, -1), g_slot(ns, -1);
             std::vector<u64> n_lo, n_hi;
@@ -1648,7 +1661,7 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
             std::vector<std::vector<RankedHit>> v_done(nt_v);
             auto ver_fused = [&](int tid) {
                 auto &ld = v_done[tid];
-                for (size_t i = tid; i < ns && zhits.load(std::memory_order_relaxed) < 4 && (rank_cap <= 0 || thits.load(std::memory_order_relaxed) < rank_cap); i += nt_v) {
+                for (size_t i = tid; i < ns && zhits.load(std::memory_order_relaxed) < 2 && (rank_cap <= 0 || thits.load(std::memory_order_relaxed) < rank_cap); i += nt_v) {
                     const auto &s = all_surv[i];
                     int fs = f_slot[i], gs = g_slot[i];
                     if (gpu_ran) {
@@ -1672,7 +1685,7 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
                         } else {
                             u64 nf_v[4] = {s.nf[0], s.nf[1], s.nf[2], s.nf[3]};
                             if (use_ranking) {
-                                if (!smooth_and_score_u256(nf_v, max_p_f, 1, rho_steps, cof_f, mm, mmp)) continue;
+                                if (!smooth_and_score_u256(nf_v, max_p_f, 1, rho_steps, cof_f, mm, mmp, 2048u)) continue;
                             } else {
                                 if (!is_smooth_u256(nf_v, max_p_f, 1, rho_steps, cof_f, false, 2048u)) continue;
                             }
@@ -1693,7 +1706,7 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
                         } else {
                             u64 ng_v[4] = {s.ng[0], s.ng[1], s.ng[2], s.ng[3]};
                             if (use_ranking) {
-                                if (!smooth_and_score_u256(ng_v, max_p_g, 0, rho_steps, cof_g, mm, mmp)) continue;
+                                if (!smooth_and_score_u256(ng_v, max_p_g, 0, rho_steps, cof_g, mm, mmp, 2048u)) continue;
                             } else {
                                 if (!is_smooth_u256(ng_v, max_p_g, 0, rho_steps, cof_g, false, 2048u)) continue;
                             }

@@ -1223,6 +1223,8 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
                 rho_st, nthreads, filt_buf,
             )
         box_cands = []
+        n_one_miss = 0
+        has_ranked_c = hasattr(lib, "mnt4_set_known_primes")
         for idx in range(nf_ok):
             c0, c1, d0, d1 = filt_buf[idx*4], filt_buf[idx*4+1], filt_buf[idx*4+2], filt_buf[idx*4+3]
             if (c0 + c1 * wq) % q == 0 and (d0 + d1 * wq) % q == 0:
@@ -1250,6 +1252,11 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
                 seen_sets.add(mkey)
                 max_m = max(k[1] for k in missing)
                 box_cands.append((len(missing), max_m.bit_length(), max_m, mkey, c0, c1, d0, d1, g_id, f_id, missing))
+                if len(missing) == 1:
+                    n_one_miss += 1
+                    # C++ filter returns ranked hits (0-miss first, then 1-miss smallest q); stop once we have enough 1-miss hits
+                    if has_ranked_c and idx >= 3 and n_one_miss >= max_try:
+                        break
         box_cands.sort(key=lambda x: (x[0], x[1], x[2]))
         tried_now = 0
         for n_miss, _, _, mkey, c0, c1, d0, d1, g_id, f_id, missing in box_cands:
@@ -1933,6 +1940,7 @@ class _CoopCoordinator:
             idle_workers = set()
             spec_wi = None
             attempt_failed = False
+            grace_deadline = None  # 0.6s grace window to hunt a <=43b split if first hit has max_q > 2^43
 
             def _try_dispatch():
                 nonlocal idle_workers, spec_wi
@@ -2043,12 +2051,46 @@ class _CoopCoordinator:
                     self._send(wi, f"SPLIT {split_tok} {qx_s} {qy_s} {wb}")
                     busy_tok[wi] = split_tok
 
+            def _commit_split(src_idx, e_val, v_val, fi_val, mroots, label):
+                nonlocal win_split, pending_roots, grace_deadline
+                win_split = (src_idx, e_val, v_val, fi_val, mroots)
+                grace_deadline = None
+                dt_5a = time.time() - t_5a
+                print(
+                    f"[mnt4-126] COOP({self.n_workers}) {label} in {dt_5a:.2f}s "
+                    f"({len(mroots)} missing roots, max_q=2^{math.log2(max((r[1] for r in mroots), default=1)):.1f})",
+                    file=sys.stderr, flush=True,
+                )
+                for wi in list(self.alive):
+                    if busy_tok.get(wi) == split_tok:
+                        self._send(wi, f"CANCEL {split_tok}")
+                if mroots:
+                    pending_roots = list(mroots)  # already sorted largest-first
+                    _try_dispatch()
+
             while self.alive:
                 if win_split is not None and not attempt_failed and all(r in self.logs for r in win_split[4]):
                     for wi in list(self.alive):
                         self._send(wi, f"CANCEL_PREFIX {att_pref}")
                     break
-                idx, msg = self.msg_q.get()
+                if grace_deadline is not None and win_split is None:
+                    rem_g = grace_deadline - time.time()
+                    if rem_g <= 0.0:
+                        scored = []
+                        for bi, (be, bv, bfi) in enumerate(backup_splits):
+                            bmr = _extract_missing_roots(bfi, self.logs)
+                            scored.append((_split_descent_cost(bmr), bi, be, bv, bfi, bmr))
+                        scored.sort(key=lambda x: x[0])
+                        _, bi_pick, ge, gv, gfi, gmr = scored[0]
+                        backup_splits.pop(bi_pick)
+                        _commit_split(-1, ge, gv, gfi, gmr, "5A grace fallback")
+                        continue
+                    try:
+                        idx, msg = self.msg_q.get(timeout=rem_g)
+                    except queue.Empty:
+                        continue
+                else:
+                    idx, msg = self.msg_q.get()
                 if msg == "EOF":
                     self.alive.discard(idx)
                     old_tok = busy_tok.pop(idx, None)
@@ -2099,22 +2141,23 @@ class _CoopCoordinator:
                     v = data["v"]
                     f_ideals = [(tuple(rk), jp, exp) for rk, jp, exp in data["f_ideals"]]
                     missing_roots = _extract_missing_roots(f_ideals, self.logs)
-                    win_split = (idx, e, v, f_ideals, missing_roots)
+                    max_q_hit = max((r[1] for r in missing_roots), default=0)
                     dt_5a = time.time() - t_5a
-                    print(
-                        f"[mnt4-126] COOP({self.n_workers}) 5A hit by worker {idx} in {dt_5a:.2f}s "
-                        f"({len(missing_roots)} missing roots, max_q=2^{math.log2(max((r[1] for r in missing_roots), default=1)):.1f})",
-                        file=sys.stderr, flush=True,
-                    )
-                    # Cancel Stage 5A on all other workers so they immediately join Stage 5B
-                    for wi in list(self.alive):
-                        if busy_tok.get(wi) == split_tok:
-                            self._send(wi, f"CANCEL {split_tok}")
-
+                    still_racing = any(busy_tok.get(w) == split_tok for w in self.alive)
+                    if max_q_hit > (1 << 43) and dt_5a < 1.0 and still_racing:
+                        # Park >43b split and give remaining GPUs up to 0.6s to find a cleaner <=43b split
+                        if len(backup_splits) < 3:
+                            backup_splits.append((e, v, f_ideals))
+                        if grace_deadline is None:
+                            grace_deadline = time.time() + 0.6
+                            print(
+                                f"[mnt4-126] COOP({self.n_workers}) parked 2^{math.log2(max_q_hit):.1f} split at {dt_5a:.2f}s (0.6s grace for <=43b)",
+                                file=sys.stderr, flush=True,
+                            )
+                        continue
+                    _commit_split(idx, e, v, f_ideals, missing_roots, f"5A hit by worker {idx}")
                     if not missing_roots:
                         break
-                    pending_roots = list(missing_roots)  # already sorted largest-first
-                    _try_dispatch()
 
                 elif tag == "SPLIT_OK" and (win_split is not None or tok == spec_tok):
                     # Save late/speculative split for zero-wait retry if current attempt fails
