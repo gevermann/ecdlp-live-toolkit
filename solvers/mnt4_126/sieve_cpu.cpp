@@ -5,10 +5,10 @@
 // Build:
 //   clang++ -O3 -std=c++20 -mcpu=native -pthread -shared -fPIC sieve_cpu.cpp -o libsieve_mnt4.dylib
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <numeric>
-#include <atomic>
 #ifdef USE_GMP
 #include <gmp.h>
 #endif
