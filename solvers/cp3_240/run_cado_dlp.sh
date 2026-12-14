@@ -26,14 +26,17 @@ if [[ "$N_FILES" -eq 0 ]]; then
 fi
 
 echo "[1/8] freerel + renumber table..."
-"$BUILD_DIR/sieve/freerel" -poly "$POLY" -renumber "$WORK/renumber.gz" \
-    -lpb0 "$LPB0" -lpb1 "$LPB1" -out "$WORK/freerel.gz" -t "$THREADS"
+if [[ ! -f "$WORK/renumber.gz" ]]; then
+    "$BUILD_DIR/sieve/freerel" -poly "$POLY" -renumber "$WORK/renumber.gz" \
+        -lpb0 "$LPB0" -lpb1 "$LPB1" -out "$WORK/freerel.gz" -t "$THREADS"
+fi
+echo "$WORK/freerel.gz" >> "$WORK/rels.list"
 
 echo "[2/8] dup1..."
-"$BUILD_DIR/filter/dup1" -out "$WORK/dup1" -outfmt .gz -filelist "$WORK/rels.list" -n 1
+"$BUILD_DIR/filter/dup1" -prefix dup1 -out "$WORK/dup1" -mkdir -filelist "$WORK/rels.list" -n 1
 
 echo "[3/8] dup2..."
-find "$WORK/dup1" -name '*.gz' | sort > "$WORK/dup1.list"
+find "$WORK/dup1" -type f -name '*.gz' | sort > "$WORK/dup1.list"
 "$BUILD_DIR/filter/dup2" -poly "$POLY" -renumber "$WORK/renumber.gz" \
     -nrels 30000000 -dl -filelist "$WORK/dup1.list"
 
