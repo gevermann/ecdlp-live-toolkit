@@ -2417,6 +2417,15 @@ extern "C" int mnt4_gen_cols(const u64 *h_starts, const u64 *gamma_u64, int nthr
     return nthreads * steps_per_thr;
 }
 
+extern "C" void mnt4_warmup_5a() {
+    init_sp_primes();
+    init_minkowski_emb();
+#ifdef USE_GMP
+    init_pb_gmp();
+    init_pb_5b_1m();
+#endif
+}
+
 // 12-thread GMP Bernstein batch smoothness check on candidate vectors from GPU (each 9 i64s: gid, v[0..7]).
 // Returns index in [0, n_vecs-1] of first max_p-smooth candidate, or -1 if none.
 extern "C" int mnt4_bernstein_check(const i64 *in_vecs, int n_vecs, u64 max_p, int nthreads) {
@@ -2518,8 +2527,9 @@ extern "C" int mnt4_bernstein_check(const i64 *in_vecs, int n_vecs, u64 max_p, i
                     u64 cof[4] = {0, 0, 0, 0};
                     size_t cnt = 0;
                     mpz_export(cof, &cnt, -1, sizeof(u64), 0, 0, x);
-                    u32 rsteps = (bl <= 155) ? 2500000u : 1500000u;
-                    if (is_smooth_u256(cof, max_p, 1, rsteps, 253)) {
+                    u32 rsteps = (bl <= 126) ? 400000u : 250000u;
+                    bool do_td = (max_p < PB_1M_LIM);
+                    if (is_smooth_u256(cof, max_p, 1, rsteps, 253, do_td, 131072u)) {
                         int exp = -1;
                         hit_idx.compare_exchange_strong(exp, uniq_idx[b0 + i]);
                     }

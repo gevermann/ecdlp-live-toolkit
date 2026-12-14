@@ -710,20 +710,28 @@ def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True
     if use_cuda_5a or use_metal_5a:
         tag = "5A-CUDA" if use_cuda_5a else "5A-Metal"
         enum_fn = lib.mnt4_cuda_enum_score if use_cuda_5a else lib.mnt4_metal_enum_score
-        steps = 256 if cancel_ev is not None else 2048
+        steps = 512 if cancel_ev is not None else 2048
         max_bases = nprocs * steps
         max_gpu = 65536
         bases_buf = (ctypes.c_int64 * (49 * max_bases))()
         gpu_buf = (ctypes.c_int64 * (9 * max_gpu))()
         total_evals = 0
         total_gpu = 0
+        seeds = [secrets.randbelow(R - 1) + 1 for _ in range(nprocs)]
+        starts_fp4 = [fp4_mul(h, fp4_pow(gamma, se)) for se in seeds]
+        gamma_step = fp4_pow(gamma, steps)
+        first_iter = True
         while True:
             if cancel_ev is not None and cancel_ev.is_set():
                 return None
-            seeds = [secrets.randbelow(R - 1) + 1 for _ in range(nprocs)]
+            if first_iter:
+                first_iter = False
+            else:
+                seeds = [(se + steps) % R for se in seeds]
+                starts_fp4 = [fp4_mul(st, gamma_step) for st in starts_fp4]
             starts = []
-            for se in seeds:
-                starts.extend(_pack_fp4(fp4_mul(h, fp4_pow(gamma, se))))
+            for st in starts_fp4:
+                starts.extend(_pack_fp4(st))
             starts_arr = (ctypes.c_uint64 * (8 * nprocs))(*starts)
             n_bases = lib.mnt4_gen_bases(starts_arr, gamma_arr, nprocs, steps, max_bases, bases_buf)
             if cancel_ev is not None and cancel_ev.is_set():
@@ -1039,6 +1047,10 @@ def load_sieve_lib(use_metal=True):
         if lib.mnt4_cuda_5a_available() == 1:
             print("[mnt4-126] CUDA Stage-5A & batch-rho active", file=sys.stderr, flush=True)
     lib.mnt4_sieve_init(16384)
+    if hasattr(lib, "mnt4_warmup_5a"):
+        lib.mnt4_warmup_5a.argtypes = []
+        lib.mnt4_warmup_5a.restype = None
+        lib.mnt4_warmup_5a()
     return lib
 
 
@@ -1119,23 +1131,23 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
             if depth == 0:
                 box_configs.append((256, 96, 96, 48, 54, 12, 8192, 256.0))
         elif q < (1 << 32):
-            box_configs = [(96, 48, 48, 32, 44, 8, 4096, 256.0), (128, 64, 64, 32, 48, 10, 4096, 16.0)]
+            box_configs = [(96, 48, 48, 32, 44, 8, 4096, 256.0), (128, 64, 64, 32, 48, 10, 8192, 16.0)]
             if depth <= 2:
-                box_configs.append((160, 80, 80, 40, 52, 12, 8192, 256.0))
+                box_configs.append((160, 80, 80, 40, 52, 12, 16384, 256.0))
             if depth == 0:
-                box_configs.append((256, 96, 96, 48, 56, 12, 8192, 16.0))
+                box_configs.append((256, 96, 96, 48, 56, 12, 16384, 16.0))
         elif q < (1 << 35):
-            box_configs = [(128, 64, 64, 32, 50, 10, 4096, 16.0), (160, 80, 80, 40, 54, 12, 8192, 256.0)]
+            box_configs = [(128, 64, 64, 32, 50, 10, 8192, 16.0), (160, 80, 80, 40, 54, 12, 16384, 256.0)]
             if depth <= 1:
-                box_configs.append((256, 96, 96, 48, 56, 12, 8192, 16.0))
+                box_configs.append((256, 96, 96, 48, 56, 12, 16384, 16.0))
             if depth == 0:
-                box_configs.append((256, 96, 96, 48, 56, 12, 8192, 4.0))
+                box_configs.append((256, 96, 96, 48, 56, 12, 16384, 4.0))
         else:
-            box_configs = [(128, 64, 64, 32, 50, 10, 4096, 16.0), (160, 80, 80, 40, 54, 12, 8192, 4.0)]
+            box_configs = [(128, 64, 64, 32, 50, 10, 8192, 16.0), (160, 80, 80, 40, 54, 12, 16384, 4.0)]
             if depth <= 1:
-                box_configs.append((256, 96, 96, 48, 56, 12, 8192, 16.0))
+                box_configs.append((256, 96, 96, 48, 56, 12, 16384, 16.0))
             if depth == 0:
-                box_configs.append((256, 96, 96, 48, 56, 12, 8192, 1.0))
+                box_configs.append((256, 96, 96, 48, 56, 12, 16384, 1.0))
     else:
         if q < (1 << 32):
             box_configs = [(64, 32, 32, 24, 38, 8, 2048, 16.0), (96, 48, 48, 32, 44, 10, 4096, 16.0)]
