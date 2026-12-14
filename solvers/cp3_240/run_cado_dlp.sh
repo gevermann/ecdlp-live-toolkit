@@ -13,8 +13,8 @@ RELS_DIR="${4:?missing rels_dir}"
 THREADS="${5:-$(nproc)}"
 
 ELL="246479236981074439932377300624096617"
-LPB0=29
-LPB1=30
+LPB0=31
+LPB1=32
 
 mkdir -p "$WORK"/{dup1,bwc}
 find "$RELS_DIR" -maxdepth 2 -name '*.rels.gz' | sort > "$WORK/rels.list"

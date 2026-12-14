@@ -299,7 +299,7 @@ def parse_cado_relation_line(line):
 
 def run_las_descent_one(
     side, q, r_root, poly_path, fb0_path, fb1_path, las_descent_bin,
-    lim0=20_000_000, lim1=20_000_000, lpb0=29, lpb1=30, mfb0=87, mfb1=90,
+    lim0=20_000_000, lim1=20_000_000, lpb0=31, lpb1=32, mfb0=93, mfb1=96,
     log_i=13, threads=16, timeout_s=60,
 ):
     """Run CADO-NFS las_descent on a single special-q ideal (side, q, r_root) and return parsed relations."""
