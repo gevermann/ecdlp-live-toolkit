@@ -306,8 +306,6 @@ def run_las_descent_one(
     cmd = [
         str(las_descent_bin),
         "-poly", str(poly_path),
-        "-fb0", str(fb0_path),
-        "-fb1", str(fb1_path),
         "-lim0", str(lim0), "-lim1", str(lim1),
         "-lpb0", str(lpb0), "-lpb1", str(lpb1),
         "-mfb0", str(mfb0), "-mfb1", str(mfb1),
@@ -320,7 +318,14 @@ def run_las_descent_one(
         "-allow-largesq",
         "-exit-early", "2",
     ]
+    if fb0_path is not None:
+        cmd.extend(["-fb0", str(fb0_path)])
+    if fb1_path is not None:
+        cmd.extend(["-fb1", str(fb1_path)])
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+    if res.returncode != 0:
+        err_tail = (res.stderr or "").strip().splitlines()[-5:]
+        raise RuntimeError(f"las_descent failed (rc={res.returncode}): {' | '.join(err_tail)}")
     rels = []
     seen = set()
     for ln in res.stdout.splitlines():
@@ -386,12 +391,15 @@ def load_cado_logs(path):
         parts = ln.split()
         if parts[0] == "SM" or (len(parts) > 1 and parts[1] == "SM"):
             sm_logs.append(int(parts[-1]) % R)
-        elif len(parts) >= 4:
-            side_tok = parts[1].lower()
-            side = 0 if side_tok.endswith("0") or side_tok == "rat" else 1
-            p_val = int(parts[2], 16)
+        elif len(parts) >= 2 and parts[1].lower() in ("added", "bad"):
+            # Skip CADO-NFS "{idx:x} added column {log}" and "{idx:x} bad ideals {log}" entries
+            continue
+        elif len(parts) >= 5:
+            # CADO-NFS reconstructlog-dl format: "{idx:x} {p:x} {side:d} {r:x|rat} {log:d}"
+            p_val = int(parts[1], 16)
+            side = int(parts[2], 10)
             r_val = int(parts[3], 16) if parts[3].lower() != "rat" else -1
-            logs[(side, p_val, r_val)] = int(parts[-1]) % R
+            logs[(side, p_val, r_val)] = int(parts[4], 10) % R
     return {"logs": logs, "sm": sm_logs}
 
 

@@ -18,8 +18,6 @@ LPB0="${LPB0:-31}"
 LPB1="${LPB1:-32}"
 NRELS="${NRELS:-160000000}"
 KEEP="${KEEP:-160}"
-COL_MIN_INDEX="${COL_MIN_INDEX:-2000000}"
-COL_MAX_INDEX="${COL_MAX_INDEX:-320000000}"
 
 # Derive a balanced AxB thread grid for bwc.pl unless BWC_THR is explicitly set
 if [[ -z "${BWC_THR:-}" ]]; then
@@ -51,7 +49,7 @@ fi
 echo "[1/8] freerel + renumber table..."
 if [[ ! -f "$WORK/renumber.gz" || ! -f "$WORK/freerel.gz" ]]; then
     "$BUILD_DIR/sieve/freerel" -poly "$POLY" -renumber "$WORK/renumber.gz" \
-        -lpb0 "$LPB0" -lpb1 "$LPB1" -out "$WORK/freerel.gz" -t "$THREADS"
+        -lpb0 "$LPB0" -lpb1 "$LPB1" -dl -out "$WORK/freerel.gz" -t "$THREADS"
 fi
 echo "$WORK/freerel.gz" >> "$WORK/rels.list"
 
@@ -66,13 +64,12 @@ find "$WORK/dup1" -type f -name '*.gz' | sort > "$WORK/dup1.list"
     -nrels "$NRELS" -dl -filelist "$WORK/dup1.list"
 
 echo "[4/8] purge..."
-"$BUILD_DIR/filter/purge" -out "$WORK/purged.gz" -outdel "$WORK/relsdel.gz" -nrels "$NRELS" \
-    -keep "$KEEP" -col-min-index "$COL_MIN_INDEX" -col-max-index "$COL_MAX_INDEX" \
-    -t "$THREADS" -filelist "$WORK/dup1.list"
+"$BUILD_DIR/filter/purge" -out "$WORK/purged.gz" -outdel "$WORK/relsdel.gz" \
+    -keep "$KEEP" -t "$THREADS" -filelist "$WORK/dup1.list"
 
 echo "[5/8] merge-dl..."
 "$BUILD_DIR/filter/merge-dl" -mat "$WORK/purged.gz" -out "$WORK/history.gz" \
-    -skip 32 -target_density 170 -t "$THREADS"
+    -skip 0 -target_density 170 -t "$THREADS"
 
 echo "[6/8] replay-dl + sm..."
 "$BUILD_DIR/filter/replay-dl" -purged "$WORK/purged.gz" -his "$WORK/history.gz" \
@@ -80,17 +77,20 @@ echo "[6/8] replay-dl + sm..."
 "$BUILD_DIR/filter/sm" -poly "$POLY" -purged "$WORK/purged.gz" -index "$WORK/index.gz" \
     -ell "$ELL" -sm-mode 2019 -t "$THREADS" -out "$WORK/sm.txt"
 
-echo "[7/8] bwc (mod 118-bit r=$ELL, thr=$BWC_THR)..."
+NRHS=$(awk 'NR==1{print $2}' "$WORK/sm.txt")
+BWC_N="${BWC_N:-$NRHS}"
+BWC_M="${BWC_M:-$((2 * NRHS))}"
+
+echo "[7/8] bwc (mod 118-bit r=$ELL, thr=$BWC_THR, nrhs=$NRHS, m=$BWC_M, n=$BWC_N)..."
 "$BUILD_DIR/linalg/bwc/bwc.pl" :complete \
     matrix="$WORK/matrix.bin" rhs="$WORK/sm.txt" prime="$ELL" \
-    thr="$BWC_THR" wdir="$WORK/bwc" m=1 n=1 nullspace=right \
+    thr="$BWC_THR" wdir="$WORK/bwc" m="$BWC_M" n="$BWC_N" nullspace=right \
     interleaving=0
 
 echo "[8/8] reconstructlog-dl..."
-"$BUILD_DIR/filter/reconstructlog-dl" -ell "$ELL" -log "$WORK/bwc/W" \
+"$BUILD_DIR/filter/reconstructlog-dl" -ell "$ELL" -log "$WORK/bwc/K.sols0-1.0.txt" \
     -out "$WORK/cp3_240.dlog" -renumber "$WORK/renumber.gz" \
     -poly "$POLY" -purged "$WORK/purged.gz" -relsdel "$WORK/relsdel.gz" \
-    -ideals "$WORK/ideals.gz" -his "$WORK/history.gz" \
-    -sm "$WORK/sm.txt" -sm-mode 2019 -mt "$THREADS"
+    -ideals "$WORK/ideals.gz" -sm-mode 2019 -mt "$THREADS"
 
 echo "[DONE] Discrete logs written to $WORK/cp3_240.dlog"

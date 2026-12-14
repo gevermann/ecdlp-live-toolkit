@@ -232,7 +232,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not files:
         print("No .rels or .rels.gz files found.", file=sys.stderr)
         return 1
-    res = analyze_shards(files, windows)
+    try:
+        res = analyze_shards(files, windows)
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     print(format_report(res))
     return 0
 

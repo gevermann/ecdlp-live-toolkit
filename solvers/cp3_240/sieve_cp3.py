@@ -29,7 +29,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 HERE = Path(__file__).resolve().parent
 DEFAULT_POLY = HERE / "cp3_240.poly"
 
-# Tuned CP3-240 sieving defaults (I=12 band)
+# Tuned CP3-240 sieving defaults (general I=12; BAND_HIGH_Q uses lambda0=2.90 for q >= 1B)
 DEFAULT_SQSIDE = 1
 DEFAULT_I = 12
 DEFAULT_LIM0 = 4_000_000
@@ -45,12 +45,14 @@ DEFAULT_NCURVES1 = 10
 DEFAULT_BKMULT = "1,1s:1.8"
 DEFAULT_THREADS_PER_WORKER = 2
 
+BAND_BOUNDARIES = (250_000_000, 1_000_000_000)
+
 _PRINT_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
 class SieveBand:
-    """Empirically tuned sieving parameters for a special-q magnitude band."""
+    """Empirically tuned sieving parameters for a special-q magnitude band (sqside=1)."""
     name: str
     log_i: int
     lim0: int
@@ -86,27 +88,40 @@ BAND_HIGH_Q = SieveBand(
 
 def select_q_band(q0: int) -> SieveBand:
     """Select the empirically tuned sieving band for a special-q lower bound q0."""
-    if q0 < 250_000_000:
+    if q0 < BAND_BOUNDARIES[0]:
         return BAND_LOW_Q
-    if q0 < 1_000_000_000:
+    if q0 < BAND_BOUNDARIES[1]:
         return BAND_MID_Q
     return BAND_HIGH_Q
 
 
-def partition_q_ranges(q_start: int, q_end: int, q_step: int) -> List[Tuple[int, int]]:
-    """Partition [q_start, q_end) into [q0, q1) shard intervals of width <= q_step."""
+def partition_q_ranges(q_start: int, q_end: int, q_step: int, split_bands: bool = False) -> List[Tuple[int, int]]:
+    """Partition [q_start, q_end) into [q0, q1) shard intervals of width <= q_step.
+
+    When split_bands=True, intervals are first split at BAND_BOUNDARIES so no
+    shard straddles two different sieving bands.
+    """
     if q_start < 2:
         raise ValueError(f"q_start must be >= 2, got {q_start}")
     if q_end <= q_start:
         raise ValueError(f"q_end ({q_end}) must be > q_start ({q_start})")
     if q_step <= 0:
         raise ValueError(f"q_step must be > 0, got {q_step}")
+
+    cuts = [q_start]
+    if split_bands:
+        for b in BAND_BOUNDARIES:
+            if q_start < b < q_end:
+                cuts.append(b)
+    cuts.append(q_end)
+
     ranges: List[Tuple[int, int]] = []
-    cur = q_start
-    while cur < q_end:
-        nxt = min(cur + q_step, q_end)
-        ranges.append((cur, nxt))
-        cur = nxt
+    for seg_start, seg_end in zip(cuts, cuts[1:]):
+        cur = seg_start
+        while cur < seg_end:
+            nxt = min(cur + q_step, seg_end)
+            ranges.append((cur, nxt))
+            cur = nxt
     return ranges
 
 
@@ -171,6 +186,8 @@ def build_las_cmd(
         raise ValueError(f"threads must be > 0, got {threads}")
     if log_i <= 0 or lim0 <= 0 or lim1 <= 0 or lpb0 <= 0 or lpb1 <= 0 or mfb0 <= 0 or mfb1 <= 0:
         raise ValueError("log_i, lim0/1, lpb0/1, and mfb0/1 must all be positive")
+    if (lambda0 is not None and lambda0 <= 0) or (lambda1 is not None and lambda1 <= 0):
+        raise ValueError("lambda0 and lambda1 must be > 0 when specified")
     if (ncurves0 is not None and ncurves0 <= 0) or (ncurves1 is not None and ncurves1 <= 0):
         raise ValueError("ncurves0 and ncurves1 must be > 0 when specified")
 
@@ -194,18 +211,21 @@ def build_las_cmd(
         cmd.extend(["-lambda0", f"{lambda0:g}"])
     if lambda1 is not None:
         cmd.extend(["-lambda1", f"{lambda1:g}"])
-    if ncurves0 is not None:
-        cmd.extend(["-ncurves0", str(ncurves0)])
-    if ncurves1 is not None:
-        cmd.extend(["-ncurves1", str(ncurves1)])
-    if bkmult:
-        cmd.extend(["-bkmult", bkmult])
+    # CADO las ignores -ncurves0/1 when -file-cofact is supplied
+    if strategy_file is None:
+        if ncurves0 is not None:
+            cmd.extend(["-ncurves0", str(ncurves0)])
+        if ncurves1 is not None:
+            cmd.extend(["-ncurves1", str(ncurves1)])
+    else:
+        cmd.extend(["-file-cofact", str(strategy_file)])
+    clean_bkmult = bkmult.strip() if bkmult is not None else ""
+    if clean_bkmult:
+        cmd.extend(["-bkmult", clean_bkmult])
     if fb0 is not None:
         cmd.extend(["-fb0", str(fb0)])
     if fb1 is not None:
         cmd.extend(["-fb1", str(fb1)])
-    if strategy_file is not None:
-        cmd.extend(["-file-cofact", str(strategy_file)])
     cmd.extend(extra_args)
     return cmd
 
@@ -249,8 +269,9 @@ def ensure_factor_bases(
 ) -> Tuple[Path, Path]:
     """Build or reuse precomputed factor bases fb0/fb1 via CADO `makefb`."""
     makefb_bin = build_dir / "sieve" / "makefb"
-    fb0 = fb_dir / f"cp3_240.roots0.{lim0}.gz"
-    fb1 = fb_dir / f"cp3_240.roots1.{lim1}.gz"
+    stem = poly_path.stem
+    fb0 = fb_dir / f"{stem}.roots0.{lim0}.gz"
+    fb1 = fb_dir / f"{stem}.roots1.{lim1}.gz"
     fb_dir.mkdir(parents=True, exist_ok=True)
     for side, lim, target in ((0, lim0, fb0), (1, lim1, fb1)):
         if target.exists() and target.stat().st_size > 0:
@@ -354,20 +375,20 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--q-end", type=int, required=True, help="End of special-q range (exclusive)")
     p.add_argument("--q-step", type=int, default=100_000, help="Special-q width per shard (default: 100000)")
     p.add_argument("--sqside", type=int, choices=(0, 1), default=DEFAULT_SQSIDE, help="Special-q side (default: 1)")
-    p.add_argument("--auto-band", action="store_true", help="Select (I, lim0/1, mfb0/1, lambda0/1, ncurves, bkmult) per shard from tuned q-bands")
-    p.add_argument("-I", "--log-i", type=int, default=DEFAULT_I, help="Sieve region log-width I (default: 12)")
-    p.add_argument("--lim0", type=int, default=DEFAULT_LIM0, help="Factor base bound side 0 (default: 4000000)")
-    p.add_argument("--lim1", type=int, default=DEFAULT_LIM1, help="Factor base bound side 1 (default: 8000000)")
+    p.add_argument("--auto-band", action="store_true", help="Select (I, lim0/1, mfb0/1, lambda0/1, ncurves, bkmult) per shard from tuned sqside=1 q-bands")
+    p.add_argument("-I", "--log-i", type=int, default=None, help=f"Sieve region log-width I (default: {DEFAULT_I})")
+    p.add_argument("--lim0", type=int, default=None, help=f"Factor base bound side 0 (default: {DEFAULT_LIM0})")
+    p.add_argument("--lim1", type=int, default=None, help=f"Factor base bound side 1 (default: {DEFAULT_LIM1})")
     p.add_argument("--lpb0", type=int, default=DEFAULT_LPB0, help="Large prime bits side 0 (default: 31)")
     p.add_argument("--lpb1", type=int, default=DEFAULT_LPB1, help="Large prime bits side 1 (default: 32)")
-    p.add_argument("--mfb0", type=int, default=DEFAULT_MFB0, help="Cofactor bound bits side 0 (default: 90)")
-    p.add_argument("--mfb1", type=int, default=DEFAULT_MFB1, help="Cofactor bound bits side 1 (default: 93)")
-    p.add_argument("--lambda0", type=float, default=DEFAULT_LAMBDA0, help="Cofactor lambda0 (default: 2.8)")
-    p.add_argument("--lambda1", type=float, default=DEFAULT_LAMBDA1, help="Cofactor lambda1 (default: 2.85)")
-    p.add_argument("--ncurves0", type=int, default=DEFAULT_NCURVES0, help="ECM curves side 0 (default: 10)")
-    p.add_argument("--ncurves1", type=int, default=DEFAULT_NCURVES1, help="ECM curves side 1 (default: 10)")
-    p.add_argument("--bkmult", type=str, default=DEFAULT_BKMULT, help="Bucket allocation multiplier (default: 1,1s:1.8)")
-    p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) // DEFAULT_THREADS_PER_WORKER), help="Concurrent las processes")
+    p.add_argument("--mfb0", type=int, default=None, help=f"Cofactor bound bits side 0 (default: {DEFAULT_MFB0})")
+    p.add_argument("--mfb1", type=int, default=None, help=f"Cofactor bound bits side 1 (default: {DEFAULT_MFB1})")
+    p.add_argument("--lambda0", type=float, default=None, help=f"Cofactor lambda0 (default: {DEFAULT_LAMBDA0})")
+    p.add_argument("--lambda1", type=float, default=None, help=f"Cofactor lambda1 (default: {DEFAULT_LAMBDA1})")
+    p.add_argument("--ncurves0", type=int, default=None, help=f"ECM curves side 0 (default: {DEFAULT_NCURVES0})")
+    p.add_argument("--ncurves1", type=int, default=None, help=f"ECM curves side 1 (default: {DEFAULT_NCURVES1})")
+    p.add_argument("--bkmult", type=str, default=None, help=f"Bucket allocation multiplier (default: {DEFAULT_BKMULT})")
+    p.add_argument("--workers", type=int, default=None, help="Concurrent las processes (default: cpu_count // threads-per-worker; note I=14 uses ~0.6 GB/worker)")
     p.add_argument("--threads-per-worker", type=int, default=DEFAULT_THREADS_PER_WORKER, help="Threads per las process (default: 2)")
     p.add_argument("--precompute-fb", action="store_true", help="Precompute and reuse fb0/fb1 via makefb")
     p.add_argument("--fb-dir", type=Path, default=None, help="Directory for precomputed factor bases (default: out-dir/fb)")
@@ -380,18 +401,51 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     a = parse_args(argv)
-    if a.workers <= 0 or a.threads_per_worker <= 0:
-        print("ERROR: --workers and --threads-per-worker must be > 0", file=sys.stderr)
+    if a.threads_per_worker <= 0:
+        print("ERROR: --threads-per-worker must be > 0", file=sys.stderr)
         return 1
+    workers = a.workers if a.workers is not None else max(1, (os.cpu_count() or 4) // a.threads_per_worker)
+    if workers <= 0:
+        print("ERROR: --workers must be > 0", file=sys.stderr)
+        return 1
+
+    band_overrides = [
+        name for name, val in (
+            ("-I/--log-i", a.log_i), ("--lim0", a.lim0), ("--lim1", a.lim1),
+            ("--mfb0", a.mfb0), ("--mfb1", a.mfb1),
+            ("--lambda0", a.lambda0), ("--lambda1", a.lambda1),
+            ("--ncurves0", a.ncurves0), ("--ncurves1", a.ncurves1),
+            ("--bkmult", a.bkmult),
+        ) if val is not None
+    ]
+    if a.auto_band:
+        if a.sqside != 1:
+            print("ERROR: --auto-band is tuned for --sqside 1 only", file=sys.stderr)
+            return 1
+        if band_overrides:
+            print(f"ERROR: --auto-band cannot be combined with explicit overrides: {', '.join(band_overrides)}", file=sys.stderr)
+            return 1
+
+    log_i = a.log_i if a.log_i is not None else DEFAULT_I
+    lim0 = a.lim0 if a.lim0 is not None else DEFAULT_LIM0
+    lim1 = a.lim1 if a.lim1 is not None else DEFAULT_LIM1
+    mfb0 = a.mfb0 if a.mfb0 is not None else DEFAULT_MFB0
+    mfb1 = a.mfb1 if a.mfb1 is not None else DEFAULT_MFB1
+    lambda0 = a.lambda0 if a.lambda0 is not None else DEFAULT_LAMBDA0
+    lambda1 = a.lambda1 if a.lambda1 is not None else DEFAULT_LAMBDA1
+    ncurves0 = a.ncurves0 if a.ncurves0 is not None else DEFAULT_NCURVES0
+    ncurves1 = a.ncurves1 if a.ncurves1 is not None else DEFAULT_NCURVES1
+    bkmult = a.bkmult if a.bkmult is not None else DEFAULT_BKMULT
+
     if (
-        a.log_i <= 0 or a.lim0 <= 0 or a.lim1 <= 0
-        or a.lpb0 <= 0 or a.lpb1 <= 0 or a.mfb0 <= 0 or a.mfb1 <= 0
-        or a.ncurves0 <= 0 or a.ncurves1 <= 0
+        log_i <= 0 or lim0 <= 0 or lim1 <= 0
+        or a.lpb0 <= 0 or a.lpb1 <= 0 or mfb0 <= 0 or mfb1 <= 0
+        or lambda0 <= 0 or lambda1 <= 0 or ncurves0 <= 0 or ncurves1 <= 0
     ):
-        print("ERROR: -I, --lim0/1, --lpb0/1, --mfb0/1, and --ncurves0/1 must all be > 0", file=sys.stderr)
+        print("ERROR: -I, --lim0/1, --lpb0/1, --mfb0/1, --lambda0/1, and --ncurves0/1 must all be > 0", file=sys.stderr)
         return 1
     try:
-        shards = partition_q_ranges(a.q_start, a.q_end, a.q_step)
+        shards = partition_q_ranges(a.q_start, a.q_end, a.q_step, split_bands=a.auto_band)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
@@ -412,24 +466,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     a.out_dir.mkdir(parents=True, exist_ok=True)
-    total_threads = a.workers * a.threads_per_worker
+    total_threads = workers * a.threads_per_worker
 
     # Resolve per-shard parameters (either explicit CLI flags or --auto-band)
     shard_params: List[Tuple[int, int, int, int, int, int, int, float, float, int, int, str]] = []
-    lim_pairs = set()
+    needed_lim_pairs = set()
     for q0, q1 in shards:
         if a.auto_band:
             b = select_q_band(q0)
-            shard_params.append((q0, q1, b.log_i, b.lim0, b.lim1, b.mfb0, b.mfb1, b.lambda0, b.lambda1, b.ncurves0, b.ncurves1, b.bkmult))
-            lim_pairs.add((b.lim0, b.lim1))
+            p_tup = (q0, q1, b.log_i, b.lim0, b.lim1, b.mfb0, b.mfb1, b.lambda0, b.lambda1, b.ncurves0, b.ncurves1, b.bkmult)
         else:
-            shard_params.append((q0, q1, a.log_i, a.lim0, a.lim1, a.mfb0, a.mfb1, a.lambda0, a.lambda1, a.ncurves0, a.ncurves1, a.bkmult))
-            lim_pairs.add((a.lim0, a.lim1))
+            p_tup = (q0, q1, log_i, lim0, lim1, mfb0, mfb1, lambda0, lambda1, ncurves0, ncurves1, bkmult)
+        shard_params.append(p_tup)
+        final_path = a.out_dir / shard_filename(a.sqside, q0, q1)
+        if not (final_path.exists() and final_path.stat().st_size > 0):
+            needed_lim_pairs.add((p_tup[3], p_tup[4]))
 
     fb_cache: Dict[Tuple[int, int], Tuple[Path, Path]] = {}
     if a.precompute_fb:
         fb_dir = a.fb_dir or (a.out_dir / "fb")
-        for l0, l1 in sorted(lim_pairs):
+        for l0, l1 in sorted(needed_lim_pairs):
             fb_cache[(l0, l1)] = ensure_factor_bases(a.cado_build, a.poly, fb_dir, l0, l1, total_threads, dry_run=a.dry_run)
 
     t_start = time.monotonic()
@@ -437,10 +493,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     done_shards = 0
     skipped_shards = 0
 
-    with ThreadPoolExecutor(max_workers=a.workers) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         futs = []
-        for q0, q1, log_i, lim0, lim1, mfb0, mfb1, lam0, lam1, nc0, nc1, bkm in shard_params:
-            fb0, fb1 = fb_cache.get((lim0, lim1), (None, None))
+        for q0, q1, s_i, s_lim0, s_lim1, s_mfb0, s_mfb1, s_lam0, s_lam1, s_nc0, s_nc1, s_bkm in shard_params:
+            fb0, fb1 = fb_cache.get((s_lim0, s_lim1), (None, None))
             futs.append(
                 pool.submit(
                     _run_one_shard,
@@ -450,18 +506,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     q0,
                     q1,
                     sqside=a.sqside,
-                    log_i=log_i,
-                    lim0=lim0,
-                    lim1=lim1,
+                    log_i=s_i,
+                    lim0=s_lim0,
+                    lim1=s_lim1,
                     lpb0=a.lpb0,
                     lpb1=a.lpb1,
-                    mfb0=mfb0,
-                    mfb1=mfb1,
-                    lambda0=lam0,
-                    lambda1=lam1,
-                    ncurves0=nc0,
-                    ncurves1=nc1,
-                    bkmult=bkm,
+                    mfb0=s_mfb0,
+                    mfb1=s_mfb1,
+                    lambda0=s_lam0,
+                    lambda1=s_lam1,
+                    ncurves0=s_nc0,
+                    ncurves1=s_nc1,
+                    bkmult=s_bkm,
                     threads=a.threads_per_worker,
                     fb0=fb0,
                     fb1=fb1,

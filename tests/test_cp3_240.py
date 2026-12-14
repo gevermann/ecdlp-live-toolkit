@@ -42,6 +42,46 @@ def test_cp3_poly_file_valid():
     assert gcp.is_irred_over_q_monic(f), "poly0 failed irreducibility check over Q"
 
 
+def test_load_cado_logs_reconstructlog_text_format(tmp_path):
+    # Real CADO-NFS reconstructlog-dl text format:
+    #   {idx:x} added column {log}
+    #   {idx:x} bad ideals {log}
+    #   {idx:x} {p:x} {side:d} {r:x|rat} {log:d}
+    #   {idx:x} SM {side:d} {j:d} {log:d}
+    dlog = tmp_path / "cp3_240.dlog"
+    dlog.write_text(
+        "# header comment\n"
+        "0 added column 12345\n"
+        "1 bad ideals 67890\n"
+        "2 11 0 5 111111\n"
+        "3 1f 1 a 222222\n"
+        "4 2 0 rat 333333\n"
+        "5 SM 0 0 444444\n"
+        "6 SM 1 0 555555\n",
+        encoding="ascii",
+    )
+    tbl = s3.load_cado_logs(dlog)
+    assert tbl["logs"][(0, 0x11, 0x5)] == 111111
+    assert tbl["logs"][(1, 0x1F, 0xA)] == 222222
+    assert tbl["logs"][(0, 0x2, -1)] == 333333
+    assert tbl["sm"] == [444444, 555555]
+
+
+def test_run_las_descent_one_error_and_optional_fb(tmp_path):
+    poly = ROOT / "solvers" / "cp3_240" / "cp3_240.poly"
+    ok_res = subprocess.CompletedProcess(args=[], returncode=0, stdout="Taken: 10,3:2,5:7,b\n", stderr="")
+    with mock.patch.object(s3.subprocess, "run", return_value=ok_res) as m_run:
+        rels = s3.run_las_descent_one(1, 1009, 5, poly, None, None, tmp_path / "las_descent")
+        cmd = m_run.call_args[0][0]
+        assert "-fb0" not in cmd and "-fb1" not in cmd
+        assert rels == [(10, 3, [2, 5], [7, 11])]
+
+    fail_res = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="Error: bad flag\n")
+    with mock.patch.object(s3.subprocess, "run", return_value=fail_res):
+        with pytest.raises(RuntimeError):
+            s3.run_las_descent_one(1, 1009, 5, poly, None, None, tmp_path / "las_descent")
+
+
 def test_sieve_cp3_cmd_defaults_and_options(tmp_path):
     las = tmp_path / "las"
     makefb = tmp_path / "makefb"
@@ -60,7 +100,7 @@ def test_sieve_cp3_cmd_defaults_and_options(tmp_path):
 
     cmd = sc.build_las_cmd(
         las, poly, 50_000_000, 50_100_000, out,
-        threads=2, fb0=fb0, fb1=fb1, strategy_file=strat,
+        threads=2, fb0=fb0, fb1=fb1,
         extra_args=["-adjust-strategy", "0"],
     )
     assert cmd[0] == str(las)
@@ -80,13 +120,24 @@ def test_sieve_cp3_cmd_defaults_and_options(tmp_path):
     assert cmd[cmd.index("-bkmult") + 1] == "1,1s:1.8"
     assert cmd[cmd.index("-fb0") + 1] == str(fb0)
     assert cmd[cmd.index("-fb1") + 1] == str(fb1)
-    assert cmd[cmd.index("-file-cofact") + 1] == str(strat)
     assert cmd[-2:] == ["-adjust-strategy", "0"]
 
-    # Adaptive q-band selection
+    # When -file-cofact is supplied, -ncurves0/1 are omitted
+    cmd_strat = sc.build_las_cmd(las, poly, 50_000_000, 50_100_000, out, strategy_file=strat, bkmult="   ")
+    assert cmd_strat[cmd_strat.index("-file-cofact") + 1] == str(strat)
+    assert "-ncurves0" not in cmd_strat and "-ncurves1" not in cmd_strat
+    assert "-bkmult" not in cmd_strat
+
+    # Adaptive q-band selection and boundary splitting
     assert sc.select_q_band(50_000_000) == sc.BAND_LOW_Q
     assert sc.select_q_band(350_000_000) == sc.BAND_MID_Q
     assert sc.select_q_band(1_200_000_000) == sc.BAND_HIGH_Q
+    assert sc.partition_q_ranges(100_000_000, 1_100_000_000, 500_000_000, split_bands=True) == [
+        (100_000_000, 250_000_000),
+        (250_000_000, 750_000_000),
+        (750_000_000, 1_000_000_000),
+        (1_000_000_000, 1_100_000_000),
+    ]
 
     cmd_nolam = sc.build_las_cmd(las, poly, 100, 200, out, lambda0=None, lambda1=None, ncurves0=None, ncurves1=None, bkmult=None)
     assert "-lambda0" not in cmd_nolam and "-lambda1" not in cmd_nolam
@@ -99,6 +150,8 @@ def test_sieve_cp3_cmd_defaults_and_options(tmp_path):
         sc.build_las_cmd(las, poly, 100, 200, out, threads=0)
     with pytest.raises(ValueError):
         sc.build_las_cmd(las, poly, 100, 200, out, ncurves0=0)
+    with pytest.raises(ValueError):
+        sc.build_las_cmd(las, poly, 100, 200, out, lambda0=0.0)
 
 
 def test_sieve_cp3_partition_dry_run_and_atomic_write(tmp_path, capsys):
@@ -131,6 +184,7 @@ def test_sieve_cp3_partition_dry_run_and_atomic_write(tmp_path, capsys):
     assert rc == 0
     captured = capsys.readouterr().out
     assert "makefb" in captured
+    assert "cp3_240.roots0.4000000.gz" in captured
     assert "-q0 100" not in captured
     assert "-q0 200 -q1 300" in captured
 
@@ -138,8 +192,11 @@ def test_sieve_cp3_partition_dry_run_and_atomic_write(tmp_path, capsys):
     assert sc.main(["--cado-build", str(tmp_path), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "100", "--q-end", "200", "--workers", "0", "--dry-run"]) == 1
     assert sc.main(["--cado-build", str(tmp_path), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "200", "--q-end", "100", "--dry-run"]) == 1
     assert sc.main(["--cado-build", str(tmp_path / "missing"), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "100", "--q-end", "200"]) == 1
+    # --auto-band rejects --sqside 0 and conflicting explicit overrides
+    assert sc.main(["--cado-build", str(tmp_path), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "100", "--q-end", "200", "--auto-band", "--sqside", "0", "--dry-run"]) == 1
+    assert sc.main(["--cado-build", str(tmp_path), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "100", "--q-end", "200", "--auto-band", "--lim0", "5000000", "--dry-run"]) == 1
 
-    # Test --auto-band spanning low, mid, and high q bands
+    # Test --auto-band spanning low (I=14), mid (I=13), and high (I=12) q bands via boundary splitting
     rc_auto = sc.main([
         "--cado-build", str(tmp_path / "cado_build"),
         "--poly", str(poly),
@@ -154,7 +211,7 @@ def test_sieve_cp3_partition_dry_run_and_atomic_write(tmp_path, capsys):
     ])
     assert rc_auto == 0
     auto_out = capsys.readouterr().out
-    assert "-I 14" in auto_out and "-I 13" in auto_out
+    assert "-I 14" in auto_out and "-I 13" in auto_out and "-I 12" in auto_out
 
     # Atomic replace on success + temp cleanup on failure
     def _fake_las_ok(cmd, check=True):
@@ -254,6 +311,11 @@ def test_analyze_rels_dedup_windows_and_edge_cases(tmp_path, capsys):
     assert ar.main([str(tmp_path), "--windows", "bad"]) == 1
     assert ar.main([str(tmp_path / "missing")]) == 1
 
+    # Corrupt gzip shard returns rc=1 cleanly in main()
+    bad_gz = tmp_path / "corrupt.rels.gz"
+    bad_gz.write_bytes(b"not a valid gzip stream")
+    assert ar.main([str(bad_gz)]) == 1
+
 
 def test_run_cado_dlp_sh_syntax():
     sh = ROOT / "solvers" / "cp3_240" / "run_cado_dlp.sh"
@@ -262,11 +324,21 @@ def test_run_cado_dlp_sh_syntax():
     text = sh.read_text(encoding="utf-8")
     assert 'LPB0="${LPB0:-31}"' in text
     assert 'LPB1="${LPB1:-32}"' in text
-    assert 'COL_MAX_INDEX="${COL_MAX_INDEX:-320000000}"' in text
-    assert '-outdel "$WORK/relsdel.gz"' in text
-    assert '-relsdel "$WORK/relsdel.gz"' in text
-    assert 'BWC_THR' in text
-    # reconstructlog-dl takes -mt, not -t
+    # freerel must pass -dl for non-monic poly1
+    freerel_block = text.split('sieve/freerel"')[1].split('fi')[0]
+    assert "-dl" in freerel_block
+    # purge must pass -outdel and NOT nonexistent -nrels / -col-min-index / -col-max-index
+    purge_block = text.split('filter/purge"')[1].split('merge-dl')[0]
+    assert '-outdel "$WORK/relsdel.gz"' in purge_block
+    assert "-nrels" not in purge_block and "-col-min-index" not in purge_block and "-col-max-index" not in purge_block
+    # merge-dl must use -skip 0 (not 32) for DLP
+    merge_block = text.split('filter/merge-dl"')[1].split('replay-dl')[0]
+    assert "-skip 0" in merge_block and "-skip 32" not in merge_block
+    # bwc.pl derives m/n from sm.txt NRHS
+    assert "NRHS=" in text and 'm="$BWC_M" n="$BWC_N"' in text
+    # reconstructlog-dl uses K.sols0-1.0.txt, -relsdel, -mt, and NOT -t / -his / -sm
     recon_block = text.split('reconstructlog-dl"')[1]
+    assert 'K.sols0-1.0.txt' in recon_block
+    assert '-relsdel "$WORK/relsdel.gz"' in recon_block
     assert "-mt " in recon_block
-    assert " -t " not in recon_block
+    assert " -t " not in recon_block and " -his " not in recon_block and " -sm " not in recon_block
