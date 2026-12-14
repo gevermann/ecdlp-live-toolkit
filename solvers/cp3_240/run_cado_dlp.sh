@@ -63,7 +63,7 @@ mkdir -p "$WORK/dup1"
 echo "[3/8] dup2..."
 find "$WORK/dup1" -type f -name '*.gz' | sort > "$WORK/dup1.list"
 if [[ -z "$NRELS" ]]; then
-    NRELS=$(gzip -dc "$WORK/dup1/"*.gz | wc -l | tr -d ' ')
+    NRELS=$(while IFS= read -r f; do gzip -dc "$f"; done < "$WORK/dup1.list" | grep -vc '^#' || true)
     if [[ -z "$NRELS" || "$NRELS" -lt 1000000 ]]; then
         NRELS=1000000
     fi

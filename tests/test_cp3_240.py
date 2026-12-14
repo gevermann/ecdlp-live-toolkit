@@ -386,6 +386,9 @@ def test_run_cado_dlp_sh_syntax():
     assert 'LPB1="${LPB1:-32}"' in text
     assert f'ELL="{c3.R}"' in text
     assert 'BWC_SOL="$WORK/bwc/K.sols0-1.0.txt"' in text
+    # Dynamic NRELS reads recursively from dup1.list (not flat dup1/*.gz) and skips # comments
+    assert '"$WORK/dup1/"*.gz' not in text
+    assert '< "$WORK/dup1.list" | grep -vc' in text
     # freerel must pass -dl for non-monic poly1
     freerel_block = text.split('sieve/freerel"')[1].split('fi')[0]
     assert "-dl" in freerel_block

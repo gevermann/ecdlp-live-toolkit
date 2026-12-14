@@ -553,6 +553,7 @@ def descend_ideal_log(
     try:
         added_col = tbl.get("added_column", 0) % R
         rels = descent_fn(side, ell, r_root)
+        saw_cycle = False
         for a, b, p0, p1 in rels:
             # Verify target ideal occurs with multiplicity 1 and matching root r_root on target side
             target_primes = p0 if side == 0 else p1
@@ -578,6 +579,10 @@ def descend_ideal_log(
                             total_other = (total_other + bad_val) % R
                             continue
                     if p_fac >= min_descent_q:
+                        if (s_idx, p_fac, r_sub) in visiting:
+                            saw_cycle = True
+                            ok = False
+                            break
                         val = descend_ideal_log(
                             s_idx, p_fac, r_sub, tbl, descent_fn, sm_eval_fn,
                             max_depth=max_depth - 1, memo=memo, visiting=visiting,
@@ -597,7 +602,8 @@ def descend_ideal_log(
             log_q = (-(total_other + sm_delta)) % R
             memo[key] = log_q
             return log_q
-        if max_depth > failed.get(key, -1):
+        # Only cache failure when not blocked by a cycle in `visiting` (which is path-dependent)
+        if not saw_cycle and max_depth > failed.get(key, -1):
             failed[key] = max_depth
         return None
     finally:
