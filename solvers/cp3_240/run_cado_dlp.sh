@@ -74,8 +74,8 @@ echo "[5/8] merge-dl..."
 echo "[6/8] replay-dl + sm..."
 "$BUILD_DIR/filter/replay-dl" -purged "$WORK/purged.gz" -his "$WORK/history.gz" \
     -index "$WORK/index.gz" -out "$WORK/matrix.bin" -ideals "$WORK/ideals.gz"
-"$BUILD_DIR/filter/sm" -poly "$POLY" -purged "$WORK/purged.gz" -index "$WORK/index.gz" \
-    -ell "$ELL" -sm-mode 2019 -t "$THREADS" -out "$WORK/sm.txt"
+OMP_NUM_THREADS="$THREADS" "$BUILD_DIR/filter/sm" -poly "$POLY" -purged "$WORK/purged.gz" \
+    -index "$WORK/index.gz" -ell "$ELL" -sm-mode 2018 -out "$WORK/sm.txt"
 
 NRHS=$(awk 'NR==1{print $2}' "$WORK/sm.txt")
 BWC_N="${BWC_N:-$NRHS}"
@@ -91,6 +91,6 @@ echo "[8/8] reconstructlog-dl..."
 "$BUILD_DIR/filter/reconstructlog-dl" -ell "$ELL" -log "$WORK/bwc/K.sols0-1.0.txt" \
     -out "$WORK/cp3_240.dlog" -renumber "$WORK/renumber.gz" \
     -poly "$POLY" -purged "$WORK/purged.gz" -relsdel "$WORK/relsdel.gz" \
-    -ideals "$WORK/ideals.gz" -sm-mode 2019 -mt "$THREADS"
+    -ideals "$WORK/ideals.gz" -sm-mode 2018 -mt "$THREADS"
 
 echo "[DONE] Discrete logs written to $WORK/cp3_240.dlog"

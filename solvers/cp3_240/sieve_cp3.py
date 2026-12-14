@@ -136,15 +136,17 @@ def build_makefb_cmd(
     side: int,
     out_path: Path,
     threads: int,
+    maxbits: int = DEFAULT_I,
 ) -> List[str]:
     if side not in (0, 1):
         raise ValueError(f"side must be 0 or 1, got {side}")
-    if lim <= 0 or threads <= 0:
-        raise ValueError("lim and threads must be positive")
+    if lim <= 0 or threads <= 0 or maxbits <= 0:
+        raise ValueError("lim, threads, and maxbits must be positive")
     return [
         str(makefb_bin),
         "-poly", str(poly_path),
         "-lim", str(lim),
+        "-maxbits", str(maxbits),
         "-side", str(side),
         "-t", str(threads),
         "-out", str(out_path),
@@ -265,19 +267,20 @@ def ensure_factor_bases(
     lim0: int,
     lim1: int,
     threads: int,
+    maxbits: int = DEFAULT_I,
     dry_run: bool = False,
 ) -> Tuple[Path, Path]:
     """Build or reuse precomputed factor bases fb0/fb1 via CADO `makefb`."""
     makefb_bin = build_dir / "sieve" / "makefb"
     stem = poly_path.stem
-    fb0 = fb_dir / f"{stem}.roots0.{lim0}.gz"
-    fb1 = fb_dir / f"{stem}.roots1.{lim1}.gz"
+    fb0 = fb_dir / f"{stem}.roots0.{lim0}.b{maxbits}.gz"
+    fb1 = fb_dir / f"{stem}.roots1.{lim1}.b{maxbits}.gz"
     fb_dir.mkdir(parents=True, exist_ok=True)
     for side, lim, target in ((0, lim0, fb0), (1, lim1, fb1)):
         if target.exists() and target.stat().st_size > 0:
             continue
         tmp = target.parent / f"{target.name}.tmp.{os.getpid()}.{threading.get_ident()}.gz"
-        cmd = build_makefb_cmd(makefb_bin, poly_path, lim, side, tmp, threads)
+        cmd = build_makefb_cmd(makefb_bin, poly_path, lim, side, tmp, threads, maxbits=maxbits)
         if dry_run:
             with _PRINT_LOCK:
                 print("[dry-run]", shlex.join(cmd))
@@ -470,7 +473,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Resolve per-shard parameters (either explicit CLI flags or --auto-band)
     shard_params: List[Tuple[int, int, int, int, int, int, int, float, float, int, int, str]] = []
-    needed_lim_pairs = set()
+    needed_fb_keys = set()
     for q0, q1 in shards:
         if a.auto_band:
             b = select_q_band(q0)
@@ -480,13 +483,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         shard_params.append(p_tup)
         final_path = a.out_dir / shard_filename(a.sqside, q0, q1)
         if not (final_path.exists() and final_path.stat().st_size > 0):
-            needed_lim_pairs.add((p_tup[3], p_tup[4]))
+            needed_fb_keys.add((p_tup[3], p_tup[4], p_tup[2]))
 
-    fb_cache: Dict[Tuple[int, int], Tuple[Path, Path]] = {}
+    fb_cache: Dict[Tuple[int, int, int], Tuple[Path, Path]] = {}
     if a.precompute_fb:
         fb_dir = a.fb_dir or (a.out_dir / "fb")
-        for l0, l1 in sorted(needed_lim_pairs):
-            fb_cache[(l0, l1)] = ensure_factor_bases(a.cado_build, a.poly, fb_dir, l0, l1, total_threads, dry_run=a.dry_run)
+        for l0, l1, mb in sorted(needed_fb_keys):
+            fb_cache[(l0, l1, mb)] = ensure_factor_bases(a.cado_build, a.poly, fb_dir, l0, l1, total_threads, maxbits=mb, dry_run=a.dry_run)
 
     t_start = time.monotonic()
     total_rels = 0
@@ -496,7 +499,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futs = []
         for q0, q1, s_i, s_lim0, s_lim1, s_mfb0, s_mfb1, s_lam0, s_lam1, s_nc0, s_nc1, s_bkm in shard_params:
-            fb0, fb1 = fb_cache.get((s_lim0, s_lim1), (None, None))
+            fb0, fb1 = fb_cache.get((s_lim0, s_lim1, s_i), (None, None))
             futs.append(
                 pool.submit(
                     _run_one_shard,

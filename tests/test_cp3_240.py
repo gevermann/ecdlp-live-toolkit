@@ -66,6 +66,25 @@ def test_load_cado_logs_reconstructlog_text_format(tmp_path):
     assert tbl["logs"][(0, 0x2, -1)] == 333333
     assert tbl["sm"] == [444444, 555555]
 
+    # Binary CP3FB01 round-trip preserves r_val == -1 ("rat") sentinel
+    bin_path = tmp_path / "cp3_240.bin"
+    s3.save_binary_logs(tbl, bin_path)
+    tbl2 = s3.load_cado_logs(bin_path)
+    assert tbl2 == tbl
+
+    # Reject out-of-range r_val in save_binary_logs
+    with pytest.raises(ValueError):
+        s3.save_binary_logs({"logs": {(0, 17, 1 << 32): 1}, "sm": []}, tmp_path / "bad.bin")
+
+    # descend_ideal_log rejects relations with mismatched root r_got != r_root
+    # Here ell=17, a=3, b=1 -> r_got=3 != r_root=5
+    bad_rel_called = []
+    def _descent_wrong_root(side, ell, r_root):
+        bad_rel_called.append((side, ell, r_root))
+        return [(3, 1, [2], [17])]
+    assert s3.descend_ideal_log(1, 17, 5, {"logs": {(0, 2, 1): 7}, "sm": []}, _descent_wrong_root, None) is None
+    assert bad_rel_called == [(1, 17, 5)]
+
 
 def test_run_las_descent_one_error_and_optional_fb(tmp_path):
     poly = ROOT / "solvers" / "cp3_240" / "cp3_240.poly"
@@ -91,12 +110,14 @@ def test_sieve_cp3_cmd_defaults_and_options(tmp_path):
     fb1 = tmp_path / "fb1.gz"
     strat = tmp_path / "strat.txt"
 
-    mcmd = sc.build_makefb_cmd(makefb, poly, 20_000_000, 1, fb1, 16)
-    assert mcmd == [str(makefb), "-poly", str(poly), "-lim", "20000000", "-side", "1", "-t", "16", "-out", str(fb1)]
+    mcmd = sc.build_makefb_cmd(makefb, poly, 20_000_000, 1, fb1, 16, maxbits=13)
+    assert mcmd == [str(makefb), "-poly", str(poly), "-lim", "20000000", "-maxbits", "13", "-side", "1", "-t", "16", "-out", str(fb1)]
     with pytest.raises(ValueError):
         sc.build_makefb_cmd(makefb, poly, 20_000_000, 2, fb1, 16)
     with pytest.raises(ValueError):
         sc.build_makefb_cmd(makefb, poly, 0, 0, fb0, 16)
+    with pytest.raises(ValueError):
+        sc.build_makefb_cmd(makefb, poly, 20_000_000, 0, fb0, 16, maxbits=0)
 
     cmd = sc.build_las_cmd(
         las, poly, 50_000_000, 50_100_000, out,
@@ -184,7 +205,8 @@ def test_sieve_cp3_partition_dry_run_and_atomic_write(tmp_path, capsys):
     assert rc == 0
     captured = capsys.readouterr().out
     assert "makefb" in captured
-    assert "cp3_240.roots0.4000000.gz" in captured
+    assert "cp3_240.roots0.4000000.b12.gz" in captured
+    assert "-maxbits 12" in captured
     assert "-q0 100" not in captured
     assert "-q0 200 -q1 300" in captured
 
@@ -334,11 +356,16 @@ def test_run_cado_dlp_sh_syntax():
     # merge-dl must use -skip 0 (not 32) for DLP
     merge_block = text.split('filter/merge-dl"')[1].split('replay-dl')[0]
     assert "-skip 0" in merge_block and "-skip 32" not in merge_block
+    # filter/sm uses OMP_NUM_THREADS and -sm-mode 2018 (NOT -t, which sm rejects)
+    sm_block = text.split('filter/sm"')[1].split('NRHS=')[0]
+    assert "-sm-mode 2018" in sm_block and " -t " not in sm_block
+    assert 'OMP_NUM_THREADS="$THREADS" "$BUILD_DIR/filter/sm"' in text
     # bwc.pl derives m/n from sm.txt NRHS
     assert "NRHS=" in text and 'm="$BWC_M" n="$BWC_N"' in text
-    # reconstructlog-dl uses K.sols0-1.0.txt, -relsdel, -mt, and NOT -t / -his / -sm
+    # reconstructlog-dl uses K.sols0-1.0.txt, -relsdel, -sm-mode 2018, -mt, and NOT -t / -his / -sm
     recon_block = text.split('reconstructlog-dl"')[1]
     assert 'K.sols0-1.0.txt' in recon_block
     assert '-relsdel "$WORK/relsdel.gz"' in recon_block
+    assert "-sm-mode 2018" in recon_block
     assert "-mt " in recon_block
     assert " -t " not in recon_block and " -his " not in recon_block and " -sm " not in recon_block

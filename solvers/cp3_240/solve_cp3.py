@@ -349,8 +349,18 @@ def save_binary_logs(tbl, path):
         w %= R
         out += struct.pack("<QQ", w & ((1 << 64) - 1), w >> 64)
     for (side, p_val, r_val), lv in logs.items():
+        if not (0 <= side <= 255):
+            raise ValueError(f"invalid side {side}")
+        if not (0 <= p_val < (1 << 32)):
+            raise ValueError(f"p_val out of u32 range: {p_val}")
+        if r_val == -1:
+            r_enc = 0xFFFFFFFF
+        elif 0 <= r_val <= p_val and r_val < 0xFFFFFFFF:
+            r_enc = r_val
+        else:
+            raise ValueError(f"r_val out of range for p={p_val}: {r_val}")
         lv %= R
-        out += struct.pack("<B3xIIQQ", side, p_val, r_val & 0xFFFFFFFF, lv & ((1 << 64) - 1), lv >> 64)
+        out += struct.pack("<B3xIIQQ", side, p_val, r_enc, lv & ((1 << 64) - 1), lv >> 64)
     Path(path).write_bytes(bytes(out))
 
 
@@ -372,34 +382,37 @@ def load_binary_logs(path):
         sm.append((lo | (hi << 64)) % R)
         off += 16
     logs = {}
-    for side, p_val, r_val, lo, hi in struct.iter_unpack("<B3xIIQQ", memoryview(data)[off:]):
+    for side, p_val, r_enc, lo, hi in struct.iter_unpack("<B3xIIQQ", memoryview(data)[off:]):
+        r_val = -1 if r_enc == 0xFFFFFFFF else r_enc
         logs[(side, p_val, r_val)] = (lo | (hi << 64)) % R
     return {"logs": logs, "sm": sm}
 
 
 def load_cado_logs(path):
     """Load either CP3FB01 compact binary or CADO-NFS reconstructlog-dl text output."""
-    raw_head = Path(path).read_bytes()[:8]
+    with open(path, "rb") as fh:
+        raw_head = fh.read(8)
     if raw_head == CP3_TABLE_MAGIC:
         return load_binary_logs(path)
     logs = {}
     sm_logs = []
-    for ln in Path(path).read_text().splitlines():
-        ln = ln.strip()
-        if not ln or ln.startswith("#"):
-            continue
-        parts = ln.split()
-        if parts[0] == "SM" or (len(parts) > 1 and parts[1] == "SM"):
-            sm_logs.append(int(parts[-1]) % R)
-        elif len(parts) >= 2 and parts[1].lower() in ("added", "bad"):
-            # Skip CADO-NFS "{idx:x} added column {log}" and "{idx:x} bad ideals {log}" entries
-            continue
-        elif len(parts) >= 5:
-            # CADO-NFS reconstructlog-dl format: "{idx:x} {p:x} {side:d} {r:x|rat} {log:d}"
-            p_val = int(parts[1], 16)
-            side = int(parts[2], 10)
-            r_val = int(parts[3], 16) if parts[3].lower() != "rat" else -1
-            logs[(side, p_val, r_val)] = int(parts[4], 10) % R
+    with open(path, "r", encoding="ascii") as fh:
+        for ln in fh:
+            ln = ln.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            parts = ln.split()
+            if parts[0] == "SM" or (len(parts) > 1 and parts[1] == "SM"):
+                sm_logs.append(int(parts[-1]) % R)
+            elif len(parts) >= 2 and parts[1].lower() in ("added", "bad"):
+                # Skip CADO-NFS "{idx:x} added column {log}" and "{idx:x} bad ideals {log}" entries
+                continue
+            elif len(parts) >= 5:
+                # CADO-NFS reconstructlog-dl format: "{idx:x} {p:x} {side:d} {r:x|rat} {log:d}"
+                p_val = int(parts[1], 16)
+                side = int(parts[2], 10)
+                r_val = int(parts[3], 16) if parts[3].lower() != "rat" else -1
+                logs[(side, p_val, r_val)] = int(parts[4], 10) % R
     return {"logs": logs, "sm": sm_logs}
 
 
@@ -501,9 +514,12 @@ def descend_ideal_log(
     try:
         rels = descent_fn(side, ell, r_root)
         for a, b, p0, p1 in rels:
-            # Verify target ideal occurs with multiplicity 1 on target side
+            # Verify target ideal occurs with multiplicity 1 and matching root r_root on target side
             target_primes = p0 if side == 0 else p1
             if target_primes.count(ell) != 1:
+                continue
+            r_got = ell if b % ell == 0 else (a * pow(b, -1, ell)) % ell
+            if r_got != r_root:
                 continue
             # Resolve every other prime ideal on both sides
             side_sums = [0, 0]
@@ -572,7 +588,8 @@ def selftest(poly_path=None):
     assert parsed == (-12345, 67, [2, 3, 11], [5, 13, 19])
     # Synthetic 2-level descent: q_top (side 1, ell=101) -> q_mid (side 0, ell=97) -> FB {5, 7, 11, 13}
     a1, b1 = 17, 3
-    a2, b2 = 29, 5
+    # Choose (a2, b2) with a2/b2 == a1/b1 (mod 97) so both relations share the exact ideal (0, 97, r)
+    a2, b2 = (17 * pow(3, -1, 97) * 5) % 97, 5
     def _r(a, b, p): return (a * pow(b, -1, p)) % p
     synth_logs = {
         (0, 5, _r(a1, b1, 5)): 111,
