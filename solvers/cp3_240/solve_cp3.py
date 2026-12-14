@@ -283,8 +283,10 @@ def stage5a_lll_lift(z, g_m):
 
 
 def parse_cado_relation_line(line):
-    """Parse a CADO-NFS relation line 'a,b:p0_hex,...:p1_hex,...' -> (a, b, list[int], list[int])."""
+    """Parse a CADO-NFS relation line '[Taken: ]a,b:p0_hex,...:p1_hex,...' -> (a, b, list[int], list[int])."""
     line = line.strip()
+    if line.startswith("Taken:"):
+        line = line[6:].strip()
     if not line or line.startswith("#") or ":" not in line:
         return None
     ab_str, s0_str, s1_str = line.split(":", 2)
@@ -298,7 +300,7 @@ def parse_cado_relation_line(line):
 def run_las_descent_one(
     side, q, r_root, poly_path, fb0_path, fb1_path, las_descent_bin,
     lim0=20_000_000, lim1=20_000_000, lpb0=29, lpb1=30, mfb0=87, mfb1=90,
-    log_i=12, threads=16, timeout_s=60,
+    log_i=13, threads=16, timeout_s=60,
 ):
     """Run CADO-NFS las_descent on a single special-q ideal (side, q, r_root) and return parsed relations."""
     cmd = [
@@ -314,15 +316,20 @@ def run_las_descent_one(
         "-sqside", str(side),
         "-q0", str(q),
         "-rho", str(r_root),
+        "-bkmult", "1,1s:1.4",
         "-allow-largesq",
-        "-exit-early", "1",
+        "-exit-early", "2",
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
     rels = []
+    seen = set()
     for ln in res.stdout.splitlines():
         parsed = parse_cado_relation_line(ln)
         if parsed is not None:
-            rels.append(parsed)
+            key = (parsed[0], parsed[1])
+            if key not in seen:
+                seen.add(key)
+                rels.append(parsed)
     return rels
 
 
@@ -395,6 +402,56 @@ def lookup_ideal_log(tbl, side, ell, a, b):
     else:
         r_val = (a * pow(b, -1, ell)) % ell
     return tbl["logs"].get((side, ell, r_val)), r_val
+
+
+def _bareiss_det(mat):
+    """Exact integer determinant via fraction-free Bareiss elimination."""
+    n = len(mat)
+    M = [list(row) for row in mat]
+    sign = 1
+    prev = 1
+    for k in range(n - 1):
+        if M[k][k] == 0:
+            for r in range(k + 1, n):
+                if M[r][k] != 0:
+                    M[k], M[r] = M[r], M[k]
+                    sign = -sign
+                    break
+            else:
+                return 0
+        piv = M[k][k]
+        for i in range(k + 1, n):
+            for j in range(k + 1, n):
+                M[i][j] = (M[i][j] * piv - M[i][k] * M[k][j]) // prev
+        prev = piv
+    return sign * M[n - 1][n - 1]
+
+
+def poly_resultant(a_poly, b_poly):
+    """Exact integer resultant Res(a_poly, b_poly) via Sylvester matrix (coeffs low-to-high)."""
+    a = list(a_poly)
+    b = list(b_poly)
+    while len(a) > 1 and a[-1] == 0:
+        a.pop()
+    while len(b) > 1 and b[-1] == 0:
+        b.pop()
+    da, db = len(a) - 1, len(b) - 1
+    if da == 0:
+        return a[0] ** db
+    if db == 0:
+        return b[0] ** da
+    n = da + db
+    mat = [[0] * n for _ in range(n)]
+    # Top db rows: shifts of a (high-to-low)
+    a_hi = list(reversed(a))
+    b_hi = list(reversed(b))
+    for i in range(db):
+        for j, c in enumerate(a_hi):
+            mat[i][i + j] = c
+    for i in range(da):
+        for j, c in enumerate(b_hi):
+            mat[db + i][i + j] = c
+    return _bareiss_det(mat)
 
 
 def eval_poly_homog(poly, a, b):
@@ -497,8 +554,13 @@ def selftest(poly_path=None):
     lifts = stage5a_lll_lift(g1_x, g_m)
     assert lifts, "Stage-5A 6D LLL produced no valid lift"
     A_p, B_p, max_bits = lifts[0]
+    # Verify poly_resultant against eval_poly_homog for linear (a - b*x) and Stage-5A degree-2 norm
+    assert abs(poly_resultant([17, -3], f)) == abs(eval_poly_homog(f, 17, 3)), "poly_resultant linear check failed"
+    res_A_g = abs(poly_resultant(A_p, g))
+    res_B_g = abs(poly_resultant(B_p, g))
+    assert res_A_g > 0 and res_B_g > 0
     # Verify relation parser, recursive descent tree (2-level synthetic test), and ECDLP verification
-    parsed = parse_cado_relation_line("-12345,67:2,3,b:5,d,13")
+    parsed = parse_cado_relation_line("Taken: -12345,67:2,3,b:5,d,13")
     assert parsed == (-12345, 67, [2, 3, 11], [5, 13, 19])
     # Synthetic 2-level descent: q_top (side 1, ell=101) -> q_mid (side 0, ell=97) -> FB {5, 7, 11, 13}
     a1, b1 = 17, 3

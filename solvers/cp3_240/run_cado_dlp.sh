@@ -25,35 +25,40 @@ if [[ "$N_FILES" -eq 0 ]]; then
     exit 1
 fi
 
-echo "[1/7] dup1..."
-"$BUILD_DIR/filter/dup1" -prefix "$WORK/dup1" -outfmt .gz -filelist "$WORK/rels.list" -n 1
+echo "[1/8] freerel + renumber table..."
+"$BUILD_DIR/sieve/freerel" -poly "$POLY" -renumber "$WORK/renumber.gz" \
+    -lpb0 "$LPB0" -lpb1 "$LPB1" -out "$WORK/freerel.gz" -t "$THREADS"
 
-echo "[2/7] dup2..."
+echo "[2/8] dup1..."
+"$BUILD_DIR/filter/dup1" -out "$WORK/dup1" -outfmt .gz -filelist "$WORK/rels.list" -n 1
+
+echo "[3/8] dup2..."
 find "$WORK/dup1" -name '*.gz' | sort > "$WORK/dup1.list"
-"$BUILD_DIR/filter/dup2" -poly "$POLY" -nrels 30000000 -dl -filelist "$WORK/dup1.list"
+"$BUILD_DIR/filter/dup2" -poly "$POLY" -renumber "$WORK/renumber.gz" \
+    -nrels 30000000 -dl -filelist "$WORK/dup1.list"
 
-echo "[3/7] purge..."
+echo "[4/8] purge..."
 "$BUILD_DIR/filter/purge" -out "$WORK/purged.gz" -nrels 30000000 \
     -keep 160 -col-min-index 2000000 -col-max-index 60000000 \
     -t "$THREADS" -filelist "$WORK/dup1.list"
 
-echo "[4/7] merge-dl..."
+echo "[5/8] merge-dl..."
 "$BUILD_DIR/filter/merge-dl" -mat "$WORK/purged.gz" -out "$WORK/history.gz" \
     -skip 32 -target_density 170 -t "$THREADS"
 
-echo "[5/7] replay-dl + sm..."
+echo "[6/8] replay-dl + sm..."
 "$BUILD_DIR/filter/replay-dl" -purged "$WORK/purged.gz" -his "$WORK/history.gz" \
     -index "$WORK/index.gz" -out "$WORK/matrix.bin" -ideals "$WORK/ideals.gz"
 "$BUILD_DIR/filter/sm" -poly "$POLY" -purged "$WORK/purged.gz" -index "$WORK/index.gz" \
     -ell "$ELL" -sm-mode 2019 -t "$THREADS" -out "$WORK/sm.txt"
 
-echo "[6/7] bwc (mod 118-bit r=$ELL)..."
+echo "[7/8] bwc (mod 118-bit r=$ELL)..."
 "$BUILD_DIR/linalg/bwc/bwc.pl" :complete \
     matrix="$WORK/matrix.bin" rhs="$WORK/sm.txt" prime="$ELL" \
     thr=8x8 wdir="$WORK/bwc" m=1 n=1 nullspace=right \
     interleaving=0
 
-echo "[7/7] reconstructlog-dl..."
+echo "[8/8] reconstructlog-dl..."
 "$BUILD_DIR/filter/reconstructlog-dl" -ell "$ELL" -log "$WORK/bwc/W" \
     -out "$WORK/cp3_240.dlog" -renumber "$WORK/renumber.gz" \
     -poly "$POLY" -purged "$WORK/purged.gz" -ideals "$WORK/ideals.gz" \
