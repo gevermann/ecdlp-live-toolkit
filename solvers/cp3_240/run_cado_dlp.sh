@@ -16,7 +16,7 @@ THREADS="${5:-$DEFAULT_THREADS}"
 ELL="246479236981074439932377300624096617"
 LPB0="${LPB0:-31}"
 LPB1="${LPB1:-32}"
-NRELS="${NRELS:-160000000}"
+NRELS="${NRELS:-}"
 KEEP="${KEEP:-160}"
 TARGET_DENSITY="${TARGET_DENSITY:-100}"
 
@@ -55,12 +55,21 @@ fi
 echo "$WORK/freerel.gz" >> "$WORK/rels.list"
 
 echo "[2/8] dup1..."
+# Clean dup1 directory so re-runs on the same WORK dir do not mix stale shards
 rm -rf "$WORK/dup1"
 mkdir -p "$WORK/dup1"
 "$BUILD_DIR/filter/dup1" -prefix dup1 -out "$WORK/dup1" -mkdir -filelist "$WORK/rels.list" -n 1
 
 echo "[3/8] dup2..."
 find "$WORK/dup1" -type f -name '*.gz' | sort > "$WORK/dup1.list"
+if [[ -z "$NRELS" ]]; then
+    NRELS=$(gzip -dc "$WORK/dup1/"*.gz | wc -l | tr -d ' ')
+    if [[ -z "$NRELS" || "$NRELS" -lt 1000000 ]]; then
+        NRELS=1000000
+    fi
+fi
+echo "[cp3-240] dup2 -nrels $NRELS (overwrites dup1/*.gz in-place)"
+# By default dup2 overwrites its input files in-place (dup2.cpp), so purge reads deduplicated files from dup1.list
 "$BUILD_DIR/filter/dup2" -poly "$POLY" -renumber "$WORK/renumber.gz" \
     -nrels "$NRELS" -dl -filelist "$WORK/dup1.list"
 
@@ -78,7 +87,15 @@ echo "[6/8] replay-dl + sm..."
 OMP_NUM_THREADS="$THREADS" "$BUILD_DIR/filter/sm" -poly "$POLY" -purged "$WORK/purged.gz" \
     -index "$WORK/index.gz" -ell "$ELL" -sm-mode 2018 -out "$WORK/sm.txt"
 
+if [[ ! -s "$WORK/sm.txt" ]]; then
+    echo "ERROR: $WORK/sm.txt is missing or empty" >&2
+    exit 1
+fi
 NRHS=$(awk 'NR==1{print $2}' "$WORK/sm.txt")
+if [[ -z "$NRHS" || ! "$NRHS" =~ ^[0-9]+$ || "$NRHS" -le 0 ]]; then
+    echo "ERROR: could not parse positive NRHS from $WORK/sm.txt header" >&2
+    exit 1
+fi
 BWC_N="${BWC_N:-$NRHS}"
 BWC_M="${BWC_M:-$((2 * NRHS))}"
 
@@ -88,8 +105,14 @@ echo "[7/8] bwc (mod 118-bit r=$ELL, thr=$BWC_THR, nrhs=$NRHS, m=$BWC_M, n=$BWC_
     thr="$BWC_THR" wdir="$WORK/bwc" m="$BWC_M" n="$BWC_N" nullspace=right \
     interleaving=0
 
+BWC_SOL="$WORK/bwc/K.sols0-1.0.txt"
+if [[ ! -s "$BWC_SOL" ]]; then
+    echo "ERROR: expected BWC solution vector $BWC_SOL is missing or empty" >&2
+    exit 1
+fi
+
 echo "[8/8] reconstructlog-dl..."
-"$BUILD_DIR/filter/reconstructlog-dl" -ell "$ELL" -log "$WORK/bwc/K.sols0-1.0.txt" \
+"$BUILD_DIR/filter/reconstructlog-dl" -ell "$ELL" -log "$BWC_SOL" \
     -out "$WORK/cp3_240.dlog" -renumber "$WORK/renumber.gz" \
     -poly "$POLY" -purged "$WORK/purged.gz" -relsdel "$WORK/relsdel.gz" \
     -ideals "$WORK/ideals.gz" -sm-mode 2018 -mt "$THREADS"

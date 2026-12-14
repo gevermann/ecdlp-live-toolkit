@@ -91,7 +91,22 @@ def test_load_cado_logs_reconstructlog_text_format(tmp_path):
     assert s3.descend_ideal_log(1, 17, 5, {"logs": {(0, 2, 1): 7}, "sm": []}, _descent_wrong_root, None) is None
     assert bad_rel_called == [(1, 17, 5)]
 
-    # Verify min_descent_q blocks recursion on small unresolved bad-ideal prime (p=3 < 100)
+    # Verify descend_ideal_log raises ValueError when tbl["sm"] is non-empty and sm_eval_fn is None
+    with pytest.raises(ValueError):
+        s3.descend_ideal_log(1, 17, 5, {"logs": {}, "sm": [123]}, _descent_wrong_root, sm_eval_fn=None)
+
+    # Verify depth-aware failure memoization avoids retrying a failing sub-ideal
+    fail_calls = []
+    def _descent_repeat_fail(side, ell, r_root):
+        fail_calls.append(ell)
+        if ell == 2003:
+            # Two relations both depending on the same failing sub-ideal 1009 (a/b = 5 mod 1009)
+            return [(5, 1, [1009], [2003]), (5 + 2003 * 1009, 1, [1009], [2003])]
+        return []
+    assert s3.descend_ideal_log(1, 2003, 5, {"logs": {}, "sm": []}, _descent_repeat_fail, None, max_depth=3) is None
+    assert fail_calls.count(1009) == 1, f"expected 1009 to be tried once, got {fail_calls}"
+
+    # Verify min_descent_q blocks recursion on small unresolved bad-ideal prime (p=3 < 1000 default)
     rec_calls = []
     def _descent_small_bad(side, ell, r_root):
         rec_calls.append(ell)
@@ -369,6 +384,8 @@ def test_run_cado_dlp_sh_syntax():
     text = sh.read_text(encoding="utf-8")
     assert 'LPB0="${LPB0:-31}"' in text
     assert 'LPB1="${LPB1:-32}"' in text
+    assert f'ELL="{c3.R}"' in text
+    assert 'BWC_SOL="$WORK/bwc/K.sols0-1.0.txt"' in text
     # freerel must pass -dl for non-monic poly1
     freerel_block = text.split('sieve/freerel"')[1].split('fi')[0]
     assert "-dl" in freerel_block
@@ -387,9 +404,9 @@ def test_run_cado_dlp_sh_syntax():
     assert 'OMP_NUM_THREADS="$THREADS" "$BUILD_DIR/filter/sm"' in text
     # bwc.pl derives m/n from sm.txt NRHS
     assert "NRHS=" in text and 'm="$BWC_M" n="$BWC_N"' in text
-    # reconstructlog-dl uses K.sols0-1.0.txt, -relsdel, -sm-mode 2018, -mt, and NOT -t / -his / -sm
+    # reconstructlog-dl uses BWC_SOL (K.sols0-1.0.txt), -relsdel, -sm-mode 2018, -mt, and NOT -t / -his / -sm
     recon_block = text.split('reconstructlog-dl"')[1]
-    assert 'K.sols0-1.0.txt' in recon_block
+    assert '"$BWC_SOL"' in recon_block
     assert '-relsdel "$WORK/relsdel.gz"' in recon_block
     assert "-sm-mode 2018" in recon_block
     assert "-mt " in recon_block

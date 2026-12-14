@@ -306,9 +306,14 @@ def parse_cado_relation_line(line):
 def run_las_descent_one(
     side, q, r_root, poly_path, fb0_path, fb1_path, las_descent_bin,
     lim0=20_000_000, lim1=20_000_000, lpb0=31, lpb1=32, mfb0=93, mfb1=96,
-    log_i=13, threads=16, timeout_s=60,
+    log_i=13, threads=16, timeout_s=120,
 ):
-    """Run CADO-NFS las_descent on a single special-q ideal (side, q, r_root) and return parsed relations."""
+    """Run CADO-NFS las_descent on a single special-q ideal (side, q, r_root) and return parsed relations.
+
+    Note: descent intentionally uses larger (I=13, lim=20M) than bulk sieving (I=12, lim=4M/8M)
+    because it targets a single large special-q with -exit-early 2 and writes Taken: relations to stdout
+    when -out is omitted.
+    """
     cmd = [
         str(las_descent_bin),
         "-poly", str(poly_path),
@@ -381,7 +386,7 @@ def save_binary_logs(tbl, path):
 
 
 def load_binary_logs(path):
-    """Load CP3FB02 compact binary log table (40x faster than parsing CADO text output)."""
+    """Load CP3FB02 compact binary log table."""
     data = Path(path).read_bytes()
     if len(data) < 56 or data[:8] != CP3_TABLE_MAGIC:
         raise ValueError(f"invalid CP3FB02 magic in {path}")
@@ -516,7 +521,8 @@ def eval_poly_homog(poly, a, b):
 
 def descend_ideal_log(
     side, ell, r_root, tbl, descent_fn, sm_eval_fn=None,
-    max_depth=4, memo=None, visiting=None, bad_ideal_fn=None, min_descent_q=2,
+    max_depth=4, memo=None, visiting=None, failed=None,
+    bad_ideal_fn=None, min_descent_q=1000,
 ):
     """Recursively compute log(side, ell, r_root) mod R using tbl + descent_fn.
 
@@ -524,16 +530,23 @@ def descend_ideal_log(
     where (a - b*x) is divisible by the target ideal (side, ell, r_root).
     Follows CADO-NFS additive-zero DLP convention (side-1 virtual logs already negated):
       added_column + sum_{I on side 0} log(I) + sum_{J on side 1} log(J) + SM(a,b) == 0 (mod R).
+    Raises ValueError if tbl["sm"] is non-empty and sm_eval_fn is None.
     """
+    if tbl.get("sm") and sm_eval_fn is None:
+        raise ValueError("tbl['sm'] is non-empty; pass sm_eval_fn to descend_ideal_log")
     if memo is None:
         memo = {}
     if visiting is None:
         visiting = set()
+    if failed is None:
+        failed = {}
     key = (side, ell, r_root)
     if key in tbl["logs"]:
         return tbl["logs"][key]
     if key in memo:
         return memo[key]
+    if failed.get(key, -1) >= max_depth:
+        return None
     if max_depth <= 0 or key in visiting:
         return None
     visiting.add(key)
@@ -568,7 +581,7 @@ def descend_ideal_log(
                         val = descend_ideal_log(
                             s_idx, p_fac, r_sub, tbl, descent_fn, sm_eval_fn,
                             max_depth=max_depth - 1, memo=memo, visiting=visiting,
-                            bad_ideal_fn=bad_ideal_fn, min_descent_q=min_descent_q,
+                            failed=failed, bad_ideal_fn=bad_ideal_fn, min_descent_q=min_descent_q,
                         )
                         if val is not None:
                             total_other = (total_other + mult * val) % R
@@ -584,6 +597,8 @@ def descend_ideal_log(
             log_q = (-(total_other + sm_delta)) % R
             memo[key] = log_q
             return log_q
+        if max_depth > failed.get(key, -1):
+            failed[key] = max_depth
         return None
     finally:
         visiting.remove(key)
@@ -631,12 +646,13 @@ def selftest(poly_path=None):
         (0, 11, _r(a2, b2, 11)): 333,
         (1, 13, _r(a2, b2, 13)): 444,
     }
-    # CADO-NFS additive-zero convention: added_column + sum(side 0) + sum(side 1) == 0 (mod R)
-    # Relation 2 (q_mid=97 on side 0): added_col + log(97) + log(11) + log(13) == 0
-    # Relation 1 (q_top=101 on side 1): added_col + log(97) + log(5) + log(101) + log(7) == 0
+    # CADO-NFS additive-zero convention: added_column + sum(side 0) + sum(side 1) + sm_delta == 0 (mod R)
+    # Relation 2 (q_mid=97 on side 0): added_col + log(97) + log(11) + log(13) + sm(a2,b2) == 0
+    # Relation 1 (q_top=101 on side 1): added_col + log(97) + log(5) + log(101) + log(7) + sm(a1,b1) == 0
     added_col_test = 55
-    expected_mid = (-(added_col_test + 333 + 444)) % R
-    expected_top = (-(added_col_test + expected_mid + 111 + 222)) % R
+    sm_fn = lambda a, b: (7 * a + 13 * b) % R
+    expected_mid = (-(added_col_test + 333 + 444 + sm_fn(a2, b2))) % R
+    expected_top = (-(added_col_test + expected_mid + 111 + 222 + sm_fn(a1, b1))) % R
     def _mock_descent(s, q, r_root):
         if (s, q) == (1, 101):
             return [(a1, b1, [97, 5], [101, 7])]
@@ -644,16 +660,17 @@ def selftest(poly_path=None):
             return [(a2, b2, [97, 11], [13])]
         return []
     synth_tbl = {"logs": synth_logs, "sm": [999, 888], "added_column": added_col_test, "bad_ideals": [777]}
-    got_top = descend_ideal_log(1, 101, _r(a1, b1, 101), synth_tbl, _mock_descent)
+    got_top = descend_ideal_log(1, 101, _r(a1, b1, 101), synth_tbl, _mock_descent, sm_eval_fn=sm_fn, min_descent_q=2)
     assert got_top == expected_top, f"2-level descent mismatch: {got_top} != {expected_top}"
-    # Verify CP3FB02 compact binary log table round-trip + truncation rejection
-    with tempfile.NamedTemporaryFile(suffix=".bin") as tf:
-        save_binary_logs(synth_tbl, tf.name)
-        loaded = load_cado_logs(tf.name)
+    # Verify CP3FB02 compact binary log table round-trip + truncation rejection (Windows-safe temp dir)
+    with tempfile.TemporaryDirectory() as td:
+        bin_f = Path(td) / "cp3_test.bin"
+        save_binary_logs(synth_tbl, bin_f)
+        loaded = load_cado_logs(bin_f)
         assert loaded == synth_tbl, "CP3FB02 round-trip failed"
-        Path(tf.name).write_bytes(Path(tf.name).read_bytes()[:-4])
+        bin_f.write_bytes(bin_f.read_bytes()[:-4])
         try:
-            load_binary_logs(tf.name)
+            load_binary_logs(bin_f)
             raise AssertionError("truncated CP3FB02 did not raise ValueError")
         except ValueError:
             pass
