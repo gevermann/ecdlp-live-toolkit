@@ -8,6 +8,7 @@ Bridges:
   - CADO-NFS reconstructlog-dl log table loader + individual-log verification harness
 """
 import argparse
+from collections import Counter
 from fractions import Fraction
 import struct
 import subprocess
@@ -547,26 +548,33 @@ def descend_ideal_log(
             r_got = ell if b % ell == 0 else (a * pow(b, -1, ell)) % ell
             if r_got != r_root:
                 continue
-            # Resolve every other prime ideal on both sides
+            # Resolve every other prime ideal on both sides (grouped by multiplicity for bad_ideal_fn)
             total_other = added_col
             ok = True
             for s_idx, plist in ((0, p0), (1, p1)):
-                for p_fac in plist:
+                for p_fac, mult in Counter(plist).items():
                     if s_idx == side and p_fac == ell:
                         continue
                     val, r_sub = lookup_ideal_log(tbl, s_idx, p_fac, a, b)
-                    if val is None and bad_ideal_fn is not None:
-                        val = bad_ideal_fn(s_idx, p_fac, a, b)
-                    if val is None and p_fac >= min_descent_q:
+                    if val is not None:
+                        total_other = (total_other + mult * val) % R
+                        continue
+                    if bad_ideal_fn is not None:
+                        bad_val = bad_ideal_fn(s_idx, p_fac, mult, a, b)
+                        if bad_val is not None:
+                            total_other = (total_other + bad_val) % R
+                            continue
+                    if p_fac >= min_descent_q:
                         val = descend_ideal_log(
                             s_idx, p_fac, r_sub, tbl, descent_fn, sm_eval_fn,
                             max_depth=max_depth - 1, memo=memo, visiting=visiting,
                             bad_ideal_fn=bad_ideal_fn, min_descent_q=min_descent_q,
                         )
-                    if val is None:
-                        ok = False
-                        break
-                    total_other = (total_other + val) % R
+                        if val is not None:
+                            total_other = (total_other + mult * val) % R
+                            continue
+                    ok = False
+                    break
                 if not ok:
                     break
             if not ok:
@@ -651,7 +659,7 @@ def selftest(poly_path=None):
             pass
     k_test = 0xCAFEBABE123456789ABCDEF % R
     assert verify_ecdlp_solution(k_test, c3.ec_mul(k_test, (c3.GX, c3.GY)))
-    print(f"[PASS] CP3-240 psi cache, incremental 6D LLL, 2-level descent, CP3FB01 binary & verify verified!")
+    print(f"[PASS] CP3-240 psi cache, incremental 6D LLL, 2-level descent, CP3FB02 binary & verify verified!")
     print(f"       w0 in F_p[x]/(poly1) verified multiplicative; mapped e_r(G, T)^R == 1")
     print(f"       Stage-5A 6D LLL max|coeff| = {max_bits} bits (~p^(1/2) = 120 bits)")
 

@@ -95,9 +95,18 @@ def test_load_cado_logs_reconstructlog_text_format(tmp_path):
     rec_calls = []
     def _descent_small_bad(side, ell, r_root):
         rec_calls.append(ell)
-        return [(5, 1, [3], [17])]
+        return [(5, 1, [3, 3], [17])]
     assert s3.descend_ideal_log(1, 17, 5, {"logs": {}, "sm": []}, _descent_small_bad, None, min_descent_q=100) is None
     assert rec_calls == [17]
+
+    # Verify bad_ideal_fn receives grouped multiplicity mult=2 once (not called twice with mult=1)
+    bad_calls = []
+    def _bad_fn(s_idx, p_fac, mult, a, b):
+        bad_calls.append((s_idx, p_fac, mult, a, b))
+        return 1234 if (s_idx, p_fac, mult) == (0, 3, 2) else None
+    got_bad = s3.descend_ideal_log(1, 17, 5, {"logs": {}, "sm": [], "added_column": 10}, _descent_small_bad, None, bad_ideal_fn=_bad_fn, min_descent_q=100)
+    assert bad_calls == [(0, 3, 2, 5, 1)]
+    assert got_bad == (-(10 + 1234)) % s3.R
 
 
 def test_run_las_descent_one_error_and_optional_fb(tmp_path):
