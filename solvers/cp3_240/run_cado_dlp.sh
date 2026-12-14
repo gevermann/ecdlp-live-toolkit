@@ -18,6 +18,7 @@ LPB0="${LPB0:-31}"
 LPB1="${LPB1:-32}"
 NRELS="${NRELS:-160000000}"
 KEEP="${KEEP:-160}"
+TARGET_DENSITY="${TARGET_DENSITY:-100}"
 
 # Derive a balanced AxB thread grid for bwc.pl unless BWC_THR is explicitly set
 if [[ -z "${BWC_THR:-}" ]]; then
@@ -69,7 +70,7 @@ echo "[4/8] purge..."
 
 echo "[5/8] merge-dl..."
 "$BUILD_DIR/filter/merge-dl" -mat "$WORK/purged.gz" -out "$WORK/history.gz" \
-    -skip 0 -target_density 170 -t "$THREADS"
+    -skip 0 -target_density "$TARGET_DENSITY" -t "$THREADS"
 
 echo "[6/8] replay-dl + sm..."
 "$BUILD_DIR/filter/replay-dl" -purged "$WORK/purged.gz" -his "$WORK/history.gz" \

@@ -65,25 +65,39 @@ def test_load_cado_logs_reconstructlog_text_format(tmp_path):
     assert tbl["logs"][(1, 0x1F, 0xA)] == 222222
     assert tbl["logs"][(0, 0x2, -1)] == 333333
     assert tbl["sm"] == [444444, 555555]
+    assert tbl["added_column"] == 12345
+    assert tbl["bad_ideals"] == [67890]
 
-    # Binary CP3FB01 round-trip preserves r_val == -1 ("rat") sentinel
+    # Binary CP3FB02 round-trip preserves r_val == -1 ("rat"), added_column, and bad_ideals
     bin_path = tmp_path / "cp3_240.bin"
     s3.save_binary_logs(tbl, bin_path)
     tbl2 = s3.load_cado_logs(bin_path)
     assert tbl2 == tbl
+
+    # parse_cado_relation_line ignores non-relation diagnostic lines with colons
+    assert s3.parse_cado_relation_line("Warning: bucket near full") is None
+    assert s3.parse_cado_relation_line("Error: invalid: line") is None
 
     # Reject out-of-range r_val in save_binary_logs
     with pytest.raises(ValueError):
         s3.save_binary_logs({"logs": {(0, 17, 1 << 32): 1}, "sm": []}, tmp_path / "bad.bin")
 
     # descend_ideal_log rejects relations with mismatched root r_got != r_root
-    # Here ell=17, a=3, b=1 -> r_got=3 != r_root=5
+    # and respects min_descent_q (never recursing on tiny unresolved primes)
     bad_rel_called = []
     def _descent_wrong_root(side, ell, r_root):
         bad_rel_called.append((side, ell, r_root))
         return [(3, 1, [2], [17])]
     assert s3.descend_ideal_log(1, 17, 5, {"logs": {(0, 2, 1): 7}, "sm": []}, _descent_wrong_root, None) is None
     assert bad_rel_called == [(1, 17, 5)]
+
+    # Verify min_descent_q blocks recursion on small unresolved bad-ideal prime (p=3 < 100)
+    rec_calls = []
+    def _descent_small_bad(side, ell, r_root):
+        rec_calls.append(ell)
+        return [(5, 1, [3], [17])]
+    assert s3.descend_ideal_log(1, 17, 5, {"logs": {}, "sm": []}, _descent_small_bad, None, min_descent_q=100) is None
+    assert rec_calls == [17]
 
 
 def test_run_las_descent_one_error_and_optional_fb(tmp_path):
@@ -353,9 +367,11 @@ def test_run_cado_dlp_sh_syntax():
     purge_block = text.split('filter/purge"')[1].split('merge-dl')[0]
     assert '-outdel "$WORK/relsdel.gz"' in purge_block
     assert "-nrels" not in purge_block and "-col-min-index" not in purge_block and "-col-max-index" not in purge_block
-    # merge-dl must use -skip 0 (not 32) for DLP
+    # merge-dl must use -skip 0 (not 32) and DLP target_density default 100
+    assert 'TARGET_DENSITY="${TARGET_DENSITY:-100}"' in text
     merge_block = text.split('filter/merge-dl"')[1].split('replay-dl')[0]
     assert "-skip 0" in merge_block and "-skip 32" not in merge_block
+    assert '-target_density "$TARGET_DENSITY"' in merge_block
     # filter/sm uses OMP_NUM_THREADS and -sm-mode 2018 (NOT -t, which sm rejects)
     sm_block = text.split('filter/sm"')[1].split('NRHS=')[0]
     assert "-sm-mode 2018" in sm_block and " -t " not in sm_block
