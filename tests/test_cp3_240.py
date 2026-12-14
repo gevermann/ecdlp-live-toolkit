@@ -60,34 +60,45 @@ def test_sieve_cp3_cmd_defaults_and_options(tmp_path):
 
     cmd = sc.build_las_cmd(
         las, poly, 50_000_000, 50_100_000, out,
-        threads=8, fb0=fb0, fb1=fb1, strategy_file=strat,
-        extra_args=["-bkmult", "1,1s:1.2"],
+        threads=2, fb0=fb0, fb1=fb1, strategy_file=strat,
+        extra_args=["-adjust-strategy", "0"],
     )
     assert cmd[0] == str(las)
     # Tuned CP3-240 sieving defaults
     assert cmd[cmd.index("-sqside") + 1] == "1"
     assert cmd[cmd.index("-I") + 1] == "12"
-    assert cmd[cmd.index("-lim0") + 1] == "20000000"
-    assert cmd[cmd.index("-lim1") + 1] == "20000000"
+    assert cmd[cmd.index("-lim0") + 1] == "4000000"
+    assert cmd[cmd.index("-lim1") + 1] == "8000000"
     assert cmd[cmd.index("-lpb0") + 1] == "31"
     assert cmd[cmd.index("-lpb1") + 1] == "32"
-    assert cmd[cmd.index("-mfb0") + 1] == "93"
-    assert cmd[cmd.index("-mfb1") + 1] == "96"
-    assert cmd[cmd.index("-lambda0") + 1] == "2.5"
-    assert cmd[cmd.index("-lambda1") + 1] == "3.1"
+    assert cmd[cmd.index("-mfb0") + 1] == "90"
+    assert cmd[cmd.index("-mfb1") + 1] == "93"
+    assert cmd[cmd.index("-lambda0") + 1] == "2.8"
+    assert cmd[cmd.index("-lambda1") + 1] == "2.85"
+    assert cmd[cmd.index("-ncurves0") + 1] == "10"
+    assert cmd[cmd.index("-ncurves1") + 1] == "10"
+    assert cmd[cmd.index("-bkmult") + 1] == "1,1s:1.8"
     assert cmd[cmd.index("-fb0") + 1] == str(fb0)
     assert cmd[cmd.index("-fb1") + 1] == str(fb1)
     assert cmd[cmd.index("-file-cofact") + 1] == str(strat)
-    assert cmd[-2:] == ["-bkmult", "1,1s:1.2"]
+    assert cmd[-2:] == ["-adjust-strategy", "0"]
 
-    cmd_nolam = sc.build_las_cmd(las, poly, 100, 200, out, lambda0=None, lambda1=None)
+    # Adaptive q-band selection
+    assert sc.select_q_band(50_000_000) == sc.BAND_LOW_Q
+    assert sc.select_q_band(350_000_000) == sc.BAND_MID_Q
+    assert sc.select_q_band(1_200_000_000) == sc.BAND_HIGH_Q
+
+    cmd_nolam = sc.build_las_cmd(las, poly, 100, 200, out, lambda0=None, lambda1=None, ncurves0=None, ncurves1=None, bkmult=None)
     assert "-lambda0" not in cmd_nolam and "-lambda1" not in cmd_nolam
+    assert "-ncurves0" not in cmd_nolam and "-bkmult" not in cmd_nolam
     with pytest.raises(ValueError):
         sc.build_las_cmd(las, poly, 100, 200, out, sqside=2)
     with pytest.raises(ValueError):
         sc.build_las_cmd(las, poly, 200, 200, out)
     with pytest.raises(ValueError):
         sc.build_las_cmd(las, poly, 100, 200, out, threads=0)
+    with pytest.raises(ValueError):
+        sc.build_las_cmd(las, poly, 100, 200, out, ncurves0=0)
 
 
 def test_sieve_cp3_partition_dry_run_and_atomic_write(tmp_path, capsys):
@@ -128,6 +139,23 @@ def test_sieve_cp3_partition_dry_run_and_atomic_write(tmp_path, capsys):
     assert sc.main(["--cado-build", str(tmp_path), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "200", "--q-end", "100", "--dry-run"]) == 1
     assert sc.main(["--cado-build", str(tmp_path / "missing"), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "100", "--q-end", "200"]) == 1
 
+    # Test --auto-band spanning low, mid, and high q bands
+    rc_auto = sc.main([
+        "--cado-build", str(tmp_path / "cado_build"),
+        "--poly", str(poly),
+        "--out-dir", str(out_dir),
+        "--q-start", "100000000",
+        "--q-end", "1100000000",
+        "--q-step", "500000000",
+        "--workers", "1",
+        "--auto-band",
+        "--precompute-fb",
+        "--dry-run",
+    ])
+    assert rc_auto == 0
+    auto_out = capsys.readouterr().out
+    assert "-I 14" in auto_out and "-I 13" in auto_out
+
     # Atomic replace on success + temp cleanup on failure
     def _fake_las_ok(cmd, check=True):
         out_p = Path(cmd[cmd.index("-out") + 1])
@@ -138,9 +166,10 @@ def test_sieve_cp3_partition_dry_run_and_atomic_write(tmp_path, capsys):
     with mock.patch.object(sc.subprocess, "run", side_effect=_fake_las_ok):
         q0, q1, rels, _, skipped = sc._run_one_shard(
             tmp_path / "las", poly, out_dir, 200, 300,
-            sqside=1, log_i=12, lim0=20_000_000, lim1=20_000_000,
-            lpb0=31, lpb1=32, mfb0=93, mfb1=96, lambda0=2.5, lambda1=3.1,
-            threads=4, fb0=None, fb1=None, strategy_file=None, extra_args=(), dry_run=False,
+            sqside=1, log_i=12, lim0=4_000_000, lim1=8_000_000,
+            lpb0=31, lpb1=32, mfb0=90, mfb1=93, lambda0=2.8, lambda1=2.85,
+            ncurves0=10, ncurves1=10, bkmult="1,1s:1.8",
+            threads=2, fb0=None, fb1=None, strategy_file=None, extra_args=(), dry_run=False,
         )
     assert (q0, q1, rels, skipped) == (200, 300, 2, False)
     assert (out_dir / sc.shard_filename(1, 200, 300)).exists()
@@ -155,9 +184,10 @@ def test_sieve_cp3_partition_dry_run_and_atomic_write(tmp_path, capsys):
         with pytest.raises(subprocess.CalledProcessError):
             sc._run_one_shard(
                 tmp_path / "las", poly, out_dir, 300, 400,
-                sqside=1, log_i=12, lim0=20_000_000, lim1=20_000_000,
-                lpb0=31, lpb1=32, mfb0=93, mfb1=96, lambda0=2.5, lambda1=3.1,
-                threads=4, fb0=None, fb1=None, strategy_file=None, extra_args=(), dry_run=False,
+                sqside=1, log_i=12, lim0=4_000_000, lim1=8_000_000,
+                lpb0=31, lpb1=32, mfb0=90, mfb1=93, lambda0=2.8, lambda1=2.85,
+                ncurves0=10, ncurves1=10, bkmult="1,1s:1.8",
+                threads=2, fb0=None, fb1=None, strategy_file=None, extra_args=(), dry_run=False,
             )
     assert not (out_dir / sc.shard_filename(1, 300, 400)).exists()
     assert not list(out_dir.glob("*.tmp.*"))

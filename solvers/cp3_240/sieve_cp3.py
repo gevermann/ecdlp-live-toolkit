@@ -3,8 +3,11 @@
 
 Tuned defaults for CP3-240 (k=3, Conjugation deg 6/3, 720-bit F_{p^3}^*):
   - Single-side special-q (sqside=1) to keep duplicate rate ~3.3% (vs ~29.8% cross-side)
-  - L3-cache-friendly factor base bounds lim0=lim1=20_000_000 (at I=12)
-  - 31/32-bit large prime bounds (lpb0=31, lpb1=32, mfb0=93, mfb1=96)
+  - Asymmetric factor base bounds (lim0=4M, lim1=8M at I=12; 10M/16M at I=13/14)
+  - 31/32-bit large prime bounds (lpb0=31, lpb1=32, mfb0=90, mfb1=93)
+  - Tuned cofactor thresholds (lambda0=2.80, lambda1=2.85, ncurves0=10, ncurves1=10)
+  - Pre-allocated bucket margin (-bkmult) and 2 threads/worker wall-clock optimum
+  - Optional adaptive q-banded schedule (--auto-band: I=14 <250M, I=13 250M..1B, I=12 >=1B)
   - Optional precomputed factor bases (-fb0/-fb1) and cofactor strategy (-file-cofact)
   - Atomic shard writes (.tmp.<pid>.<tid>.gz -> .rels.gz) for preemption-safe resumability
 """
@@ -12,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 import gzip
 import os
 from pathlib import Path
@@ -20,24 +24,73 @@ import subprocess
 import sys
 import threading
 import time
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_POLY = HERE / "cp3_240.poly"
 
-# Tuned CP3-240 sieving defaults at I=12
+# Tuned CP3-240 sieving defaults (I=12 band)
 DEFAULT_SQSIDE = 1
 DEFAULT_I = 12
-DEFAULT_LIM0 = 20_000_000
-DEFAULT_LIM1 = 20_000_000
+DEFAULT_LIM0 = 4_000_000
+DEFAULT_LIM1 = 8_000_000
 DEFAULT_LPB0 = 31
 DEFAULT_LPB1 = 32
-DEFAULT_MFB0 = 93
-DEFAULT_MFB1 = 96
-DEFAULT_LAMBDA0 = 2.5
-DEFAULT_LAMBDA1 = 3.1
+DEFAULT_MFB0 = 90
+DEFAULT_MFB1 = 93
+DEFAULT_LAMBDA0 = 2.80
+DEFAULT_LAMBDA1 = 2.85
+DEFAULT_NCURVES0 = 10
+DEFAULT_NCURVES1 = 10
+DEFAULT_BKMULT = "1,1s:1.8"
+DEFAULT_THREADS_PER_WORKER = 2
 
 _PRINT_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True)
+class SieveBand:
+    """Empirically tuned sieving parameters for a special-q magnitude band."""
+    name: str
+    log_i: int
+    lim0: int
+    lim1: int
+    mfb0: int
+    mfb1: int
+    lambda0: float
+    lambda1: float
+    ncurves0: int
+    ncurves1: int
+    bkmult: str
+
+
+BAND_LOW_Q = SieveBand(
+    name="low_q_I14",
+    log_i=14, lim0=10_000_000, lim1=16_000_000,
+    mfb0=90, mfb1=93, lambda0=2.75, lambda1=2.85,
+    ncurves0=10, ncurves1=10, bkmult="1,1s:1.4,2s:1.4,3s:1.4",
+)
+BAND_MID_Q = SieveBand(
+    name="mid_q_I13",
+    log_i=13, lim0=10_000_000, lim1=16_000_000,
+    mfb0=90, mfb1=93, lambda0=2.80, lambda1=2.85,
+    ncurves0=10, ncurves1=10, bkmult="1,1s:1.4,2s:1.4",
+)
+BAND_HIGH_Q = SieveBand(
+    name="high_q_I12",
+    log_i=12, lim0=4_000_000, lim1=8_000_000,
+    mfb0=90, mfb1=93, lambda0=2.90, lambda1=2.85,
+    ncurves0=10, ncurves1=10, bkmult="1,1s:1.8",
+)
+
+
+def select_q_band(q0: int) -> SieveBand:
+    """Select the empirically tuned sieving band for a special-q lower bound q0."""
+    if q0 < 250_000_000:
+        return BAND_LOW_Q
+    if q0 < 1_000_000_000:
+        return BAND_MID_Q
+    return BAND_HIGH_Q
 
 
 def partition_q_ranges(q_start: int, q_end: int, q_step: int) -> List[Tuple[int, int]]:
@@ -100,7 +153,10 @@ def build_las_cmd(
     mfb1: int = DEFAULT_MFB1,
     lambda0: Optional[float] = DEFAULT_LAMBDA0,
     lambda1: Optional[float] = DEFAULT_LAMBDA1,
-    threads: int = 4,
+    ncurves0: Optional[int] = DEFAULT_NCURVES0,
+    ncurves1: Optional[int] = DEFAULT_NCURVES1,
+    bkmult: Optional[str] = DEFAULT_BKMULT,
+    threads: int = DEFAULT_THREADS_PER_WORKER,
     fb0: Optional[Path] = None,
     fb1: Optional[Path] = None,
     strategy_file: Optional[Path] = None,
@@ -115,6 +171,8 @@ def build_las_cmd(
         raise ValueError(f"threads must be > 0, got {threads}")
     if log_i <= 0 or lim0 <= 0 or lim1 <= 0 or lpb0 <= 0 or lpb1 <= 0 or mfb0 <= 0 or mfb1 <= 0:
         raise ValueError("log_i, lim0/1, lpb0/1, and mfb0/1 must all be positive")
+    if (ncurves0 is not None and ncurves0 <= 0) or (ncurves1 is not None and ncurves1 <= 0):
+        raise ValueError("ncurves0 and ncurves1 must be > 0 when specified")
 
     cmd: List[str] = [
         str(las_bin),
@@ -136,6 +194,12 @@ def build_las_cmd(
         cmd.extend(["-lambda0", f"{lambda0:g}"])
     if lambda1 is not None:
         cmd.extend(["-lambda1", f"{lambda1:g}"])
+    if ncurves0 is not None:
+        cmd.extend(["-ncurves0", str(ncurves0)])
+    if ncurves1 is not None:
+        cmd.extend(["-ncurves1", str(ncurves1)])
+    if bkmult:
+        cmd.extend(["-bkmult", bkmult])
     if fb0 is not None:
         cmd.extend(["-fb0", str(fb0)])
     if fb1 is not None:
@@ -223,6 +287,9 @@ def _run_one_shard(
     mfb1: int,
     lambda0: Optional[float],
     lambda1: Optional[float],
+    ncurves0: Optional[int],
+    ncurves1: Optional[int],
+    bkmult: Optional[str],
     threads: int,
     fb0: Optional[Path],
     fb1: Optional[Path],
@@ -252,6 +319,9 @@ def _run_one_shard(
         mfb1=mfb1,
         lambda0=lambda0,
         lambda1=lambda1,
+        ncurves0=ncurves0,
+        ncurves1=ncurves1,
+        bkmult=bkmult,
         threads=threads,
         fb0=fb0,
         fb1=fb1,
@@ -284,17 +354,21 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--q-end", type=int, required=True, help="End of special-q range (exclusive)")
     p.add_argument("--q-step", type=int, default=100_000, help="Special-q width per shard (default: 100000)")
     p.add_argument("--sqside", type=int, choices=(0, 1), default=DEFAULT_SQSIDE, help="Special-q side (default: 1)")
+    p.add_argument("--auto-band", action="store_true", help="Select (I, lim0/1, mfb0/1, lambda0/1, ncurves, bkmult) per shard from tuned q-bands")
     p.add_argument("-I", "--log-i", type=int, default=DEFAULT_I, help="Sieve region log-width I (default: 12)")
-    p.add_argument("--lim0", type=int, default=DEFAULT_LIM0, help="Factor base bound side 0 (default: 20000000)")
-    p.add_argument("--lim1", type=int, default=DEFAULT_LIM1, help="Factor base bound side 1 (default: 20000000)")
+    p.add_argument("--lim0", type=int, default=DEFAULT_LIM0, help="Factor base bound side 0 (default: 4000000)")
+    p.add_argument("--lim1", type=int, default=DEFAULT_LIM1, help="Factor base bound side 1 (default: 8000000)")
     p.add_argument("--lpb0", type=int, default=DEFAULT_LPB0, help="Large prime bits side 0 (default: 31)")
     p.add_argument("--lpb1", type=int, default=DEFAULT_LPB1, help="Large prime bits side 1 (default: 32)")
-    p.add_argument("--mfb0", type=int, default=DEFAULT_MFB0, help="Cofactor bound bits side 0 (default: 93)")
-    p.add_argument("--mfb1", type=int, default=DEFAULT_MFB1, help="Cofactor bound bits side 1 (default: 96)")
-    p.add_argument("--lambda0", type=float, default=DEFAULT_LAMBDA0, help="Cofactor lambda0 (default: 2.5)")
-    p.add_argument("--lambda1", type=float, default=DEFAULT_LAMBDA1, help="Cofactor lambda1 (default: 3.1)")
-    p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) // 4), help="Concurrent las processes")
-    p.add_argument("--threads-per-worker", type=int, default=4, help="Threads per las process (default: 4)")
+    p.add_argument("--mfb0", type=int, default=DEFAULT_MFB0, help="Cofactor bound bits side 0 (default: 90)")
+    p.add_argument("--mfb1", type=int, default=DEFAULT_MFB1, help="Cofactor bound bits side 1 (default: 93)")
+    p.add_argument("--lambda0", type=float, default=DEFAULT_LAMBDA0, help="Cofactor lambda0 (default: 2.8)")
+    p.add_argument("--lambda1", type=float, default=DEFAULT_LAMBDA1, help="Cofactor lambda1 (default: 2.85)")
+    p.add_argument("--ncurves0", type=int, default=DEFAULT_NCURVES0, help="ECM curves side 0 (default: 10)")
+    p.add_argument("--ncurves1", type=int, default=DEFAULT_NCURVES1, help="ECM curves side 1 (default: 10)")
+    p.add_argument("--bkmult", type=str, default=DEFAULT_BKMULT, help="Bucket allocation multiplier (default: 1,1s:1.8)")
+    p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) // DEFAULT_THREADS_PER_WORKER), help="Concurrent las processes")
+    p.add_argument("--threads-per-worker", type=int, default=DEFAULT_THREADS_PER_WORKER, help="Threads per las process (default: 2)")
     p.add_argument("--precompute-fb", action="store_true", help="Precompute and reuse fb0/fb1 via makefb")
     p.add_argument("--fb-dir", type=Path, default=None, help="Directory for precomputed factor bases (default: out-dir/fb)")
     p.add_argument("--strategy-file", type=Path, default=None, help="Optional CADO cofactor strategy file (-file-cofact)")
@@ -309,8 +383,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if a.workers <= 0 or a.threads_per_worker <= 0:
         print("ERROR: --workers and --threads-per-worker must be > 0", file=sys.stderr)
         return 1
-    if a.log_i <= 0 or a.lim0 <= 0 or a.lim1 <= 0 or a.lpb0 <= 0 or a.lpb1 <= 0 or a.mfb0 <= 0 or a.mfb1 <= 0:
-        print("ERROR: -I, --lim0/1, --lpb0/1, and --mfb0/1 must all be > 0", file=sys.stderr)
+    if (
+        a.log_i <= 0 or a.lim0 <= 0 or a.lim1 <= 0
+        or a.lpb0 <= 0 or a.lpb1 <= 0 or a.mfb0 <= 0 or a.mfb1 <= 0
+        or a.ncurves0 <= 0 or a.ncurves1 <= 0
+    ):
+        print("ERROR: -I, --lim0/1, --lpb0/1, --mfb0/1, and --ncurves0/1 must all be > 0", file=sys.stderr)
         return 1
     try:
         shards = partition_q_ranges(a.q_start, a.q_end, a.q_step)
@@ -334,48 +412,64 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     a.out_dir.mkdir(parents=True, exist_ok=True)
+    total_threads = a.workers * a.threads_per_worker
 
-    fb0: Optional[Path] = None
-    fb1: Optional[Path] = None
+    # Resolve per-shard parameters (either explicit CLI flags or --auto-band)
+    shard_params: List[Tuple[int, int, int, int, int, int, int, float, float, int, int, str]] = []
+    lim_pairs = set()
+    for q0, q1 in shards:
+        if a.auto_band:
+            b = select_q_band(q0)
+            shard_params.append((q0, q1, b.log_i, b.lim0, b.lim1, b.mfb0, b.mfb1, b.lambda0, b.lambda1, b.ncurves0, b.ncurves1, b.bkmult))
+            lim_pairs.add((b.lim0, b.lim1))
+        else:
+            shard_params.append((q0, q1, a.log_i, a.lim0, a.lim1, a.mfb0, a.mfb1, a.lambda0, a.lambda1, a.ncurves0, a.ncurves1, a.bkmult))
+            lim_pairs.add((a.lim0, a.lim1))
+
+    fb_cache: Dict[Tuple[int, int], Tuple[Path, Path]] = {}
     if a.precompute_fb:
         fb_dir = a.fb_dir or (a.out_dir / "fb")
-        total_t = a.workers * a.threads_per_worker
-        fb0, fb1 = ensure_factor_bases(a.cado_build, a.poly, fb_dir, a.lim0, a.lim1, total_t, dry_run=a.dry_run)
+        for l0, l1 in sorted(lim_pairs):
+            fb_cache[(l0, l1)] = ensure_factor_bases(a.cado_build, a.poly, fb_dir, l0, l1, total_threads, dry_run=a.dry_run)
 
     t_start = time.monotonic()
     total_rels = 0
     done_shards = 0
     skipped_shards = 0
-    total_threads = a.workers * a.threads_per_worker
 
     with ThreadPoolExecutor(max_workers=a.workers) as pool:
-        futs = [
-            pool.submit(
-                _run_one_shard,
-                las_bin,
-                a.poly,
-                a.out_dir,
-                q0,
-                q1,
-                sqside=a.sqside,
-                log_i=a.log_i,
-                lim0=a.lim0,
-                lim1=a.lim1,
-                lpb0=a.lpb0,
-                lpb1=a.lpb1,
-                mfb0=a.mfb0,
-                mfb1=a.mfb1,
-                lambda0=a.lambda0,
-                lambda1=a.lambda1,
-                threads=a.threads_per_worker,
-                fb0=fb0,
-                fb1=fb1,
-                strategy_file=a.strategy_file,
-                extra_args=a.extra_las_arg,
-                dry_run=a.dry_run,
+        futs = []
+        for q0, q1, log_i, lim0, lim1, mfb0, mfb1, lam0, lam1, nc0, nc1, bkm in shard_params:
+            fb0, fb1 = fb_cache.get((lim0, lim1), (None, None))
+            futs.append(
+                pool.submit(
+                    _run_one_shard,
+                    las_bin,
+                    a.poly,
+                    a.out_dir,
+                    q0,
+                    q1,
+                    sqside=a.sqside,
+                    log_i=log_i,
+                    lim0=lim0,
+                    lim1=lim1,
+                    lpb0=a.lpb0,
+                    lpb1=a.lpb1,
+                    mfb0=mfb0,
+                    mfb1=mfb1,
+                    lambda0=lam0,
+                    lambda1=lam1,
+                    ncurves0=nc0,
+                    ncurves1=nc1,
+                    bkmult=bkm,
+                    threads=a.threads_per_worker,
+                    fb0=fb0,
+                    fb1=fb1,
+                    strategy_file=a.strategy_file,
+                    extra_args=a.extra_las_arg,
+                    dry_run=a.dry_run,
+                )
             )
-            for q0, q1 in shards
-        ]
         try:
             for fut in as_completed(futs):
                 q0, q1, rels, dt, skipped = fut.result()
