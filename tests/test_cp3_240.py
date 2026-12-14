@@ -1,12 +1,19 @@
-"""Unit tests for CP3-240 algebra, Tate pairing, and Conjugation polynomial."""
+"""Unit tests for CP3-240 algebra, Tate pairing, Conjugation polynomial, siever, and analyzer."""
+import gzip
 from pathlib import Path
+import subprocess
 import sys
+from unittest import mock
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "solvers" / "cp3_240"))
 
+import analyze_rels as ar  # noqa: E402
 import cp3_algebra as c3  # noqa: E402
 import gen_conj_poly as gcp  # noqa: E402
+import sieve_cp3 as sc  # noqa: E402
 import solve_cp3 as s3  # noqa: E402
 
 
@@ -23,6 +30,7 @@ def test_cp3_poly_file_valid():
     lines = [ln.strip() for ln in poly_path.read_text().splitlines() if ln.strip() and not ln.startswith("#")]
     kv = dict(ln.split(": ", 1) for ln in lines)
     assert int(kv["n"]) == c3.P
+    assert float(kv["skew"]) > 0.0
     f = [int(x) for x in kv["poly0"].split(",")]
     g = [int(x) for x in kv["poly1"].split(",")]
     assert len(f) == 7 and f[-1] == 1
@@ -32,3 +40,203 @@ def test_cp3_poly_file_valid():
     assert not any(rem), "poly0 not divisible by poly1 mod P"
     assert gcp.is_irred_mod_p([c % c3.P for c in g], c3.P), "poly1 not irreducible mod P"
     assert gcp.is_irred_over_q_monic(f), "poly0 failed irreducibility check over Q"
+
+
+def test_sieve_cp3_cmd_defaults_and_options(tmp_path):
+    las = tmp_path / "las"
+    makefb = tmp_path / "makefb"
+    poly = ROOT / "solvers" / "cp3_240" / "cp3_240.poly"
+    out = tmp_path / "shard.rels.gz"
+    fb0 = tmp_path / "fb0.gz"
+    fb1 = tmp_path / "fb1.gz"
+    strat = tmp_path / "strat.txt"
+
+    mcmd = sc.build_makefb_cmd(makefb, poly, 20_000_000, 1, fb1, 16)
+    assert mcmd == [str(makefb), "-poly", str(poly), "-lim", "20000000", "-side", "1", "-t", "16", "-out", str(fb1)]
+    with pytest.raises(ValueError):
+        sc.build_makefb_cmd(makefb, poly, 20_000_000, 2, fb1, 16)
+    with pytest.raises(ValueError):
+        sc.build_makefb_cmd(makefb, poly, 0, 0, fb0, 16)
+
+    cmd = sc.build_las_cmd(
+        las, poly, 50_000_000, 50_100_000, out,
+        threads=8, fb0=fb0, fb1=fb1, strategy_file=strat,
+        extra_args=["-bkmult", "1,1s:1.2"],
+    )
+    assert cmd[0] == str(las)
+    # Tuned CP3-240 sieving defaults
+    assert cmd[cmd.index("-sqside") + 1] == "1"
+    assert cmd[cmd.index("-I") + 1] == "12"
+    assert cmd[cmd.index("-lim0") + 1] == "20000000"
+    assert cmd[cmd.index("-lim1") + 1] == "20000000"
+    assert cmd[cmd.index("-lpb0") + 1] == "31"
+    assert cmd[cmd.index("-lpb1") + 1] == "32"
+    assert cmd[cmd.index("-mfb0") + 1] == "93"
+    assert cmd[cmd.index("-mfb1") + 1] == "96"
+    assert cmd[cmd.index("-lambda0") + 1] == "2.5"
+    assert cmd[cmd.index("-lambda1") + 1] == "3.1"
+    assert cmd[cmd.index("-fb0") + 1] == str(fb0)
+    assert cmd[cmd.index("-fb1") + 1] == str(fb1)
+    assert cmd[cmd.index("-file-cofact") + 1] == str(strat)
+    assert cmd[-2:] == ["-bkmult", "1,1s:1.2"]
+
+    cmd_nolam = sc.build_las_cmd(las, poly, 100, 200, out, lambda0=None, lambda1=None)
+    assert "-lambda0" not in cmd_nolam and "-lambda1" not in cmd_nolam
+    with pytest.raises(ValueError):
+        sc.build_las_cmd(las, poly, 100, 200, out, sqside=2)
+    with pytest.raises(ValueError):
+        sc.build_las_cmd(las, poly, 200, 200, out)
+    with pytest.raises(ValueError):
+        sc.build_las_cmd(las, poly, 100, 200, out, threads=0)
+
+
+def test_sieve_cp3_partition_dry_run_and_atomic_write(tmp_path, capsys):
+    assert sc.partition_q_ranges(100, 350, 100) == [(100, 200), (200, 300), (300, 350)]
+    with pytest.raises(ValueError):
+        sc.partition_q_ranges(1, 100, 50)
+    with pytest.raises(ValueError):
+        sc.partition_q_ranges(100, 100, 50)
+
+    out_dir = tmp_path / "shards"
+    out_dir.mkdir()
+    poly = ROOT / "solvers" / "cp3_240" / "cp3_240.poly"
+    # Pre-create first shard to verify resume skip
+    existing = out_dir / sc.shard_filename(1, 100, 200)
+    with gzip.open(existing, "wt", encoding="ascii") as fh:
+        fh.write("# header\n1,2:3,5:7,b\n")
+    assert sc.count_rels_gz(existing) == 1
+
+    rc = sc.main([
+        "--cado-build", str(tmp_path / "cado_build"),
+        "--poly", str(poly),
+        "--out-dir", str(out_dir),
+        "--q-start", "100",
+        "--q-end", "300",
+        "--q-step", "100",
+        "--workers", "2",
+        "--precompute-fb",
+        "--dry-run",
+    ])
+    assert rc == 0
+    captured = capsys.readouterr().out
+    assert "makefb" in captured
+    assert "-q0 100" not in captured
+    assert "-q0 200 -q1 300" in captured
+
+    # Error paths in main()
+    assert sc.main(["--cado-build", str(tmp_path), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "100", "--q-end", "200", "--workers", "0", "--dry-run"]) == 1
+    assert sc.main(["--cado-build", str(tmp_path), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "200", "--q-end", "100", "--dry-run"]) == 1
+    assert sc.main(["--cado-build", str(tmp_path / "missing"), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "100", "--q-end", "200"]) == 1
+
+    # Atomic replace on success + temp cleanup on failure
+    def _fake_las_ok(cmd, check=True):
+        out_p = Path(cmd[cmd.index("-out") + 1])
+        assert out_p.name.endswith(".gz") and ".tmp." in out_p.name
+        with gzip.open(out_p, "wt", encoding="ascii") as fh:
+            fh.write("1,2:3,5:7\n3,4:2,5:b\n")
+
+    with mock.patch.object(sc.subprocess, "run", side_effect=_fake_las_ok):
+        q0, q1, rels, _, skipped = sc._run_one_shard(
+            tmp_path / "las", poly, out_dir, 200, 300,
+            sqside=1, log_i=12, lim0=20_000_000, lim1=20_000_000,
+            lpb0=31, lpb1=32, mfb0=93, mfb1=96, lambda0=2.5, lambda1=3.1,
+            threads=4, fb0=None, fb1=None, strategy_file=None, extra_args=(), dry_run=False,
+        )
+    assert (q0, q1, rels, skipped) == (200, 300, 2, False)
+    assert (out_dir / sc.shard_filename(1, 200, 300)).exists()
+    assert not list(out_dir.glob("*.tmp.*"))
+
+    def _fake_las_fail(cmd, check=True):
+        out_p = Path(cmd[cmd.index("-out") + 1])
+        out_p.write_bytes(b"partial")
+        raise subprocess.CalledProcessError(1, cmd)
+
+    with mock.patch.object(sc.subprocess, "run", side_effect=_fake_las_fail):
+        with pytest.raises(subprocess.CalledProcessError):
+            sc._run_one_shard(
+                tmp_path / "las", poly, out_dir, 300, 400,
+                sqside=1, log_i=12, lim0=20_000_000, lim1=20_000_000,
+                lpb0=31, lpb1=32, mfb0=93, mfb1=96, lambda0=2.5, lambda1=3.1,
+                threads=4, fb0=None, fb1=None, strategy_file=None, extra_args=(), dry_run=False,
+            )
+    assert not (out_dir / sc.shard_filename(1, 300, 400)).exists()
+    assert not list(out_dir.glob("*.tmp.*"))
+
+    metrics = sc.format_cost_metrics(1000, 10.0, 128, hourly_rate=0.52)
+    assert "100.0 rel/s" in metrics
+    assert "$1.44/1M" in metrics
+
+
+def test_analyze_rels_dedup_windows_and_edge_cases(tmp_path, capsys):
+    assert ar.canonical_ab(-7, 0) == (7, 0)
+    assert ar.canonical_ab(7, 0) == (7, 0)
+    assert ar.canonical_ab(-10, -3) == (10, 3)
+
+    s1 = tmp_path / "a.rels.gz"
+    s2 = tmp_path / "b.rels"
+    # Prime 0x80000001 = 2^31 + 1 (fits lpb=32, exceeds lpb=31)
+    # Prime 0x40000001 = 2^30 + 1 (fits lpb=31, exceeds lpb=30)
+    with gzip.open(s1, "wt", encoding="ascii") as fh:
+        fh.write("# comment line\n")
+        fh.write("10,3:2,2,3,5:7,b\n")  # repeated prime 2 on side 0
+        fh.write("-10,-3:2,3,5:7,b\n")  # projective duplicate of (10, 3)
+        fh.write("Taken: 11,4:2,40000001:3,80000001\n")
+        fh.write("-5,0::5,7\n")  # empty side 0 prime list + b=0 canonicalization
+    s2.write_text(
+        "10,3:2,3,5:7,b\n"  # exact duplicate across shard
+        "bad_line_without_colons\n"
+        "9,2:-2,3:5\n"  # negative hex prime -> malformed
+        "9,4:0,3:5\n"  # prime <= 1 -> malformed
+        "13,5:2,3:5,7,d\n",
+        encoding="ascii",
+    )
+
+    # Passing overlapping dir + file must deduplicate paths
+    files = ar.iter_shard_files([tmp_path, s1])
+    assert files == [s1, s2]
+    with pytest.raises(FileNotFoundError):
+        ar.iter_shard_files([tmp_path / "does_not_exist.rels.gz"])
+
+    res = ar.analyze_shards(files, windows=((31, 32), (30, 31), (29, 30)))
+    assert res.files == 2
+    assert res.total_rels == 6
+    assert res.unique_rels == 4
+    assert res.duplicates == 2
+    assert res.malformed == 3
+    assert abs(res.dup_rate - (2 / 6)) < 1e-9
+
+    w31, w30, w29 = res.windows
+    assert w31.rels == 4
+    assert w30.rels == 3  # excludes (11,4)
+    assert w29.rels == 3
+    assert w29.unique_primes == len({2, 3, 5}) + len({5, 7, 11, 13})
+    report = ar.format_report(res)
+    assert "[lpb 31/32]" in report
+    assert "distinct_primes=" in report
+
+    with pytest.raises(ValueError):
+        ar.parse_windows("1/32")
+    with pytest.raises(ValueError):
+        ar.parse_windows("bad")
+
+    assert ar.main([str(tmp_path), "--windows", "31/32"]) == 0
+    assert "[lpb 31/32]" in capsys.readouterr().out
+    assert ar.main([str(tmp_path), "--windows", "bad"]) == 1
+    assert ar.main([str(tmp_path / "missing")]) == 1
+
+
+def test_run_cado_dlp_sh_syntax():
+    sh = ROOT / "solvers" / "cp3_240" / "run_cado_dlp.sh"
+    res = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    text = sh.read_text(encoding="utf-8")
+    assert 'LPB0="${LPB0:-31}"' in text
+    assert 'LPB1="${LPB1:-32}"' in text
+    assert 'COL_MAX_INDEX="${COL_MAX_INDEX:-320000000}"' in text
+    assert '-outdel "$WORK/relsdel.gz"' in text
+    assert '-relsdel "$WORK/relsdel.gz"' in text
+    assert 'BWC_THR' in text
+    # reconstructlog-dl takes -mt, not -t
+    recon_block = text.split('reconstructlog-dl"')[1]
+    assert "-mt " in recon_block
+    assert " -t " not in recon_block
