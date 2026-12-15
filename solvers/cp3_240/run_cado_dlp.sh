@@ -16,9 +16,12 @@ THREADS="${5:-$DEFAULT_THREADS}"
 ELL="246479236981074439932377300624096617"
 LPB0="${LPB0:-31}"
 LPB1="${LPB1:-32}"
+GALOIS3="${GALOIS3:-1}"
+DUP1_LOGN="${DUP1_LOGN:-4}"
 NRELS="${NRELS:-}"
 KEEP="${KEEP:-160}"
 TARGET_DENSITY="${TARGET_DENSITY:-100}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Derive a balanced AxB thread grid for bwc.pl unless BWC_THR is explicitly set
 if [[ -z "${BWC_THR:-}" ]]; then
@@ -39,9 +42,17 @@ if [[ "$LPB0" -ge 32 || "$LPB1" -ge 32 ]]; then
 fi
 
 mkdir -p "$WORK"/{dup1,bwc}
-find "$RELS_DIR" -type f -name '*.rels.gz' | sort > "$WORK/rels.list"
+INPUT_RELS_DIR="$RELS_DIR"
+if [[ "$GALOIS3" == "1" ]]; then
+    echo "[0/8] Expanding canonical autom3.2g shards 3x into $WORK/exp_rels..."
+    mkdir -p "$WORK/exp_rels"
+    python3 "$SCRIPT_DIR/expand_galois3.py" --in-dir "$RELS_DIR" --out-dir "$WORK/exp_rels"
+    INPUT_RELS_DIR="$WORK/exp_rels"
+fi
+
+find "$INPUT_RELS_DIR" -type f -name '*.rels.gz' | sort > "$WORK/rels.list"
 N_FILES=$(wc -l < "$WORK/rels.list")
-echo "[cp3-240] Found $N_FILES relation shards in $RELS_DIR (threads=$THREADS, bwc_thr=$BWC_THR)"
+echo "[cp3-240] Found $N_FILES relation shards in $INPUT_RELS_DIR (galois3=$GALOIS3, threads=$THREADS, bwc_thr=$BWC_THR)"
 if [[ "$N_FILES" -eq 0 ]]; then
     echo "ERROR: no .rels.gz files found" >&2
     exit 1
@@ -52,30 +63,31 @@ if [[ ! -f "$WORK/renumber.gz" || ! -f "$WORK/freerel.gz" ]]; then
     "$BUILD_DIR/sieve/freerel" -poly "$POLY" -renumber "$WORK/renumber.gz" \
         -lpb0 "$LPB0" -lpb1 "$LPB1" -dl -out "$WORK/freerel.gz" -t "$THREADS"
 fi
-echo "$WORK/freerel.gz" >> "$WORK/rels.list"
 
-echo "[2/8] dup1..."
+echo "[2/8] dup1 (2^$DUP1_LOGN slices; raw/expanded shards only — freerel.gz is already renumbered)..."
 # Clean dup1 directory so re-runs on the same WORK dir do not mix stale shards
 rm -rf "$WORK/dup1"
 mkdir -p "$WORK/dup1"
-"$BUILD_DIR/filter/dup1" -prefix dup1 -out "$WORK/dup1" -mkdir -filelist "$WORK/rels.list" -n 1
+"$BUILD_DIR/filter/dup1" -prefix dup1 -out "$WORK/dup1" -mkdir -filelist "$WORK/rels.list" -n "$DUP1_LOGN"
 
 echo "[3/8] dup2..."
 find "$WORK/dup1" -type f -name '*.gz' | sort > "$WORK/dup1.list"
 if [[ -z "$NRELS" ]]; then
-    NRELS=$(while IFS= read -r f; do gzip -dc "$f"; done < "$WORK/dup1.list" | grep -vc '^#' || true)
+    NRELS=$(xargs -P "$THREADS" -I{} sh -c 'gzip -dc "$1" | grep -vc "^#" || true' _ {} < "$WORK/dup1.list" | awk '{s+=$1} END {print s+0}')
     if [[ -z "$NRELS" || "$NRELS" -lt 1000000 ]]; then
         NRELS=1000000
     fi
 fi
 echo "[cp3-240] dup2 -nrels $NRELS (overwrites dup1/*.gz in-place)"
-# By default dup2 overwrites its input files in-place (dup2.cpp), so purge reads deduplicated files from dup1.list
+# By default dup2 overwrites its input files in-place (dup2.cpp), so purge reads deduplicated files + freerel.gz
 "$BUILD_DIR/filter/dup2" -poly "$POLY" -renumber "$WORK/renumber.gz" \
     -nrels "$NRELS" -dl -filelist "$WORK/dup1.list"
 
-echo "[4/8] purge..."
+echo "[4/8] purge (dup2 output + freerel.gz)..."
+cp "$WORK/dup1.list" "$WORK/purge.list"
+echo "$WORK/freerel.gz" >> "$WORK/purge.list"
 "$BUILD_DIR/filter/purge" -out "$WORK/purged.gz" -outdel "$WORK/relsdel.gz" \
-    -keep "$KEEP" -t "$THREADS" -filelist "$WORK/dup1.list"
+    -keep "$KEEP" -t "$THREADS" -filelist "$WORK/purge.list"
 
 echo "[5/8] merge-dl..."
 "$BUILD_DIR/filter/merge-dl" -mat "$WORK/purged.gz" -out "$WORK/history.gz" \
@@ -96,8 +108,14 @@ if [[ -z "$NRHS" || ! "$NRHS" =~ ^[0-9]+$ || "$NRHS" -le 0 ]]; then
     echo "ERROR: could not parse positive NRHS from $WORK/sm.txt header" >&2
     exit 1
 fi
-BWC_N="${BWC_N:-$NRHS}"
-BWC_M="${BWC_M:-$((2 * NRHS))}"
+# Round BWC_N up to >= 16 (multiple of NRHS) for better sparse-matrix cache reuse in krylov
+if [[ -z "${BWC_N:-}" ]]; then
+    BWC_N=$NRHS
+    while (( BWC_N < 16 )); do
+        BWC_N=$((BWC_N + NRHS))
+    done
+fi
+BWC_M="${BWC_M:-$((2 * BWC_N))}"
 
 echo "[7/8] bwc (mod 118-bit r=$ELL, thr=$BWC_THR, nrhs=$NRHS, m=$BWC_M, n=$BWC_N)..."
 "$BUILD_DIR/linalg/bwc/bwc.pl" :complete \

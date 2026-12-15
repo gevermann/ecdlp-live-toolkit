@@ -10,7 +10,9 @@ three distinct Galois-conjugate relations with identical norms |F(a,b)| and |G(a
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import gzip
+import os
 from pathlib import Path
 from typing import Iterable, List, Tuple
 
@@ -50,25 +52,39 @@ def expand_shard(src: Path, dst: Path) -> Tuple[int, int]:
     return in_n, out_n
 
 
+def _expand_job(pair: Tuple[Path, Path]) -> Tuple[int, int]:
+    src, dst = pair
+    if dst.exists() and dst.stat().st_size > 0:
+        return 0, 0
+    return expand_shard(src, dst)
+
+
 def main(argv: Iterable[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Expand autom3.2g .rels.gz shards 3x before dup1.")
     ap.add_argument("--in-dir", type=Path, required=True, help="Directory with autom3.2g .rels.gz shards")
     ap.add_argument("--out-dir", type=Path, required=True, help="Output directory for 3x expanded .rels.gz shards")
+    ap.add_argument("--workers", type=int, default=max(1, os.cpu_count() or 4), help="Parallel worker processes")
     args = ap.parse_args(list(argv) if argv is not None else None)
     shards = sorted(args.in_dir.rglob("*.rels.gz"))
+    jobs = [(src, args.out_dir / src.relative_to(args.in_dir)) for src in shards]
     tot_in = 0
     tot_out = 0
-    for idx, src in enumerate(shards, 1):
-        rel = src.relative_to(args.in_dir)
-        dst = args.out_dir / rel
-        if dst.exists() and dst.stat().st_size > 0:
-            continue
-        i_n, o_n = expand_shard(src, dst)
-        tot_in += i_n
-        tot_out += o_n
-        if idx % 500 == 0 or idx == len(shards):
-            print(f"[{idx}/{len(shards)}] expanded {tot_in:,} -> {tot_out:,} rels", flush=True)
-    print(f"Done: {len(shards):,} shards | {tot_in:,} sieved -> {tot_out:,} emitted rels")
+    workers = max(1, min(args.workers, len(jobs) or 1))
+    if workers == 1:
+        for idx, pair in enumerate(jobs, 1):
+            i_n, o_n = _expand_job(pair)
+            tot_in += i_n
+            tot_out += o_n
+            if idx % 500 == 0 or idx == len(jobs):
+                print(f"[{idx}/{len(jobs)}] expanded {tot_in:,} -> {tot_out:,} rels", flush=True)
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            for idx, (i_n, o_n) in enumerate(ex.map(_expand_job, jobs, chunksize=8), 1):
+                tot_in += i_n
+                tot_out += o_n
+                if idx % 500 == 0 or idx == len(jobs):
+                    print(f"[{idx}/{len(jobs)}] expanded {tot_in:,} -> {tot_out:,} rels", flush=True)
+    print(f"Done: {len(shards):,} shards ({workers} workers) | {tot_in:,} sieved -> {tot_out:,} emitted rels")
     return 0
 
 
