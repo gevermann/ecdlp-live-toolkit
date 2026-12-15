@@ -35,3 +35,8 @@ solvers/*/build/
 solvers/pre96/hosttest96
 solvers/pre96/pre96
 .build_flags
+
+# Local unified workspace directories (never committed)
+private/
+data/
+bin/

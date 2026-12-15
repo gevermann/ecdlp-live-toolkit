@@ -16,7 +16,9 @@ import derive_q
 import fastpath
 
 BASE = Path(__file__).resolve().parent
-BIN = BASE / 'bin'
+BIN = Path(os.environ.get('ECDLP_BIN_DIR', str(BASE / 'bin')))
+LOGS = Path(os.environ.get('ECDLP_LOGS_DIR', str(BASE / 'logs')))
+RUNS = Path(os.environ.get('ECDLP_RUNS_DIR', str(BASE / 'runs')))
 API = 'https://ecdlp.live'
 HANDLE = os.environ.get('ECDLP_HANDLE', '').strip()
 GENESIS = 1692803367
@@ -87,12 +89,12 @@ class PreServer:
             script = BASE.parent / 'solvers' / 'mnt4_126' / 'solve_mnt4.py'
             table = Path(os.environ['MNT4_TABLE']) if os.environ.get('MNT4_TABLE') else (SSD_TABLES / 'mnt4_126_fb_logs.bin')
             if not (script.exists() and table.exists()): return
-            (BASE / 'logs').mkdir(parents=True, exist_ok=True)
+            LOGS.mkdir(parents=True, exist_ok=True)
             extra = os.environ['MNT4_ARGS'].split() if os.environ.get('MNT4_ARGS') else []
             self.base = 16
             self.p = subprocess.Popen([sys.executable, str(script), 'serve', '--table', str(table)] + extra,
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=open(BASE / 'logs' / 'mnt4_126.err', 'a'), text=True)
+                                      stderr=open(LOGS / 'mnt4_126.err', 'a'), text=True)
             if self.p.stdout.readline().strip() != 'ready': self.p.kill(); self.p = None
             return
         bits = cid.split('-')[1]; name = f'pre{bits}' if cid.startswith('ecdlp') else f'pre_ss{bits}'; exe = BIN / name
@@ -107,12 +109,12 @@ class PreServer:
             args = override.split() if override else [str(small_threads(cid))]
             env, self.base = {}, 10
         if not (exe.exists() and table.exists()): return
-        (BASE / 'logs').mkdir(parents=True, exist_ok=True)
+        LOGS.mkdir(parents=True, exist_ok=True)
         # Yield to the tiny curves' first milliseconds. Both heavy curves, or ss-68's un-niced
         # threads would preempt the niced threads of the curve we are #1 on.
         nice_fn = _nice10 if (cid in HEAVY and not override) else None
         self.p = subprocess.Popen([str(exe), 'serve', str(table)] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=open(BASE / 'logs' / f'{name}.err', 'a'), text=True, env={**os.environ, **env},
+                                  stderr=open(LOGS / f'{name}.err', 'a'), text=True, env={**os.environ, **env},
                                   preexec_fn=nice_fn)
         if self.p.stdout.readline().strip() != 'ready': self.p.kill(); self.p = None
     def solve(self, x, y):
@@ -129,11 +131,11 @@ class Run:
     def __init__(self, day, curves, dry):
         self.day, self.curves, self.dry = day, curves, dry
         self.round = round_for(day); self.t0 = midnight(day).timestamp()
-        self.dir = BASE / 'runs' / day.isoformat(); self.dir.mkdir(parents=True, exist_ok=True)
+        self.dir = RUNS / day.isoformat(); self.dir.mkdir(parents=True, exist_ok=True)
         self.statef = self.dir / f'state_{HANDLE}.json'
         self.state = json.loads(self.statef.read_text()) if self.statef.exists() else {}
-        (BASE / 'logs').mkdir(parents=True, exist_ok=True)
-        self.lock = threading.Lock(); self.logf = open(BASE / 'logs' / f'{day.isoformat()}.log', 'a')
+        LOGS.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.Lock(); self.logf = open(LOGS / f'{day.isoformat()}.log', 'a')
         self.servers = {}
         self.beacon = None; self.prep = {}; self._setup_done = False; self.failed = False
         self.savelock = threading.Lock()
