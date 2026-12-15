@@ -21,7 +21,7 @@ API = 'https://ecdlp.live'
 HANDLE = os.environ.get('ECDLP_HANDLE', '').strip()
 GENESIS = 1692803367
 UA = {'User-Agent': 'ecdlp-live-toolkit/0.1', 'content-type': 'application/json'}
-ALL = ['ecdlp-36', 'ss-36', 'ecdlp-52', 'ss-52', 'ss-68', 'ecdlp-64', 'ecdlp-80']
+ALL = ['ecdlp-36', 'ss-36', 'ecdlp-52', 'ss-52', 'ss-68', 'ecdlp-64', 'ecdlp-80', 'mnt4-126']
 SMALL = ['ecdlp-36', 'ss-36', 'ecdlp-52', 'ss-52', 'ss-68', 'ecdlp-64']
 # Optional per-curve pre-POST delay in ms (e.g. ECDLP_STAGGER="ecdlp-36:55,ss-36:55,ecdlp-52:25").
 # Only useful if you run a backup machine on the same handle: delay the backup so it cannot commit
@@ -208,7 +208,7 @@ class Run:
         stag = STAGGER_MS.get(cid, 0.0)
         if stag > 0.0:
             time.sleep(stag / 1000.0)
-        save_first = cid == 'ecdlp-80'       # hours of compute: persist d BEFORE the first send
+        save_first = cid in ('ecdlp-80', 'mnt4-126')   # long compute: persist d BEFORE the first send
         if save_first: self.save(cid, d=hex(d), signature=sig, compute_ms=compute_ms)
         saved = save_first
         deadline = time.time() + 1800        # keep trying for 30 min: one 429/network blip must not lose a win
@@ -281,7 +281,10 @@ class Run:
         self.submit(cid, C, Q, comp, d, ms, prep=prep)
 
     def solve80(self, deadline):
-        cid = 'ecdlp-80'; prep = self.prep.get(cid); C = prep.C if prep else Curve(cid)
+        return self.solve_gpu('ecdlp-80', deadline)
+
+    def solve_gpu(self, cid, deadline):
+        prep = self.prep.get(cid); C = prep.C if prep else Curve(cid)
         x, y, comp = self.wait_q(cid, deadline); Q = (x, y)
         srv = self.servers.get(cid); t = time.time()
         if srv and srv.p:
@@ -296,7 +299,7 @@ class Run:
                 self.log(f'{cid}: table solver failed ({e!r})')
             srv.close()
         self.failed = True
-        self.log(f'{cid}: no working pre80 table solver; skipping (see docs/TABLES.md)')
+        self.log(f'{cid}: no working GPU table solver; skipping (see docs/TABLES.md)')
 
     def setup(self, todo):
         """Pre-midnight work: per-curve ECDSA nonce + warm ecdlp.live connection, and arm the beacon.
@@ -323,6 +326,8 @@ class Run:
             th = threading.Thread(target=self.guard, args=(self.solve_small, cid, deadline)); th.start(); threads.append(th)
         if 'ecdlp-80' in todo:
             th = threading.Thread(target=self.guard, args=(self.solve80, deadline)); th.start(); threads.append(th)
+        if 'mnt4-126' in todo:
+            th = threading.Thread(target=self.guard, args=(self.solve_gpu, 'mnt4-126', deadline)); th.start(); threads.append(th)
         # keep-alive ping at ~T-3s, in PARALLEL per connection with a short deadline, so no submit
         # conn is cold at the drop AND a stalled ping can never collide with the submit.
         if self.t0 - time.time() > 0:

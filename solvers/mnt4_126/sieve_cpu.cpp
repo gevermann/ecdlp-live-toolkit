@@ -5,16 +5,17 @@
 // Build:
 //   clang++ -O3 -std=c++20 -mcpu=native -pthread -shared -fPIC sieve_cpu.cpp -o libsieve_mnt4.dylib
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <numeric>
-#include <atomic>
 #ifdef USE_GMP
 #include <gmp.h>
 #endif
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -1357,6 +1358,154 @@ static void bernstein_strip_pb(std::vector<std::array<u64, 4>> &vals, const mpz_
 }
 #endif
 
+// Lock-free atomic flat open-addressed hash set of known (side, ell) primes from the loaded log table.
+// Used by mnt4_filter_5b_batch to rank smooth relations by (est_missing, max_missing_p)
+// and early-exit once multiple 0-missing hits are found without truncating good hits behind junk.
+static std::unique_ptr<std::atomic<u64>[]> g_known_ell_ht;
+static std::atomic<u64> g_known_ell_mask{0};
+static std::mutex g_known_ell_mtx;
+
+static inline u64 hash_sell(u64 key) {
+    key ^= key >> 33;
+    key *= 0xff51afd7ed558ccdULL;
+    key ^= key >> 33;
+    key *= 0xc4ceb9fe1a85ec53ULL;
+    key ^= key >> 33;
+    return key;
+}
+
+static inline bool known_ell_contains(int side, u64 ell) {
+    if (ell < 1000000ULL) return true; // all primes < 1M are in the base table
+    u64 mask = g_known_ell_mask.load(std::memory_order_acquire);
+    if (mask == 0 || ell > 0xFFFFFFFFULL) return false;
+    const std::atomic<u64> *ht = g_known_ell_ht.get();
+    if (!ht) return false;
+    u64 key = (((u64)(side & 1) + 1ULL) << 32) | ell; // non-zero key
+    u64 pos = hash_sell(key) & mask;
+    for (u64 step = 0; step < 64ULL; step++) {
+        u64 cur = ht[pos].load(std::memory_order_relaxed);
+        if (cur == 0ULL) return false;
+        if (cur == key) return true;
+        pos = (pos + 1ULL) & mask;
+    }
+    return false;
+}
+
+extern "C" void mnt4_set_known_primes(const u8 *sides, const u32 *ells, int n) {
+    std::lock_guard<std::mutex> lk(g_known_ell_mtx);
+    if (n <= 0) {
+        g_known_ell_mask.store(0, std::memory_order_release);
+        g_known_ell_ht.reset();
+        return;
+    }
+    // Size power-of-2 table at >= 3x unique entries (cap 8M slots = 64 MB)
+    u64 cap = 1ULL << 18;
+    while (cap < (u64)n * 3ULL && cap < (1ULL << 23)) cap <<= 1;
+    auto ht = std::make_unique<std::atomic<u64>[]>(cap);
+    for (u64 i = 0; i < cap; i++) ht[i].store(0ULL, std::memory_order_relaxed);
+    u64 mask = cap - 1ULL;
+    for (int i = 0; i < n; i++) {
+        if (ells[i] < 1000000u) continue;
+        u64 key = (((u64)(sides[i] & 1) + 1ULL) << 32) | (u64)ells[i];
+        u64 pos = hash_sell(key) & mask;
+        for (u64 step = 0; step < 64ULL; step++) {
+            u64 cur = ht[pos].load(std::memory_order_relaxed);
+            if (cur == 0ULL || cur == key) {
+                ht[pos].store(key, std::memory_order_relaxed);
+                break;
+            }
+            pos = (pos + 1ULL) & mask;
+        }
+    }
+    g_known_ell_mask.store(0, std::memory_order_release);
+    g_known_ell_ht = std::move(ht);
+    g_known_ell_mask.store(mask, std::memory_order_release);
+}
+
+extern "C" void mnt4_add_known_prime(int side, u32 ell) {
+    if (ell < 1000000u) return;
+    std::lock_guard<std::mutex> lk(g_known_ell_mtx);
+    u64 mask = g_known_ell_mask.load(std::memory_order_acquire);
+    std::atomic<u64> *ht = g_known_ell_ht.get();
+    if (mask == 0 || !ht) return;
+    u64 key = (((u64)(side & 1) + 1ULL) << 32) | (u64)ell;
+    u64 pos = hash_sell(key) & mask;
+    for (u64 step = 0; step < 64ULL; step++) {
+        u64 cur = ht[pos].load(std::memory_order_relaxed);
+        if (cur == 0ULL || cur == key) {
+            ht[pos].store(key, std::memory_order_relaxed);
+            return;
+        }
+        pos = (pos + 1ULL) & mask;
+    }
+}
+
+// Factor a <=cof_lim-bit cofactor (already stripped of <1M primes) into primes <= max_p,
+// accumulating missing-prime count and max missing prime against g_known_ell_ht.
+[[maybe_unused]] static bool smooth_and_score_u256(const u64 n_in[4], u64 max_p, int side, u32 rho_steps, int max_cof_bits,
+                                  int &miss_cnt, u64 &max_miss_p, u32 rho256_cap = 0) {
+    u64 n[4] = {n_in[0], n_in[1], n_in[2], n_in[3]};
+    if (is_zero256(n)) return false;
+    if (is_one256(n)) return true;
+    int bl = bitlen256(n);
+    if (bl > max_cof_bits) return false;
+    u64 stack[16][4];
+    int sp = 0;
+    for (int i = 0; i < 4; i++) stack[sp][i] = n[i];
+    sp++;
+    while (sp > 0) {
+        sp--;
+        u64 cur[4] = {stack[sp][0], stack[sp][1], stack[sp][2], stack[sp][3]};
+        if (is_one256(cur)) continue;
+        if (is_prime_u256(cur)) {
+            if ((cur[1] | cur[2] | cur[3]) != 0 || cur[0] > max_p) return false;
+            if (side == 1 && cur[0] > 65536ULL && !is_f_deg1_split(cur[0])) return false;
+            if (!known_ell_contains(side, cur[0])) {
+                miss_cnt++;
+                if (cur[0] > max_miss_p) max_miss_p = cur[0];
+            }
+            continue;
+        }
+        int cbl = bitlen256(cur);
+        if (cbl <= 63) {
+            u64 flo = 0, fhi = 0;
+            if (!mnt4_pollard_rho128(cur[0], 0, rho_steps, &flo, &fhi)) return false;
+            if (flo <= 1ULL || flo == cur[0]) return false;
+            u64 fac[4] = {flo, 0, 0, 0}, quot[4];
+            div_u256(cur, fac, quot);
+            if (sp + 2 > 16) return false;
+            for (int i = 0; i < 4; i++) stack[sp][i] = fac[i];
+            sp++;
+            for (int i = 0; i < 4; i++) stack[sp][i] = quot[i];
+            sp++;
+        } else if (cbl <= 126) {
+            u128 nu = (u128)cur[0] | ((u128)cur[1] << 64);
+            u128 fu = 0;
+            if (!pollard_rho128_mont(nu, rho_steps, fu)) return false;
+            if (fu <= 1 || fu == nu) return false;
+            u64 fac[4] = {(u64)fu, (u64)(fu >> 64), 0, 0}, quot[4];
+            div_u256(cur, fac, quot);
+            if (sp + 2 > 16) return false;
+            for (int i = 0; i < 4; i++) stack[sp][i] = fac[i];
+            sp++;
+            for (int i = 0; i < 4; i++) stack[sp][i] = quot[i];
+            sp++;
+        } else {
+            u64 fac[4] = {0, 0, 0, 0}, quot[4];
+            u32 r256 = (rho256_cap > 0 && rho256_cap < rho_steps) ? rho256_cap : rho_steps;
+            if (!mnt4_pollard_rho256(cur, r256, fac)) return false;
+            if (is_one256(fac) || (fac[0] == cur[0] && fac[1] == cur[1] && fac[2] == cur[2] && fac[3] == cur[3])) return false;
+            div_u256(cur, fac, quot);
+            if (sp + 2 > 16) return false;
+            for (int i = 0; i < 4; i++) stack[sp][i] = fac[i];
+            sp++;
+            for (int i = 0; i < 4; i++) stack[sp][i] = quot[i];
+            sp++;
+        }
+    }
+    return true;
+}
+
 extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 q, u64 max_p_f, u64 max_p_g,
                                     u32 rho_steps, int max_hits, int nthreads, i64 *out_coords) {
     init_sp_primes();
@@ -1368,19 +1517,22 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
     if (mnt4_cuda_rho128_available() == 1 && max_p_f >= PB_1M_LIM && max_p_g >= PB_1M_LIM && nc >= 256) {
         // Production callers pass nc <= 8192 (max_out <= 8192); cap batches at FUSED_BATCH_NC=16384
         // so all <=126-bit f+g cofactors fit in one ~16ms RTX 5090 launch while bounding GPU memory
-        // and preserving early max_hits exit for arbitrarily large nc.
-        struct Surv5B { int idx; u64 nf[4]; u64 ng[4]; };
+        // and ranking hits by (est_missing, max_missing_p) with immediate 0-missing early exit.
+        struct Surv5B { int idx; u64 nf[4]; u64 ng[4]; int miss_pre; u64 max_mp_pre; };
+        struct RankedHit { int idx; int miss; u64 max_mp; };
         int pf_bits = max_p_f ? (64 - __builtin_clzll(max_p_f)) : 32;
         int pg_bits = max_p_g ? (64 - __builtin_clzll(max_p_g)) : 32;
         int cof_f = std::min(185, 4 * pf_bits + 8);
         int cof_g = std::min(185, 4 * pg_bits + 8);
-        std::vector<int> out_idx;
+        const bool use_ranking = (g_known_ell_mask.load(std::memory_order_acquire) != 0 && max_hits > 0);
+        std::vector<RankedHit> ranked_out;
+        int zero_miss_cnt = 0;
         constexpr int FUSED_BATCH_NC = 16384;
 
-        for (int b_start = 0; b_start < nc && (max_hits <= 0 || (int)out_idx.size() < max_hits); b_start += FUSED_BATCH_NC) {
+        for (int b_start = 0; b_start < nc && zero_miss_cnt < 2 && (use_ranking || max_hits <= 0 || (int)ranked_out.size() < max_hits); b_start += FUSED_BATCH_NC) {
         int b_end = std::min(b_start + FUSED_BATCH_NC, nc);
         std::vector<std::vector<Surv5B>> per_surv(nthreads);
-        std::vector<std::vector<int>> per_done(nthreads);
+        std::vector<std::vector<RankedHit>> per_done(nthreads);
         std::atomic<int> next_i{b_start};
         auto pre_worker = [&](int tid) {
             constexpr int CHUNK = 256;
@@ -1415,18 +1567,24 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
                 }
                 if (c_idx.empty()) continue;
                 bernstein_strip_pb(c_nf, g_pb_f5b, bpool);
-                std::vector<int> g_idx;
+                std::vector<int> g_idx, f_miss;
+                std::vector<u64> f_mmp;
                 std::vector<std::array<u64, 4>> g_vals, f_keep;
-                g_idx.reserve(c_idx.size()); g_vals.reserve(c_idx.size()); f_keep.reserve(c_idx.size());
+                g_idx.reserve(c_idx.size()); f_miss.reserve(c_idx.size()); f_mmp.reserve(c_idx.size());
+                g_vals.reserve(c_idx.size()); f_keep.reserve(c_idx.size());
                 for (size_t i = 0; i < c_idx.size(); i++) {
                     u64 nf_v[4] = {c_nf[i][0], c_nf[i][1], c_nf[i][2], c_nf[i][3]};
                     if (is_zero256(nf_v) || bitlen256(nf_v) > cof_f) continue;
+                    int fm = 0; u64 fmmp = 0;
                     if (!is_one256(nf_v) && is_prime_u256(nf_v)) {
                         if ((nf_v[1] | nf_v[2] | nf_v[3]) != 0 || nf_v[0] > max_p_f) continue;
                         if (nf_v[0] > 65536 && !is_f_deg1_split(nf_v[0])) continue;
+                        if (use_ranking && !known_ell_contains(1, nf_v[0])) { fm = 1; fmmp = nf_v[0]; }
                         nf_v[0] = 1; nf_v[1] = nf_v[2] = nf_v[3] = 0;
                     }
                     g_idx.push_back(c_idx[i]);
+                    f_miss.push_back(fm);
+                    f_mmp.push_back(fmmp);
                     g_vals.push_back(c_ng[i]);
                     f_keep.push_back({nf_v[0], nf_v[1], nf_v[2], nf_v[3]});
                 }
@@ -1435,16 +1593,20 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
                 for (size_t i = 0; i < g_idx.size(); i++) {
                     u64 ng_v[4] = {g_vals[i][0], g_vals[i][1], g_vals[i][2], g_vals[i][3]};
                     if (is_zero256(ng_v) || bitlen256(ng_v) > cof_g) continue;
+                    int mm = f_miss[i]; u64 mmp = f_mmp[i];
                     if (!is_one256(ng_v) && is_prime_u256(ng_v)) {
                         if ((ng_v[1] | ng_v[2] | ng_v[3]) != 0 || ng_v[0] > max_p_g) continue;
+                        if (use_ranking && !known_ell_contains(0, ng_v[0])) { mm++; if (ng_v[0] > mmp) mmp = ng_v[0]; }
                         ng_v[0] = 1; ng_v[1] = ng_v[2] = ng_v[3] = 0;
                     }
                     u64 nf_v[4] = {f_keep[i][0], f_keep[i][1], f_keep[i][2], f_keep[i][3]};
                     if (is_one256(nf_v) && is_one256(ng_v)) {
-                        done.push_back(g_idx[i]);
+                        done.push_back({g_idx[i], mm, mmp});
                     } else {
                         Surv5B s;
                         s.idx = g_idx[i];
+                        s.miss_pre = mm;
+                        s.max_mp_pre = mmp;
                         for (int k = 0; k < 4; k++) { s.nf[k] = nf_v[k]; s.ng[k] = ng_v[k]; }
                         surv.push_back(s);
                     }
@@ -1455,12 +1617,18 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
         for (int t = 0; t < nthreads; t++) ths.emplace_back(pre_worker, t);
         for (auto &t : ths) t.join();
 
-        for (const auto &v : per_done) out_idx.insert(out_idx.end(), v.begin(), v.end());
+        for (const auto &v : per_done) {
+            for (const auto &rh : v) {
+                ranked_out.push_back(rh);
+                if (use_ranking && rh.miss == 0) zero_miss_cnt++;
+            }
+        }
         std::vector<Surv5B> all_surv;
         for (const auto &v : per_surv) all_surv.insert(all_surv.end(), v.begin(), v.end());
         std::sort(all_surv.begin(), all_surv.end(), [](const Surv5B &a, const Surv5B &b) { return a.idx < b.idx; });
 
-        if (!all_surv.empty() && (max_hits <= 0 || (int)out_idx.size() < max_hits)) {
+        int rank_cap = use_ranking ? std::max(max_hits * 2, 32) : max_hits;
+        if (zero_miss_cnt < 2 && !all_surv.empty() && (rank_cap <= 0 || (int)ranked_out.size() < rank_cap)) {
             size_t ns = all_surv.size();
             std::vector<int> f_slot(ns, -1), g_slot(ns, -1);
             std::vector<u64> n_lo, n_hi;
@@ -1487,28 +1655,40 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
                 gpu_ran = (rc == gn);
             }
 
-            std::atomic<int> thits{(int)out_idx.size()};
+            std::atomic<int> thits{(int)ranked_out.size()};
+            std::atomic<int> zhits{zero_miss_cnt};
             int nt_v = std::min(nthreads, std::max(1, (int)ns / 8));
-            std::vector<std::vector<int>> v_done(nt_v);
+            std::vector<std::vector<RankedHit>> v_done(nt_v);
             auto ver_fused = [&](int tid) {
                 auto &ld = v_done[tid];
-                for (size_t i = tid; i < ns && (max_hits <= 0 || thits.load(std::memory_order_relaxed) < max_hits); i += nt_v) {
+                for (size_t i = tid; i < ns && zhits.load(std::memory_order_relaxed) < 2 && (rank_cap <= 0 || thits.load(std::memory_order_relaxed) < rank_cap); i += nt_v) {
                     const auto &s = all_surv[i];
                     int fs = f_slot[i], gs = g_slot[i];
                     if (gpu_ran) {
                         if (fs >= 0 && !ok[fs]) continue;
                         if (gs >= 0 && !ok[gs]) continue;
                     }
+                    int mm = s.miss_pre;
+                    u64 mmp = s.max_mp_pre;
                     // Verify f-side
                     if (!is_one256(s.nf)) {
                         if (gpu_ran && fs >= 0) {
                             u64 fv[4] = {f_lo[fs], f_hi[fs], 0, 0}, qv[4];
                             div_u256(s.nf, fv, qv);
-                            if (!is_smooth_u256(fv, max_p_f, 1, rho_steps, cof_f, false)) continue;
-                            if (!is_smooth_u256(qv, max_p_f, 1, rho_steps, cof_f, false)) continue;
+                            if (use_ranking) {
+                                if (!smooth_and_score_u256(fv, max_p_f, 1, rho_steps, cof_f, mm, mmp)) continue;
+                                if (!smooth_and_score_u256(qv, max_p_f, 1, rho_steps, cof_f, mm, mmp)) continue;
+                            } else {
+                                if (!is_smooth_u256(fv, max_p_f, 1, rho_steps, cof_f, false)) continue;
+                                if (!is_smooth_u256(qv, max_p_f, 1, rho_steps, cof_f, false)) continue;
+                            }
                         } else {
                             u64 nf_v[4] = {s.nf[0], s.nf[1], s.nf[2], s.nf[3]};
-                            if (!is_smooth_u256(nf_v, max_p_f, 1, rho_steps, cof_f, false, 2048u)) continue;
+                            if (use_ranking) {
+                                if (!smooth_and_score_u256(nf_v, max_p_f, 1, rho_steps, cof_f, mm, mmp, 2048u)) continue;
+                            } else {
+                                if (!is_smooth_u256(nf_v, max_p_f, 1, rho_steps, cof_f, false, 2048u)) continue;
+                            }
                         }
                     }
                     // Verify g-side
@@ -1516,15 +1696,25 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
                         if (gpu_ran && gs >= 0) {
                             u64 fv[4] = {f_lo[gs], f_hi[gs], 0, 0}, qv[4];
                             div_u256(s.ng, fv, qv);
-                            if (!is_smooth_u256(fv, max_p_g, 0, rho_steps, cof_g, false)) continue;
-                            if (!is_smooth_u256(qv, max_p_g, 0, rho_steps, cof_g, false)) continue;
+                            if (use_ranking) {
+                                if (!smooth_and_score_u256(fv, max_p_g, 0, rho_steps, cof_g, mm, mmp)) continue;
+                                if (!smooth_and_score_u256(qv, max_p_g, 0, rho_steps, cof_g, mm, mmp)) continue;
+                            } else {
+                                if (!is_smooth_u256(fv, max_p_g, 0, rho_steps, cof_g, false)) continue;
+                                if (!is_smooth_u256(qv, max_p_g, 0, rho_steps, cof_g, false)) continue;
+                            }
                         } else {
                             u64 ng_v[4] = {s.ng[0], s.ng[1], s.ng[2], s.ng[3]};
-                            if (!is_smooth_u256(ng_v, max_p_g, 0, rho_steps, cof_g, false, 2048u)) continue;
+                            if (use_ranking) {
+                                if (!smooth_and_score_u256(ng_v, max_p_g, 0, rho_steps, cof_g, mm, mmp, 2048u)) continue;
+                            } else {
+                                if (!is_smooth_u256(ng_v, max_p_g, 0, rho_steps, cof_g, false, 2048u)) continue;
+                            }
                         }
                     }
-                    ld.push_back(s.idx);
+                    ld.push_back({s.idx, mm, mmp});
                     thits.fetch_add(1, std::memory_order_relaxed);
+                    if (use_ranking && mm == 0) zhits.fetch_add(1, std::memory_order_relaxed);
                 }
             };
             if (nt_v == 1) {
@@ -1534,15 +1724,26 @@ extern "C" int mnt4_filter_5b_batch(const i64 *in_coords, int nc, int side, u64 
                 for (int t = 0; t < nt_v; t++) vths.emplace_back(ver_fused, t);
                 for (auto &t : vths) t.join();
             }
-            for (const auto &v : v_done) out_idx.insert(out_idx.end(), v.begin(), v.end());
+            for (const auto &v : v_done) ranked_out.insert(ranked_out.end(), v.begin(), v.end());
+            zero_miss_cnt = zhits.load();
         }
         }
 
-        std::sort(out_idx.begin(), out_idx.end());
+        if (use_ranking) {
+            std::sort(ranked_out.begin(), ranked_out.end(), [](const RankedHit &a, const RankedHit &b) {
+                if (a.miss != b.miss) return a.miss < b.miss;
+                if (a.max_mp != b.max_mp) return a.max_mp < b.max_mp;
+                return a.idx < b.idx;
+            });
+        } else {
+            std::sort(ranked_out.begin(), ranked_out.end(), [](const RankedHit &a, const RankedHit &b) {
+                return a.idx < b.idx;
+            });
+        }
         int out_n = 0;
-        for (int idx : out_idx) {
+        for (const auto &rh : ranked_out) {
             if (max_hits > 0 && out_n >= max_hits) break;
-            for (int k = 0; k < 4; k++) out_coords[out_n*4 + k] = in_coords[idx*4 + k];
+            for (int k = 0; k < 4; k++) out_coords[out_n*4 + k] = in_coords[rh.idx*4 + k];
             out_n++;
         }
         return out_n;
@@ -2216,6 +2417,15 @@ extern "C" int mnt4_gen_cols(const u64 *h_starts, const u64 *gamma_u64, int nthr
     return nthreads * steps_per_thr;
 }
 
+extern "C" void mnt4_warmup_5a() {
+    init_sp_primes();
+    init_minkowski_emb();
+#ifdef USE_GMP
+    init_pb_gmp();
+    init_pb_5b_1m();
+#endif
+}
+
 // 12-thread GMP Bernstein batch smoothness check on candidate vectors from GPU (each 9 i64s: gid, v[0..7]).
 // Returns index in [0, n_vecs-1] of first max_p-smooth candidate, or -1 if none.
 extern "C" int mnt4_bernstein_check(const i64 *in_vecs, int n_vecs, u64 max_p, int nthreads) {
@@ -2317,8 +2527,9 @@ extern "C" int mnt4_bernstein_check(const i64 *in_vecs, int n_vecs, u64 max_p, i
                     u64 cof[4] = {0, 0, 0, 0};
                     size_t cnt = 0;
                     mpz_export(cof, &cnt, -1, sizeof(u64), 0, 0, x);
-                    u32 rsteps = (bl <= 155) ? 2500000u : 1500000u;
-                    if (is_smooth_u256(cof, max_p, 1, rsteps, 253)) {
+                    u32 rsteps = (bl <= 126) ? 400000u : 250000u;
+                    bool do_td = (max_p < PB_1M_LIM);
+                    if (is_smooth_u256(cof, max_p, 1, rsteps, 253, do_td, 131072u)) {
                         int exp = -1;
                         hit_idx.compare_exchange_strong(exp, uniq_idx[b0 + i]);
                     }

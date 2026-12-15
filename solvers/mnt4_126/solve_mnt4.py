@@ -710,20 +710,28 @@ def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True
     if use_cuda_5a or use_metal_5a:
         tag = "5A-CUDA" if use_cuda_5a else "5A-Metal"
         enum_fn = lib.mnt4_cuda_enum_score if use_cuda_5a else lib.mnt4_metal_enum_score
-        steps = 2048
+        steps = 512 if cancel_ev is not None else 2048
         max_bases = nprocs * steps
         max_gpu = 65536
         bases_buf = (ctypes.c_int64 * (49 * max_bases))()
         gpu_buf = (ctypes.c_int64 * (9 * max_gpu))()
         total_evals = 0
         total_gpu = 0
+        seeds = [secrets.randbelow(R - 1) + 1 for _ in range(nprocs)]
+        starts_fp4 = [fp4_mul(h, fp4_pow(gamma, se)) for se in seeds]
+        gamma_step = fp4_pow(gamma, steps)
+        first_iter = True
         while True:
             if cancel_ev is not None and cancel_ev.is_set():
                 return None
-            seeds = [secrets.randbelow(R - 1) + 1 for _ in range(nprocs)]
+            if first_iter:
+                first_iter = False
+            else:
+                seeds = [(se + steps) % R for se in seeds]
+                starts_fp4 = [fp4_mul(st, gamma_step) for st in starts_fp4]
             starts = []
-            for se in seeds:
-                starts.extend(_pack_fp4(fp4_mul(h, fp4_pow(gamma, se))))
+            for st in starts_fp4:
+                starts.extend(_pack_fp4(st))
             starts_arr = (ctypes.c_uint64 * (8 * nprocs))(*starts)
             n_bases = lib.mnt4_gen_bases(starts_arr, gamma_arr, nprocs, steps, max_bases, bases_buf)
             if cancel_ev is not None and cancel_ev.is_set():
@@ -925,6 +933,14 @@ def load_sieve_lib(use_metal=True):
             ctypes.POINTER(ctypes.c_int64),
         ]
         lib.mnt4_filter_5b_batch.restype = ctypes.c_int
+    if hasattr(lib, "mnt4_set_known_primes"):
+        lib.mnt4_set_known_primes.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_uint32), ctypes.c_int,
+        ]
+        lib.mnt4_set_known_primes.restype = None
+    if hasattr(lib, "mnt4_add_known_prime"):
+        lib.mnt4_add_known_prime.argtypes = [ctypes.c_int, ctypes.c_uint32]
+        lib.mnt4_add_known_prime.restype = None
     lib.mnt4_filter_5a.argtypes = [
         ctypes.POINTER(ctypes.c_uint64), ctypes.c_int, ctypes.c_uint64,
         ctypes.c_uint32, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
@@ -957,6 +973,12 @@ def load_sieve_lib(use_metal=True):
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int64),
         ]
         lib.mnt4_gen_bases.restype = ctypes.c_int
+    if hasattr(lib, "mnt4_gen_mus"):
+        lib.mnt4_gen_mus.argtypes = [
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int64),
+        ]
+        lib.mnt4_gen_mus.restype = ctypes.c_int
     if hasattr(lib, "mnt4_bernstein_check"):
         lib.mnt4_bernstein_check.argtypes = [
             ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_uint64, ctypes.c_int,
@@ -1016,9 +1038,19 @@ def load_sieve_lib(use_metal=True):
             ctypes.c_int, ctypes.POINTER(ctypes.c_int64),
         ]
         lib.mnt4_cuda_enum_score.restype = ctypes.c_int
+        if hasattr(lib, "mnt4_cuda_lll_enum_score"):
+            lib.mnt4_cuda_lll_enum_score.argtypes = [
+                ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_float, ctypes.c_float,
+                ctypes.c_int, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int),
+            ]
+            lib.mnt4_cuda_lll_enum_score.restype = ctypes.c_int
         if lib.mnt4_cuda_5a_available() == 1:
             print("[mnt4-126] CUDA Stage-5A & batch-rho active", file=sys.stderr, flush=True)
     lib.mnt4_sieve_init(16384)
+    if hasattr(lib, "mnt4_warmup_5a"):
+        lib.mnt4_warmup_5a.argtypes = []
+        lib.mnt4_warmup_5a.restype = None
+        lib.mnt4_warmup_5a()
     return lib
 
 
@@ -1050,7 +1082,27 @@ def load_table(table_path: Path):
     return logs, sm_w2, sm_w6
 
 
-def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=None, deadline=None, nthreads=None, cancel_ev=None):
+def _sync_known_primes_c(lib, logs):
+    if not hasattr(lib, "mnt4_set_known_primes"):
+        return
+    seen = set()
+    sides = []
+    ells = []
+    for sd, ell, _, _ in logs.keys():
+        if ell >= 1000000 and ell <= 0xFFFFFFFF:
+            key = (sd, ell)
+            if key not in seen:
+                seen.add(key)
+                sides.append(sd)
+                ells.append(ell)
+    n = len(ells)
+    if n > 0:
+        s_arr = (ctypes.c_uint8 * n)(*sides)
+        e_arr = (ctypes.c_uint32 * n)(*ells)
+        lib.mnt4_set_known_primes(s_arr, e_arr, n)
+
+
+def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=None, deadline=None, nthreads=None, cancel_ev=None, learned_out=None, big_box=False):
     if rk in logs:
         return logs[rk]
     if cancel_ev is not None and cancel_ev.is_set():
@@ -1069,32 +1121,33 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
     side, q, wq, rq = rk
     if nthreads is None:
         nthreads = _effective_cpus()
+    has_cuda = hasattr(lib, "mnt4_cuda_sieve4d_available") and lib.mnt4_cuda_sieve4d_available() == 1
     # Progressively widen sieve box with side-aware thresholds: (H0, H1, H2, H3, tg, tf, max_out, mult)
     if side == 1:
         if q < (1 << 30):
-            box_configs = [(64, 32, 32, 24, 38, 6, 2048, 256.0), (96, 48, 48, 32, 44, 8, 4096, 256.0)]
+            box_configs = [(64, 32, 32, 24, 38, 6, 4096, 256.0), (96, 48, 48, 32, 44, 8, 8192, 16.0)]
             if depth <= 2:
-                box_configs.append((160, 80, 80, 40, 50, 10, 8192, 16.0))
+                box_configs.append((160, 80, 80, 40, 50, 10, 16384, 64.0))
             if depth == 0:
-                box_configs.append((256, 96, 96, 48, 54, 12, 8192, 256.0))
+                box_configs.append((256, 96, 96, 48, 54, 12, 16384, 4.0))
         elif q < (1 << 32):
-            box_configs = [(96, 48, 48, 32, 44, 8, 4096, 256.0), (128, 64, 64, 32, 48, 10, 4096, 16.0)]
+            box_configs = [(96, 48, 48, 32, 44, 8, 4096, 256.0), (128, 64, 64, 32, 48, 10, 8192, 16.0)]
             if depth <= 2:
-                box_configs.append((160, 80, 80, 40, 52, 12, 8192, 256.0))
+                box_configs.append((160, 80, 80, 40, 52, 12, 16384, 256.0))
             if depth == 0:
-                box_configs.append((256, 96, 96, 48, 56, 12, 8192, 16.0))
+                box_configs.append((256, 96, 96, 48, 56, 12, 16384, 16.0))
         elif q < (1 << 35):
-            box_configs = [(128, 64, 64, 32, 50, 10, 4096, 16.0), (160, 80, 80, 40, 54, 12, 8192, 256.0)]
+            box_configs = [(128, 64, 64, 32, 50, 10, 8192, 16.0), (160, 80, 80, 40, 54, 12, 16384, 256.0)]
             if depth <= 1:
-                box_configs.append((256, 96, 96, 48, 56, 12, 8192, 16.0))
+                box_configs.append((256, 96, 96, 48, 56, 12, 16384, 16.0))
             if depth == 0:
-                box_configs.append((256, 96, 96, 48, 56, 12, 8192, 4.0))
+                box_configs.append((256, 96, 96, 48, 56, 12, 16384, 4.0))
         else:
-            box_configs = [(128, 64, 64, 32, 50, 10, 4096, 16.0), (160, 80, 80, 40, 54, 12, 8192, 4.0)]
+            box_configs = [(128, 64, 64, 32, 50, 10, 8192, 16.0), (160, 80, 80, 40, 54, 12, 16384, 4.0)]
             if depth <= 1:
-                box_configs.append((256, 96, 96, 48, 56, 12, 8192, 16.0))
+                box_configs.append((256, 96, 96, 48, 56, 12, 16384, 16.0))
             if depth == 0:
-                box_configs.append((256, 96, 96, 48, 56, 12, 8192, 1.0))
+                box_configs.append((256, 96, 96, 48, 56, 12, 16384, 1.0))
     else:
         if q < (1 << 32):
             box_configs = [(64, 32, 32, 24, 38, 8, 2048, 16.0), (96, 48, 48, 32, 44, 10, 4096, 16.0)]
@@ -1107,6 +1160,11 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
             box_configs = [(128, 64, 64, 32, 50, 12, 4096, 16.0), (160, 80, 80, 40, 54, 14, 8192, 16.0)]
             if depth <= 1:
                 box_configs.append((256, 96, 96, 48, 58, 14, 8192, 16.0))
+    if big_box and depth == 0 and len(box_configs) >= 2:
+        # Hedged worker: rotate to box #1, diversify lattice multipliers, and slightly loosen tg (-3)
+        alt_mult = {256.0: 64.0, 16.0: 4.0, 4.0: 64.0, 1.0: 32.0}
+        rotated = box_configs[1:] + box_configs[:1]
+        box_configs = [(h0, h1, h2, h3, max(30, tg - 3), tf, mo, alt_mult.get(m, m * 0.5)) for (h0, h1, h2, h3, tg, tf, mo, m) in rotated]
     if side == 1:
         f_lim = max(1 << 27, q // 2) if q > (1 << 30) else max(1 << 27, int(q * 0.85))
         g_lim = max(1 << 33, q // 2) if depth <= 1 else max(1 << 30, q // 2)
@@ -1131,6 +1189,10 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
         sm = (s2 * sm_w2 + s6 * sm_w6) % R
         val = ((fl + sm - gl) % R) if side == 0 else ((gl - fl - sm) % R)
         logs[rk] = val
+        if hasattr(lib, "mnt4_add_known_prime") and rk[1] <= 0xFFFFFFFF:
+            lib.mnt4_add_known_prime(rk[0], rk[1])
+        if learned_out is not None:
+            learned_out.append((rk, val))
         visiting.remove(rk)
         print(f"{'  ' * depth}[5B] solved side={side} q={q} (2^{math.log2(q):.1f}) via {len(missing)} child(ren)", file=sys.stderr, flush=True)
         return val
@@ -1173,6 +1235,8 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
                 rho_st, nthreads, filt_buf,
             )
         box_cands = []
+        n_one_miss = 0
+        has_ranked_c = hasattr(lib, "mnt4_set_known_primes")
         for idx in range(nf_ok):
             c0, c1, d0, d1 = filt_buf[idx*4], filt_buf[idx*4+1], filt_buf[idx*4+2], filt_buf[idx*4+3]
             if (c0 + c1 * wq) % q == 0 and (d0 + d1 * wq) % q == 0:
@@ -1200,12 +1264,21 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
                 seen_sets.add(mkey)
                 max_m = max(k[1] for k in missing)
                 box_cands.append((len(missing), max_m.bit_length(), max_m, mkey, c0, c1, d0, d1, g_id, f_id, missing))
+                if len(missing) == 1:
+                    n_one_miss += 1
+                    # C++ filter returns ranked hits (0-miss first, then 1-miss smallest q); stop once we have enough 1-miss hits
+                    if has_ranked_c and idx >= 3 and n_one_miss >= max_try:
+                        break
         box_cands.sort(key=lambda x: (x[0], x[1], x[2]))
         tried_now = 0
+        # On the smallest starter box (bi=0) at depth=0, try only the top 2 1-child hits before
+        # immediately widening to bi=1 (which costs ~35ms on GPU and often yields a 0-child hit).
+        bi_max_try = 2 if (depth == 0 and bi == 0 and len(box_configs) > 1) else max_try
+        bi_max_miss = 1 if (depth == 0 and bi == 0 and len(box_configs) > 1) else max_miss
         for n_miss, _, _, mkey, c0, c1, d0, d1, g_id, f_id, missing in box_cands:
             if (deadline is not None and time.time() > deadline) or (cancel_ev is not None and cancel_ev.is_set()):
                 break
-            if tried_now >= max_try:
+            if tried_now >= bi_max_try or n_miss > bi_max_miss:
                 break
             if mkey in tried_keys:
                 continue
@@ -1215,7 +1288,7 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
             tried_now += 1
             try:
                 for mk in sorted(missing, key=lambda m: m[1], reverse=True):
-                    descend_ideal(mk, logs, sm_w2, sm_w6, lib, depth + 1, visiting, failed, deadline, nthreads, cancel_ev)
+                    descend_ideal(mk, logs, sm_w2, sm_w6, lib, depth + 1, visiting, failed, deadline, nthreads, cancel_ev, learned_out=learned_out)
             except RuntimeError:
                 continue
             return _finish(c0, c1, d0, d1, g_id, f_id, missing)
@@ -1401,6 +1474,7 @@ def solve_target(qx, qy, table_path: Path, max_p_bits=45, use_metal=True, use_me
     assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
     logs, sm_w2, sm_w6 = load_table(table_path)
     lib = load_sieve_lib(use_metal=use_metal)
+    _sync_known_primes_c(lib, logs)
     T_pair = find_twist_point()
     gamma = tate_pairing((GX, GY), T_pair)
     tau = tate_pairing(Q, T_pair)
@@ -1610,6 +1684,612 @@ def _worker_base_cmd(a, cmd_name, per_thr, max_p_bits):
     return cmd
 
 
+def _coop_worker_protocol(a):
+    """Persistent warm worker for cooperative multi-GPU Stage-5A + Stage-5B."""
+    logs, sm_w2, sm_w6 = load_table(a.table)
+    lib = load_sieve_lib(use_metal=a.metal)
+    _sync_known_primes_c(lib, logs)
+    T_pair = find_twist_point()
+    gamma = tate_pairing((GX, GY), T_pair)
+    if hasattr(lib, "mnt4_warmup"):
+        lib.mnt4_warmup()
+
+    req_q = queue.Queue()
+    cancel_lock = threading.Lock()
+    cancel_events = {}
+    last_tau = [None]  # (qx, qy, tau)
+
+    def _stdin_reader():
+        for line in sys.stdin:
+            parts = line.strip().split()
+            if not parts:
+                continue
+            cmd = parts[0]
+            if cmd == "LEARN" and len(parts) >= 6:
+                rk = (int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]))
+                logs[rk] = int(parts[5], 16)
+                if hasattr(lib, "mnt4_add_known_prime") and rk[1] <= 0xFFFFFFFF:
+                    lib.mnt4_add_known_prime(rk[0], rk[1])
+            elif cmd == "CANCEL" and len(parts) >= 2:
+                tok = parts[1]
+                with cancel_lock:
+                    ev = cancel_events.get(tok)
+                    if ev is not None:
+                        ev.set()
+            elif cmd == "CANCEL_PREFIX" and len(parts) >= 2:
+                pref = parts[1]
+                with cancel_lock:
+                    for k, ev in cancel_events.items():
+                        if k.startswith(pref):
+                            ev.set()
+            elif cmd == "SPLIT" and len(parts) >= 5:
+                tok, qx_s, qy_s, mpb_s = parts[1], parts[2], parts[3], parts[4]
+                ev = threading.Event()
+                with cancel_lock:
+                    cancel_events[tok] = ev
+                req_q.put(("SPLIT", tok, int(qx_s, 16), int(qy_s, 16), int(mpb_s), ev))
+            elif cmd == "DESCEND" and len(parts) >= 8:
+                tok = parts[1]
+                rk = (int(parts[2]), int(parts[3]), int(parts[4]), int(parts[5]))
+                budget = float(parts[6])
+                big_box = bool(int(parts[7]))
+                ev = threading.Event()
+                with cancel_lock:
+                    cancel_events[tok] = ev
+                req_q.put(("DESCEND", tok, rk, budget, big_box, ev))
+        with cancel_lock:
+            for ev in cancel_events.values():
+                ev.set()
+        req_q.put(None)
+
+    threading.Thread(target=_stdin_reader, daemon=True).start()
+    print("ready", flush=True)
+
+    while True:
+        item = req_q.get()
+        if item is None:
+            break
+        kind = item[0]
+        tok = item[1]
+        ev = item[-1]
+        try:
+            if kind == "SPLIT":
+                _, _, qx, qy, mpb, _ = item
+                if ev.is_set():
+                    print(f"SPLIT_CANCELLED {tok}", flush=True)
+                    continue
+                if last_tau[0] is not None and last_tau[0][0] == qx and last_tau[0][1] == qy:
+                    tau = last_tau[0][2]
+                else:
+                    tau = tate_pairing((qx, qy), T_pair)
+                    last_tau[0] = (qx, qy, tau)
+                res = find_initial_split(tau, gamma, lib, max_p_bits=mpb, use_metal=a.metal_5a, cancel_ev=ev)
+                if res is None or ev.is_set():
+                    print(f"SPLIT_CANCELLED {tok}", flush=True)
+                else:
+                    e, v, f_ideals = res
+                    payload = json.dumps(
+                        {
+                            "e": f"{e:x}",
+                            "v": v,
+                            "f_ideals": [[list(rk), jp, exp] for rk, jp, exp in f_ideals],
+                        },
+                        separators=(",", ":"),
+                    )
+                    print(f"SPLIT_OK {tok} {payload}", flush=True)
+            elif kind == "DESCEND":
+                _, _, rk, budget, big_box, _ = item
+                if ev.is_set():
+                    print(f"DESC_CANCELLED {tok}", flush=True)
+                    continue
+                if rk in logs:
+                    payload = json.dumps([[rk[0], rk[1], rk[2], rk[3], f"{logs[rk]:x}"]], separators=(",", ":"))
+                    print(f"DESC_OK {tok} {payload}", flush=True)
+                    continue
+                learned = []
+                try:
+                    val = descend_ideal(
+                        rk, logs, sm_w2, sm_w6, lib,
+                        deadline=time.time() + budget,
+                        cancel_ev=ev,
+                        learned_out=learned,
+                        big_box=big_box,
+                    )
+                    if not any(lrk == rk for lrk, _ in learned):
+                        learned.append((rk, val))
+                    payload = json.dumps(
+                        [[lrk[0], lrk[1], lrk[2], lrk[3], f"{lv:x}"] for lrk, lv in learned],
+                        separators=(",", ":"),
+                    )
+                    print(f"DESC_OK {tok} {payload}", flush=True)
+                except (RuntimeError, TimeoutError) as ex:
+                    if ev.is_set() or str(ex).startswith("cancelled"):
+                        print(f"DESC_CANCELLED {tok}", flush=True)
+                    else:
+                        msg = str(ex).replace("\n", " ")
+                        print(f"DESC_ERR {tok} {msg}", flush=True)
+        finally:
+            with cancel_lock:
+                cancel_events.pop(tok, None)
+
+
+class _CoopCoordinator:
+    """Manages N persistent warm GPU/CPU workers for cooperative Stage-5A race + Stage-5B fan-out."""
+
+    def __init__(self, a):
+        self.a = a
+        self.n_workers = max(1, int(a.portfolio))
+        total_cpus = a.threads if a.threads else _effective_cpus()
+        self.per_thr = max(1, total_cpus // self.n_workers)
+        self.gpus = _parse_gpus(a.gpus)
+        self.pbits_list = _parse_max_p_bits(a.max_p_bits)
+        self.affinities = _plan_worker_affinities(self.n_workers, self.gpus, no_smt=a.no_smt)
+        self.procs = []
+        self.ready_q = queue.Queue()
+        self.msg_q = queue.Queue()
+        self.alive = set()
+        self.req_seq = 0
+        self.job_seq = 0
+
+        # Master table + pairing constants (used for root extraction, LEARN broadcast, final d)
+        self.logs, self.sm_w2, self.sm_w6 = load_table(a.table)
+        self.T_pair = find_twist_point()
+        self.gamma = tate_pairing((GX, GY), self.T_pair)
+        self.lg_gamma = KNOWN_GAMMA_BY_SM.get((self.sm_w2, self.sm_w6))
+        if self.lg_gamma is None:
+            gamma_cache = a.table.with_suffix(".gamma.json")
+            if gamma_cache.exists():
+                self.lg_gamma = int(json.loads(gamma_cache.read_text())["log_gamma"], 16)
+            else:
+                lib = load_sieve_lib(use_metal=a.metal)
+                self.lg_gamma = _get_log_gamma(
+                    self.gamma, self.logs, self.sm_w2, self.sm_w6, lib, a.table, max_p_bits=self.pbits_list[0],
+                )
+        self.inv_lg_gamma = pow(self.lg_gamma, -1, R)
+
+    def start(self):
+        for wi in range(self.n_workers):
+            env = os.environ.copy()
+            w_aff = self.affinities[wi]
+            w_thr = _worker_threads(self.a, self.per_thr, w_aff)
+            env["MNT4_THREADS"] = str(w_thr)
+            if w_aff:
+                env["MNT4_CPU_AFFINITY"] = ",".join(str(c) for c in w_aff)
+            if self.gpus:
+                env["CUDA_VISIBLE_DEVICES"] = self.gpus[wi % len(self.gpus)]
+            wb = self.pbits_list[wi % len(self.pbits_list)]
+            cmd = _worker_base_cmd(self.a, "serve", w_thr, wb) + ["--coop-worker"]
+            p = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
+                text=True, env=env, bufsize=1,
+            )
+            self.procs.append(p)
+            self.alive.add(wi)
+
+            def _reader(proc, idx):
+                saw_ready = False
+                try:
+                    for line in proc.stdout:
+                        s = line.strip()
+                        if not s:
+                            continue
+                        if s == "ready" and not saw_ready:
+                            saw_ready = True
+                            self.ready_q.put((idx, True))
+                        else:
+                            self.msg_q.put((idx, s))
+                finally:
+                    if not saw_ready:
+                        self.ready_q.put((idx, False))
+                    self.msg_q.put((idx, "EOF"))
+
+            threading.Thread(target=_reader, args=(p, wi), daemon=True).start()
+
+        failed_start = []
+        for _ in range(self.n_workers):
+            try:
+                idx_r, ok_r = self.ready_q.get(timeout=120.0)
+            except queue.Empty:
+                self.close()
+                raise RuntimeError("COOP worker startup timed out waiting for ready")
+            if not ok_r:
+                failed_start.append(idx_r)
+        if failed_start:
+            self.close()
+            raise RuntimeError(f"COOP worker(s) {failed_start} exited before ready")
+        print(
+            f"[mnt4-126] COOP({self.n_workers}) ready "
+            f"(gpus={self.gpus or ['cpu']}, threads/worker={self.per_thr}, "
+            f"max_p_bits={[self.pbits_list[i % len(self.pbits_list)] for i in range(self.n_workers)]})",
+            file=sys.stderr, flush=True,
+        )
+
+    def _send(self, wi, msg):
+        p = self.procs[wi]
+        if wi in self.alive and p.poll() is None:
+            try:
+                p.stdin.write(msg + "\n")
+                p.stdin.flush()
+            except OSError:
+                self.alive.discard(wi)
+
+    def _broadcast_learn(self, rk, val, exclude_wi=None):
+        msg = f"LEARN {rk[0]} {rk[1]} {rk[2]} {rk[3]} {val:x}"
+        for wi in list(self.alive):
+            if wi != exclude_wi:
+                self._send(wi, msg)
+
+    def _ingest_learned(self, entries, src_wi):
+        newly_solved = []
+        for sd, q, wq, rq, vhex in entries:
+            rk = (int(sd), int(q), int(wq), int(rq))
+            val = int(vhex, 16)
+            if rk not in self.logs:
+                self.logs[rk] = val
+                newly_solved.append(rk)
+                self._broadcast_learn(rk, val, exclude_wi=src_wi)
+        return newly_solved
+
+    def solve(self, qx_s, qy_s):
+        qx, qy = int(qx_s, 16), int(qy_s, 16)
+        Q = (qx, qy)
+        assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
+        self.req_seq += 1
+        rid = self.req_seq
+        t0 = time.time()
+        attempt = 0
+        backup_splits = []  # [(e, v, f_ideals)] harvested from late/speculative SPLIT_OKs
+
+        while self.alive:
+            attempt += 1
+            att_pref = f"r{rid}a{attempt}_"
+            split_tok = f"{att_pref}split"
+            spec_tok = f"{att_pref}spec"
+            t_5a = time.time()
+
+            busy_tok = {}  # wi -> current expected token
+            win_split = None  # (wi, e, v, f_ideals, missing_roots)
+            pending_roots = []
+            inflight = {}  # rk -> list of (wi, tok, big_box)
+            tok_to_root = {}  # tok -> (rk, big_box)
+            root_failed_modes = {}  # rk -> set of bool (was_big values that failed)
+            idle_workers = set()
+            spec_wi = None
+            attempt_failed = False
+            grace_deadline = None  # 0.6s grace window to hunt a <=43b split if first hit has max_q > 2^43
+
+            def _try_dispatch():
+                nonlocal idle_workers, spec_wi
+                if win_split is None or attempt_failed:
+                    return
+                # Drop any pending roots already solved via shared logs
+                while pending_roots and pending_roots[0] in self.logs:
+                    pending_roots.pop(0)
+                while idle_workers:
+                    # 1. Assign next unassigned root (largest-first)
+                    if pending_roots:
+                        rk = pending_roots.pop(0)
+                        while rk in self.logs and pending_roots:
+                            rk = pending_roots.pop(0)
+                        if rk in self.logs:
+                            continue
+                        failed_m = root_failed_modes.get(rk, set())
+                        if False not in failed_m:
+                            use_big = False
+                        elif True not in failed_m:
+                            use_big = True
+                        else:
+                            continue
+                        wi = min(idle_workers)
+                        idle_workers.remove(wi)
+                        self.job_seq += 1
+                        jtok = f"{att_pref}j{self.job_seq}"
+                        budget = self.a.root_budget if attempt <= 3 else 60.0
+                        self._send(wi, f"DESCEND {jtok} {rk[0]} {rk[1]} {rk[2]} {rk[3]} {budget:.2f} {1 if use_big else 0}")
+                        busy_tok[wi] = jtok
+                        inflight.setdefault(rk, []).append((wi, jtok, use_big))
+                        tok_to_root[jtok] = (rk, use_big)
+                        continue
+                    # 2. Straggler hedging: duplicate the largest in-flight root onto idle GPU(s)
+                    #    using an untried mode (big_box) that hasn't already failed
+                    if inflight:
+                        candidates = sorted(
+                            inflight.items(),
+                            key=lambda kv: (len(kv[1]), -kv[0][1]),
+                        )
+                        dispatched = False
+                        for rk, assigned in candidates:
+                            assigned_wis = {w for w, _, _ in assigned}
+                            avail_wis = sorted(idle_workers - assigned_wis)
+                            if not avail_wis:
+                                continue
+                            failed_m = root_failed_modes.get(rk, set())
+                            assigned_modes = {bb for _, _, bb in assigned}
+                            untried = [m for m in (True, False) if m not in failed_m and m not in assigned_modes]
+                            if not untried:
+                                continue
+                            use_big = untried[0]
+                            wi = avail_wis[0]
+                            idle_workers.remove(wi)
+                            self.job_seq += 1
+                            jtok = f"{att_pref}j{self.job_seq}"
+                            budget = self.a.root_budget if attempt <= 3 else 60.0
+                            self._send(wi, f"DESCEND {jtok} {rk[0]} {rk[1]} {rk[2]} {rk[3]} {budget:.2f} {1 if use_big else 0}")
+                            busy_tok[wi] = jtok
+                            inflight[rk].append((wi, jtok, use_big))
+                            tok_to_root[jtok] = (rk, use_big)
+                            dispatched = True
+                            break
+                        if dispatched:
+                            continue
+                    # 3. Speculative backup Stage-5A split on a spare idle GPU so any retry has 0s 5A wait
+                    if idle_workers and spec_wi is None and len(backup_splits) < 2:
+                        wi = min(idle_workers)
+                        idle_workers.remove(wi)
+                        spec_wi = wi
+                        wb = self.pbits_list[wi % len(self.pbits_list)]
+                        self._send(wi, f"SPLIT {spec_tok} {qx_s} {qy_s} {wb}")
+                        busy_tok[wi] = spec_tok
+                    break
+
+            def _complete_root(rk):
+                # Cancel any remaining hedged duplicates for this root
+                assigned = inflight.pop(rk, [])
+                for wi_dup, tok_dup, _ in assigned:
+                    if busy_tok.get(wi_dup) == tok_dup:
+                        self._send(wi_dup, f"CANCEL {tok_dup}")
+
+            # Start from a prefetched backup split if available (0.00s Stage-5A wait!)
+            if backup_splits:
+                scored = []
+                for bi, (be, bv, bfi) in enumerate(backup_splits):
+                    bmr = _extract_missing_roots(bfi, self.logs)
+                    scored.append((_split_descent_cost(bmr), bi, be, bv, bfi, bmr))
+                scored.sort(key=lambda x: x[0])
+                _, bi_pick, e, v, f_ideals, missing_roots = scored[0]
+                backup_splits.pop(bi_pick)
+                win_split = (-1, e, v, f_ideals, missing_roots)
+                print(
+                    f"[mnt4-126] COOP({self.n_workers}) using prefetched backup 5A split (0.00s wait, "
+                    f"{len(missing_roots)} missing roots, max_q=2^{math.log2(max((r[1] for r in missing_roots), default=1)):.1f})",
+                    file=sys.stderr, flush=True,
+                )
+                if not missing_roots:
+                    pass
+                else:
+                    pending_roots = list(missing_roots)
+                    idle_workers = set(self.alive)
+                    _try_dispatch()
+            else:
+                # Phase 5A: all alive workers race Stage 5A with their configured max_p_bits
+                for wi in sorted(self.alive):
+                    wb = self.pbits_list[wi % len(self.pbits_list)]
+                    self._send(wi, f"SPLIT {split_tok} {qx_s} {qy_s} {wb}")
+                    busy_tok[wi] = split_tok
+
+            def _commit_split(src_idx, e_val, v_val, fi_val, mroots, label):
+                nonlocal win_split, pending_roots, grace_deadline
+                win_split = (src_idx, e_val, v_val, fi_val, mroots)
+                grace_deadline = None
+                dt_5a = time.time() - t_5a
+                print(
+                    f"[mnt4-126] COOP({self.n_workers}) {label} in {dt_5a:.2f}s "
+                    f"({len(mroots)} missing roots, max_q=2^{math.log2(max((r[1] for r in mroots), default=1)):.1f})",
+                    file=sys.stderr, flush=True,
+                )
+                for wi in list(self.alive):
+                    if busy_tok.get(wi) == split_tok:
+                        self._send(wi, f"CANCEL {split_tok}")
+                if mroots:
+                    pending_roots = list(mroots)  # already sorted largest-first
+                    _try_dispatch()
+
+            while self.alive:
+                if win_split is not None and not attempt_failed and all(r in self.logs for r in win_split[4]):
+                    for wi in list(self.alive):
+                        self._send(wi, f"CANCEL_PREFIX {att_pref}")
+                    break
+                if grace_deadline is not None and win_split is None:
+                    rem_g = grace_deadline - time.time()
+                    if rem_g <= 0.0:
+                        scored = []
+                        for bi, (be, bv, bfi) in enumerate(backup_splits):
+                            bmr = _extract_missing_roots(bfi, self.logs)
+                            scored.append((_split_descent_cost(bmr), bi, be, bv, bfi, bmr))
+                        scored.sort(key=lambda x: x[0])
+                        _, bi_pick, ge, gv, gfi, gmr = scored[0]
+                        backup_splits.pop(bi_pick)
+                        _commit_split(-1, ge, gv, gfi, gmr, "5A grace fallback")
+                        continue
+                    try:
+                        idx, msg = self.msg_q.get(timeout=rem_g)
+                    except queue.Empty:
+                        continue
+                else:
+                    idx, msg = self.msg_q.get()
+                if msg == "EOF":
+                    self.alive.discard(idx)
+                    old_tok = busy_tok.pop(idx, None)
+                    idle_workers.discard(idx)
+                    if spec_wi == idx:
+                        spec_wi = None
+                    if old_tok in tok_to_root:
+                        rk_lost, _ = tok_to_root.pop(old_tok)
+                        if rk_lost in inflight:
+                            inflight[rk_lost] = [(w, t, bb) for w, t, bb in inflight[rk_lost] if t != old_tok]
+                            if not inflight[rk_lost]:
+                                inflight.pop(rk_lost, None)
+                                if rk_lost not in self.logs:
+                                    pending_roots.append(rk_lost)
+                                    pending_roots.sort(key=lambda r: r[1], reverse=True)
+                    _try_dispatch()
+                    continue
+
+                parts = msg.split(" ", 2)
+                tag = parts[0]
+                tok = parts[1] if len(parts) >= 2 else ""
+                rest = parts[2] if len(parts) >= 3 else ""
+
+                # Always ingest learned logs even if from a cancelled/late job
+                if tag == "DESC_OK" and rest:
+                    try:
+                        entries = json.loads(rest)
+                        newly = self._ingest_learned(entries, src_wi=idx)
+                        for lrk in newly:
+                            if lrk in inflight:
+                                _complete_root(lrk)
+                    except Exception:
+                        pass
+
+                # Check if this reply finishes the worker's currently tracked job
+                if busy_tok.get(idx) == tok:
+                    busy_tok.pop(idx, None)
+                    idle_workers.add(idx)
+                    if spec_wi == idx and tok == spec_tok:
+                        spec_wi = None
+
+                if not tok.startswith(att_pref):
+                    continue
+
+                if tag == "SPLIT_OK" and win_split is None and tok == split_tok:
+                    data = json.loads(rest)
+                    e = int(data["e"], 16)
+                    v = data["v"]
+                    f_ideals = [(tuple(rk), jp, exp) for rk, jp, exp in data["f_ideals"]]
+                    missing_roots = _extract_missing_roots(f_ideals, self.logs)
+                    max_q_hit = max((r[1] for r in missing_roots), default=0)
+                    dt_5a = time.time() - t_5a
+                    still_racing = any(busy_tok.get(w) == split_tok for w in self.alive)
+                    if max_q_hit > (1 << 43) and dt_5a < 1.0 and still_racing:
+                        # Park >43b split and give remaining GPUs up to 0.6s to find a cleaner <=43b split
+                        if len(backup_splits) < 3:
+                            backup_splits.append((e, v, f_ideals))
+                        if grace_deadline is None:
+                            grace_deadline = time.time() + 0.6
+                            print(
+                                f"[mnt4-126] COOP({self.n_workers}) parked 2^{math.log2(max_q_hit):.1f} split at {dt_5a:.2f}s (0.6s grace for <=43b)",
+                                file=sys.stderr, flush=True,
+                            )
+                        continue
+                    _commit_split(idx, e, v, f_ideals, missing_roots, f"5A hit by worker {idx}")
+                    if not missing_roots:
+                        break
+
+                elif tag == "SPLIT_OK" and (win_split is not None or tok == spec_tok):
+                    # Save late/speculative split for zero-wait retry if current attempt fails
+                    try:
+                        data = json.loads(rest)
+                        be = int(data["e"], 16)
+                        bv = data["v"]
+                        bfi = [(tuple(rk), jp, exp) for rk, jp, exp in data["f_ideals"]]
+                        if len(backup_splits) < 3:
+                            backup_splits.append((be, bv, bfi))
+                    except Exception:
+                        pass
+                    _try_dispatch()
+
+                elif tag == "SPLIT_CANCELLED":
+                    _try_dispatch()
+
+                elif tag in ("DESC_OK", "DESC_CANCELLED", "DESC_ERR"):
+                    info = tok_to_root.pop(tok, None)
+                    if info is not None:
+                        rk_done, was_big = info
+                        if rk_done in inflight:
+                            inflight[rk_done] = [(w, t, bb) for w, t, bb in inflight[rk_done] if t != tok]
+                            if not inflight[rk_done]:
+                                inflight.pop(rk_done, None)
+                        if rk_done in self.logs:
+                            _complete_root(rk_done)
+                        elif tag == "DESC_ERR":
+                            fm = root_failed_modes.setdefault(rk_done, set())
+                            fm.add(was_big)
+                            print(
+                                f"[mnt4-126] COOP worker {idx} root err (q=2^{math.log2(rk_done[1]):.1f}, big={int(was_big)}): {rest}",
+                                file=sys.stderr, flush=True,
+                            )
+                            if rk_done not in inflight:
+                                if len(fm) < 2:
+                                    pending_roots.append(rk_done)
+                                    pending_roots.sort(key=lambda r: r[1], reverse=True)
+                                else:
+                                    attempt_failed = True
+                    if attempt_failed:
+                        print(
+                            f"[mnt4-126] COOP({self.n_workers}) root failed on attempt #{attempt}; retrying fresh 5A split...",
+                            file=sys.stderr, flush=True,
+                        )
+                        for wi in list(self.alive):
+                            self._send(wi, f"CANCEL_PREFIX {att_pref}")
+                        break
+                    if win_split is not None and all(r in self.logs for r in win_split[4]):
+                        for wi in list(self.alive):
+                            self._send(wi, f"CANCEL_PREFIX {att_pref}")
+                        break
+                    _try_dispatch()
+
+                # Check completion after ingesting any learned logs
+                if win_split is not None and not attempt_failed and all(r in self.logs for r in win_split[4]):
+                    for wi in list(self.alive):
+                        self._send(wi, f"CANCEL_PREFIX {att_pref}")
+                    break
+
+            if win_split is not None and not attempt_failed and all(r in self.logs for r in win_split[4]):
+                _, e, v, f_ideals, _ = win_split
+                fl = sum(exp * W4_POW[jp] * self.logs[rk] for rk, jp, exp in f_ideals) % R
+                s2, s6 = sm_lf_26_deg3(v)
+                lp1 = (fl + s2 * self.sm_w2 + s6 * self.sm_w6) % R
+                d = ((lp1 * self.inv_lg_gamma) - e) % R
+                assert ec_mul(d, (GX, GY)) == Q, "recovered d failed d*G == Q!"
+                print(
+                    f"[mnt4-126] COOP({self.n_workers}) target #{rid} solved in {time.time() - t0:.2f}s (attempt #{attempt})",
+                    file=sys.stderr, flush=True,
+                )
+                return d
+
+        raise RuntimeError(f"all COOP workers exited without solving target #{rid}")
+
+    def close(self):
+        for p in self.procs:
+            try:
+                if p.stdin:
+                    p.stdin.close()
+            except Exception:
+                pass
+            if p.poll() is None:
+                p.terminate()
+        for p in self.procs:
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+
+def _run_coop_serve(a):
+    coord = _CoopCoordinator(a)
+    try:
+        coord.start()
+        print("ready", flush=True)
+        for line in sys.stdin:
+            parts = line.strip().split()
+            if len(parts) < 2:
+                continue
+            d = coord.solve(parts[0], parts[1])
+            print(f"{d:032x}", flush=True)
+    finally:
+        coord.close()
+
+
+def _run_coop_solve(a):
+    coord = _CoopCoordinator(a)
+    try:
+        coord.start()
+        d = coord.solve(a.qx, a.qy)
+        print(f"{d:032x}", flush=True)
+    finally:
+        coord.close()
+
+
 def _run_portfolio_solve(a):
     t0 = time.time()
     qx, qy = int(a.qx, 16), int(a.qy, 16)
@@ -1692,6 +2372,7 @@ def _run_portfolio_solve(a):
 def _serve_worker_protocol(a):
     logs, sm_w2, sm_w6 = load_table(a.table)
     lib = load_sieve_lib(use_metal=a.metal)
+    _sync_known_primes_c(lib, logs)
     T_pair = find_twist_point()
     gamma = tate_pairing((GX, GY), T_pair)
     lg_gamma = _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, a.table, max_p_bits=a.max_p_bits)
@@ -1883,11 +2564,13 @@ def _add_solver_args(p, include_worker_proto=False):
     p.add_argument("--max-p-bits", type=str, default="41", help="Stage-5A max ideal bits (int or comma-separated per-worker list)")
     p.add_argument("--threads", type=int, default=None, help="Cap CPU threads for this solver")
     p.add_argument("--portfolio", type=int, default=1, help="Run N parallel independent-seed workers and take first solution")
+    p.add_argument("--coop", action="store_true", help="Cooperative multi-GPU mode: all N workers race Stage 5A, then fan out Stage 5B roots + straggler hedging across all N GPUs")
     p.add_argument("--gpus", type=str, default=None, help="Comma-separated CUDA GPU IDs for portfolio workers (e.g. 0,1,2,3)")
     p.add_argument("--no-smt", action="store_true", help="Portfolio mode only: pin workers to physical cores (disable SMT siblings)")
     p.add_argument("--root-budget", type=float, default=14.0, help="Per-root Stage-5B timeout in seconds (default 14.0)")
     if include_worker_proto:
         p.add_argument("--worker-protocol", action="store_true", help=argparse.SUPPRESS)
+        p.add_argument("--coop-worker", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--metal", action="store_true", help="Enable Apple Metal GPU Stage 5B 4D sieve")
     p.add_argument("--metal-5a", action="store_true", help="Also enable Metal/CUDA GPU Stage 5A pre-filter")
     p.add_argument("--split-candidates", type=int, default=None, help="Best-of-K Stage 5A splits to evaluate")
@@ -1921,14 +2604,21 @@ def main():
 
     if a.cmd == "serve":
         if a.portfolio > 1:
-            _run_portfolio_serve(a)
+            if a.coop:
+                _run_coop_serve(a)
+            else:
+                _run_portfolio_serve(a)
             return
         a.max_p_bits = _parse_max_p_bits(a.max_p_bits)[0]
+        if a.coop_worker:
+            _coop_worker_protocol(a)
+            return
         if a.worker_protocol:
             _serve_worker_protocol(a)
             return
         logs, sm_w2, sm_w6 = load_table(a.table)
         lib = load_sieve_lib(use_metal=a.metal)
+        _sync_known_primes_c(lib, logs)
         T_pair = find_twist_point()
         gamma = tate_pairing((GX, GY), T_pair)
         lg_gamma = _get_log_gamma(gamma, logs, sm_w2, sm_w6, lib, a.table, max_p_bits=a.max_p_bits)
@@ -1954,7 +2644,10 @@ def main():
         return
 
     if a.portfolio > 1:
-        _run_portfolio_solve(a)
+        if a.coop:
+            _run_coop_solve(a)
+        else:
+            _run_portfolio_solve(a)
         return
 
     a.max_p_bits = _parse_max_p_bits(a.max_p_bits)[0]

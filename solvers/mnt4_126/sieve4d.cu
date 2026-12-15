@@ -168,11 +168,11 @@ __global__ void sieve4d_kernel(
         n_mine++;
     }
 
-    u16 ell_f[8], s1_f[8], idx_f[8];
-    u8  lg_f[8];
+    u16 ell_f[16], s1_f[16], idx_f[16];
+    u8  lg_f[16];
     u32 n_mine_f = 0u;
-    u32 eff_pf = (P.thresh_f > 0u) ? min(P.n_pf, 2048u) : 0u;
-    for (u32 k = tid; k < eff_pf && n_mine_f < 8u; k += 256u) {
+    u32 eff_pf = (P.thresh_f > 0u) ? min(P.n_pf, 4096u) : 0u;
+    for (u32 k = tid; k < eff_pf && n_mine_f < 16u; k += 256u) {
         ProjIdeal sp = pf[k];
         i64 r = (i64)sp.s1 * i1_start + (i64)sp.s2 * i2 + (i64)sp.s3 * i3 + P.H0;
         i64 rem = r % (i64)sp.ell;
@@ -219,7 +219,11 @@ __global__ void sieve4d_kernel(
                     u32 ell = (u32)ell_f[m];
                     u32 idx = (u32)idx_f[m];
                     u32 lg  = (u32)lg_f[m];
-                    for (u32 pos = idx; pos < L0; pos += ell) atomicAdd(&sf[pos], lg);
+                    if (ell < L0) {
+                        for (u32 pos = idx; pos < L0; pos += ell) atomicAdd(&sf[pos], lg);
+                    } else if (idx < L0) {
+                        atomicAdd(&sf[idx], lg);
+                    }
                     idx += (u32)s1_f[m];
                     if (idx >= ell) idx -= ell;
                     idx_f[m] = (u16)idx;
