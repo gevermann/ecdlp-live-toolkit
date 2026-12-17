@@ -1,82 +1,511 @@
 #!/usr/bin/env python3
-"""Clean-room MIT online descent solver for MNT6-124 (SexTNFS, K_{3,7} + Phi_8).
+"""Clean-room MIT end-to-end online descent solver for MNT6-124 (SexTNFS, K_{3,7} + Phi_8).
 
-Implements:
-  - C6-folded factor-base & Schirokauer-map log table loader
-  - Tate pairing reduction E(F_p) -> G_T <= F_{p^6}^*
-  - Stage-5A 6D Torus-Compressed weighted LLL lift in K_g = K_{3,7}[X]/(X^2 - 2x)
-  - Stage-5B 6D special-q ideal lattice LLL reduction and degree-1 ideal mapper
+Uses the precomputed 24,623,467-ideal C6-folded SexTNFS virtual-log table published under
+Apache-2.0 by Raullen Chai & Xinxin Fan (MachineFi Labs), downloaded on demand via fetch_table.py:
+  https://github.com/raullenchai/open-research/tree/main/mnt6-124
+
+Pipeline:
+  1. Tate pairing e_R(P, T) in G_T <= F_{p^6}^* (Miller's loop with twist point T)
+  2. Stage-5A: multi-core 12D Minkowski-embedded LLL torus-compressed f-side smoothing
+     finding C(Z) in O_{K_f} with C(Z)/C(-Z) == z * g_T^k (mod p, Z^2 - M) and N_f(C) smooth
+  3. Stage-5B: multi-core C++20 6D special-q line-sieve + ECM cofactorization (libdescent_mnt6)
+     recursively descending split degree-1 ideals into the 24.62M C6-folded virtual-log table
+  4. Recombines virtual logs + exact C6-projected Schirokauer maps (sm0, sm1, sm2) mod R,
+     recovers d = vlog(e_R(Q, T)) / vlog(e_R(G, T)) mod R, and verifies d * G == Q on E(F_p).
+
+Usage:
+  python3 solvers/mnt6_124/solve_mnt6.py selftest
+  python3 solvers/mnt6_124/solve_mnt6.py verify-rels [--table-dir PATH] [--limit N]
+  python3 solvers/mnt6_124/solve_mnt6.py solve <Qx_hex> <Qy_hex> [--table-dir PATH] [--threads N]
 """
 import argparse
+import ctypes
 from fractions import Fraction
+import json
 import math
+import os
+import secrets
 import struct
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 import mnt6_algebra as m6
 
 P = m6.P
 R = m6.R
+M = m6.M_PARAM
 U = m6.U_PARAM
+W6_POW = m6.W6_POW
 TABLE_MAGIC = b"MNT6FB01"
+DEFAULT_TABLE_DIR = ROOT / "data" / "tables" / "mnt6_124"
 
 
-def load_table(path):
-    """Load C6-folded MNT6-124 log table (magic MNT6FB01).
+# ---------------- C++ Descent Engine Wrapper ----------------
+_LIB = None
 
-    Format:
-      8B magic ("MNT6FB01")
-      16B R (uint128 LE)
-      4B n_sm_g, 4B n_sm_f, 8B n_ideals
-      n_sm_g * 16B: sm_g weights mod R
-      n_sm_f * 16B: sm_f weights mod R
-      n_ideals * 32B: (side:u8, pad:3B, ell:u32, wl:u32, rl:u32, log_lo:u64, log_hi:u64)
+
+def get_descent_lib():
+    global _LIB
+    if _LIB is not None:
+        return _LIB
+    ext = ".dylib" if sys.platform == "darwin" else ".so"
+    lib_path = HERE / f"libdescent_mnt6{ext}"
+    if not lib_path.exists():
+        raise RuntimeError(
+            f"Missing {lib_path}; build it with: make -C solvers/mnt6_124"
+        )
+    lib = ctypes.CDLL(str(lib_path))
+    lib.mnt6_table_load.argtypes = [ctypes.c_char_p]
+    lib.mnt6_table_load.restype = ctypes.c_int
+    lib.mnt6_table_lookup.argtypes = [
+        ctypes.c_uint8, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.mnt6_table_lookup.restype = ctypes.c_int
+    lib.mnt6_table_get_sm.argtypes = [
+        ctypes.c_int, ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.mnt6_table_get_sm.restype = None
+    lib.mnt6_factor_str.argtypes = [
+        ctypes.c_char_p, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64), ctypes.c_int,
+    ]
+    lib.mnt6_factor_str.restype = ctypes.c_int
+    lib.mnt6_stage5a_search.argtypes = [
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.mnt6_stage5a_search.restype = ctypes.c_int
+    lib.mnt6_stage5b_search_u128.argtypes = [
+        ctypes.c_uint8,
+        ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_double,
+        ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.mnt6_stage5b_search_u128.restype = ctypes.c_int
+    if hasattr(lib, "mnt6_cuda_5a_available_host"):
+        lib.mnt6_cuda_5a_available_host.argtypes = []
+        lib.mnt6_cuda_5a_available_host.restype = ctypes.c_int
+    if hasattr(lib, "mnt6_cuda_sieve6d_sq_available_host"):
+        lib.mnt6_cuda_sieve6d_sq_available_host.argtypes = []
+        lib.mnt6_cuda_sieve6d_sq_available_host.restype = ctypes.c_int
+    if hasattr(lib, "mnt6_cuda_cofac_available_host"):
+        lib.mnt6_cuda_cofac_available_host.argtypes = []
+        lib.mnt6_cuda_cofac_available_host.restype = ctypes.c_int
+    if hasattr(lib, "mnt6_cuda_warmup"):
+        lib.mnt6_cuda_warmup.argtypes = []
+        lib.mnt6_cuda_warmup.restype = None
+    if hasattr(lib, "mnt6_table_add_known_prime"):
+        lib.mnt6_table_add_known_prime.argtypes = [ctypes.c_uint8, ctypes.c_uint32]
+        lib.mnt6_table_add_known_prime.restype = None
+    _LIB = lib
+    return lib
+
+
+class Mnt6Table:
+    """Fast C++-backed handle for Raullen's 24.62M-ideal C6-folded virtual-log table."""
+
+    def __init__(self, table_dir: Path):
+        self.table_dir = Path(table_dir)
+        self.lib = get_descent_lib()
+        t0 = time.time()
+        n = self.lib.mnt6_table_load(str(self.table_dir).encode())
+        if n <= 0:
+            raise RuntimeError(
+                f"Failed to load MNT6-124 table from {self.table_dir} (rc={n}). "
+                f"Run: python3 solvers/mnt6_124/fetch_table.py"
+            )
+        self.n_known = n
+        self.sm_vlogs = []
+        for i in range(3):
+            lo, hi = ctypes.c_uint64(), ctypes.c_uint64()
+            self.lib.mnt6_table_get_sm(i, ctypes.byref(lo), ctypes.byref(hi))
+            self.sm_vlogs.append(((hi.value << 64) | lo.value) % R)
+        self.load_secs = time.time() - t0
+
+    def lookup(self, side: int, ell: int, wl: int, rl: int):
+        """Return vlog(ideal) mod R if present in the 24.62M table, else None."""
+        if ell > 3037000000:
+            return None
+        lo, hi = ctypes.c_uint64(), ctypes.c_uint64()
+        k = ctypes.c_int()
+        ok = self.lib.mnt6_table_lookup(
+            side, ell, wl % ell, rl % ell,
+            ctypes.byref(lo), ctypes.byref(hi), ctypes.byref(k),
+        )
+        if not ok:
+            return None
+        rep_vlog = ((hi.value << 64) | lo.value) % R
+        return (rep_vlog * W6_POW[k.value]) % R
+
+
+# ---------------- Fast Number-Theoretic Helpers (Arbitrary 64-bit Primes) ----------------
+def is_prime(n: int) -> bool:
+    if n < 2:
+        return False
+    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if n == p:
+            return True
+        if n % p == 0:
+            return False
+    d, s = n - 1, 0
+    while (d & 1) == 0:
+        d >>= 1
+        s += 1
+    for a in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if a >= n:
+            break
+        x = pow(a, d, n)
+        if x == 1 or x == n - 1:
+            continue
+        for _ in range(s - 1):
+            x = (x * x) % n
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def _rho_split(n: int) -> int:
+    if n % 2 == 0:
+        return 2
+    for c in range(1, 64):
+        y, r, q, g = 2, 1, 1, 1
+        m = 128
+        while g == 1:
+            x = y
+            for _ in range(r):
+                y = (y * y + c) % n
+            k = 0
+            while k < r and g == 1:
+                ys = y
+                for _ in range(min(m, r - k)):
+                    y = (y * y + c) % n
+                    q = (q * abs(x - y)) % n
+                g = math.gcd(q, n)
+                k += m
+            r <<= 1
+        if g == n:
+            while True:
+                ys = (ys * ys + c) % n
+                g = math.gcd(abs(x - ys), n)
+                if g > 1:
+                    break
+        if 1 < g < n:
+            return g
+    raise RuntimeError(f"Pollard-rho failed to split {n}")
+
+
+def factor_int(n: int, max_bits: int = 84) -> dict:
+    """Return {prime: exponent} for positive integer n (uses C++ GMP+ECM for large smooth norms)."""
+    n = abs(n)
+    res = {}
+    if n <= 1:
+        return res
+    # Use C++ GMP+ECM fast factorer when n is large
+    if n.bit_length() > 90:
+        try:
+            lib = get_descent_lib()
+            lo = (ctypes.c_uint64 * 128)()
+            hi = (ctypes.c_uint64 * 128)()
+            cnt = lib.mnt6_factor_str(str(n).encode(), max_bits, lo, hi, 128)
+            if cnt > 0:
+                rem = n
+                for i in range(cnt):
+                    p = (int(hi[i]) << 64) | int(lo[i])
+                    if p > 1 and rem % p == 0:
+                        e = 0
+                        while rem % p == 0:
+                            rem //= p
+                            e += 1
+                        res[p] = res.get(p, 0) + e
+                if rem == 1:
+                    return res
+                n = rem
+        except Exception:
+            pass
+    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97):
+        if n % p == 0:
+            e = 0
+            while n % p == 0:
+                n //= p
+                e += 1
+            res[p] = e
+    stack = [n] if n > 1 else []
+    while stack:
+        cur = stack.pop()
+        if cur <= 1:
+            continue
+        if is_prime(cur):
+            res[cur] = res.get(cur, 0) + 1
+        else:
+            d = _rho_split(cur)
+            stack.append(d)
+            stack.append(cur // d)
+    return res
+
+
+def tonelli_shanks(n: int, p: int):
+    n %= p
+    if n == 0:
+        return 0
+    if p == 2:
+        return n
+    if pow(n, (p - 1) // 2, p) != 1:
+        return None
+    if p % 4 == 3:
+        return pow(n, (p + 1) // 4, p)
+    q, s = p - 1, 0
+    while (q & 1) == 0:
+        q >>= 1
+        s += 1
+    z = 2
+    while pow(z, (p - 1) // 2, p) != p - 1:
+        z += 1
+    m, c, t, r = s, pow(z, q, p), pow(n, q, p), pow(n, (q + 1) // 2, p)
+    while t != 1:
+        i, tt = 1, (t * t) % p
+        while tt != 1:
+            tt = (tt * tt) % p
+            i += 1
+        b = pow(c, 1 << (m - i - 1), p)
+        m, c, t, r = i, (b * b) % p, (t * b * b) % p, (r * b) % p
+    return r
+
+
+def _poly_mul(a, b, p):
+    res = [0] * (len(a) + len(b) - 1)
+    for i, x in enumerate(a):
+        if x:
+            for j, y in enumerate(b):
+                res[i + j] = (res[i + j] + x * y) % p
+    return res
+
+
+def _poly_mod(a, m, p):
+    a = list(a)
+    while a and a[-1] == 0:
+        a.pop()
+    while len(a) >= len(m):
+        if a[-1] != 0:
+            fac = (a[-1] * pow(m[-1], -1, p)) % p
+            off = len(a) - len(m)
+            for i in range(len(m)):
+                a[off + i] = (a[off + i] - fac * m[i]) % p
+        a.pop()
+    while a and a[-1] == 0:
+        a.pop()
+    return a
+
+
+def _poly_gcd(a, b, p):
+    a = list(a)
+    b = list(b)
+    while a and a[-1] == 0:
+        a.pop()
+    while b and b[-1] == 0:
+        b.pop()
+    while b:
+        a, b = b, _poly_mod(a, b, p)
+    if a:
+        inv = pow(a[-1], -1, p)
+        a = [(x * inv) % p for x in a]
+    return a
+
+
+def _poly_powmod(base, e, m, p):
+    res = [1]
+    b = _poly_mod(base, m, p)
+    while e:
+        if e & 1:
+            res = _poly_mod(_poly_mul(res, b, p), m, p)
+        b = _poly_mod(_poly_mul(b, b, p), m, p)
+        e >>= 1
+    return res
+
+
+def cubic_roots_k3(p: int):
+    """Find all 3 roots of w^3 + w^2 - 2w - 1 == 0 mod p (requires p % 7 in (1, 6))."""
+    if p % 7 not in (1, 6):
+        return []
+    f = [(-1) % p, (-2) % p, 1, 1]
+    roots = []
+
+    def split(poly):
+        while poly and poly[-1] == 0:
+            poly.pop()
+        deg = len(poly) - 1
+        if deg <= 0:
+            return
+        if deg == 1:
+            roots.append((-poly[0] * pow(poly[1], -1, p)) % p)
+            return
+        for a in range(1, 200):
+            pw = _poly_powmod([a % p, 1], (p - 1) // 2, poly, p)
+            if not pw:
+                pw = [p - 1]
+            else:
+                pw[0] = (pw[0] - 1) % p
+            g = _poly_gcd(poly, pw, p)
+            if 1 <= len(g) - 1 < deg:
+                split(g)
+                q_poly = [0] * (deg - (len(g) - 1) + 1)
+                rem = list(poly)
+                inv_lead = pow(g[-1], -1, p)
+                for i in range(len(q_poly) - 1, -1, -1):
+                    c = (rem[i + len(g) - 1] * inv_lead) % p
+                    q_poly[i] = c
+                    for j in range(len(g)):
+                        rem[i + j] = (rem[i + j] - c * g[j]) % p
+                split(q_poly)
+                return
+        raise RuntimeError(f"Cantor-Zassenhaus failed for p={p}")
+
+    split(f)
+    return sorted(roots)
+
+
+def poly_roots_z(side: int, p: int):
+    """Find all non-zero roots of g(Z) = Z^2 - M (side=0) or f(Z) = (Z^2 - 4)^2 + 1 (side=1) mod p."""
+    if side == 0:
+        r = tonelli_shanks(M % p, p)
+        if r is None or r == 0:
+            return []
+        return sorted({r, p - r})
+    else:
+        if p % 4 != 1:
+            return []
+        im = tonelli_shanks(p - 1, p)
+        if im is None:
+            return []
+        out = set()
+        for c in ((4 + im) % p, (4 - im) % p):
+            r = tonelli_shanks(c, p)
+            if r is not None and r != 0:
+                out.add(r)
+                out.add(p - r)
+        return sorted(out)
+
+
+def _hensel_lift_w(w0: int, p: int, e: int) -> int:
+    """Hensel lift root w of w^3 + w^2 - 2w - 1 == 0 mod p^e."""
+    w = w0 % p
+    mod = p
+    for _ in range(e - 1):
+        mod *= p
+        fval = (w * w * w + w * w - 2 * w - 1) % mod
+        df = (3 * w * w + 2 * w - 2) % mod
+        w = (w - fval * pow(df, -1, mod)) % mod
+    return w
+
+
+def _hensel_lift_r(side: int, r0: int, p: int, e: int) -> int:
+    """Hensel lift root r of g(Z) or f(Z) == 0 mod p^e."""
+    r = r0 % p
+    mod = p
+    for _ in range(e - 1):
+        mod *= p
+        if side == 0:
+            fval = (r * r - M) % mod
+            df = (2 * r) % mod
+        else:
+            r2 = (r * r) % mod
+            fval = (r2 * r2 - 8 * r2 + 17) % mod
+            df = (4 * r2 * r - 16 * r) % mod
+        r = (r - fval * pow(df, -1, mod)) % mod
+    return r
+
+
+def factor_elem_ideals_exact(side: int, coeffs, norm_val: int):
+    """Map all non-free prime factors of norm_val to exact C6-canonical degree-1 ideals.
+
+    `coeffs` is (a, b) for degree-1 (a + b*Z) or (c0, c1, c2, c3) for degree-3 f-side.
+    Returns list of (canon_key, k_idx, val) where canon_key = (side, ell, rep_w, rep_r)
+    and contribution is val * W6_POW[k_idx] * vlog(canon_key).
+    Raises ValueError if an unexpected non-free higher-degree ideal divides the element.
     """
-    data = Path(path).read_bytes()
-    if len(data) < 40 or data[:8] != TABLE_MAGIC:
-        raise ValueError(f"invalid MNT6 table magic in {path}")
-    r_lo, r_hi = struct.unpack_from("<QQ", data, 8)
-    r_file = r_lo | (r_hi << 64)
-    if r_file != R:
-        raise ValueError(f"table R mismatch: {hex(r_file)} != {hex(R)}")
-    n_sm_g, n_sm_f, n_ideals = struct.unpack_from("<IIQ", data, 24)
-    expected_len = 40 + 16 * (n_sm_g + n_sm_f) + 32 * n_ideals
-    if len(data) != expected_len:
-        raise ValueError(f"MNT6 table size mismatch in {path}: got {len(data)} bytes, expected {expected_len}")
-    off = 40
-    sm_g_w = []
-    for _ in range(n_sm_g):
-        lo, hi = struct.unpack_from("<QQ", data, off)
-        sm_g_w.append((lo | (hi << 64)) % R)
-        off += 16
-    sm_f_w = []
-    for _ in range(n_sm_f):
-        lo, hi = struct.unpack_from("<QQ", data, off)
-        sm_f_w.append((lo | (hi << 64)) % R)
-        off += 16
-    fb = {}
-    for _ in range(n_ideals):
-        side, ell, wl, rl, lo, hi = struct.unpack_from("<B3xIIIQQ", data, off)
-        off += 32
-        key, j_pos = m6.canon_orbit_c6(side, ell, wl, rl)
-        log_val = (lo | (hi << 64)) % R
-        # I = Phi^{j_pos}(rep) => log(rep) = omega_6^{-j_pos} * log(I) (mod R)
-        inv_w = m6.W6_POW[(6 - j_pos) % 6]
-        rep_log = (log_val * inv_w) % R
-        if key in fb and fb[key] != rep_log:
-            raise ValueError(f"conflicting duplicate canonical ideal {key} in {path}")
-        fb[key] = rep_log
-    return {"sm_g": sm_g_w, "sm_f": sm_f_w, "fb": fb}
+    pfac = factor_int(norm_val)
+    out = []
+    deg = len(coeffs) - 1
+    for ell, exp in pfac.items():
+        if ell in (2, 7) or ell % 7 not in (1, 6):
+            continue  # inert or ramified in K_3 -> fixed by C_3 -> free (vlog = 0)
+        if side == 0 and M % ell == 0:
+            continue  # ramified in K_g -> fixed by C_2 -> free
+        if side == 1 and ell == 17:
+            continue  # ramified in K_f -> fixed by C_2 -> free
+
+        w_roots = cubic_roots_k3(ell)
+        r_roots = poly_roots_z(side, ell)
+        if not r_roots:
+            # Check if f(Z) splits into conjugate quadratics (NOT fixed by Z -> -Z)
+            if side == 1 and deg > 1 and ell % 4 == 3 and pow(17 % ell, (ell - 1) // 2, ell) == 1:
+                raise ValueError(f"Non-free degree-2 ideal above ell={ell} on degree-3 element")
+            continue
+
+        # Evaluate C(w, r) mod ell for each (w, r) pair
+        hits = []
+        for wl in w_roots:
+            cvals = [(c[0] + c[1] * wl + c[2] * wl * wl) % ell for c in coeffs]
+            if all(v == 0 for v in cvals):
+                # Divisible by K_3 ideal (ell, alpha - wl), which is fixed by Z -> -Z (free!)
+                continue
+            for rl in r_roots:
+                acc = 0
+                rp = 1
+                for cv in cvals:
+                    acc = (acc + cv * rp) % ell
+                    rp = (rp * rl) % ell
+                if acc == 0:
+                    hits.append((wl, rl))
+
+        if not hits:
+            continue
+
+        if exp == 1 and len(hits) == 1:
+            wl, rl = hits[0]
+            key, k_idx = m6.canon_orbit_c6(side, ell, wl, rl)
+            out.append((key, k_idx, 1))
+        else:
+            # Exact p-adic valuation via Hensel lifting mod ell^exp
+            mod_e = ell ** exp
+            for wl, rl in hits:
+                wl_l = _hensel_lift_w(wl, ell, exp)
+                rl_l = _hensel_lift_r(side, rl, ell, exp)
+                val_e = 0
+                rp = 1
+                w2_l = (wl_l * wl_l) % mod_e
+                for c in coeffs:
+                    cv = (c[0] + c[1] * wl_l + c[2] * w2_l) % mod_e
+                    val_e = (val_e + cv * rp) % mod_e
+                    rp = (rp * rl_l) % mod_e
+                v = 0
+                tmp = val_e
+                while v < exp and tmp % ell == 0:
+                    tmp //= ell
+                    v += 1
+                if v > 0:
+                    key, k_idx = m6.canon_orbit_c6(side, ell, wl, rl)
+                    out.append((key, k_idx, v))
+    return out
 
 
+# ---------------- Pure-Python Legacy Helpers (kept for selftest compatibility) ----------------
 def _lll_reduce(basis, delta=Fraction(99, 100)):
-    """Pure-Python exact rational (Fraction) Gram-Schmidt LLL (used for 6D Stage-5A/5B)."""
-    n = len(basis)
-    m = len(basis[0])
+    n, m = len(basis), len(basis[0])
     B = [list(v) for v in basis]
 
     def gs():
@@ -113,105 +542,7 @@ def _lll_reduce(basis, delta=Fraction(99, 100)):
     return B
 
 
-def _fp3_mul_matrix_mod_p(c):
-    """3x3 row-multiplication matrix M_c mod P for basis (1, w, w^2)."""
-    basis_elems = [(1, 0, 0), (0, 1, 0), (0, 0, 1)]
-    return [list(m6.fp3_mul(e, c)) for e in basis_elems]
-
-
-def stage5a_torus_lll(z):
-    """Torus-compressed 6D weighted LLL lift for z in G_T <= T_2(F_{p^3}).
-
-    Since z = z0 + z1*X satisfies z0^2 - u*z1^2 == 1 in F_{p^3}, setting
-    c = (z0 + 1) / z1 in F_{p^3} gives z == (c + X) / (c - X) in F_{p^6}^*.
-    Finding short (a, b) in O_{K_3}^2 with a == c * b (mod p) yields
-      z == (a + bX) / (a - bX)  =>  log(z) == 2 * log(a + bX) (mod R)
-    because X -> -X is Frobenius p^3 == -1 (mod R)!
-    Returns list of (a, b, n_g) verified mod P (single ~465-bit norm instead of two ~550-bit norms).
-    """
-    z0, z1 = z
-    if z1 == (0, 0, 0):
-        raise ValueError("z lies in F_{p^3} (trivial in G_T)")
-    c = m6.fp3_mul(m6.fp3_add(z0, (1, 0, 0)), m6.fp3_inv(z1))
-    Mc = _fp3_mul_matrix_mod_p(c)
-    # Weight b by W = isqrt(U) ~ 2^31 so a^2 and u*b^2 are balanced (~2^155 each)
-    W = math.isqrt(U)
-    # 6D lattice of (a0, a1, a2, W*b0, W*b1, W*b2) with a == b * c (mod p)
-    basis = []
-    for i in range(3):
-        row = [0] * 6
-        row[i] = P
-        basis.append(row)
-    for i in range(3):
-        row = [Mc[i][0], Mc[i][1], Mc[i][2], 0, 0, 0]
-        row[3 + i] = W
-        basis.append(row)
-
-    red = _lll_reduce(basis)
-    out = []
-    for v in red:
-        if any(v[j] % W != 0 for j in (3, 4, 5)):
-            continue
-        a = (v[0], v[1], v[2])
-        b = (v[3] // W, v[4] // W, v[5] // W)
-        if b == (0, 0, 0):
-            continue
-        num_fp6 = (tuple(x % P for x in a), tuple(x % P for x in b))
-        den_fp6 = (tuple(x % P for x in a), tuple((-x) % P for x in b))
-        if m6.fp6_mul(den_fp6, z) != num_fp6:
-            continue
-        n_g, _ = m6.eval_norms(a, b)
-        out.append((a, b, n_g))
-    out.sort(key=lambda t: abs(t[2]))
-    return out
-
-
-def factor_elem_ideals(side, a, b, prime_factors):
-    """Map rational prime factors of N_g(a+bX) (side=0) or N_f(a+bX) (side=1) to C6-canonical degree-1 ideals.
-
-    Returns list of (canon_key, j_pos, exp) if every prime factor >= 7 splits into degree-1 ideals
-    dividing (a + bX), or None if an inert/unsplit prime factor is encountered.
-    """
-    out = []
-    for ell, exp in prime_factors:
-        # Find root w_l of w^3 + w^2 - 2w - 1 == 0 mod ell and r_l of g(X) or f(X) == 0 mod ell
-        w_roots = [w for w in range(ell) if (w * w * w + w * w - 2 * w - 1) % ell == 0]
-        if not w_roots:
-            return None
-        if side == 0:
-            r_roots = [r for r in range(ell) if (r * r - U) % ell == 0]
-        else:
-            r_roots = [r for r in range(ell) if (pow(r, 4, ell) + 1) % ell == 0]
-        if not r_roots:
-            return None
-        hits = []
-        for wl in w_roots:
-            av = (a[0] + a[1] * wl + a[2] * wl * wl) % ell
-            bv = (b[0] + b[1] * wl + b[2] * wl * wl) % ell
-            for rl in r_roots:
-                if (av + bv * rl) % ell == 0:
-                    hits.append((wl, rl))
-        if not hits:
-            return None
-        # For prime norm ell^1 (squarefree), there is a unique dividing degree-1 ideal
-        if exp == 1 and len(hits) == 1:
-            key, j_pos = m6.canon_orbit_c6(side, ell, hits[0][0], hits[0][1])
-            out.append((key, j_pos, 1))
-        else:
-            # Higher valuation: require all hits to account for valuation (defer exact p-adic lift)
-            for wl, rl in hits:
-                key, j_pos = m6.canon_orbit_c6(side, ell, wl, rl)
-                out.append((key, j_pos, 1))
-    return out
-
-
 def stage5b_special_q_lattice(ell, wl, rl):
-    """Build an LLL-reduced 6D basis for the special-q ideal lattice L_q = {(a,b) : q | (a + bX)}.
-
-    Every vector v = (a0, a1, a2, b0, b1, b2) in L_q satisfies
-      (a0 + a1*wl + a2*wl^2) + (b0 + b1*wl + b2*wl^2)*rl == 0 (mod ell),
-    with det(L_q) = ell and reduced vector lengths ~ ell^(1/6).
-    """
     wl %= ell
     w2 = (wl * wl) % ell
     rl %= ell
@@ -226,77 +557,459 @@ def stage5b_special_q_lattice(ell, wl, rl):
     return _lll_reduce(basis)
 
 
-def selftest():
-    T = m6.find_twist_point()
-    g1 = m6.tate_pairing((m6.GX, m6.GY), T)
-    lifts = stage5a_torus_lll(g1)
-    assert lifts, "Stage-5A 6D torus LLL produced no valid lift!"
-    a, b, n_g = lifts[0]
-    print(f"[PASS] MNT6-124 Stage-5A 6D Torus-Compressed LLL lift verified!")
-    print(f"       z == (a + bX)/(a - bX) => log(z) == 2*log(a + bX) (mod R)")
-    print(f"       single norm log2(N_g(a + bX)) = {n_g.bit_length()} bits")
-    print(f"       a = {a}, b = {b}")
+# ---------------- Stage-5A / Stage-5B End-to-End Solver ----------------
+def _pack_fp6(z):
+    arr = (ctypes.c_uint64 * 12)()
+    vals = [z[0][0], z[0][1], z[0][2], z[1][0], z[1][1], z[1][2]]
+    for i, v in enumerate(vals):
+        arr[2 * i] = v & ((1 << 64) - 1)
+        arr[2 * i + 1] = v >> 64
+    return arr
 
+
+def _effective_cpus() -> int:
+    """Return usable CPU count respecting MNT6_THREADS, sched_getaffinity, and Linux cgroup v2/v1 quotas."""
+    try:
+        env_t = os.environ.get("MNT6_THREADS", "").strip()
+        if env_t:
+            v = int(env_t)
+            if v > 0:
+                return v
+    except Exception:
+        pass
+    n = os.cpu_count() or 8
+    try:
+        if hasattr(os, "sched_getaffinity"):
+            aff = len(os.sched_getaffinity(0))
+            if aff > 0:
+                n = min(n, aff)
+    except Exception:
+        pass
+    try:
+        p2 = Path("/sys/fs/cgroup/cpu.max")
+        if p2.exists():
+            parts = p2.read_text().strip().split()
+            if len(parts) == 2 and parts[0] != "max":
+                q = max(1, (int(parts[0]) + int(parts[1]) - 1) // int(parts[1]))
+                n = min(n, q)
+        else:
+            q_p = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+            per_p = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+            if q_p.exists() and per_p.exists():
+                qv = int(q_p.read_text().strip())
+                pv = int(per_p.read_text().strip())
+                if qv > 0 and pv > 0:
+                    n = min(n, max(1, (qv + pv - 1) // pv))
+    except Exception:
+        pass
+    return n
+
+
+class Mnt6Solver:
+    def __init__(self, table_dir: Path = DEFAULT_TABLE_DIR, threads: int = 0):
+        self.table = Mnt6Table(table_dir)
+        self.lib = self.table.lib
+        self.threads = threads if threads > 0 else _effective_cpus()
+        self.memo = {}  # canon_key -> vlog mod R
+        self.base_vlog = None
+        self.T = m6.find_twist_point()
+        self.g_T = m6.tate_pairing((m6.GX, m6.GY), self.T)
+
+    def lookup_or_memo(self, side: int, ell: int, wl: int, rl: int):
+        key, k_idx = m6.canon_orbit_c6(side, ell, wl, rl)
+        if key in self.memo:
+            return (self.memo[key] * W6_POW[k_idx]) % R
+        v = self.table.lookup(side, ell, wl, rl)
+        if v is not None:
+            rep_v = (v * W6_POW[(6 - k_idx) % 6]) % R
+            self.memo[key] = rep_v
+            return v
+        return None
+
+    def descend_ideal(
+        self,
+        side: int,
+        ell: int,
+        wl: int,
+        rl: int,
+        depth: int = 0,
+        visiting=None,
+        failed=None,
+        deadline=None,
+        max_depth: int = 6,
+    ) -> int:
+        """Recursively compute vlog(side, ell, wl, rl) mod R via Stage-5B 6D special-q lattice sieve."""
+        v = self.lookup_or_memo(side, ell, wl, rl)
+        if v is not None:
+            return v
+        if deadline is not None and time.time() > deadline:
+            raise TimeoutError(f"timeout descending side={side} q={ell}")
+        if depth > max_depth:
+            raise RuntimeError(f"max_depth={max_depth} exceeded at side={side} q={ell}")
+        if visiting is None:
+            visiting = set()
+        if failed is None:
+            failed = set()
+
+        key, k_idx = m6.canon_orbit_c6(side, ell, wl, rl)
+        if key in visiting or key in failed:
+            raise RuntimeError(f"skip/cycle at {key}")
+        visiting.add(key)
+
+        try:
+            bits = ell.bit_length()
+            indent = "  " * depth
+            print(
+                f"{indent}[5B d={depth}] descending side={side} q={ell} ({bits}b) ...",
+                file=sys.stderr, flush=True,
+            )
+
+            # Progressive search schedule: start fast and widen box / skew if needed
+            if bits >= 48:
+                schedules = [
+                    (8.0, 1 << (bits - 3), 6, 5),
+                    (16.0, 1 << (bits - 2), 8, 6),
+                    (4.0, ell - 1, 10, 7),
+                    (32.0, ell - 1, 10, 7),
+                ]
+            elif bits >= 38:
+                schedules = [
+                    (8.0, 1 << (bits - 3), 6, 6),
+                    (16.0, 1 << (bits - 2), 8, 7),
+                    (4.0, ell - 1, 10, 8),
+                    (32.0, ell - 1, 10, 8),
+                ]
+            else:
+                schedules = [
+                    (8.0, 3037000000, 6, 7),
+                    (16.0, 3037000000, 8, 8),
+                    (4.0, max(3037000000, ell - 1), 10, 9),
+                    (32.0, max(3037000000, ell - 1), 10, 9),
+                ]
+
+            a_out = (ctypes.c_int64 * 3)()
+            b_out = (ctypes.c_int64 * 3)()
+            tested = ctypes.c_int()
+            mask64 = (1 << 64) - 1
+            wl_m = wl % ell
+            rl_m = rl % ell
+
+            for skew, max_child, max_out, box_r in schedules:
+                if deadline is not None and time.time() > deadline:
+                    raise TimeoutError(f"timeout descending side={side} q={ell}")
+                t0 = time.time()
+                mc = min(max_child, ell - 1) if max_child > 3037000000 else max_child
+                ok = self.lib.mnt6_stage5b_search_u128(
+                    side,
+                    ell & mask64, ell >> 64,
+                    wl_m & mask64, wl_m >> 64,
+                    rl_m & mask64, rl_m >> 64,
+                    skew,
+                    mc & mask64, mc >> 64,
+                    max_out, box_r, self.threads,
+                    a_out, b_out, ctypes.byref(tested),
+                )
+                dt = time.time() - t0
+                if not ok:
+                    continue
+                a = tuple(int(x) for x in a_out)
+                b = tuple(int(x) for x in b_out)
+                print(
+                    f"{indent}[5B d={depth}]   hit in {dt:.2f}s (surv={tested.value:,}, skew={skew}) "
+                    f"a={a} b={b}",
+                    file=sys.stderr, flush=True,
+                )
+
+                ng, nf = m6.eval_norms(a, b)
+                ideals_g = factor_elem_ideals_exact(0, (a, b), ng)
+                ideals_f = factor_elem_ideals_exact(1, (a, b), nf)
+                sm0, sm1, sm2 = m6.sm_projected(a, b)
+                sm_sum = (
+                    sm0 * self.table.sm_vlogs[0]
+                    + sm1 * self.table.sm_vlogs[1]
+                    + sm2 * self.table.sm_vlogs[2]
+                ) % R
+
+                # Relation: sum_g(W6_POW[k] * vlog(rep)) - sum_f(W6_POW[k] * vlog(rep)) + sm_sum == 0 (mod R)
+                self_coeff = 0
+                other_sum = sm_sum
+                children = []
+                for _, id_list, sign in ((0, ideals_g, 1), (1, ideals_f, -1)):
+                    for ikey, ik, iv in id_list:
+                        w = (sign * iv * W6_POW[ik]) % R
+                        if ikey == key:
+                            self_coeff = (self_coeff + w) % R
+                        else:
+                            children.append((ikey, w))
+                if self_coeff == 0:
+                    print(
+                        f"{indent}[5B d={depth}]   target ideal cancelled in relation; trying next schedule",
+                        file=sys.stderr, flush=True,
+                    )
+                    continue
+
+                # Descend largest unknown children first so failures fast-abort before wasting work
+                children.sort(key=lambda cw: cw[0][1], reverse=True)
+                try:
+                    for ikey, w in children:
+                        child_v = self.descend_ideal(
+                            ikey[0], ikey[1], ikey[2], ikey[3],
+                            depth=depth + 1,
+                            visiting=visiting,
+                            failed=failed,
+                            deadline=deadline,
+                            max_depth=max_depth,
+                        )
+                        other_sum = (other_sum + w * child_v) % R
+                except TimeoutError:
+                    raise
+                except RuntimeError as ex:
+                    print(
+                        f"{indent}[5B d={depth}]   child descent failed ({ex}); retrying next candidate",
+                        file=sys.stderr, flush=True,
+                    )
+                    continue
+
+                rep_vlog = ((-other_sum) * pow(self_coeff, -1, R)) % R
+                self.memo[key] = rep_vlog
+                if hasattr(self.lib, "mnt6_table_add_known_prime") and ell <= 0xFFFFFFFF:
+                    self.lib.mnt6_table_add_known_prime(side, ell)
+                return (rep_vlog * W6_POW[k_idx]) % R
+
+            if depth <= 2 and (deadline is None or time.time() <= deadline):
+                failed.add(key)
+            raise RuntimeError(f"Stage-5B descent failed for side={side} q={ell} ({bits}b)")
+        finally:
+            visiting.discard(key)
+
+    def vlog_gt(self, z, max_bits: int = 74, max_trials: int = 500000, root_budget: float = 30.0):
+        """Compute virtual log of z in G_T <= F_{p^6}^* via Stage-5A + Stage-5B (with retry on dead-end split)."""
+        z_arr = _pack_fp6(z)
+        g_arr = _pack_fp6(self.g_T)
+        last_err = None
+
+        for attempt in range(1, 9):
+            k_lo, k_hi = ctypes.c_uint64(), ctypes.c_uint64()
+            c_out = (ctypes.c_int64 * 12)()
+            trials = ctypes.c_int()
+            seed = secrets.randbits(64)
+            t0 = time.time()
+            ok = self.lib.mnt6_stage5a_search(
+                z_arr, g_arr, max_bits, self.threads, max_trials, seed,
+                ctypes.byref(k_lo), ctypes.byref(k_hi), c_out, ctypes.byref(trials),
+            )
+            dt = time.time() - t0
+            if not ok:
+                raise RuntimeError(f"Stage-5A did not find a {max_bits}-bit smooth lift in {trials.value:,} trials ({dt:.1f}s)")
+
+            k = (k_hi.value << 64) | k_lo.value
+            c = [int(x) for x in c_out]
+            c0, c1, c2, c3 = tuple(c[0:3]), tuple(c[3:6]), tuple(c[6:9]), tuple(c[9:12])
+            nf = m6.eval_norm_f_deg3(c0, c1, c2, c3)
+            print(
+                f"[5A] found {max_bits}-bit smooth lift in {dt:.2f}s ({trials.value:,} LLLs, "
+                f"log2(N_f)={nf.bit_length()}b, attempt #{attempt})",
+                file=sys.stderr, flush=True,
+            )
+
+            # Verify C(Z)/C(-Z) == z * g_T^k in F_{p^6}^*
+            z_rand = m6.fp6_mul(z, m6.fp6_pow(self.g_T, k))
+            A3 = m6.fp3_add(tuple(v % P for v in c0), m6.fp3_scale(tuple(v % P for v in c2), M % P))
+            B3 = m6.fp3_add(tuple(v % P for v in c1), m6.fp3_scale(tuple(v % P for v in c3), M % P))
+            assert m6.fp6_mul((A3, m6.fp3_neg(B3)), z_rand) == (A3, B3), "Stage-5A lift algebraic check failed!"
+
+            ideals_f = factor_elem_ideals_exact(1, (c0, c1, c2, c3), nf)
+            sm1, sm2 = m6.sm_projected_f_deg3(c0, c1, c2, c3)
+            vlog_c = (-sm1 * self.table.sm_vlogs[1] - sm2 * self.table.sm_vlogs[2]) % R
+
+            # Descend largest roots first with per-root budget
+            ordered = sorted(ideals_f, key=lambda item: item[0][1], reverse=True)
+            visiting = set()
+            failed = set()
+            try:
+                for ikey, ik, iv in ordered:
+                    dl = time.time() + root_budget if root_budget > 0 else None
+                    ivlog = self.descend_ideal(
+                        ikey[0], ikey[1], ikey[2], ikey[3],
+                        depth=0, visiting=visiting, failed=failed, deadline=dl,
+                    )
+                    vlog_c = (vlog_c + iv * W6_POW[ik] * ivlog) % R
+                return (2 * vlog_c) % R, k
+            except (RuntimeError, TimeoutError) as ex:
+                last_err = ex
+                print(
+                    f"[5B] split attempt #{attempt} failed ({ex}); retrying with fresh Stage-5A split...",
+                    file=sys.stderr, flush=True,
+                )
+        raise RuntimeError(f"Stage-5A/5B failed after 8 split attempts: {last_err}")
+
+    def get_base_vlog(self, max_bits: int = 74, root_budget: float = 30.0) -> int:
+        if self.base_vlog is not None:
+            return self.base_vlog
+        cache_path = self.table.table_dir / "g_t_vlog_cache.json"
+        if cache_path.exists():
+            data = json.loads(cache_path.read_text())
+            if data.get("twist") == [list(self.T[0]), list(self.T[1])]:
+                self.base_vlog = int(data["vlog_g_t"], 16)
+                return self.base_vlog
+        # For z = g_T: z * g_T^k = g_T^(k + 1) => (k + 1) * vlog(g_T) == 2 * vlog(C)
+        v_rand, k = self.vlog_gt(self.g_T, max_bits=max_bits, root_budget=root_budget)
+        vlog_g = (v_rand * pow((k + 1) % R, -1, R)) % R
+        payload = json.dumps({
+            "twist": [list(self.T[0]), list(self.T[1])],
+            "vlog_g_t": hex(vlog_g),
+        }, indent=2)
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            prefix=".g_t_vlog_", suffix=".json.tmp", dir=str(self.table.table_dir),
+        )
+        try:
+            with os.fdopen(tmp_fd, "w") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, cache_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        self.base_vlog = vlog_g
+        return vlog_g
+
+    def solve(self, Qx: int, Qy: int, max_bits: int = 74, root_budget: float = 30.0) -> int:
+        Q = (Qx % P, Qy % P)
+        if (Q[1] * Q[1] - (pow(Q[0], 3, P) + m6.A * Q[0] + m6.B)) % P != 0:
+            raise ValueError("Target point Q is not on MNT6-124!")
+        t_start = time.time()
+        vlog_g = self.get_base_vlog(max_bits=max_bits, root_budget=root_budget)
+        z_Q = m6.tate_pairing(Q, self.T)
+        v_rand, k = self.vlog_gt(z_Q, max_bits=max_bits, root_budget=root_budget)
+        # v_rand == vlog(z_Q) + k * vlog(g_T) (mod R)
+        vlog_q = (v_rand - k * vlog_g) % R
+        d = (vlog_q * pow(vlog_g, -1, R)) % R
+        if m6.ec_mul(d, (m6.GX, m6.GY)) == Q:
+            print(f"[SOLVED] d = {hex(d)} verified (d*G == Q) in {time.time() - t_start:.2f}s!", file=sys.stderr, flush=True)
+            return d
+        if m6.ec_mul(R - d, (m6.GX, m6.GY)) == Q:
+            d = R - d
+            print(f"[SOLVED] d = {hex(d)} verified (d*G == Q) in {time.time() - t_start:.2f}s!", file=sys.stderr, flush=True)
+            return d
+        raise RuntimeError(f"Recovered scalar d={hex(d)} failed d*G == Q check!")
+
+
+def verify_rels_from_scratch(table_dir: Path, limit: int = 50):
+    """Independently re-derive ideals + SMs from (a0, a1) on verify_rels.bin and check sum == 0 mod R."""
+    tbl = Mnt6Table(table_dir)
+    vr = (table_dir / "verify_rels.bin").read_bytes()
+    magic, n_rels, n_sm, _ = struct.unpack_from("<4I", vr, 0)
+    assert magic == 0x56524631 and n_sm == 3
+    off = 16
+    checked = 0
+    t0 = time.time()
+    n_check = min(limit, n_rels)
+    for i in range(n_check):
+        a = struct.unpack_from("<3q", vr, off); off += 24
+        b = struct.unpack_from("<3q", vr, off); off += 24
+        (ne,) = struct.unpack_from("<I", vr, off); off += 4 + 8 * ne
+        sms_file = [((hi << 64) | lo) for lo, hi in (struct.unpack_from("<2Q", vr, off + 16 * j) for j in range(3))]
+        off += 48
+        ng, nf = m6.eval_norms(a, b)
+        ideals_g = factor_elem_ideals_exact(0, (a, b), ng)
+        ideals_f = factor_elem_ideals_exact(1, (a, b), nf)
+        sm0, sm1, sm2 = m6.sm_projected(a, b)
+        assert [sm0, sm1, sm2] == sms_file, f"SM mismatch on rel {i}"
+        acc = (
+            sm0 * tbl.sm_vlogs[0] + sm1 * tbl.sm_vlogs[1] + sm2 * tbl.sm_vlogs[2]
+        ) % R
+        for ikey, ik, iv in ideals_g:
+            v = tbl.lookup(ikey[0], ikey[1], ikey[2], ikey[3])
+            assert v is not None, f"Missing g-ideal {ikey} in rel {i}"
+            acc = (acc + iv * W6_POW[ik] * v) % R
+        for ikey, ik, iv in ideals_f:
+            v = tbl.lookup(ikey[0], ikey[1], ikey[2], ikey[3])
+            assert v is not None, f"Missing f-ideal {ikey} in rel {i}"
+            acc = (acc - iv * W6_POW[ik] * v) % R
+        assert acc == 0, f"Re-derived relation {i} did NOT sum to 0 mod R! acc={hex(acc)}"
+        checked += 1
+    print(f"[PASS] Re-derived {checked}/{n_check} relations from (a0, a1) -> ideals + SMs -> 0 mod R in {time.time() - t0:.2f}s!")
+
+
+def selftest(table_dir: Path):
+    m6.selftest()
     # Verify Stage-5B 6D special-q lattice reduction on a deterministic 20-bit split prime
     q_ell = 1000003
-    wl = rl = None
-    while wl is None:
-        if q_ell % 7 in (1, 6) and q_ell % 4 == 3 and pow(2, q_ell - 1, q_ell) == 1 and pow(3, q_ell - 1, q_ell) == 1:
-            if pow(U % q_ell, (q_ell - 1) // 2, q_ell) == 1:
-                cand_r = pow(U % q_ell, (q_ell + 1) // 4, q_ell)
-                if (cand_r * cand_r - U) % q_ell == 0:
-                    for w in range(q_ell):
-                        if (w * w * w + w * w - 2 * w - 1) % q_ell == 0:
-                            wl, rl = w, cand_r
-                            break
-        if wl is None:
-            q_ell += 2
+    while True:
+        if q_ell % 7 in (1, 6) and is_prime(q_ell):
+            rg = tonelli_shanks(M % q_ell, q_ell)
+            if rg is not None:
+                wl = cubic_roots_k3(q_ell)[0]
+                rl = rg
+                break
+        q_ell += 2
     red_q = stage5b_special_q_lattice(q_ell, wl, rl)
     for v in red_q:
-        va = (v[0], v[1], v[2])
-        vb = (v[3], v[4], v[5])
-        ng_q, _ = m6.eval_norms(va, vb)
+        ng_q, _ = m6.eval_norms((v[0], v[1], v[2]), (v[3], v[4], v[5]))
         assert ng_q % q_ell == 0, f"special-q vector norm not divisible by q={q_ell}"
-    max_coord = max(abs(x) for x in red_q[0])
-    print(f"[PASS] MNT6-124 Stage-5B 6D special-q LLL verified (q={q_ell}, shortest max|coord|={max_coord}, q^(1/6)={q_ell**(1/6):.1f})")
-
-    # Synthetic MNT6FB01 table round-trip test exercising W6_POW direction, dedup, and truncation checks
-    test_log = 0x123456789ABCDEF0123456789ABCDE % R
-    wl_inv = ((wl * wl - 2) ** 2 - 2) % q_ell
-    rl_inv = (-rl) % q_ell
-    phi_log = (test_log * m6.OMEGA6) % R
-    key_expected, j_expected = m6.canon_orbit_c6(0, q_ell, wl, rl)
-    rep_expected = (test_log * m6.W6_POW[(6 - j_expected) % 6]) % R
-    with tempfile.NamedTemporaryFile(suffix=".bin") as tf:
-        hdr = TABLE_MAGIC + struct.pack("<QQIIQ", R & ((1 << 64) - 1), R >> 64, 0, 0, 2)
-        rec1 = struct.pack("<B3xIIIQQ", 0, q_ell, wl, rl, test_log & ((1 << 64) - 1), test_log >> 64)
-        rec2 = struct.pack("<B3xIIIQQ", 0, q_ell, wl_inv, rl_inv, phi_log & ((1 << 64) - 1), phi_log >> 64)
-        Path(tf.name).write_bytes(hdr + rec1 + rec2)
-        tbl = load_table(tf.name)
-        assert len(tbl["fb"]) == 1 and tbl["fb"][key_expected] == rep_expected, "MNT6FB01 W6_POW round-trip failed"
-        # Truncated file must raise ValueError
-        Path(tf.name).write_bytes(hdr + rec1)
-        try:
-            load_table(tf.name)
-            raise AssertionError("truncated table did not raise ValueError")
-        except ValueError:
-            pass
-    print("[PASS] MNT6-124 MNT6FB01 table round-trip (W6_POW folding + truncation check) verified!")
+    print(f"[PASS] Stage-5B 6D special-q LLL verified (q={q_ell}, shortest max|coord|={max(abs(x) for x in red_q[0])})")
+    if (table_dir / "vlogs.bin").exists() and (table_dir / "verify_rels.bin").exists():
+        verify_rels_from_scratch(table_dir, limit=25)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="MNT6-124 SexTNFS online solver")
-    ap.add_argument("--selftest", action="store_true")
-    ap.add_argument("--table", type=str, default="")
+    ap = argparse.ArgumentParser(description="MNT6-124 SexTNFS online descent solver")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_st = sub.add_parser("selftest", help="Run algebra, lattice, and relation verification selftests")
+    p_st.add_argument("--table-dir", type=Path, default=DEFAULT_TABLE_DIR)
+
+    p_vr = sub.add_parser("verify-rels", help="Re-derive ideals + SMs on verify_rels.bin and check 0 mod R")
+    p_vr.add_argument("--table-dir", type=Path, default=DEFAULT_TABLE_DIR)
+    p_vr.add_argument("--limit", type=int, default=50)
+
+    p_sv = sub.add_parser("solve", help="Solve ECDLP on MNT6-124 for target point Q = (Qx, Qy)")
+    p_sv.add_argument("Qx", type=str, help="Target Qx in hex (with or without 0x)")
+    p_sv.add_argument("Qy", type=str, help="Target Qy in hex (with or without 0x)")
+    p_sv.add_argument("--table-dir", type=Path, default=DEFAULT_TABLE_DIR)
+    p_sv.add_argument("--threads", type=int, default=0)
+    p_sv.add_argument("--max-bits", type=int, default=74)
+    p_sv.add_argument("--root-budget", type=float, default=30.0)
+
+    p_srv = sub.add_parser("serve", help="Persistent solver reading 'Qx Qy' hex lines from stdin")
+    p_srv.add_argument("--table-dir", type=Path, default=DEFAULT_TABLE_DIR)
+    p_srv.add_argument("--threads", type=int, default=0)
+    p_srv.add_argument("--max-bits", type=int, default=74)
+    p_srv.add_argument("--root-budget", type=float, default=30.0)
+
     args = ap.parse_args()
-    if args.selftest:
-        selftest()
-        return
-    if args.table:
-        tbl = load_table(args.table)
-        print(f"Loaded MNT6-124 table: {len(tbl['fb'])} C6-folded ideals, {len(tbl['sm_g'])}+{len(tbl['sm_f'])} SMs")
+    if args.cmd == "verify-rels":
+        verify_rels_from_scratch(args.table_dir, limit=args.limit)
+    elif args.cmd == "solve":
+        Qx = int(args.Qx, 16)
+        Qy = int(args.Qy, 16)
+        solver = Mnt6Solver(table_dir=args.table_dir, threads=args.threads)
+        d = solver.solve(Qx, Qy, max_bits=args.max_bits, root_budget=args.root_budget)
+        print(f"{d:032x}", flush=True)
+    elif args.cmd == "serve":
+        solver = Mnt6Solver(table_dir=args.table_dir, threads=args.threads)
+        lib = getattr(solver, "lib", None)
+        if lib is not None and hasattr(lib, "mnt6_cuda_warmup"):
+            lib.mnt6_cuda_warmup()
+        solver.get_base_vlog(max_bits=args.max_bits, root_budget=args.root_budget)
+        print("ready", flush=True)
+        for line in sys.stdin:
+            parts = line.strip().split()
+            if len(parts) < 2:
+                continue
+            Qx = int(parts[0], 16)
+            Qy = int(parts[1], 16)
+            d = solver.solve(Qx, Qy, max_bits=args.max_bits, root_budget=args.root_budget)
+            Q = (Qx % P, Qy % P)
+            if m6.ec_mul(d, (m6.GX, m6.GY)) != Q:
+                raise RuntimeError(f"Recovered scalar d={hex(d)} failed d*G == Q check!")
+            print(f"{d:032x}", flush=True)
     else:
-        selftest()
+        selftest(getattr(args, "table_dir", DEFAULT_TABLE_DIR))
 
 
 if __name__ == "__main__":

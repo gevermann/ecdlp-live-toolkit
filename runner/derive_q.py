@@ -32,10 +32,12 @@ CURVES = {
     "bn-96": (0x800edc33324abaad30caa07b, 0, 3, 0x800edc33324a059dbcf2a185, 1, 1, 2, "svdw", 28, 1),
     "mnt4-126": (0x33596ba8606bb014d1f9f66e65d97751, 0x33596ba8606bb014d1f9f66e65d9774e, 0x229a572ee5271aecdb2b04ac17a13bb9,
                  0x33596ba8606bb01544a140ea0926d901, 1, 0x4, 0x19e86a464e2088c96dec50506c955514, "sswu", 32, -7),
+    "mnt6-124": (0x0e9a93c834234c2431400a30c6eb34c5, 0x073d4d36b842b49dd347b163ba234c45, 0x04d388cf2581cdbe8cda76427c17882e,
+                 0x0e9a93c834234c246e64e13b4e5969b7, 1, 0x5, 0x0648a382f6f3d6663018f19f0a027c24, "sswu", 32, 6),
 }
 _SUITE = {"ecdlp-36": "ECDLP36", "ecdlp-52": "ECDLP52", "ecdlp-64": "ECDLP64",
           "ecdlp-80": "ECDLP80", "ecdlp-96": "ECDLP96", "ss-36": "SS36", "ss-52": "SS52",
-          "ss-68": "SS68", "bn-96": "BN96G1", "mnt4-126": "MNT4126G1"}
+          "ss-68": "SS68", "bn-96": "BN96G1", "mnt4-126": "MNT4126G1", "mnt6-124": "MNT6124G1"}
 
 
 def _dst(curve_id):

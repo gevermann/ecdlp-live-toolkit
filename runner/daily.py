@@ -23,7 +23,7 @@ API = 'https://ecdlp.live'
 HANDLE = os.environ.get('ECDLP_HANDLE', '').strip()
 GENESIS = 1692803367
 UA = {'User-Agent': 'ecdlp-live-toolkit/0.1', 'content-type': 'application/json'}
-ALL = ['ecdlp-36', 'ss-36', 'ecdlp-52', 'ss-52', 'ss-68', 'ecdlp-64', 'ecdlp-80', 'mnt4-126']
+ALL = ['ecdlp-36', 'ss-36', 'ecdlp-52', 'ss-52', 'ss-68', 'ecdlp-64', 'ecdlp-80', 'mnt4-126', 'mnt6-124']
 SMALL = ['ecdlp-36', 'ss-36', 'ecdlp-52', 'ss-52', 'ss-68', 'ecdlp-64']
 # Optional per-curve pre-POST delay in ms (e.g. ECDLP_STAGGER="ecdlp-36:55,ss-36:55,ecdlp-52:25").
 # Only useful if you run a backup machine on the same handle: delay the backup so it cannot commit
@@ -95,6 +95,24 @@ class PreServer:
             self.p = subprocess.Popen([sys.executable, str(script), 'serve', '--table', str(table)] + extra,
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=open(LOGS / 'mnt4_126.err', 'a'), text=True)
+            if self.p.stdout.readline().strip() != 'ready': self.p.kill(); self.p = None
+            return
+        if cid == 'mnt6-124':
+            script = BASE.parent / 'solvers' / 'mnt6_124' / 'solve_mnt6.py'
+            if os.environ.get('MNT6_TABLE_DIR'):
+                table_dir = Path(os.environ['MNT6_TABLE_DIR'])
+            elif (SSD_TABLES / 'mnt6_124' / 'vlogs.bin').exists() and (SSD_TABLES / 'mnt6_124' / 'col_map.bin').exists():
+                table_dir = SSD_TABLES / 'mnt6_124'
+            else:
+                table_dir = BASE.parent / 'data' / 'tables' / 'mnt6_124'
+            if not (script.exists() and (table_dir / 'vlogs.bin').exists() and (table_dir / 'col_map.bin').exists()):
+                return
+            LOGS.mkdir(parents=True, exist_ok=True)
+            extra = os.environ['MNT6_ARGS'].split() if os.environ.get('MNT6_ARGS') else []
+            self.base = 16
+            self.p = subprocess.Popen([sys.executable, str(script), 'serve', '--table-dir', str(table_dir)] + extra,
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=open(LOGS / 'mnt6_124.err', 'a'), text=True)
             if self.p.stdout.readline().strip() != 'ready': self.p.kill(); self.p = None
             return
         bits = cid.split('-')[1]; name = f'pre{bits}' if cid.startswith('ecdlp') else f'pre_ss{bits}'; exe = BIN / name
@@ -210,7 +228,7 @@ class Run:
         stag = STAGGER_MS.get(cid, 0.0)
         if stag > 0.0:
             time.sleep(stag / 1000.0)
-        save_first = cid in ('ecdlp-80', 'mnt4-126')   # long compute: persist d BEFORE the first send
+        save_first = cid in ('ecdlp-80', 'mnt4-126', 'mnt6-124')   # long compute: persist d BEFORE the first send
         if save_first: self.save(cid, d=hex(d), signature=sig, compute_ms=compute_ms)
         saved = save_first
         deadline = time.time() + 1800        # keep trying for 30 min: one 429/network blip must not lose a win
@@ -330,6 +348,8 @@ class Run:
             th = threading.Thread(target=self.guard, args=(self.solve80, deadline)); th.start(); threads.append(th)
         if 'mnt4-126' in todo:
             th = threading.Thread(target=self.guard, args=(self.solve_gpu, 'mnt4-126', deadline)); th.start(); threads.append(th)
+        if 'mnt6-124' in todo:
+            th = threading.Thread(target=self.guard, args=(self.solve_gpu, 'mnt6-124', deadline)); th.start(); threads.append(th)
         # keep-alive ping at ~T-3s, in PARALLEL per connection with a short deadline, so no submit
         # conn is cold at the drop AND a stalled ping can never collide with the submit.
         if self.t0 - time.time() > 0:

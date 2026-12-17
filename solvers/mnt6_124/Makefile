@@ -8,10 +8,12 @@ CUDA_HOME ?= /usr/local/cuda
 
 ifeq ($(UNAME_S),Darwin)
   LIB = libsieve_mnt6.dylib
+  DESCENT_LIB = libdescent_mnt6.dylib
   ARCHFLAGS ?= -mcpu=native
 else
   LIB = libsieve_mnt6.so
-  ARCHFLAGS ?= -march=native
+  DESCENT_LIB = libdescent_mnt6.so
+  ARCHFLAGS ?= -march=x86-64-v2
 endif
 
 CXXFLAGS ?= -O3 -std=c++20 -Wall -Wextra -fPIC -pthread
@@ -28,27 +30,40 @@ else ifneq ($(wildcard /usr/include/gmp.h),)
 endif
 
 CUDA_OBJS :=
+DESCENT_CUDA_OBJS :=
+DESCENT_HDRS :=
 CUDA_FLAGS :=
 ifeq ($(USE_CUDA),1)
   CUDA_OBJS := sieve6d_plain.o rho_cuda.o
+  DESCENT_CUDA_OBJS := stage5a_cuda.o sieve6d_sq.o rho_cuda.o
+  DESCENT_HDRS := mnt6_cuda.h
   CUDA_FLAGS := -DUSE_CUDA -L$(CUDA_HOME)/lib64 -lcudart
 endif
 
 BUILD_FLAGS := USE_CUDA=$(USE_CUDA) SM=$(SM)
 .PHONY: all clean FORCE
-all: $(LIB)
+all: $(LIB) $(DESCENT_LIB)
 
 .build_flags: FORCE
 	@printf '%s\n' '$(BUILD_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(BUILD_FLAGS)' > $@
 
 sieve6d_plain.o: sieve6d_plain.cu sieve6d_common.h .build_flags
-	$(NVCC) -O3 -std=c++17 -arch=sm_$(SM) -Xcompiler -fPIC -c -o $@ sieve6d_plain.cu
+	$(NVCC) -O3 -std=c++17 -DUSE_CUDA -arch=sm_$(SM) -Xcompiler -fPIC -c -o $@ sieve6d_plain.cu
+
+stage5a_cuda.o: stage5a_cuda.cu mnt6_cuda.h .build_flags
+	$(NVCC) -O3 -std=c++17 -DUSE_CUDA -arch=sm_$(SM) -Xcompiler -fPIC -c -o $@ stage5a_cuda.cu
+
+sieve6d_sq.o: sieve6d_sq.cu mnt6_cuda.h .build_flags
+	$(NVCC) -O3 -std=c++17 -DUSE_CUDA -arch=sm_$(SM) -Xcompiler -fPIC -c -o $@ sieve6d_sq.cu
 
 rho_cuda.o: ../mnt4_126/rho_cuda.cu .build_flags
-	$(NVCC) -O3 -std=c++17 -arch=sm_$(SM) -Xcompiler -fPIC -c -o $@ ../mnt4_126/rho_cuda.cu
+	$(NVCC) -O3 -std=c++17 -DUSE_CUDA -arch=sm_$(SM) -Xcompiler -fPIC -c -o $@ ../mnt4_126/rho_cuda.cu
 
 $(LIB): sieve6d_cpu.cpp sieve6d_common.h $(CUDA_OBJS) .build_flags
 	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -shared -o $@ sieve6d_cpu.cpp $(CUDA_OBJS) $(GMP_FLAGS) $(CUDA_FLAGS)
 
+$(DESCENT_LIB): descent6d.cpp $(DESCENT_CUDA_OBJS) $(DESCENT_HDRS) .build_flags
+	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -shared -o $@ descent6d.cpp $(DESCENT_CUDA_OBJS) $(GMP_FLAGS) $(CUDA_FLAGS) -lpthread
+
 clean:
-	rm -f libsieve_mnt6.dylib libsieve_mnt6.so sieve6d_plain.o rho_cuda.o .build_flags
+	rm -f libsieve_mnt6.dylib libsieve_mnt6.so libdescent_mnt6.dylib libdescent_mnt6.so sieve6d_plain.o stage5a_cuda.o sieve6d_sq.o rho_cuda.o .build_flags
