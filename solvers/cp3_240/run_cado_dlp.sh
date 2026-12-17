@@ -44,6 +44,9 @@ if [[ "$LPB0" -ge 32 || "$LPB1" -ge 32 ]]; then
 fi
 
 mkdir -p "$WORK"/{dup1,bwc}
+if [[ "$RESUME_BWC" == "1" ]]; then
+    SKIP_PURGE=1
+fi
 if [[ "$SKIP_PURGE" == "1" ]]; then
     echo "[cp3-240] SKIP_PURGE=1: reusing existing $WORK/purged.gz, $WORK/relsdel.gz, $WORK/renumber.gz"
     for req in "$WORK/purged.gz" "$WORK/relsdel.gz" "$WORK/renumber.gz"; do
@@ -93,14 +96,16 @@ else
     SLICE_NRELS=$(( (NRELS / NSLICES) * 12 / 10 + 100000 ))
     DUP2_JOBS=$(( THREADS < NSLICES ? THREADS : NSLICES ))
     echo "[cp3-240] dup2 per-slice -nrels $SLICE_NRELS ($NSLICES slices, $DUP2_JOBS parallel workers)"
-    # Each slice is independent after dup1 hashing; run dup2 in parallel per slice
-    seq 0 $((NSLICES - 1)) | xargs -P "$DUP2_JOBS" -I{} bash -c '
+    # Each slice is independent after dup1 hashing; run dup2 in parallel per slice (env vars avoid shell interpolation)
+    seq 0 $((NSLICES - 1)) | WORK="$WORK" BUILD_DIR="$BUILD_DIR" POLY="$POLY" SLICE_NRELS="$SLICE_NRELS" \
+        xargs -P "$DUP2_JOBS" -I{} bash -c '
         set -euo pipefail
         s="$1"
-        find "'"$WORK"'/dup1/$s" -type f -name "*.gz" | sort > "'"$WORK"'/dup1/slice_${s}.list"
-        if [[ -s "'"$WORK"'/dup1/slice_${s}.list" ]]; then
-            "'"$BUILD_DIR"'/filter/dup2" -poly "'"$POLY"'" -renumber "'"$WORK"'/renumber.gz" \
-                -nrels "'"$SLICE_NRELS"'" -dl -filelist "'"$WORK"'/dup1/slice_${s}.list"
+        [[ -d "$WORK/dup1/$s" ]] || exit 0
+        find "$WORK/dup1/$s" -type f -name "*.gz" | sort > "$WORK/dup1/slice_${s}.list"
+        if [[ -s "$WORK/dup1/slice_${s}.list" ]]; then
+            "$BUILD_DIR/filter/dup2" -poly "$POLY" -renumber "$WORK/renumber.gz" \
+                -nrels "$SLICE_NRELS" -dl -filelist "$WORK/dup1/slice_${s}.list"
         fi
     ' _ {}
 
@@ -115,15 +120,28 @@ else
     fi
 fi
 
-echo "[5/8] merge-dl..."
-"$BUILD_DIR/filter/merge-dl" -mat "$WORK/purged.gz" -out "$WORK/history.gz" \
-    -skip 0 -target_density "$TARGET_DENSITY" -t "$THREADS"
+if [[ "$RESUME_BWC" == "1" ]]; then
+    echo "[cp3-240] RESUME_BWC=1: reusing existing $WORK/matrix.bin, $WORK/sm.txt, $WORK/ideals.gz, $WORK/bwc"
+    for req in "$WORK/matrix.bin" "$WORK/sm.txt" "$WORK/ideals.gz"; do
+        if [[ ! -s "$req" ]]; then
+            echo "ERROR: RESUME_BWC=1 but required file $req is missing or empty" >&2
+            exit 1
+        fi
+    done
+else
+    echo "[5/8] merge-dl..."
+    "$BUILD_DIR/filter/merge-dl" -mat "$WORK/purged.gz" -out "$WORK/history.gz" \
+        -skip 0 -target_density "$TARGET_DENSITY" -t "$THREADS"
 
-echo "[6/8] replay-dl + sm..."
-"$BUILD_DIR/filter/replay-dl" -purged "$WORK/purged.gz" -his "$WORK/history.gz" \
-    -index "$WORK/index.gz" -out "$WORK/matrix.bin" -ideals "$WORK/ideals.gz"
-OMP_NUM_THREADS="$THREADS" "$BUILD_DIR/filter/sm" -poly "$POLY" -purged "$WORK/purged.gz" \
-    -index "$WORK/index.gz" -ell "$ELL" -sm-mode 2018 -out "$WORK/sm.txt"
+    echo "[6/8] replay-dl + sm..."
+    "$BUILD_DIR/filter/replay-dl" -purged "$WORK/purged.gz" -his "$WORK/history.gz" \
+        -index "$WORK/index.gz" -out "$WORK/matrix.bin" -ideals "$WORK/ideals.gz"
+    OMP_NUM_THREADS="$THREADS" "$BUILD_DIR/filter/sm" -poly "$POLY" -purged "$WORK/purged.gz" \
+        -index "$WORK/index.gz" -ell "$ELL" -sm-mode 2018 -out "$WORK/sm.txt"
+
+    rm -rf "$WORK/bwc"
+    mkdir -p "$WORK/bwc"
+fi
 
 if [[ ! -s "$WORK/sm.txt" ]]; then
     echo "ERROR: $WORK/sm.txt is missing or empty" >&2
@@ -142,11 +160,6 @@ if [[ -z "${BWC_N:-}" ]]; then
     done
 fi
 BWC_M="${BWC_M:-$((2 * BWC_N))}"
-
-if [[ "$RESUME_BWC" != "1" ]]; then
-    rm -rf "$WORK/bwc"
-    mkdir -p "$WORK/bwc"
-fi
 
 echo "[7/8] bwc (mod 118-bit r=$ELL, thr=$BWC_THR, nrhs=$NRHS, m=$BWC_M, n=$BWC_N)..."
 "$BUILD_DIR/linalg/bwc/bwc.pl" :complete \

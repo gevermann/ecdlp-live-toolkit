@@ -44,7 +44,8 @@ def sigma_root(r: int, q: int) -> int:
 
 
 def ideal_orbit(q: int, r: int) -> List[Tuple[int, int]]:
-    """Return [(r, 1), (sigma_root(r), OMEGA_INV), (sigma_root^2(r), OMEGA)] for ideal (q, r).
+    """Return [(r, 1), (sigma_root(r), OMEGA_INV), (sigma_root^2(r), OMEGA)] for ideal (q, r),
+    or [(r, 1)] if r is a fixed point of sigma_root (r^2 + r + 1 == 0 mod q, e.g. q=3,19,283).
 
     Note the contravariant root action: for z0 = a - b*x with root r0 = a/b mod q,
     z1 = b - (-a-b)*x = x * sigma(z0) has phi(z1) = x * phi(z0)^(P^2) (eigenvalue OMEGA = P^2 mod R),
@@ -52,6 +53,8 @@ def ideal_orbit(q: int, r: int) -> List[Tuple[int, int]]:
     Conversely, z2 = (-a-b) - a*x has eigenvalue OMEGA_INV = P mod R and root (-a-b)/a = -1 - 1/r0 = sigma_root(r0).
     """
     r1 = sigma_root(r, q)
+    if r1 == r:
+        return [(r, 1)]
     r2 = sigma_root(r1, q)
     return [(r, 1), (r1, OMEGA_INV), (r2, OMEGA)]
 

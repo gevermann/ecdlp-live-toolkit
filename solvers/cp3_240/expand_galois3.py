@@ -63,7 +63,7 @@ def expand_shard(src: Path, dst: Path) -> Tuple[int, int]:
 
 def _expand_job(pair: Tuple[Path, Path]) -> Tuple[int, int]:
     src, dst = pair
-    if dst.exists() and dst.stat().st_size > 0:
+    if dst.exists() and dst.stat().st_size > 0 and dst.stat().st_mtime >= src.stat().st_mtime:
         return 0, 0
     return expand_shard(src, dst)
 
