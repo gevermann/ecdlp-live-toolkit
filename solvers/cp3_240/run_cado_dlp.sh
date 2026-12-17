@@ -22,6 +22,7 @@ NRELS="${NRELS:-}"
 KEEP="${KEEP:-160}"
 TARGET_DENSITY="${TARGET_DENSITY:-100}"
 SKIP_PURGE="${SKIP_PURGE:-0}"
+RESUME_BWC="${RESUME_BWC:-0}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Derive a balanced AxB thread grid for bwc.pl unless BWC_THR is explicitly set
@@ -56,7 +57,7 @@ else
     if [[ "$GALOIS3" == "1" ]]; then
         echo "[0/8] Expanding canonical autom3.2g shards 3x into $WORK/exp_rels..."
         mkdir -p "$WORK/exp_rels"
-        python3 "$SCRIPT_DIR/expand_galois3.py" --in-dir "$RELS_DIR" --out-dir "$WORK/exp_rels"
+        python3 "$SCRIPT_DIR/expand_galois3.py" --in-dir "$RELS_DIR" --out-dir "$WORK/exp_rels" --workers "$THREADS"
         INPUT_RELS_DIR="$WORK/exp_rels"
     fi
 
@@ -69,7 +70,7 @@ else
     fi
 
     echo "[1/8] freerel + renumber table..."
-    if [[ ! -f "$WORK/renumber.gz" || ! -f "$WORK/freerel.gz" ]]; then
+    if [[ ! -s "$WORK/renumber.gz" || ! -s "$WORK/freerel.gz" ]]; then
         "$BUILD_DIR/sieve/freerel" -poly "$POLY" -renumber "$WORK/renumber.gz" \
             -lpb0 "$LPB0" -lpb1 "$LPB1" -dl -out "$WORK/freerel.gz" -t "$THREADS"
     fi
@@ -80,18 +81,28 @@ else
     mkdir -p "$WORK/dup1"
     "$BUILD_DIR/filter/dup1" -prefix dup1 -out "$WORK/dup1" -mkdir -filelist "$WORK/rels.list" -n "$DUP1_LOGN"
 
-    echo "[3/8] dup2..."
+    echo "[3/8] dup2 (parallel per-slice across 2^$DUP1_LOGN slices)..."
     find "$WORK/dup1" -type f -name '*.gz' | sort > "$WORK/dup1.list"
+    NSLICES=$((1 << DUP1_LOGN))
     if [[ -z "$NRELS" ]]; then
         NRELS=$(xargs -P "$THREADS" -I{} sh -c 'gzip -dc "$1" | grep -vc "^#" || true' _ {} < "$WORK/dup1.list" | awk '{s+=$1} END {print s+0}')
         if [[ -z "$NRELS" || "$NRELS" -lt 1000000 ]]; then
             NRELS=1000000
         fi
     fi
-    echo "[cp3-240] dup2 -nrels $NRELS (overwrites dup1/*.gz in-place)"
-    # By default dup2 overwrites its input files in-place (dup2.cpp), so purge reads deduplicated files + freerel.gz
-    "$BUILD_DIR/filter/dup2" -poly "$POLY" -renumber "$WORK/renumber.gz" \
-        -nrels "$NRELS" -dl -filelist "$WORK/dup1.list"
+    SLICE_NRELS=$(( (NRELS / NSLICES) * 12 / 10 + 100000 ))
+    DUP2_JOBS=$(( THREADS < NSLICES ? THREADS : NSLICES ))
+    echo "[cp3-240] dup2 per-slice -nrels $SLICE_NRELS ($NSLICES slices, $DUP2_JOBS parallel workers)"
+    # Each slice is independent after dup1 hashing; run dup2 in parallel per slice
+    seq 0 $((NSLICES - 1)) | xargs -P "$DUP2_JOBS" -I{} bash -c '
+        set -euo pipefail
+        s="$1"
+        find "'"$WORK"'/dup1/$s" -type f -name "*.gz" | sort > "'"$WORK"'/dup1/slice_${s}.list"
+        if [[ -s "'"$WORK"'/dup1/slice_${s}.list" ]]; then
+            "'"$BUILD_DIR"'/filter/dup2" -poly "'"$POLY"'" -renumber "'"$WORK"'/renumber.gz" \
+                -nrels "'"$SLICE_NRELS"'" -dl -filelist "'"$WORK"'/dup1/slice_${s}.list"
+        fi
+    ' _ {}
 
     echo "[4/8] purge (dup2 output + freerel.gz)..."
     cp "$WORK/dup1.list" "$WORK/purge.list"
@@ -131,6 +142,11 @@ if [[ -z "${BWC_N:-}" ]]; then
     done
 fi
 BWC_M="${BWC_M:-$((2 * BWC_N))}"
+
+if [[ "$RESUME_BWC" != "1" ]]; then
+    rm -rf "$WORK/bwc"
+    mkdir -p "$WORK/bwc"
+fi
 
 echo "[7/8] bwc (mod 118-bit r=$ELL, thr=$BWC_THR, nrhs=$NRHS, m=$BWC_M, n=$BWC_N)..."
 "$BUILD_DIR/linalg/bwc/bwc.pl" :complete \

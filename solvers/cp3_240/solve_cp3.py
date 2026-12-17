@@ -27,7 +27,8 @@ import fold_galois3 as fg3
 
 P = c3.P
 R = c3.R
-CP3_TABLE_MAGIC = b"CP3FB02\x00"
+CP3_TABLE_MAGIC = b"CP3FB03\x00"
+CP3_TABLE_MAGIC_V2 = b"CP3FB02\x00"
 _ISO_CACHE = {}
 
 
@@ -474,29 +475,78 @@ def _poly_gcd_mod_q(a_poly, b_poly, q):
     return [(c * inv_la) % q for c in a]
 
 
-def decompose_side0_poly(h_poly, f_poly, max_prime_bits=62, rho_iters=40000):
-    """Factor Res(H, f) and extract degree-1 side-0 prime ideals [(q, r, mult), ...].
+def _strip_content(h_poly):
+    g = 0
+    for c in h_poly:
+        g = math.gcd(g, abs(int(c)))
+    if g > 1:
+        return tuple(int(c) // g for c in h_poly)
+    return tuple(int(c) for c in h_poly)
 
-    Returns None if Res(H, f) is not max_prime_bits-smooth or if any prime q divides
-    (H, f) with a nonlinear common factor (degree >= 2 ideal).
-    """
-    res = abs(poly_resultant(h_poly, f_poly))
-    facs = factor_if_smooth(res, max_prime_bits=max_prime_bits, rho_iters=rho_iters)
-    if facs is None:
-        return None
+
+def _ideals_from_prime_factors(h_poly, f_poly, facs):
+    """Given factored Res(h_poly, f_poly) = Counter({q: mult}), extract unramified deg-1 ideals."""
     ideals = []
     for q, mult in sorted(facs.items()):
         g = _poly_gcd_mod_q(h_poly, f_poly, q)
         if len(g) != 2:
-            # Degree >= 2 common factor (inert/degree-2+ ideal or multiple distinct roots mod q)
             return None
         r_root = (-g[0]) % q
-        # Reject ramified primes where f'(r_root) == 0 mod q (multiplicity could split)
         f_deriv = sum(i * c * pow(r_root, i - 1, q) for i, c in enumerate(f_poly) if i > 0) % q
         if f_deriv == 0:
             return None
         ideals.append((q, r_root, mult))
     return ideals
+
+
+def decompose_side0_poly(h_poly, f_poly, max_prime_bits=62, rho_iters=40000):
+    """Strip content, factor Res(H, f), and extract degree-1 side-0 prime ideals [(q, r, mult), ...].
+
+    Returns None if Res(H, f) is not max_prime_bits-smooth or if any prime q divides
+    (H, f) with a nonlinear or ramified common factor.
+    """
+    h_prim = _strip_content(h_poly)
+    res = abs(poly_resultant(h_prim, f_poly))
+    facs = factor_if_smooth(res, max_prime_bits=max_prime_bits, rho_iters=rho_iters)
+    if facs is None:
+        return None
+    return _ideals_from_prime_factors(h_prim, f_poly, facs)
+
+
+def interpolate_resultant_poly(h0, h1, f_poly):
+    """Interpolate exact degree-6 integer polynomial R(t) = Res(h0(x) + t * h1(x), f_poly(x)).
+
+    Returns integer coefficients [c0, c1, ..., c6] (low-to-high) so that
+    v^6 * R(u/v) = Res(v * h0(x) + u * h1(x), f_poly(x)).
+    """
+    xs = [-3, -2, -1, 0, 1, 2, 3]
+    ys = []
+    for t in xs:
+        ht = [a + t * b for a, b in zip(h0, h1)]
+        ys.append(poly_resultant(ht, f_poly))
+    # Exact Lagrange interpolation over Q (always yields exact integers)
+    n = len(xs)
+    coeffs = [Fraction(0)] * n
+    for i in range(n):
+        basis = [Fraction(1)]
+        denom = 1
+        for j in range(n):
+            if i == j:
+                continue
+            denom *= (xs[i] - xs[j])
+            nxt = [Fraction(0)] * (len(basis) + 1)
+            for k, c in enumerate(basis):
+                nxt[k] -= c * xs[j]
+                nxt[k + 1] += c
+            basis = nxt
+        scale = Fraction(ys[i], denom)
+        for k, c in enumerate(basis):
+            coeffs[k] += c * scale
+    int_coeffs = []
+    for c in coeffs:
+        assert c.denominator == 1, f"non-integer resultant interpolation coeff: {c}"
+        int_coeffs.append(int(c.numerator))
+    return int_coeffs
 
 
 def parse_cado_relation_line(line):
@@ -521,30 +571,27 @@ def parse_cado_relation_line(line):
 
 def run_las_descent_one(
     side, q, r_root, poly_path, fb0_path, fb1_path, las_descent_bin,
-    lim0=20_000_000, lim1=20_000_000, lpb0=31, lpb1=32, mfb0=93, mfb1=96,
-    log_i=13, threads=16, timeout_s=120,
+    lim0=10_000_000, lim1=16_000_000, lpb0=31, lpb1=32, mfb0=93, mfb1=96,
+    log_i=13, threads=16, timeout_s=180, exit_early=2, ncurves0=12, ncurves1=12,
 ):
-    """Run CADO-NFS las_descent on a single special-q ideal (side, q, r_root) and return parsed relations.
-
-    Note: descent intentionally uses larger (I=13, lim=20M) than bulk sieving (I=12, lim=4M/8M)
-    because it targets a single large special-q with -exit-early 2 and writes Taken: relations to stdout
-    when -out is omitted.
-    """
+    """Run CADO-NFS las_descent on a single special-q ideal (side, q, r_root) and return parsed relations."""
     cmd = [
         str(las_descent_bin),
         "-poly", str(poly_path),
         "-lim0", str(lim0), "-lim1", str(lim1),
         "-lpb0", str(lpb0), "-lpb1", str(lpb1),
         "-mfb0", str(mfb0), "-mfb1", str(mfb1),
+        "-ncurves0", str(ncurves0), "-ncurves1", str(ncurves1),
         "-I", str(log_i),
         "-t", str(threads),
         "-sqside", str(side),
         "-q0", str(q),
         "-rho", str(r_root),
-        "-bkmult", "1,1s:1.4",
+        "-bkmult", "1,1s:1.4,2s:1.4",
         "-allow-largesq",
-        "-exit-early", "2",
     ]
+    if exit_early is not None and exit_early > 0:
+        cmd.extend(["-exit-early", str(exit_early)])
     if fb0_path is not None:
         cmd.extend(["-fb0", str(fb0_path)])
     if fb1_path is not None:
@@ -566,17 +613,25 @@ def run_las_descent_one(
 
 
 def save_binary_logs(tbl, path):
-    """Write CP3FB02 compact binary log table (28 bytes/ideal + added_column + bad_ideals + sm)."""
-    sm = tbl["sm"]
+    """Write CP3FB03 compact binary log table (28 bytes/ideal + sm_by_side + bad_ideals + added_column)."""
+    sm_by_side = tbl.get("sm_by_side", {})
+    if 0 in sm_by_side or 1 in sm_by_side:
+        sm0 = sm_by_side.get(0, [])
+        sm1 = sm_by_side.get(1, [])
+        sm = list(sm0) + list(sm1)
+        n_sm0 = len(sm0)
+    else:
+        sm = list(tbl["sm"])
+        n_sm0 = len(sm)
     logs = tbl["logs"]
     bad_ideals = tbl.get("bad_ideals", [])
     added_col = tbl.get("added_column", 0) % R
     out = bytearray()
     out += CP3_TABLE_MAGIC
     out += struct.pack(
-        "<QQIIQQQ",
+        "<QQIIIQQQ",
         R & ((1 << 64) - 1), R >> 64,
-        len(sm), len(bad_ideals), len(logs),
+        len(sm), n_sm0, len(bad_ideals), len(logs),
         added_col & ((1 << 64) - 1), added_col >> 64,
     )
     for w in sm:
@@ -602,18 +657,28 @@ def save_binary_logs(tbl, path):
 
 
 def load_binary_logs(path):
-    """Load CP3FB02 compact binary log table."""
+    """Load CP3FB03 (or legacy CP3FB02) compact binary log table."""
     data = Path(path).read_bytes()
-    if len(data) < 56 or data[:8] != CP3_TABLE_MAGIC:
-        raise ValueError(f"invalid CP3FB02 magic in {path}")
-    r_lo, r_hi, n_sm, n_bad, n_logs, ac_lo, ac_hi = struct.unpack_from("<QQIIQQQ", data, 8)
+    if len(data) < 56:
+        raise ValueError(f"truncated binary log table: {path}")
+    magic = data[:8]
+    if magic == CP3_TABLE_MAGIC:
+        if len(data) < 60:
+            raise ValueError(f"truncated CP3FB03 header in {path}")
+        r_lo, r_hi, n_sm, n_sm0, n_bad, n_logs, ac_lo, ac_hi = struct.unpack_from("<QQIIIQQQ", data, 8)
+        off = 60
+    elif magic == CP3_TABLE_MAGIC_V2:
+        r_lo, r_hi, n_sm, n_bad, n_logs, ac_lo, ac_hi = struct.unpack_from("<QQIIQQQ", data, 8)
+        n_sm0 = None
+        off = 56
+    else:
+        raise ValueError(f"invalid CP3FB03/CP3FB02 magic in {path}")
     if (r_lo | (r_hi << 64)) != R:
-        raise ValueError("CP3FB02 R mismatch")
-    expected = 56 + 16 * (n_sm + n_bad) + 28 * n_logs
+        raise ValueError("CP3FB R mismatch")
+    expected = off + 16 * (n_sm + n_bad) + 28 * n_logs
     if len(data) != expected:
-        raise ValueError(f"CP3FB02 size mismatch: got {len(data)}, expected {expected}")
+        raise ValueError(f"CP3FB size mismatch: got {len(data)}, expected {expected}")
     added_col = (ac_lo | (ac_hi << 64)) % R
-    off = 56
     sm = []
     for _ in range(n_sm):
         lo, hi = struct.unpack_from("<QQ", data, off)
@@ -628,14 +693,22 @@ def load_binary_logs(path):
     for side, p_val, r_enc, lo, hi in struct.iter_unpack("<B3xIIQQ", memoryview(data)[off:]):
         r_val = -1 if r_enc == 0xFFFFFFFF else r_enc
         logs[(side, p_val, r_val)] = (lo | (hi << 64)) % R
-    return {"logs": logs, "sm": sm, "added_column": added_col, "bad_ideals": bad_ideals}
+    res = {"logs": logs, "sm": sm, "added_column": added_col, "bad_ideals": bad_ideals}
+    if n_sm0 is not None:
+        sm_by_side = {}
+        if n_sm0 > 0:
+            sm_by_side[0] = sm[:n_sm0]
+        if n_sm > n_sm0:
+            sm_by_side[1] = sm[n_sm0:]
+        res["sm_by_side"] = sm_by_side
+    return res
 
 
 def load_cado_logs(path):
-    """Load either CP3FB02 compact binary or CADO-NFS reconstructlog-dl text output."""
+    """Load either CP3FB03/CP3FB02 compact binary or CADO-NFS reconstructlog-dl text output."""
     with open(path, "rb") as fh:
         raw_head = fh.read(8)
-    if raw_head == CP3_TABLE_MAGIC:
+    if raw_head in (CP3_TABLE_MAGIC, CP3_TABLE_MAGIC_V2):
         return load_binary_logs(path)
     logs = {}
     sm_logs = []
@@ -667,9 +740,10 @@ def load_cado_logs(path):
                 r_val = int(parts[3], 16) if parts[3].lower() != "rat" else -1
                 logs[(side, p_val, r_val)] = int(parts[4], 10) % R
     sm_lists = {s: [d[i] for i in sorted(d)] for s, d in sm_by_side.items() if d}
+    canonical_sm = (sm_lists.get(0, []) + sm_lists.get(1, [])) if sm_lists else sm_logs
     return {
         "logs": logs,
-        "sm": sm_logs,
+        "sm": canonical_sm,
         "sm_by_side": sm_lists,
         "added_column": added_col,
         "bad_ideals": bad_ideals,
@@ -777,7 +851,8 @@ def descend_ideal_log(
         return memo[key]
     if failed.get(key, -1) >= max_depth:
         return None
-    if max_depth <= 0 or key in visiting:
+    orb_keys = [(side, ell, r_o) for r_o, _ in fg3.ideal_orbit(ell, r_root)]
+    if max_depth <= 0 or any(k in visiting for k in orb_keys):
         return None
     visiting.add(key)
     try:
@@ -830,7 +905,8 @@ def descend_ideal_log(
             sm_delta = sm_eval_fn(a, b) % R if sm_eval_fn is not None else 0
             # CADO-NFS convention: added_column + sum(side 0) + sum(side 1) + sm_delta == 0 (mod R)
             log_q = (-(total_other + sm_delta)) % R
-            memo[key] = log_q
+            for r_o, mult_o in fg3.ideal_orbit(ell, r_root):
+                memo[(side, ell, r_o)] = (log_q * mult_o) % R
             return log_q
         # Only cache failure when not blocked by a cycle in `visiting` (which is path-dependent)
         if not saw_cycle and max_depth > failed.get(key, -1):
@@ -878,14 +954,21 @@ def make_sm_simple_evaluator(poly_path, sm_simple_bin, tbl):
                 return [int(x) % R for x in ln.split()]
         raise RuntimeError(f"sm_simple returned no SM values for: {line_text}")
 
+    sm_ab_cache = {}
+
     def sm_ab_fn(a, b):
+        ck = (a, b)
+        if ck in sm_ab_cache:
+            return sm_ab_cache[ck]
         vals = _run_sm_simple(f"{a},{b}:")
         if len(vals) != len(sm_all):
             raise RuntimeError(f"sm_simple returned {len(vals)} SMs, expected {len(sm_all)}")
-        return sum(v * w for v, w in zip(vals, sm_all)) % R
+        out = sum(v * w for v, w in zip(vals, sm_all)) % R
+        sm_ab_cache[ck] = out
+        return out
 
     def sm_side0_poly_fn(h_poly):
-        h = list(h_poly)
+        h = list(_strip_content(h_poly))
         while len(h) > 1 and h[-1] == 0:
             h.pop()
         deg = len(h) - 1
@@ -897,50 +980,98 @@ def make_sm_simple_evaluator(poly_path, sm_simple_bin, tbl):
     return sm_ab_fn, sm_side0_poly_fn
 
 
-def _smooth_worker(args):
-    z, g_x, g_m, f_poly, max_prime_bits, seed, trials = args
-    rng = random.Random(seed)
-    for _ in range(trials):
-        e = rng.randrange(1, R)
+def find_smooth_side0_lift_las(
+    z, g_x, g_m, f_poly, las_bin, max_prime_bits=62, threads=16, max_e_trials=64, log_i=14,
+):
+    """Joux-Lercier / Guillevic CADO-NFS `las` initial splitting for 482-bit Res(H, f).
+
+    For each random exponent e in [1, R - 2]:
+      1. Computes short degree-<=5 lifts H0, H1 == c_i * z * g_x^e mod (g_m, P).
+      2. Interpolates exact degree-6 integer polynomial R_z(t) = Res(H0(x) + t * H1(x), f(x)).
+      3. Runs CADO `las` on poly0 = R_z(t), poly1 = t (trivial linear side) with bucket sieving
+         + GMP P-1/P+1/ECM cofactorization up to lpb0 = max_prime_bits.
+      4. Verifies the returned (u, v) hit and extracts unramified degree-1 side-0 ideals directly
+         from `las`'s factored prime list (no Python factoring needed).
+    """
+    rng = random.Random()
+    xk = [(1, 0, 0)]
+    for _ in range(5):
+        xk.append(gfp3_mul(xk[-1], (0, 1, 0), g_m))
+    piv = next(i for i in range(3) if z[i] % P != 0)
+    for _ in range(max_e_trials):
+        e = rng.randrange(1, R - 1)
         z_rand = gfp3_mul(z, gfp3_pow(g_x, e, g_m), g_m)
         basis_h = guillevic_side0_lift(z_rand, g_m)
-        # Check basis vectors + small 2D combinations u*H0 + v*H1
-        cands = list(basis_h)
-        if len(basis_h) >= 2:
-            h0, h1 = basis_h[0], basis_h[1]
-            for u in (-2, -1, 1, 2):
-                for v in (-2, -1, 1, 2):
-                    cands.append(tuple(u * a + v * b for a, b in zip(h0, h1)))
-        for h in cands:
-            ideals = decompose_side0_poly(h, f_poly, max_prime_bits=max_prime_bits)
-            if ideals is not None:
-                return e, h, ideals
-    return None
+        if len(basis_h) < 2:
+            continue
+        h0, h1 = basis_h[0], basis_h[1]
+        rz = interpolate_resultant_poly(h0, h1, f_poly)
+        if rz[-1] == 0:
+            continue
+        with tempfile.TemporaryDirectory() as td:
+            poly_f = Path(td) / "init_split.poly"
+            poly_f.write_text(
+                f"n: {P}\n"
+                f"skew: 1.0\n"
+                f"poly0: {','.join(str(c) for c in rz)}\n"
+                f"poly1: 0,1\n",
+                encoding="ascii",
+            )
+            cmd = [
+                str(las_bin),
+                "-poly", str(poly_f),
+                "-lim0", "4000000", "-lim1", "10000",
+                "-lpb0", str(max_prime_bits), "-lpb1", "30",
+                "-mfb0", str(min(195, 3 * max_prime_bits)), "-mfb1", "30",
+                "-lambda0", "3.0", "-lambda1", "1.0",
+                "-ncurves0", "15", "-ncurves1", "1",
+                "-I", str(log_i),
+                "-t", str(threads),
+                "-sqside", "1", "-q0", "2", "-q1", "3",
+                "-bkmult", "1,1s:1.4",
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            if res.returncode != 0:
+                continue
+            inv_zp = pow(z_rand[piv], -1, P)
+            for ln in res.stdout.splitlines():
+                parsed = parse_cado_relation_line(ln)
+                if parsed is None:
+                    continue
+                u, v, p0_list, _ = parsed
+                # CADO las evaluates F(u, v) = sum c_i u^i v^(6-i) = Res(v*h0 + u*h1, f)
+                # Wait: las evaluates homogeneous F(a, b) = sum c_i a^i b^(d-i) for (a, b) = (u, v)
+                h_cand = _strip_content([v * a + u * b for a, b in zip(h0, h1)])
+                # Verify h_cand == c * z_rand mod (g_m, P) with c != 0
+                val = (0, 0, 0)
+                for k, hk in enumerate(h_cand):
+                    val = gfp3_add(val, tuple((hk * c) % P for c in xk[k]))
+                c_sc = (val[piv] * inv_zp) % P
+                if c_sc == 0 or val != tuple((c_sc * c) % P for c in z_rand):
+                    continue
+                # Check that p0_list matches abs(Res(h_cand, f)) (up to content stripped)
+                res_abs = abs(poly_resultant(h_cand, f_poly))
+                facs = Counter()
+                rem = res_abs
+                for q in set(p0_list):
+                    if q < 2 or q.bit_length() > max_prime_bits:
+                        continue
+                    while rem % q == 0:
+                        facs[q] += 1
+                        rem //= q
+                if rem != 1:
+                    continue
+                ideals = _ideals_from_prime_factors(h_cand, f_poly, facs)
+                if ideals is not None:
+                    return e, h_cand, ideals
+    raise RuntimeError(f"las initial splitting failed after {max_e_trials} random exponents")
 
 
-def find_smooth_side0_lift(z, g_x, g_m, f_poly, max_prime_bits=62, workers=8, trials_per_batch=64, max_batches=500):
-    """Search in parallel for exponent e and degree-<=5 H(x) == c * z * g_x^e with smooth Res(H, f)."""
-    workers = max(1, workers)
-    for batch in range(max_batches):
-        jobs = [
-            (z, g_x, g_m, f_poly, max_prime_bits, 1000003 * (batch + 1) + w, trials_per_batch)
-            for w in range(workers)
-        ]
-        if workers == 1:
-            for job in jobs:
-                hit = _smooth_worker(job)
-                if hit is not None:
-                    return hit
-        else:
-            with ProcessPoolExecutor(max_workers=workers) as ex:
-                for hit in ex.map(_smooth_worker, jobs):
-                    if hit is not None:
-                        return hit
-    raise RuntimeError(f"failed to find {max_prime_bits}-bit smooth side-0 lift")
-
-
-def make_adaptive_las_descent(poly_path, fb0_path, fb1_path, las_descent_bin, threads=16):
-    """Return a descent_fn(side, ell, r_root) with adaptive (lpb, I) ladder for las_descent."""
+def make_adaptive_las_descent(
+    poly_path, fb0_path, fb1_path, las_descent_bin,
+    lim0=10_000_000, lim1=16_000_000, threads=16,
+):
+    """Return a descent_fn(side, ell, r_root) with adaptive (lpb, I) ladder + full-sieve fallback."""
     def _descent(side, ell, r_root):
         bits = ell.bit_length()
         if bits > 52:
@@ -949,34 +1080,58 @@ def make_adaptive_las_descent(poly_path, fb0_path, fb1_path, las_descent_bin, th
             lpb0, lpb1, mfb0, mfb1, log_i = 37, 37, 88, 90, 13
         else:
             lpb0, lpb1, mfb0, mfb1, log_i = 31, 32, 93, 96, 13
-        return run_las_descent_one(
+        rels = run_las_descent_one(
             side, ell, r_root, poly_path, fb0_path, fb1_path, las_descent_bin,
-            lim0=10_000_000, lim1=16_000_000,
-            lpb0=lpb0, lpb1=lpb1, mfb0=mfb0, mfb1=mfb1,
-            log_i=log_i, threads=threads,
+            lim0=lim0, lim1=lim1, lpb0=lpb0, lpb1=lpb1, mfb0=mfb0, mfb1=mfb1,
+            log_i=log_i, threads=threads, exit_early=2,
         )
+        if len(rels) < 3:
+            # Retry without -exit-early 2 so we get multiple fallback relations
+            more = run_las_descent_one(
+                side, ell, r_root, poly_path, fb0_path, fb1_path, las_descent_bin,
+                lim0=lim0, lim1=lim1, lpb0=lpb0, lpb1=lpb1, mfb0=mfb0, mfb1=mfb1,
+                log_i=log_i, threads=threads, exit_early=0,
+            )
+            seen = {(r[0], r[1]) for r in rels}
+            for r in more:
+                if (r[0], r[1]) not in seen:
+                    seen.add((r[0], r[1]))
+                    rels.append(r)
+        return rels
     return _descent
 
 
 def solve_target_log(
     z, g_x, g_m, f_poly, tbl, descent_fn, sm_ab_fn, sm_side0_poly_fn,
-    max_prime_bits=62, workers=8, max_depth=6,
+    las_bin, max_prime_bits=62, threads=16, max_depth=6, max_lift_retries=8,
+    memo=None, failed=None,
 ):
     """Compute virtual log(z) mod R up to the global scaling constant of tbl."""
-    e, h_poly, ideals = find_smooth_side0_lift(
-        z, g_x, g_m, f_poly, max_prime_bits=max_prime_bits, workers=workers
-    )
-    memo, failed = {}, {}
-    total = sm_side0_poly_fn(h_poly) % R
-    for q, r_root, mult in ideals:
-        lv = descend_ideal_log(
-            0, q, r_root, tbl, descent_fn, sm_eval_fn=sm_ab_fn,
-            max_depth=max_depth, memo=memo, failed=failed,
+    if tbl.get("bad_ideals"):
+        print(f"WARNING: tbl has {len(tbl['bad_ideals'])} bad_ideals; relations hitting them will be skipped", file=sys.stderr)
+    if memo is None:
+        memo = {}
+    if failed is None:
+        failed = {}
+    for attempt in range(1, max_lift_retries + 1):
+        e, h_poly, ideals = find_smooth_side0_lift_las(
+            z, g_x, g_m, f_poly, las_bin, max_prime_bits=max_prime_bits, threads=threads
         )
-        if lv is None:
-            raise RuntimeError(f"descent failed for side-0 ideal (q={q}, bits={q.bit_length()}, r={r_root})")
-        total = (total + mult * lv) % R
-    return e, total
+        total = sm_side0_poly_fn(h_poly) % R
+        ok = True
+        for q, r_root, mult in ideals:
+            lv = descend_ideal_log(
+                0, q, r_root, tbl, descent_fn, sm_eval_fn=sm_ab_fn,
+                max_depth=max_depth, memo=memo, failed=failed,
+            )
+            if lv is None:
+                print(f"[retry {attempt}/{max_lift_retries}] descent missed side-0 q={q} ({q.bit_length()}b); trying fresh lift", flush=True)
+                ok = False
+                break
+            total = (total + mult * lv) % R
+        if ok:
+            return e, total
+    raise RuntimeError(f"solve_target_log failed after {max_lift_retries} smooth lifts")
 
 
 def verify_ecdlp_solution(d, q_pt):
@@ -1034,28 +1189,36 @@ def selftest(poly_path=None):
         if (s, q) == (0, 97):
             return [(a2, b2, [97, 11], [13])]
         return []
-    synth_tbl = {"logs": synth_logs, "sm": [999, 888], "added_column": added_col_test, "bad_ideals": [777]}
+    synth_tbl = {
+        "logs": synth_logs,
+        "sm": [999, 888],
+        "sm_by_side": {0: [999], 1: [888]},
+        "added_column": added_col_test,
+        "bad_ideals": [777],
+    }
     got_top = descend_ideal_log(1, 101, _r(a1, b1, 101), synth_tbl, _mock_descent, sm_eval_fn=sm_fn, min_descent_q=2)
     assert got_top == expected_top, f"2-level descent mismatch: {got_top} != {expected_top}"
-    # Verify CP3FB02 compact binary log table round-trip + truncation rejection (Windows-safe temp dir)
+    # Verify CP3FB03 compact binary log table round-trip (including sm_by_side) + truncation rejection
     with tempfile.TemporaryDirectory() as td:
         bin_f = Path(td) / "cp3_test.bin"
         save_binary_logs(synth_tbl, bin_f)
         loaded = load_cado_logs(bin_f)
-        assert loaded == synth_tbl, "CP3FB02 round-trip failed"
+        assert loaded == synth_tbl, f"CP3FB03 round-trip failed: {loaded} != {synth_tbl}"
         bin_f.write_bytes(bin_f.read_bytes()[:-4])
         try:
             load_binary_logs(bin_f)
-            raise AssertionError("truncated CP3FB02 did not raise ValueError")
+            raise AssertionError("truncated CP3FB03 did not raise ValueError")
         except ValueError:
             pass
-    # Verify Guillevic projective degree-5 side-0 LLL lift (~480-bit Res(H, f)) + decomposition
+    # Verify Guillevic projective degree-5 side-0 LLL lift (~480-bit Res(H, f)) + R(t) interpolation + decomposition
     g_lifts = guillevic_side0_lift(g1_x, g_m)
-    assert g_lifts, "guillevic_side0_lift produced no valid lift"
+    assert len(g_lifts) >= 2, "guillevic_side0_lift produced < 2 valid lifts"
     g_res_bits = abs(poly_resultant(g_lifts[0], f)).bit_length()
     assert g_res_bits < 510, f"unexpectedly large Guillevic Res(H, f): {g_res_bits} bits"
-    # Verify decompose_side0_poly on a small synthetic polynomial H(x) = x - 17
-    dec = decompose_side0_poly([-17, 1], f, max_prime_bits=62)
+    rz = interpolate_resultant_poly(g_lifts[0], g_lifts[1], f)
+    assert eval_poly_homog(rz, 5, 3) == poly_resultant([3 * a + 5 * b for a, b in zip(g_lifts[0], g_lifts[1])], f)
+    # Verify decompose_side0_poly on a small synthetic polynomial H(x) = 3*(x - 17) (tests content stripping)
+    dec = decompose_side0_poly([-51, 3], f, max_prime_bits=62)
     assert dec is not None and len(dec) > 0, "decompose_side0_poly failed on linear test"
     # Verify fold_galois3 closure on synthetic table
     g3_logs = {(0, 101, 17): 12345}
@@ -1080,9 +1243,10 @@ def main():
     ap.add_argument("--cado-build", type=str, default="", help="CADO-NFS build dir containing sieve/las_descent and filter/sm_simple")
     ap.add_argument("--fb0", type=str, default="", help="Precomputed side-0 factor base (.gz)")
     ap.add_argument("--fb1", type=str, default="", help="Precomputed side-1 factor base (.gz)")
+    ap.add_argument("--lim0", type=int, default=10_000_000, help="Side-0 factor base bound matching --fb0")
+    ap.add_argument("--lim1", type=int, default=16_000_000, help="Side-1 factor base bound matching --fb1")
     ap.add_argument("--max-prime-bits", type=int, default=62, help="Max prime bit-length for initial splitting")
-    ap.add_argument("--workers", type=int, default=8, help="Parallel workers for initial splitting")
-    ap.add_argument("--threads", type=int, default=16, help="Threads per las_descent call")
+    ap.add_argument("--threads", type=int, default=16, help="Threads per las / las_descent call")
     args = ap.parse_args()
     if args.selftest or not args.logs:
         selftest(args.poly)
@@ -1096,7 +1260,7 @@ def main():
             raise SystemExit(f"ERROR: {mismatches} Galois-3 orbit mismatches in {args.logs}")
     if args.save_bin:
         save_binary_logs(tbl, args.save_bin)
-        print(f"Saved CP3FB02 binary log table to {args.save_bin}", flush=True)
+        print(f"Saved CP3FB03 binary log table to {args.save_bin}", flush=True)
     if args.qx and args.qy:
         if not args.cado_build:
             raise SystemExit("ERROR: --cado-build is required to solve (--qx/--qy)")
@@ -1111,19 +1275,26 @@ def main():
         build = Path(args.cado_build)
         sm_ab_fn, sm_s0_fn = make_sm_simple_evaluator(args.poly, build / "filter" / "sm_simple", tbl)
         descent_fn = make_adaptive_las_descent(
-            args.poly, args.fb0 or None, args.fb1 or None, build / "sieve" / "las_descent", threads=args.threads
+            args.poly, args.fb0 or None, args.fb1 or None, build / "sieve" / "las_descent",
+            lim0=args.lim0, lim1=args.lim1, threads=args.threads,
         )
+        las_bin = build / "sieve" / "las"
+        shared_memo, shared_failed = {}, {}
         print("[1/2] Computing log(g_T)...", flush=True)
         e_g, log_ge = solve_target_log(
             g_x, g_x, g_m, f_poly, tbl, descent_fn, sm_ab_fn, sm_s0_fn,
-            max_prime_bits=args.max_prime_bits, workers=args.workers,
+            las_bin=las_bin, max_prime_bits=args.max_prime_bits, threads=args.threads,
+            memo=shared_memo, failed=shared_failed,
         )
         # g_x * g_x^e_g = g_x^(e_g + 1)
         log_g = (log_ge * pow((e_g + 1) % R, -1, R)) % R
+        if log_g == 0:
+            raise SystemExit("ERROR: computed log(g_T) == 0 mod R; check BWC solution / SM weights")
         print("[2/2] Computing log(q_T)...", flush=True)
         e_q, log_qge = solve_target_log(
             q_x, g_x, g_m, f_poly, tbl, descent_fn, sm_ab_fn, sm_s0_fn,
-            max_prime_bits=args.max_prime_bits, workers=args.workers,
+            las_bin=las_bin, max_prime_bits=args.max_prime_bits, threads=args.threads,
+            memo=shared_memo, failed=shared_failed,
         )
         log_q = (log_qge - e_q * log_g) % R
         d = (log_q * pow(log_g, -1, R)) % R

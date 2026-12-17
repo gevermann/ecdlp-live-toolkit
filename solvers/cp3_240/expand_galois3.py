@@ -33,22 +33,31 @@ def autom3_2_orbit(a: int, b: int) -> List[Tuple[int, int]]:
 
 
 def expand_shard(src: Path, dst: Path) -> Tuple[int, int]:
-    """Expand one .rels.gz shard into dst .rels.gz. Returns (in_rels, out_rels)."""
+    """Expand one .rels.gz shard into dst .rels.gz (atomic write). Returns (in_rels, out_rels)."""
     in_n = 0
     out_n = 0
     dst.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(src, "rt", encoding="ascii", errors="replace") as fin, \
-         gzip.open(dst, "wt", encoding="ascii") as fout:
-        for line in fin:
-            if not line or line[0] == "#" or ":" not in line:
-                continue
-            ab, rest = line.split(":", 1)
-            a_s, b_s = ab.split(",", 1)
-            a, b = int(a_s), int(b_s)
-            in_n += 1
-            for ca, cb in autom3_2_orbit(a, b):
-                fout.write(f"{ca},{cb}:{rest}")
-                out_n += 1
+    tmp = dst.with_name(dst.name + f".tmp.{os.getpid()}")
+    try:
+        with gzip.open(src, "rt", encoding="ascii", errors="replace") as fin, \
+             gzip.open(tmp, "wt", encoding="ascii") as fout:
+            for line in fin:
+                if not line or line[0] == "#" or ":" not in line:
+                    continue
+                if not line.endswith("\n"):
+                    line += "\n"
+                ab, rest = line.split(":", 1)
+                a_s, b_s = ab.split(",", 1)
+                a, b = int(a_s), int(b_s)
+                in_n += 1
+                for ca, cb in autom3_2_orbit(a, b):
+                    fout.write(f"{ca},{cb}:{rest}")
+                    out_n += 1
+        os.replace(tmp, dst)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink()
+        raise
     return in_n, out_n
 
 

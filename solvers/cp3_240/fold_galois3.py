@@ -44,10 +44,16 @@ def sigma_root(r: int, q: int) -> int:
 
 
 def ideal_orbit(q: int, r: int) -> List[Tuple[int, int]]:
-    """Return [(r, 1), (sigma(r), OMEGA), (sigma^2(r), OMEGA_INV)] for ideal (q, r)."""
+    """Return [(r, 1), (sigma_root(r), OMEGA_INV), (sigma_root^2(r), OMEGA)] for ideal (q, r).
+
+    Note the contravariant root action: for z0 = a - b*x with root r0 = a/b mod q,
+    z1 = b - (-a-b)*x = x * sigma(z0) has phi(z1) = x * phi(z0)^(P^2) (eigenvalue OMEGA = P^2 mod R),
+    and its root is b/(-a-b) = -1/(r0 + 1) = sigma_root^2(r0) mod q.
+    Conversely, z2 = (-a-b) - a*x has eigenvalue OMEGA_INV = P mod R and root (-a-b)/a = -1 - 1/r0 = sigma_root(r0).
+    """
     r1 = sigma_root(r, q)
     r2 = sigma_root(r1, q)
-    return [(r, 1), (r1, OMEGA), (r2, OMEGA_INV)]
+    return [(r, 1), (r1, OMEGA_INV), (r2, OMEGA)]
 
 
 def close_dlog_table(logs: Dict[Tuple[int, int, int], int]) -> Tuple[int, int]:
@@ -74,10 +80,18 @@ def close_dlog_table(logs: Dict[Tuple[int, int, int], int]) -> Tuple[int, int]:
 
 
 if __name__ == "__main__":
-    # Quick self-test on prime q=101
+    # Quick self-test on prime q=101 + algebraic F_{p^3} Frobenius/contravariant root check
     for r0 in (0, 1, 2, 17, 100, 101):
         r1 = sigma_root(r0, 101)
         r2 = sigma_root(r1, 101)
         r3 = sigma_root(r2, 101)
         assert r3 == r0, f"order-3 failed for r0={r0}: {r0}->{r1}->{r2}->{r3}"
+    # Verify contravariant root action: a=17, b=3 -> z1 = b - (-a-b)*x has root b/(-a-b) == sigma_root^2(a/b)
+    q_chk = 101
+    a0, b0 = 17, 3
+    r_z0 = (a0 * pow(b0, -1, q_chk)) % q_chk
+    r_z1 = (b0 * pow((-a0 - b0) % q_chk, -1, q_chk)) % q_chk
+    r_z2 = ((-a0 - b0) * pow(a0, -1, q_chk)) % q_chk
+    orb = dict(ideal_orbit(q_chk, r_z0))
+    assert orb[r_z0] == 1 and orb[r_z1] == OMEGA and orb[r_z2] == OMEGA_INV, f"orbit eigenvalue mismatch: {orb}"
     print(f"fold_galois3 selftest PASSED (OMEGA={hex(OMEGA)}, OMEGA_INV={hex(OMEGA_INV)})")
