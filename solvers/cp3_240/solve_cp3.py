@@ -596,7 +596,10 @@ def run_las_descent_one(
         cmd.extend(["-fb0", str(fb0_path)])
     if fb1_path is not None:
         cmd.extend(["-fb1", str(fb1_path)])
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        return []
     if res.returncode != 0:
         err_tail = (res.stderr or "").strip().splitlines()[-5:]
         raise RuntimeError(f"las_descent failed (rc={res.returncode}): {' | '.join(err_tail)}")
@@ -1018,7 +1021,10 @@ def find_smooth_side0_lift_sieve(
         if rz[-1] == 0:
             continue
         inp = f"{max_prime_bits} {b1} {u_max} {v_max} {thresh_bits}\n" + "\n".join(str(c) for c in rz) + "\n"
-        res = subprocess.run([str(sieve_bin)], input=inp, text=True, capture_output=True, env=env, timeout=180)
+        try:
+            res = subprocess.run([str(sieve_bin)], input=inp, text=True, capture_output=True, env=env, timeout=180)
+        except subprocess.TimeoutExpired:
+            continue
         if res.returncode not in (0, 1):
             raise RuntimeError(f"init_split_sieve crashed (rc={res.returncode}): {res.stderr.strip()}")
         for ln in res.stdout.splitlines():

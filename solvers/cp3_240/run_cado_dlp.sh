@@ -115,7 +115,11 @@ else
     echo "$WORK/freerel.gz" >> "$WORK/purge.list"
     "$BUILD_DIR/filter/purge" -out "$WORK/purged.gz" -outdel "$WORK/relsdel.gz" \
         -keep "$KEEP" -t "$THREADS" -filelist "$WORK/purge.list"
-    if [[ ! -s "$WORK/purged.gz" ]] || ! gzip -dc "$WORK/purged.gz" | head -n 1 | grep -q .; then
+    PURGE_HEAD=""
+    if [[ -s "$WORK/purged.gz" ]]; then
+        PURGE_HEAD=$(set +o pipefail; gzip -dc "$WORK/purged.gz" 2>/dev/null | head -n 1 || true)
+    fi
+    if [[ -z "$PURGE_HEAD" ]]; then
         echo "ERROR: purge did not close (nrows < ncols + $KEEP); $WORK/purged.gz is missing or empty" >&2
         exit 1
     fi
