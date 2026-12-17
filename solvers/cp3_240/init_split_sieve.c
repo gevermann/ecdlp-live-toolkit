@@ -17,6 +17,7 @@
 #include <gmp.h>
 #include <math.h>
 #include <omp.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -108,6 +109,7 @@ static void xadd(mpz_t x3, mpz_t z3, const mpz_t xp, const mpz_t zp, const mpz_t
 }
 
 static void xmul(mpz_t rx, mpz_t rz, const mpz_t px, const mpz_t pz, uint64_t k, const mpz_t a24, const mpz_t n) {
+    if (k == 0) { mpz_set_ui(rx, 0); mpz_set_ui(rz, 0); return; }
     if (k == 1) { mpz_set(rx, px); mpz_set(rz, pz); return; }
     mpz_t r0x, r0z, r1x, r1z, tx, tz, t1, t2, t3, t4;
     mpz_init_set(r0x, px); mpz_init_set(r0z, pz);
@@ -135,6 +137,7 @@ static void xmul(mpz_t rx, mpz_t rz, const mpz_t px, const mpz_t pz, uint64_t k,
 
 /* Suyama parametrization Montgomery ECM (finds 40-65 bit factors rapidly) */
 static int ecm_one_curve(mpz_t factor, const mpz_t n, uint64_t sigma, const uint32_t *primes, size_t nprimes, uint32_t B1) {
+    int ok = 0;
     mpz_t u, v, d, t1, t2, a24, x, z, g;
     mpz_init(u); mpz_init(v); mpz_init(d); mpz_init(t1); mpz_init(t2);
     mpz_init(a24); mpz_init(x); mpz_init(z); mpz_init(g);
@@ -150,12 +153,11 @@ static int ecm_one_curve(mpz_t factor, const mpz_t n, uint64_t sigma, const uint
     mpz_mul(d, x, v); mpz_mul_ui(d, d, 16); mpz_mod(d, d, n);
     if (!mpz_invert(g, d, n)) {
         mpz_gcd(g, d, n);
-        int ok = (mpz_cmp_ui(g, 1) > 0 && mpz_cmp(g, n) < 0);
+        ok = (mpz_cmp_ui(g, 1) > 0 && mpz_cmp(g, n) < 0);
         if (ok) mpz_set(factor, g);
         goto done;
     }
     mpz_mul(a24, t1, g); mpz_mod(a24, a24, n);
-    int ok = 0;
     for (size_t i = 0; i < nprimes && primes[i] <= B1; i++) {
         uint64_t p = primes[i];
         uint64_t pk = p;
@@ -186,13 +188,13 @@ static int factor_smooth_rec(const mpz_t n_in, int max_bits, const uint32_t *pri
         mpz_init_set(out_facs[(*n_facs)++], n_in);
         return 1;
     }
-    if (bits > 440) return 0; /* too large for fast ECM */
+    if (bits > 500) return 0; /* too large for fast ECM */
     mpz_t f, q;
     mpz_init(f); mpz_init(q);
-    int split = pollard_pm1(f, n_in, primes, nprimes, 20000);
+    int split = pollard_pm1(f, n_in, primes, nprimes, 25000);
     if (!split) {
-        int ncurves = (bits <= 150) ? 10 : (bits <= 260 ? 20 : 30);
-        uint32_t b1 = (bits <= 150) ? 5000 : 12000;
+        int ncurves = (bits <= 150) ? 10 : (bits <= 280 ? 24 : 40);
+        uint32_t b1 = (bits <= 150) ? 5000 : 16000;
         for (int c = 0; c < ncurves; c++) {
             if (ecm_one_curve(f, n_in, 11ULL + (uint64_t)c * 1009ULL, primes, nprimes, b1)) {
                 split = 1;
@@ -238,7 +240,8 @@ int main(void) {
     /* Find all roots r of R(r) == 0 mod p for primes p <= B1 (OpenMP parallel) */
     size_t n_sieve_p = 0;
     while (n_sieve_p < nprimes && primes[n_sieve_p] <= B1) n_sieve_p++;
-    RootEntry *roots = malloc(n_sieve_p * 6 * sizeof(RootEntry));
+    size_t roots_cap = (n_sieve_p * 6 + 1024);
+    RootEntry *roots = malloc(roots_cap * sizeof(RootEntry));
     size_t nroots = 0;
     #pragma omp parallel
     {
@@ -248,7 +251,13 @@ int main(void) {
         for (size_t idx = 0; idx < n_sieve_p; idx++) {
             uint32_t p = primes[idx];
             uint64_t cm[7];
-            for (int k = 0; k < 7; k++) cm[k] = mpz_fdiv_ui(c[k], p);
+            int all_zero = 1;
+            for (int k = 0; k < 7; k++) {
+                cm[k] = mpz_fdiv_ui(c[k], p);
+                if (cm[k] != 0) all_zero = 0;
+            }
+            /* Skip content primes dividing all coeffs (avoids p roots + uint16_t overflow) */
+            if (all_zero) continue;
             uint16_t lp = (uint16_t)llround(16.0 * log2((double)p));
             for (uint32_t r = 0; r < p; r++) {
                 uint64_t val = cm[6];
@@ -266,13 +275,17 @@ int main(void) {
         }
         #pragma omp critical
         {
+            if (nroots + nloc > roots_cap) {
+                while (nroots + nloc > roots_cap) roots_cap *= 2;
+                roots = realloc(roots, roots_cap * sizeof(RootEntry));
+            }
             memcpy(roots + nroots, local, nloc * sizeof(RootEntry));
             nroots += nloc;
         }
         free(local);
     }
 
-    int found = 0;
+    _Atomic int found = 0;
     uint16_t thresh_x16 = (uint16_t)(thresh_bits * 16);
     size_t span = (size_t)(2 * U_MAX + 1);
     uint64_t n_surv = 0;
@@ -287,7 +300,7 @@ int main(void) {
         mpz_init(val);
         #pragma omp for schedule(dynamic, 4)
         for (uint32_t v = 1; v <= V_MAX; v++) {
-            if (found) continue;
+            if (atomic_load_explicit(&found, memory_order_relaxed) >= 4) continue;
             memset(acc, 0, span * sizeof(uint16_t));
             for (size_t i = 0; i < nroots; i++) {
                 uint32_t p = roots[i].p;
@@ -297,7 +310,7 @@ int main(void) {
                 for (size_t pos = start; pos < span; pos += p) acc[pos] += lp;
             }
             for (size_t pos = 0; pos < span; pos++) {
-                if (found) break;
+                if (atomic_load_explicit(&found, memory_order_relaxed) >= 4) break;
                 if (acc[pos] > lmax) lmax = acc[pos];
                 if (acc[pos] < thresh_x16) continue;
                 int64_t u = (int64_t)pos - (int64_t)U_MAX;
@@ -307,24 +320,24 @@ int main(void) {
                 lsurv++;
                 eval_homog(val, c, u, v);
                 if (mpz_sgn(val) == 0) continue;
-                mpz_t facs[128];
+                mpz_t facs[256];
                 int nfacs = 0;
-                /* Divide out small primes <= B1 */
+                int overflow = 0;
+                /* Divide out small primes <= B1 (record each distinct prime once) */
                 for (size_t i = 0; i < n_sieve_p; i++) {
                     uint32_t p = primes[i];
                     if (mpz_divisible_ui_p(val, p)) {
-                        while (mpz_divisible_ui_p(val, p)) {
-                            mpz_divexact_ui(val, val, p);
-                            if (nfacs < 128) mpz_init_set_ui(facs[nfacs++], p);
-                        }
+                        while (mpz_divisible_ui_p(val, p)) mpz_divexact_ui(val, val, p);
+                        if (nfacs < 256) mpz_init_set_ui(facs[nfacs++], p);
+                        else overflow = 1;
                     }
                 }
-                int ok = factor_smooth_rec(val, max_bits, primes, nprimes, facs, &nfacs, 128);
+                int ok = !overflow && factor_smooth_rec(val, max_bits, primes, nprimes, facs, &nfacs, 256);
                 if (ok) {
                     #pragma omp critical
                     {
-                        if (!found) {
-                            found = 1;
+                        if (atomic_load_explicit(&found, memory_order_relaxed) < 4) {
+                            atomic_fetch_add_explicit(&found, 1, memory_order_relaxed);
                             printf("HIT %lld %u", (long long)u, v);
                             for (int k = 0; k < nfacs; k++) gmp_printf(" %Zd", facs[k]);
                             printf("\n");
@@ -343,11 +356,12 @@ int main(void) {
             n_surv += lsurv;
         }
     }
+    int total_found = atomic_load_explicit(&found, memory_order_relaxed);
     fprintf(stderr, "init_split_sieve: nroots=%zu max_bits_sieved=%.1f survivors=%llu found=%d\n",
-            nroots, max_acc / 16.0, (unsigned long long)n_surv, found);
+            nroots, max_acc / 16.0, (unsigned long long)n_surv, total_found);
 
     free(roots);
     free(primes);
     for (int i = 0; i < 7; i++) mpz_clear(c[i]);
-    return found ? 0 : 1;
+    return total_found > 0 ? 0 : 1;
 }

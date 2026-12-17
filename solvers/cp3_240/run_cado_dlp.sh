@@ -110,11 +110,12 @@ else
     ' _ {}
 
     echo "[4/8] purge (dup2 output + freerel.gz)..."
+    rm -f "$WORK/purged.gz" "$WORK/relsdel.gz"
     cp "$WORK/dup1.list" "$WORK/purge.list"
     echo "$WORK/freerel.gz" >> "$WORK/purge.list"
     "$BUILD_DIR/filter/purge" -out "$WORK/purged.gz" -outdel "$WORK/relsdel.gz" \
         -keep "$KEEP" -t "$THREADS" -filelist "$WORK/purge.list"
-    if [[ ! -s "$WORK/purged.gz" ]]; then
+    if [[ ! -s "$WORK/purged.gz" ]] || ! gzip -dc "$WORK/purged.gz" | head -n 1 | grep -q .; then
         echo "ERROR: purge did not close (nrows < ncols + $KEEP); $WORK/purged.gz is missing or empty" >&2
         exit 1
     fi
