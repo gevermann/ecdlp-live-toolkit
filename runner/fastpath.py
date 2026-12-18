@@ -15,13 +15,85 @@ Nothing here submits anything; daily.py drives it. `rehearse()` exercises the wh
 beacon path against an ordinary 3-second round (there are 28,800 a day) and prints a
 timeline, so the midnight path can be calibrated without waiting for midnight.
 """
-import hashlib, http.client, json, os, secrets, socket, ssl, subprocess, threading, time
+import hashlib, http.client, json, os, secrets, socket, ssl, struct, subprocess, threading, time
 from pathlib import Path
 
 import derive_q
 
 CTX = ssl.create_default_context()          # built once (CA load + ctx setup), reused by every Warm
 _UA = "ecdlp-live-toolkit/0.1"
+_NTP_EPOCH_DELTA = 2208988800.0             # seconds between 1900-01-01 and 1970-01-01
+
+
+def _sntp_query(server, timeout=1.5):
+    """Single-packet SNTP v3 query (RFC 4330). Returns (offset_s, rtt_s) where
+    offset_s = remote_utc - local_time (positive means local clock is behind UTC)."""
+    pkt = b"\x1b" + b"\x00" * 47
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        t1 = time.time()
+        sock.sendto(pkt, (server, 123))
+        data, _ = sock.recvfrom(512)
+        t4 = time.time()
+    finally:
+        sock.close()
+    if len(data) < 48:
+        raise ValueError("short NTP reply (%d bytes)" % len(data))
+    li = (data[0] >> 6) & 3
+    mode = data[0] & 7
+    stratum = data[1]
+    if li == 3 or mode != 4 or stratum == 0 or stratum > 15:
+        raise ValueError("invalid NTP header (li=%d mode=%d stratum=%d)" % (li, mode, stratum))
+    tx_sec, tx_frac = struct.unpack_from("!II", data, 40)
+    rx_sec, rx_frac = struct.unpack_from("!II", data, 32)
+    if rx_sec == 0 or tx_sec == 0:
+        raise ValueError("zero NTP timestamp")
+    t2 = rx_sec + rx_frac / 4294967296.0 - _NTP_EPOCH_DELTA
+    t3 = tx_sec + tx_frac / 4294967296.0 - _NTP_EPOCH_DELTA
+    rtt = (t4 - t1) - (t3 - t2)
+    if rtt < 0.0 or rtt > timeout * 2.0:
+        raise ValueError("implausible NTP rtt=%.3fs" % rtt)
+    offset = ((t2 - t1) + (t3 - t4)) * 0.5
+    return offset, rtt
+
+
+def measure_ntp_offset(servers=("time.cloudflare.com", "time.google.com"), timeout=1.5, max_skew_s=0.050, max_apply_s=1.0):
+    """Query two NTP servers and return (offset_s, info) where offset_s = remote_utc - local_time.
+    Picks the lower-RTT reply (or averages when both are close). Logs/flags skew > max_skew_s and
+    refuses to apply absurd offsets (> max_apply_s), falling back to 0.0."""
+    samples = []
+    errors = {}
+    for host in servers:
+        try:
+            off, rtt = _sntp_query(host, timeout=timeout)
+            samples.append((host, off, rtt))
+        except Exception as e:
+            errors[host] = repr(e)[:80]
+    info = {"samples": samples, "errors": errors, "warn": None, "offset_s": 0.0}
+    if not samples:
+        info["warn"] = "NTP unreachable (%s)" % ", ".join(servers)
+        return 0.0, info
+    if len(samples) >= 2:
+        diff = abs(samples[0][1] - samples[1][1])
+        if diff > 0.025:
+            best = min(samples, key=lambda x: x[2])
+            off = best[1]
+            info["warn"] = "NTP disagreement %.1f ms (using %s)" % (diff * 1e3, best[0])
+        else:
+            off = sum(x[1] for x in samples) / len(samples)
+    else:
+        off = samples[0][1]
+    if abs(off) > max_apply_s:
+        msg = "clock skew %.2f ms exceeds hard cap %.0f ms; ignoring NTP offset" % (off * 1e3, max_apply_s * 1e3)
+        info["warn"] = (info["warn"] + "; " + msg) if info["warn"] else msg
+        info["offset_s"] = 0.0
+        return 0.0, info
+    info["offset_s"] = off
+    if abs(off) > max_skew_s:
+        msg = "clock skew %.2f ms exceeds %.0f ms threshold" % (off * 1e3, max_skew_s * 1e3)
+        info["warn"] = (info["warn"] + "; " + msg) if info["warn"] else msg
+    return off, info
 
 
 class _FastHTTPS(http.client.HTTPSConnection):
@@ -80,28 +152,38 @@ class Warm:
 
 class Beacon:
     """Race every relay for one drand round. Call arm() at ~T-20s; wait on .ev."""
-    # (host, supports_park): park = a GET for a not-yet-published round blocks until it emits.
-    RELAYS = [("drand.cloudflare.com", False), ("api2.drand.sh", True),
-              ("api.drand.sh", False), ("api3.drand.sh", False)]
+    # (host, supports_park, path_override): park = a GET for a not-yet-published round blocks until it emits.
+    # The 5th source (ecdlp.live/api/overview) embeds {"beacon": {"round", "randomnessHex", "signatureHex"}}
+    # and warms the exact Cloudflare edge PoP path right at T0.
+    RELAYS = [("drand.cloudflare.com", False, None),
+              ("api2.drand.sh", True, None),
+              ("api.drand.sh", False, None),
+              ("api3.drand.sh", False, None),
+              ("ecdlp.live", False, "/api/overview")]
 
-    def __init__(self, rnd, t0):
-        self.round, self.t0 = rnd, t0
+    def __init__(self, rnd, t0, clock_offset_s=0.0):
+        self.round = rnd
+        self.clock_offset_s = float(clock_offset_s)
+        self.t0 = t0 - self.clock_offset_s   # shift local target time by -(remote_utc - local)
         self.path = "/%s/public/%d" % (derive_q.CHAIN, rnd)
         self.sig = None; self.src = None
         self.ev = threading.Event(); self.lk = threading.Lock()
         self.trace = []                      # (host, role, t_send_ms, t_recv_ms, status, round_ok, cache)
 
-    def arm(self, offsets=(0.135, 0.140, 0.145, 0.150), park_offsets=(0.02, 0.07, 0.12), poll_from=0.0, period=0.020):
-        """Hedged acquisition. Parking relays (api2.drand.sh) fire early holds at +20/70/120ms;
-        non-parking relays (drand.cloudflare.com, api.drand.sh, api3.drand.sh) fire 4 tight
-        5ms-staggered sockets starting at +135ms with 20ms re-poll to cover the +150..220ms
+    def arm(self, offsets=(0.135, 0.140, 0.145, 0.150), park_offsets=(-0.080, -0.030, 0.020), poll_from=0.0, period=0.020):
+        """Hedged acquisition. Parking relays (api2.drand.sh) fire early holds at -80/-30/+20ms
+        relative to T0 so requests enter the relay hold queue BEFORE publication;
+        non-parking relays (drand.cloudflare.com, api.drand.sh, api3.drand.sh, ecdlp.live/api/overview)
+        fire 4 tight 5ms-staggered sockets starting at +135ms with 20ms re-poll to cover the +150..220ms
         publication window with minimal pre-pub 404 waste."""
         self.nthreads = 0
-        for i, (host, can_park) in enumerate(self.RELAYS):
+        for i, entry in enumerate(self.RELAYS):
+            host, can_park = entry[0], entry[1]
+            path_override = entry[2] if len(entry) > 2 else None
             offs = park_offsets if can_park else offsets
             for j, off in enumerate(offs):
                 first = off + i * 0.002        # tiny per-relay skew so sockets don't fire in lockstep
-                threading.Thread(target=self._run, args=(host, "hold%d" % j, first, poll_from, period),
+                threading.Thread(target=self._run, args=(host, "hold%d" % j, first, poll_from, period, path_override),
                                  daemon=True).start()
                 self.nthreads += 1
         # Optional libp2p GossipSub racer (drand.love pubsub) — runs in parallel with HTTP relays
@@ -113,18 +195,25 @@ class Beacon:
 
     def _accept(self, host, role, data, hd, t_recv):
         # Total: any malformed field returns False, never raises (a raise here would kill the
-        # relay thread, since _run calls this outside its try). Accept a response that omits
-        # "randomness" (quicknet relays may) and check it when present. NOTE: this is a
-        # consistency check, not authentication -- anyone can pick a sig and its sha256. HTTP
-        # relays are trusted via TLS; the drand_pubsub racer does real BLS verification.
+        # relay thread, since _run calls this outside its try). Accepts both drand JSON
+        # {"round", "signature", "randomness"} and ecdlp.live /api/overview JSON
+        # {"beacon": {"round", "signatureHex", "randomnessHex"}}. NOTE: this is a consistency
+        # check, not authentication -- HTTP relays are trusted via TLS; drand_pubsub does real BLS.
         try:
             d = json.loads(data)
             if not isinstance(d, dict): return False
-            sig = d.get("signature", "")
+            if "beacon" in d and isinstance(d["beacon"], dict):
+                b = d["beacon"]
+                sig = b.get("signatureHex") or b.get("signature") or ""
+                rnd_raw = b.get("round", -1)
+                rand = b.get("randomnessHex") or b.get("randomness")
+            else:
+                sig = d.get("signature", "")
+                rnd_raw = d.get("round", -1)
+                rand = d.get("randomness")
             if not (isinstance(sig, str) and len(sig) == 96): return False
-            if int(d.get("round", -1)) != self.round: return False
+            if int(rnd_raw) != self.round: return False
             want = hashlib.sha256(bytes.fromhex(sig)).hexdigest()
-            rand = d.get("randomness")
             if rand and str(rand).lower() != want: return False
         except Exception:
             return False
@@ -134,29 +223,31 @@ class Beacon:
         self.ev.set()
         return True
 
-    def _rewarm(self, w, host):
+    def _rewarm(self, w, host, warm_path=None):
         """Keep an idle socket hot WITHOUT tearing it down: w.call reconnects only if the server
         dropped it, so a healthy keep-alive is preserved (w.open() would force a cold handshake)."""
         try:
-            w.call("GET", "/%s/info" % derive_q.CHAIN); return True
+            w.call("GET", warm_path or ("/%s/info" % derive_q.CHAIN)); return True
         except Exception as e:
             self.trace.append((host, "rewarm", "fail", repr(e)[:50])); return False
 
-    def _run(self, host, role, first, poll_from, period):
+    def _run(self, host, role, first, poll_from, period, path_override=None):
+        req_path = path_override or self.path
+        warm_path = "/api/health" if path_override == "/api/overview" else ("/%s/info" % derive_q.CHAIN)
         w = Warm(host)
         try:
-            w.open(); w.call("GET", "/%s/info" % derive_q.CHAIN)   # warm ~T-20s
+            w.open(); w.call("GET", warm_path)                       # warm ~T-20s
         except Exception as e:
             self.trace.append((host, role, "connect-fail", repr(e)[:50]))
-        # re-warm ~2s before the drop (keep-alive ping, no teardown) so park_at=-1 has headroom
+        # re-warm ~2s before the drop (keep-alive ping, no teardown) so early park offsets have headroom
         if self.ev.wait(max(0.0, self.t0 - 2.0 - time.time())): return
-        if self.t0 - time.time() > 0.3: self._rewarm(w, host)
+        if self.t0 - time.time() > 0.3: self._rewarm(w, host, warm_path)
         nxt = self.t0 + first
         while not self.ev.is_set():
             if self.ev.wait(max(0.0, nxt - time.time())): return
             ts = time.time()
             try:
-                st, data, hd = w.call("GET", self.path)
+                st, data, hd = w.call("GET", req_path)
             except Exception as e:
                 self.trace.append((host, role, round((ts - self.t0) * 1e3), "err", repr(e)[:40]))
                 nxt = time.time() + 0.02; continue
@@ -273,8 +364,13 @@ def rehearse(curves, seconds_ahead=25, handle="rehearsal"):
         try: p.conn.open()
         except Exception as e: print("  warm-conn %s: %r" % (p.cid, e))
 
-    b = Beacon(rnd, t0); b.arm()
-    time.sleep(max(0, t0 - 2 - time.time()))
+    ntp_off, ntp_info = measure_ntp_offset()
+    if ntp_info["warn"]:
+        print("clock: WARNING %s (offset=%.2f ms)" % (ntp_info["warn"], ntp_off * 1e3), flush=True)
+    else:
+        print("clock: NTP offset = %+.2f ms (%d samples)" % (ntp_off * 1e3, len(ntp_info["samples"])), flush=True)
+    b = Beacon(rnd, t0, clock_offset_s=ntp_off); b.arm()
+    time.sleep(max(0, b.t0 - 2 - time.time()))
     for c, p in preps.items():               # keep-alive ping at T-2s -- ORIGIN route, to warm the Worker
         try:
             st, _, _ = p.conn.call("GET", "/api/curve/%s" % c)
@@ -282,7 +378,7 @@ def rehearse(curves, seconds_ahead=25, handle="rehearsal"):
         except Exception as e:
             print("  %s keep-alive failed: %r" % (c, e))
 
-    if not b.ev.wait(timeout=max(0, t0 + 30 - time.time())):
+    if not b.ev.wait(timeout=max(0, b.t0 + 30 - time.time())):
         print("FAIL: no beacon within 30s of T0")
         for t in b.trace[-12:]: print("   ", t)
         return

@@ -5,6 +5,9 @@
 typedef unsigned long long u64c;
 #define M24 0xFFFFFFu
 struct fe { unsigned a, b, c, d; };   // value = a + b*2^24 + c*2^48 + d*2^72
+#ifndef PRE96_NO_FE32
+#include "pre96_field32.cuh"
+#endif
 __device__ __constant__ unsigned P0=0xFFFFEFu, P1=0xFFFFFFu, P2=0xFFFFFFu, P3=0xFFFFFFu;
 __device__ __constant__ unsigned H0=0xFFFFF7u, H1=0xFFFFFFu, H2=0xFFFFFFu, H3=0x7FFFFFu;   // (p-1)/2
 __device__ __forceinline__ u64c m(unsigned x, unsigned y){ return (u64c)x * y; }
@@ -29,7 +32,17 @@ __device__ __forceinline__ fe norm(u64c d0, u64c d1, u64c d2, u64c d3){
   fe v={ (unsigned)d0, (unsigned)d1, (unsigned)d2, (unsigned)d3 };
   return red1(red1(v));
 }
+__device__ __forceinline__ fe fcanon_pre(fe v){
+  v.c += v.b >> 24; v.b &= M24; v.d += v.c >> 24; v.c &= M24;
+  unsigned top = v.d >> 24; v.d &= M24; v.a += 17*top;
+  v.b += v.a >> 24; v.a &= M24; v.c += v.b >> 24; v.b &= M24; v.d += v.c >> 24; v.c &= M24;
+  top = v.d >> 24; v.d &= M24; v.a += 17*top;
+  return red1(red1(v));
+}
 __device__ __forceinline__ fe fmul(fe x, fe y){
+#ifndef PRE96_NO_FE32
+  return fe32_to_fe24(fmul32(fe24_to_fe32(fcanon_pre(x)), fe24_to_fe32(fcanon_pre(y))));
+#else
   u64c c0 = m(x.a,y.a);
   u64c c1 = m(x.a,y.b) + m(x.b,y.a);
   u64c c2 = m(x.a,y.c) + m(x.b,y.b) + m(x.c,y.a);
@@ -38,6 +51,7 @@ __device__ __forceinline__ fe fmul(fe x, fe y){
   u64c c5 = m(x.c,y.d) + m(x.d,y.c);
   u64c c6 = m(x.d,y.d);
   return norm(c0 + 17*c4, c1 + 17*c5, c2 + 17*c6, c3);
+#endif
 }
 __device__ __forceinline__ fe fadd(fe x, fe y){
   unsigned r0=x.a+y.a; unsigned r1=x.b+y.b+(r0>>24); r0&=M24; unsigned r2=x.c+y.c+(r1>>24); r1&=M24; unsigned r3=x.d+y.d+(r2>>24); r2&=M24;
@@ -57,7 +71,10 @@ __device__ __forceinline__ fe fsub(fe x, fe y){
   fe v={u0,u1,u2,(unsigned)u3}; return v;
 }
 __device__ __forceinline__ fe sqrn(fe x, int n){ for(int i=0;i<n;i++) x=fmul(x,x); return x; }
-__device__ __forceinline__ fe finv(fe x){   // x^(p-2), p-2 = (2^91-1)*2^5 + 13
+__device__ __forceinline__ fe finv(fe x){   // Kaliski 3x32 (default) or Fermat addition chain (-DPRE96_NO_FE32)
+#ifndef PRE96_NO_FE32
+  return fe32_to_fe24(kinv96(fe24_to_fe32(fcanon_pre(x))));
+#else
   fe e1=x;
   fe e2=fmul(sqrn(e1,1),e1);
   fe e3=fmul(sqrn(e2,1),e1);
@@ -73,6 +90,7 @@ __device__ __forceinline__ fe finv(fe x){   // x^(p-2), p-2 = (2^91-1)*2^5 + 13
   fe x2=fmul(x,x); fe x4=fmul(x2,x2); fe x8=fmul(x4,x4);
   fe x13=fmul(fmul(x8,x4),x);
   return fmul(hi,x13);
+#endif
 }
 #define INL __device__ __forceinline__
 #define U64 u64c
@@ -106,6 +124,9 @@ INL fe norm_l(U64 d0, U64 d1, U64 d2, U64 d3){
   fe v = { U32(d0), U32(d1), U32(d2), U32(d3) }; return v;
 }
 INL fe fmul_l(fe x, fe y){
+#ifndef PRE96_NO_FE32
+  return fe32_to_fe24(fmul32(fe24_to_fe32(fcanon_pre(x)), fe24_to_fe32(fcanon_pre(y))));
+#else
   U64 c0 = m(x.a,y.a);
   U64 c1 = m(x.a,y.b) + m(x.b,y.a);
   U64 c2 = m(x.a,y.c) + m(x.b,y.b) + m(x.c,y.a);
@@ -114,8 +135,12 @@ INL fe fmul_l(fe x, fe y){
   U64 c5 = m(x.c,y.d) + m(x.d,y.c);
   U64 c6 = m(x.d,y.d);
   return norm_l(c0 + 17*c4, c1 + 17*c5, c2 + 17*c6, c3);
+#endif
 }
-INL fe fsqr_l(fe x){            // 10 products instead of 16
+INL fe fsqr_l(fe x){            // 6-product 3x32 PTX (default) or 10-product 4x24 (-DPRE96_NO_FE32)
+#ifndef PRE96_NO_FE32
+  return fe32_to_fe24(fsqr32(fe24_to_fe32(fcanon_pre(x))));
+#else
   U32 a2 = x.a<<1, b2 = x.b<<1, cc2 = x.c<<1;
   U64 c0 = m(x.a,x.a);
   U64 c1 = m(a2,x.b);
@@ -125,6 +150,7 @@ INL fe fsqr_l(fe x){            // 10 products instead of 16
   U64 c5 = m(cc2,x.d);
   U64 c6 = m(x.d,x.d);
   return norm_l(c0 + 17*c4, c1 + 17*c5, c2 + 17*c6, c3);
+#endif
 }
 INL fe fcanon(fe v){            // lazy (or canonical) -> canonical
   v.c += v.b >> 24; v.b &= M24; v.d += v.c >> 24; v.c &= M24;
@@ -138,7 +164,10 @@ INL fe fcanon(fe v){            // lazy (or canonical) -> canonical
   return red1(red1(v));   // value < 2^96 = p+17 here, so one subtraction already suffices
 }
 INL fe sqrn_l(fe x, int n){ for(int i=0;i<n;i++) x=fsqr_l(x); return x; }
-INL fe finv_l(fe x){            // same addition chain as finv; lazy output
+INL fe finv_l(fe x){            // Kaliski 3x32 (default) or lazy Fermat chain (-DPRE96_NO_FE32)
+#ifndef PRE96_NO_FE32
+  return fe32_to_fe24(kinv96(fe24_to_fe32(fcanon(x))));
+#else
   fe e1  = x;
   fe e2  = fmul_l(sqrn_l(e1,1), e1);
   fe e3  = fmul_l(sqrn_l(e2,1), e1);
@@ -154,6 +183,7 @@ INL fe finv_l(fe x){            // same addition chain as finv; lazy output
   fe x2  = fsqr_l(x); fe x4 = fsqr_l(x2); fe x8 = fsqr_l(x4);
   fe x13 = fmul_l(fmul_l(x8,x4), x);
   return fmul_l(hi, x13);
+#endif
 }
 #undef INL
 #undef U64
