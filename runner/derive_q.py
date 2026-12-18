@@ -29,6 +29,7 @@ CURVES = {
     "ss-36": (0x3ffffff373, 1, 0, 0xffffffcdd, 4, 0x5, 0x12ef4e02f8, "svdw", 21, -1),
     "ss-52": (0x3ffffffffffac3, 1, 0, 0xffffffffffeb1, 4, 0x6, 0x12bd3ad70c8a42, "svdw", 23, -1),
     "ss-68": (0xc9a5eb21bf1ad0167, 1, 0, 0xeefd8873d903557, 216, 0x19, 0x5ff68a210bab86a18, "svdw", 25, 1),
+    "ss-128": (0x91e871f6ce770231df3fcc62d6ef8a9b, 1, 0, 0x247a1c7db39dc08c77cff318b5bbe2a7, 4, 0xb, 0x144770100b24a018c5569eb310504222, "svdw", 32, 4),
     "bn-96": (0x800edc33324abaad30caa07b, 0, 3, 0x800edc33324a059dbcf2a185, 1, 1, 2, "svdw", 28, 1),
     "mnt4-126": (0x33596ba8606bb014d1f9f66e65d97751, 0x33596ba8606bb014d1f9f66e65d9774e, 0x229a572ee5271aecdb2b04ac17a13bb9,
                  0x33596ba8606bb01544a140ea0926d901, 1, 0x4, 0x19e86a464e2088c96dec50506c955514, "sswu", 32, -7),
@@ -37,7 +38,7 @@ CURVES = {
 }
 _SUITE = {"ecdlp-36": "ECDLP36", "ecdlp-52": "ECDLP52", "ecdlp-64": "ECDLP64",
           "ecdlp-80": "ECDLP80", "ecdlp-96": "ECDLP96", "ss-36": "SS36", "ss-52": "SS52",
-          "ss-68": "SS68", "bn-96": "BN96G1", "mnt4-126": "MNT4126G1", "mnt6-124": "MNT6124G1"}
+          "ss-68": "SS68", "ss-128": "SS128", "bn-96": "BN96G1", "mnt4-126": "MNT4126G1", "mnt6-124": "MNT6124G1"}
 
 
 def _dst(curve_id):
