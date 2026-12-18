@@ -28,6 +28,7 @@ import fold_galois3 as fg3
 P = c3.P
 R = c3.R
 CP3_TABLE_MAGIC = b"CP3FB03\x00"
+CP3_TABLE_MAGIC_V4 = b"CP3FB04\x00"
 CP3_TABLE_MAGIC_V2 = b"CP3FB02\x00"
 _ISO_CACHE = {}
 
@@ -616,7 +617,7 @@ def run_las_descent_one(
 
 
 def save_binary_logs(tbl, path):
-    """Write CP3FB03 compact binary log table (28 bytes/ideal + sm_by_side + bad_ideals + added_column)."""
+    """Write CP3FB04 (if log_g is cached) or CP3FB03 compact binary log table."""
     sm_by_side = tbl.get("sm_by_side", {})
     if 0 in sm_by_side or 1 in sm_by_side:
         sm0 = sm_by_side.get(0, [])
@@ -629,14 +630,26 @@ def save_binary_logs(tbl, path):
     logs = tbl["logs"]
     bad_ideals = tbl.get("bad_ideals", [])
     added_col = tbl.get("added_column", 0) % R
+    log_g = tbl.get("log_g")
     out = bytearray()
-    out += CP3_TABLE_MAGIC
-    out += struct.pack(
-        "<QQIIIQQQ",
-        R & ((1 << 64) - 1), R >> 64,
-        len(sm), n_sm0, len(bad_ideals), len(logs),
-        added_col & ((1 << 64) - 1), added_col >> 64,
-    )
+    if log_g is not None and (log_g % R) != 0:
+        lg = log_g % R
+        out += CP3_TABLE_MAGIC_V4
+        out += struct.pack(
+            "<QQIIIQQQQQ",
+            R & ((1 << 64) - 1), R >> 64,
+            len(sm), n_sm0, len(bad_ideals), len(logs),
+            added_col & ((1 << 64) - 1), added_col >> 64,
+            lg & ((1 << 64) - 1), lg >> 64,
+        )
+    else:
+        out += CP3_TABLE_MAGIC
+        out += struct.pack(
+            "<QQIIIQQQ",
+            R & ((1 << 64) - 1), R >> 64,
+            len(sm), n_sm0, len(bad_ideals), len(logs),
+            added_col & ((1 << 64) - 1), added_col >> 64,
+        )
     for w in sm:
         w %= R
         out += struct.pack("<QQ", w & ((1 << 64) - 1), w >> 64)
@@ -660,12 +673,23 @@ def save_binary_logs(tbl, path):
 
 
 def load_binary_logs(path):
-    """Load CP3FB03 (or legacy CP3FB02) compact binary log table."""
+    """Load CP3FB04, CP3FB03, or legacy CP3FB02 compact binary log table."""
     data = Path(path).read_bytes()
     if len(data) < 56:
         raise ValueError(f"truncated binary log table: {path}")
     magic = data[:8]
-    if magic == CP3_TABLE_MAGIC:
+    log_g = None
+    if magic == CP3_TABLE_MAGIC_V4:
+        if len(data) < 76:
+            raise ValueError(f"truncated CP3FB04 header in {path}")
+        r_lo, r_hi, n_sm, n_sm0, n_bad, n_logs, ac_lo, ac_hi, lg_lo, lg_hi = struct.unpack_from(
+            "<QQIIIQQQQQ", data, 8
+        )
+        log_g = (lg_lo | (lg_hi << 64)) % R
+        if log_g == 0:
+            log_g = None
+        off = 76
+    elif magic == CP3_TABLE_MAGIC:
         if len(data) < 60:
             raise ValueError(f"truncated CP3FB03 header in {path}")
         r_lo, r_hi, n_sm, n_sm0, n_bad, n_logs, ac_lo, ac_hi = struct.unpack_from("<QQIIIQQQ", data, 8)
@@ -675,11 +699,11 @@ def load_binary_logs(path):
         n_sm0 = None
         off = 56
     else:
-        raise ValueError(f"invalid CP3FB03/CP3FB02 magic in {path}")
+        raise ValueError(f"invalid CP3FB04/CP3FB03/CP3FB02 magic in {path}")
     if (r_lo | (r_hi << 64)) != R:
         raise ValueError("CP3FB R mismatch")
     if n_sm0 is not None and n_sm0 > n_sm:
-        raise ValueError(f"CP3FB03 invalid n_sm0={n_sm0} > n_sm={n_sm}")
+        raise ValueError(f"CP3FB invalid n_sm0={n_sm0} > n_sm={n_sm}")
     expected = off + 16 * (n_sm + n_bad) + 28 * n_logs
     if len(data) != expected:
         raise ValueError(f"CP3FB size mismatch: got {len(data)}, expected {expected}")
@@ -706,14 +730,16 @@ def load_binary_logs(path):
         if n_sm > n_sm0:
             sm_by_side[1] = sm[n_sm0:]
         res["sm_by_side"] = sm_by_side
+    if log_g is not None:
+        res["log_g"] = log_g
     return res
 
 
 def load_cado_logs(path):
-    """Load either CP3FB03/CP3FB02 compact binary or CADO-NFS reconstructlog-dl text output."""
+    """Load either CP3FB04/CP3FB03/CP3FB02 compact binary or CADO-NFS reconstructlog-dl text output."""
     with open(path, "rb") as fh:
         raw_head = fh.read(8)
-    if raw_head in (CP3_TABLE_MAGIC, CP3_TABLE_MAGIC_V2):
+    if raw_head in (CP3_TABLE_MAGIC_V4, CP3_TABLE_MAGIC, CP3_TABLE_MAGIC_V2):
         return load_binary_logs(path)
     logs = {}
     sm_logs = []
@@ -1092,10 +1118,54 @@ def make_adaptive_las_descent(
     return _descent
 
 
+class OneMissTableC3:
+    """One-missing-ideal birthday collision table with C3 Galois folding (3x speedup).
+
+    For relations of the form:
+        base_log + mult * log(side, q, r_root) == target_log (mod R)
+    canonicalizes the missing ideal under C3 to (side, q, rep_r) with signed coefficient
+    c = (mult * orbit_mult) % R. Two hits sharing the same canonical orbit with c1 != c2 mod R
+    eliminate log(rep) algebraically in O(1) with zero las_descent calls:
+        log(rep) = (base2 - base1) * (c1 - c2)^(-1) mod R
+        target_log = (base1 + c1 * log(rep)) mod R
+    """
+    def __init__(self, max_bits=68):
+        self.max_bits = max_bits
+        self.partials = {}   # canon_key -> (base_log, signed_coeff)
+
+    @staticmethod
+    def canon(side, q, r_root):
+        orb = fg3.ideal_orbit(q, r_root)
+        rep_r, rep_m = min(orb, key=lambda x: x[0])
+        # Since orb has log(r_o) = (mult_o * log(r_root)) mod R,
+        # log(r_root) = (inv(rep_m) * log(rep_r)) mod R.
+        return (side, q, rep_r), pow(rep_m, -1, R)
+
+    def add(self, side, q, r_root, mult, base_log):
+        if q.bit_length() > self.max_bits:
+            return None
+        key, c_orb = self.canon(side, q, r_root)
+        c = (mult * c_orb) % R
+        b = base_log % R
+        if c == 0:
+            return None
+        prev = self.partials.get(key)
+        if prev is None:
+            self.partials[key] = (b, c)
+            return None
+        b1, c1 = prev
+        dc = (c1 - c) % R
+        if dc == 0:
+            return None
+        log_rep = ((b - b1) * pow(dc, -1, R)) % R
+        target_log = (b1 + c1 * log_rep) % R
+        return target_log, log_rep, key
+
+
 def solve_target_log(
     z, g_x, g_m, f_poly, tbl, descent_fn, sm_ab_fn, sm_side0_poly_fn,
     sieve_bin, max_prime_bits=68, threads=32, max_depth=6, max_lift_retries=8,
-    memo=None, failed=None,
+    memo=None, failed=None, log_g=None,
 ):
     """Compute virtual log(z) mod R up to the global scaling constant of tbl."""
     if tbl.get("bad_ideals"):
@@ -1104,24 +1174,64 @@ def solve_target_log(
         memo = {}
     if failed is None:
         failed = {}
+    one_miss = OneMissTableC3(max_bits=max_prime_bits)
+    # Defer 1-miss lifts so a birthday collision solves them in O(1) without las_descent
+    pending_1miss = []
     for attempt in range(1, max_lift_retries + 1):
         e, h_poly, ideals = find_smooth_side0_lift_sieve(
             z, g_x, g_m, f_poly, sieve_bin, max_prime_bits=max_prime_bits, threads=threads
         )
-        total = sm_side0_poly_fn(h_poly) % R
-        ok = True
+        known_sum = sm_side0_poly_fn(h_poly) % R
+        unknown = []
         for q, r_root, mult in ideals:
-            lv = descend_ideal_log(
-                0, q, r_root, tbl, descent_fn, sm_eval_fn=sm_ab_fn,
-                max_depth=max_depth, memo=memo, failed=failed,
-            )
+            lv = tbl["logs"].get((0, q, r_root))
             if lv is None:
-                print(f"[retry {attempt}/{max_lift_retries}] descent missed side-0 q={q} ({q.bit_length()}b); trying fresh lift", flush=True)
-                ok = False
-                break
-            total = (total + mult * lv) % R
-        if ok:
-            return e, total
+                lv = memo.get((0, q, r_root))
+            if lv is not None:
+                known_sum = (known_sum + mult * lv) % R
+            else:
+                unknown.append((q, r_root, mult))
+        if not unknown:
+            return e, known_sum
+        if len(unknown) == 1 and (log_g is not None or e == 0):
+            q, r_root, mult = unknown[0]
+            eff_base = (known_sum - e * (log_g or 0)) % R
+            hit = one_miss.add(0, q, r_root, mult, eff_base)
+            if hit is not None:
+                log_z, log_rep, key = hit
+                for r_o, mult_o in fg3.ideal_orbit(key[1], key[2]):
+                    memo[(key[0], key[1], r_o)] = (log_rep * mult_o) % R
+                print(f"[1-miss C3 collision!] solved q={q} ({q.bit_length()}b) in O(1) with zero las_descent!", flush=True)
+                return 0, log_z
+            pending_1miss.append((e, known_sum, unknown))
+            if attempt < max_lift_retries:
+                continue
+        else:
+            # Resolve all unknown ideals via las_descent
+            total = known_sum
+            ok = True
+            for q, r_root, mult in unknown:
+                lv = descend_ideal_log(
+                    0, q, r_root, tbl, descent_fn, sm_eval_fn=sm_ab_fn,
+                    max_depth=max_depth, memo=memo, failed=failed,
+                )
+                if lv is None:
+                    print(f"[retry {attempt}/{max_lift_retries}] descent missed side-0 q={q} ({q.bit_length()}b); trying fresh lift", flush=True)
+                    ok = False
+                    break
+                total = (total + mult * lv) % R
+            if ok:
+                return e, total
+    # Fall back to descending the easiest pending 1-miss lift (smallest unknown prime)
+    pending_1miss.sort(key=lambda x: x[2][0][0])
+    for e, known_sum, unknown in pending_1miss:
+        q, r_root, mult = unknown[0]
+        lv = descend_ideal_log(
+            0, q, r_root, tbl, descent_fn, sm_eval_fn=sm_ab_fn,
+            max_depth=max_depth, memo=memo, failed=failed,
+        )
+        if lv is not None:
+            return e, (known_sum + mult * lv) % R
     raise RuntimeError(f"solve_target_log failed after {max_lift_retries} smooth lifts")
 
 
@@ -1189,18 +1299,38 @@ def selftest(poly_path=None):
     }
     got_top = descend_ideal_log(1, 101, _r(a1, b1, 101), synth_tbl, _mock_descent, sm_eval_fn=sm_fn, min_descent_q=2)
     assert got_top == expected_top, f"2-level descent mismatch: {got_top} != {expected_top}"
-    # Verify CP3FB03 compact binary log table round-trip (including sm_by_side) + truncation rejection
+    # Verify CP3FB04 (with cached log_g) round-trip + CP3FB03 (without log_g) + truncation rejection
     with tempfile.TemporaryDirectory() as td:
         bin_f = Path(td) / "cp3_test.bin"
         save_binary_logs(synth_tbl, bin_f)
         loaded = load_cado_logs(bin_f)
         assert loaded == synth_tbl, f"CP3FB03 round-trip failed: {loaded} != {synth_tbl}"
+        synth_v4 = dict(synth_tbl, log_g=0x123456789ABCDEF % R)
+        bin_f4 = Path(td) / "cp3_test_v4.bin"
+        save_binary_logs(synth_v4, bin_f4)
+        loaded4 = load_cado_logs(bin_f4)
+        assert loaded4 == synth_v4, f"CP3FB04 round-trip failed: {loaded4} != {synth_v4}"
         bin_f.write_bytes(bin_f.read_bytes()[:-4])
         try:
             load_binary_logs(bin_f)
             raise AssertionError("truncated CP3FB03 did not raise ValueError")
         except ValueError:
             pass
+    # Verify OneMissTableC3 algebraic elimination across Galois-3 conjugates
+    om = OneMissTableC3(max_bits=68)
+    z_true, l_rep_true = 42424242 % R, 99887766 % R
+    orb_test = fg3.ideal_orbit(101, 17)
+    r0, m0 = orb_test[0]
+    r1, m1 = orb_test[1]
+    l0_true = (l_rep_true * m0) % R
+    l1_true = (l_rep_true * m1) % R
+    # Normalize so rep is min(orb)
+    _, inv_min = om.canon(0, 101, r0)
+    b1 = (z_true - 3 * l0_true) % R
+    b2 = (z_true - 5 * l1_true) % R
+    assert om.add(0, 101, r0, 3, b1) is None
+    hit = om.add(0, 101, r1, 5, b2)
+    assert hit is not None and hit[0] == z_true, f"OneMissTableC3 failed: got {hit}, expected z={z_true}"
     # Verify Guillevic projective degree-5 side-0 LLL lift (~480-bit Res(H, f)) + R(t) interpolation + decomposition
     g_lifts = guillevic_side0_lift(g1_x, g_m)
     assert len(g_lifts) >= 2, "guillevic_side0_lift produced < 2 valid lifts"
@@ -1231,6 +1361,8 @@ def main():
     ap.add_argument("--save-bin", type=str, default="", help="Optional path to save closed CP3FB03 binary table")
     ap.add_argument("--qx", type=str, default="", help="Target point Q.x (decimal or 0x hex)")
     ap.add_argument("--qy", type=str, default="", help="Target point Q.y (decimal or 0x hex)")
+    ap.add_argument("--serve", action="store_true", help="Preload table + log_g and read 'qx qy' lines from stdin")
+    ap.add_argument("--cache-log-g", action="store_true", help="Compute and save log(g_T) in CP3FB04 header (--save-bin required)")
     ap.add_argument("--cado-build", type=str, default="", help="CADO-NFS build dir containing sieve/las_descent and filter/sm_simple")
     ap.add_argument("--sieve-bin", type=str, default=str(HERE / "init_split_sieve"), help="Compiled init_split_sieve binary")
     ap.add_argument("--fb0", type=str, default="", help="Precomputed side-0 factor base (.gz)")
@@ -1243,27 +1375,26 @@ def main():
     if args.selftest or not args.logs:
         selftest(args.poly)
         return
+    if args.cache_log_g and not args.save_bin:
+        raise SystemExit("ERROR: --cache-log-g requires --save-bin <path>")
     tbl = load_cado_logs(args.logs)
     print(f"Loaded CP3-240 CADO logs: {len(tbl['logs']):,} ideals, {len(tbl['sm'])} SMs", flush=True)
-    if args.verify_galois or (args.qx and args.qy):
+    if args.verify_galois or (args.qx and args.qy) or args.serve or args.cache_log_g:
         added, mismatches = fg3.close_dlog_table(tbl["logs"])
         print(f"Galois-3 closure: +{added:,} ideals (total {len(tbl['logs']):,}), mismatches={mismatches}", flush=True)
         if mismatches > 0:
             raise SystemExit(f"ERROR: {mismatches} Galois-3 orbit mismatches in {args.logs}")
-    if args.save_bin:
+    if args.save_bin and not args.cache_log_g:
         save_binary_logs(tbl, args.save_bin)
         print(f"Saved CP3FB03 binary log table to {args.save_bin}", flush=True)
-    if args.qx and args.qy:
+    if (args.qx and args.qy) or args.serve or args.cache_log_g:
         if not args.cado_build:
-            raise SystemExit("ERROR: --cado-build is required to solve (--qx/--qy)")
-        qx = int(args.qx, 0)
-        qy = int(args.qy, 0)
+            raise SystemExit("ERROR: --cado-build is required to solve (--qx/--qy/--serve/--cache-log-g)")
         _, f_poly, g_poly = load_poly(args.poly)
         g_m = monic_mod_p(g_poly)
         w0 = find_field_isomorphism(g_m)
         T = c3.find_fp3_point()
         g_x = apply_iso(c3.tate_pairing((c3.GX, c3.GY), T), w0, g_m)
-        q_x = apply_iso(c3.tate_pairing((qx, qy), T), w0, g_m)
         build = Path(args.cado_build)
         sm_ab_fn, sm_s0_fn = make_sm_simple_evaluator(args.poly, build / "filter" / "sm_simple", tbl)
         descent_fn = make_adaptive_las_descent(
@@ -1272,27 +1403,55 @@ def main():
         )
         sieve_bin = Path(args.sieve_bin)
         shared_memo, shared_failed = {}, {}
-        print("[1/2] Computing log(g_T)...", flush=True)
-        e_g, log_ge = solve_target_log(
-            g_x, g_x, g_m, f_poly, tbl, descent_fn, sm_ab_fn, sm_s0_fn,
-            sieve_bin=sieve_bin, max_prime_bits=args.max_prime_bits, threads=args.threads,
-            memo=shared_memo, failed=shared_failed,
-        )
-        # g_x * g_x^e_g = g_x^(e_g + 1)
-        log_g = (log_ge * pow((e_g + 1) % R, -1, R)) % R
-        if log_g == 0:
-            raise SystemExit("ERROR: computed log(g_T) == 0 mod R; check BWC solution / SM weights")
-        print("[2/2] Computing log(q_T)...", flush=True)
-        e_q, log_qge = solve_target_log(
-            q_x, g_x, g_m, f_poly, tbl, descent_fn, sm_ab_fn, sm_s0_fn,
-            sieve_bin=sieve_bin, max_prime_bits=args.max_prime_bits, threads=args.threads,
-            memo=shared_memo, failed=shared_failed,
-        )
-        log_q = (log_qge - e_q * log_g) % R
-        d = (log_q * pow(log_g, -1, R)) % R
-        if not verify_ecdlp_solution(d, (qx, qy)):
-            raise SystemExit(f"ERROR: recovered d={d} failed d*G == Q check!")
-        print(f"SOLVED CP3-240! d = {d} (0x{d:x})")
+        log_g = tbl.get("log_g")
+        if log_g:
+            print(f"[1/2] Reusing cached log(g_T) = 0x{log_g:x} (skipped Stage-3 descent!)", flush=True)
+        else:
+            print("[1/2] Computing log(g_T)...", flush=True)
+            e_g, log_ge = solve_target_log(
+                g_x, g_x, g_m, f_poly, tbl, descent_fn, sm_ab_fn, sm_s0_fn,
+                sieve_bin=sieve_bin, max_prime_bits=args.max_prime_bits, threads=args.threads,
+                memo=shared_memo, failed=shared_failed,
+            )
+            # g_x * g_x^e_g = g_x^(e_g + 1)
+            log_g = (log_ge * pow((e_g + 1) % R, -1, R)) % R
+            if log_g == 0:
+                raise SystemExit("ERROR: computed log(g_T) == 0 mod R; check BWC solution / SM weights")
+            tbl["log_g"] = log_g
+        if args.cache_log_g and args.save_bin:
+            save_binary_logs(tbl, args.save_bin)
+            print(f"Saved CP3FB04 (with cached log_g) to {args.save_bin}", flush=True)
+
+        def _solve_one(qx, qy):
+            q_x = apply_iso(c3.tate_pairing((qx, qy), T), w0, g_m)
+            e_q, log_qge = solve_target_log(
+                q_x, g_x, g_m, f_poly, tbl, descent_fn, sm_ab_fn, sm_s0_fn,
+                sieve_bin=sieve_bin, max_prime_bits=args.max_prime_bits, threads=args.threads,
+                memo=shared_memo, failed=shared_failed, log_g=log_g,
+            )
+            log_q = (log_qge - e_q * log_g) % R
+            d = (log_q * pow(log_g, -1, R)) % R
+            if not verify_ecdlp_solution(d, (qx, qy)):
+                raise RuntimeError(f"ERROR: recovered d={d} failed d*G == Q check!")
+            return d
+
+        if args.serve:
+            print("ready", flush=True)
+            for line in sys.stdin:
+                parts = line.strip().split()
+                if len(parts) < 2:
+                    continue
+                try:
+                    d = _solve_one(int(parts[0], 0), int(parts[1], 0))
+                    print(f"{d:x}", flush=True)
+                except Exception as exc:
+                    print(f"ERROR {exc}", flush=True)
+        elif args.qx and args.qy:
+            qx = int(args.qx, 0)
+            qy = int(args.qy, 0)
+            print("[2/2] Computing log(q_T)...", flush=True)
+            d = _solve_one(qx, qy)
+            print(f"SOLVED CP3-240! d = {d} (0x{d:x})")
 
 
 if __name__ == "__main__":

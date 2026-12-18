@@ -503,27 +503,33 @@ def factor_elem_ideals_exact(side: int, coeffs, norm_val: int):
     return out
 
 
-# ---------------- Pure-Python Legacy Helpers (kept for selftest compatibility) ----------------
+# ---------------- Pure-Python Helpers (Integer-Gram LLL + Batch Product-Tree Smoothness) ----------------
 def _lll_reduce(basis, delta=Fraction(99, 100)):
+    """Exact LLL maintaining the integer Gram matrix G[i][j] and incremental mu/Bnorm updates.
+    Eliminates rebuilding all n^2 Fraction Gram-Schmidt projections inside the inner loop."""
     n, m = len(basis), len(basis[0])
     B = [list(v) for v in basis]
+    G = [[sum(B[i][t] * B[j][t] for t in range(m)) for j in range(n)] for i in range(n)]
+    mu = [[Fraction(0)] * n for _ in range(n)]
+    Bnorm = [Fraction(0)] * n
 
-    def gs():
-        Bo = [[Fraction(0)] * m for _ in range(n)]
-        mu = [[Fraction(0)] * n for _ in range(n)]
-        Bnorm = [Fraction(0)] * n
-        for i in range(n):
-            v = [Fraction(x) for x in B[i]]
-            for j in range(i):
-                if Bnorm[j] > 0:
-                    mu[i][j] = sum(v[t] * Bo[j][t] for t in range(m)) / Bnorm[j]
-                    for t in range(m):
-                        v[t] -= mu[i][j] * Bo[j][t]
-            Bo[i] = v
-            Bnorm[i] = sum(x * x for x in v)
-        return mu, Bnorm
+    def gs_row(i):
+        for j in range(i):
+            if Bnorm[j] > 0:
+                s = Fraction(G[i][j])
+                for t in range(j):
+                    s -= mu[i][t] * mu[j][t] * Bnorm[t]
+                mu[i][j] = s / Bnorm[j]
+            else:
+                mu[i][j] = Fraction(0)
+        s = Fraction(G[i][i])
+        for j in range(i):
+            s -= mu[i][j] * mu[i][j] * Bnorm[j]
+        Bnorm[i] = s
 
-    mu, Bnorm = gs()
+    for i in range(n):
+        gs_row(i)
+
     k = 1
     while k < n:
         for j in range(k - 1, -1, -1):
@@ -532,14 +538,128 @@ def _lll_reduce(basis, delta=Fraction(99, 100)):
                 if q != 0:
                     for t in range(m):
                         B[k][t] -= q * B[j][t]
-                    mu, Bnorm = gs()
+                    # Update symmetric integer Gram matrix row/col k
+                    g_jj = G[j][j]
+                    g_kj_old = G[k][j]
+                    for i in range(n):
+                        if i != k:
+                            g_ki = G[k][i] - q * G[j][i]
+                            G[k][i] = g_ki
+                            G[i][k] = g_ki
+                    G[k][k] += q * (q * g_jj - 2 * g_kj_old)
+                    # Incremental O(j) Gram-Schmidt row update: Bo[k] and Bnorm[k] are invariant
+                    mu[k][j] -= q
+                    for l in range(j):
+                        mu[k][l] -= q * mu[j][l]
         if Bnorm[k] >= (delta - mu[k][k - 1] ** 2) * Bnorm[k - 1]:
             k += 1
         else:
             B[k], B[k - 1] = B[k - 1], B[k]
-            mu, Bnorm = gs()
+            G[k], G[k - 1] = G[k - 1], G[k]
+            for i in range(n):
+                G[i][k], G[i][k - 1] = G[i][k - 1], G[i][k]
+            for i in range(k - 1, n):
+                gs_row(i)
             k = max(k - 1, 1)
     return B
+
+
+def build_product_tree(values):
+    """Build a binary product tree from a sequence of integers (returns list of levels; root is tree[-1][0])."""
+    if not values:
+        return [[1]]
+    level = list(values)
+    tree = [level]
+    while len(level) > 1:
+        nxt = []
+        for i in range(0, len(level), 2):
+            if i + 1 < len(level):
+                nxt.append(level[i] * level[i + 1])
+            else:
+                nxt.append(level[i])
+        tree.append(nxt)
+        level = nxt
+    return tree
+
+
+def batch_smooth_screen(norms, sqfree_prod):
+    """Screen a batch of candidate norms against a precomputed squarefree factor-base product P.
+
+    For each norm n in norms, computes allowed_n = gcd(n, P) via a single product-tree reduction
+    (Bernstein's algorithm), then strips prime powers of allowed_n to identify smooth candidates.
+    Returns list of booleans indicating whether each norm is completely P-smooth.
+    """
+    if not norms:
+        return []
+    tree = build_product_tree([abs(x) or 1 for x in norms])
+    # Top-down remainder tree mod prod_norms (single P % prod_norms at root)
+    rems = [sqfree_prod % tree[-1][0] if tree[-1][0] > 0 else 0]
+    for lvl in range(len(tree) - 2, -1, -1):
+        nodes = tree[lvl]
+        nxt_rems = []
+        for i, r_parent in enumerate(rems):
+            li, ri = 2 * i, 2 * i + 1
+            nxt_rems.append(r_parent % nodes[li] if nodes[li] > 0 else 0)
+            if ri < len(nodes):
+                nxt_rems.append(r_parent % nodes[ri] if nodes[ri] > 0 else 0)
+        rems = nxt_rems
+    out = []
+    for n_raw, rem_p in zip(norms, rems):
+        n = abs(n_raw)
+        if n == 0:
+            out.append(False)
+            continue
+        if n == 1:
+            out.append(True)
+            continue
+        g = math.gcd(n, rem_p)
+        if g <= 1:
+            out.append(False)
+            continue
+        # Repeatedly strip factors shared with g to handle prime powers p^e || n
+        rem = n
+        while rem > 1:
+            s = math.gcd(rem, g)
+            if s == 1:
+                break
+            while rem % s == 0:
+                rem //= s
+            g = s
+        out.append(rem == 1)
+    return out
+
+
+class OneMissTableC6:
+    """One-missing-ideal birthday collision table with C6 Galois folding (6x speedup).
+
+    Any hit on any of the 6 Galois conjugates of an unknown ideal (side, ell, wl, rl)
+    maps to the same canonical orbit key with coefficient multiplied by W6_POW[k_idx].
+    When two shifts of the same target hit the same canonical orbit with c1 != c2 mod R:
+        vlog(rep) = (base2 - base1) * (c1 - c2)^(-1) mod R
+        vlog(z)   = (base1 + c1 * vlog(rep)) mod R
+    """
+    def __init__(self, max_bits: int = 74):
+        self.max_bits = max_bits
+        self.partials = {}  # canon_key -> (base_log, coeff)
+
+    def add(self, canon_key, coeff: int, base_log: int):
+        if canon_key[1].bit_length() > self.max_bits:
+            return None
+        c = coeff % R
+        b = base_log % R
+        if c == 0:
+            return None
+        prev = self.partials.get(canon_key)
+        if prev is None:
+            self.partials[canon_key] = (b, c)
+            return None
+        b1, c1 = prev
+        dc = (c1 - c) % R
+        if dc == 0:
+            return None
+        vlog_rep = ((b - b1) * pow(dc, -1, R)) % R
+        vlog_z = (b1 + c1 * vlog_rep) % R
+        return vlog_z, vlog_rep
 
 
 def stage5b_special_q_lattice(ell, wl, rl):
@@ -783,10 +903,11 @@ class Mnt6Solver:
             visiting.discard(key)
 
     def vlog_gt(self, z, max_bits: int = 74, max_trials: int = 500000, root_budget: float = 30.0):
-        """Compute virtual log of z in G_T <= F_{p^6}^* via Stage-5A + Stage-5B (with retry on dead-end split)."""
+        """Compute virtual log of z in G_T <= F_{p^6}^* via Stage-5A + Stage-5B (with C6 1-miss birthday table)."""
         z_arr = _pack_fp6(z)
         g_arr = _pack_fp6(self.g_T)
         last_err = None
+        one_miss = OneMissTableC6(max_bits=max_bits)
 
         for attempt in range(1, 9):
             k_lo, k_hi = ctypes.c_uint64(), ctypes.c_uint64()
@@ -822,8 +943,34 @@ class Mnt6Solver:
             sm1, sm2 = m6.sm_projected_f_deg3(c0, c1, c2, c3)
             vlog_c = (-sm1 * self.table.sm_vlogs[1] - sm2 * self.table.sm_vlogs[2]) % R
 
-            # Descend largest roots first with per-root budget
-            ordered = sorted(ideals_f, key=lambda item: item[0][1], reverse=True)
+            # Pre-check table/memo to detect exact 1-miss C6 birthday collisions before calling Stage-5B
+            unknown = []
+            for ikey, ik, iv in ideals_f:
+                known_v = self.lookup_or_memo(ikey[0], ikey[1], ikey[2], ikey[3])
+                if known_v is not None:
+                    vlog_c = (vlog_c + iv * W6_POW[ik] * known_v) % R
+                else:
+                    unknown.append((ikey, ik, iv))
+
+            if not unknown:
+                return (2 * vlog_c) % R, k
+
+            if len(unknown) == 1 and (self.base_vlog is not None or k == 0):
+                ikey, ik, iv = unknown[0]
+                eff_base = (2 * vlog_c - k * (self.base_vlog or 0)) % R
+                coeff = (2 * iv * W6_POW[ik]) % R
+                hit = one_miss.add(ikey, coeff, eff_base)
+                if hit is not None:
+                    vlog_z, vlog_rep = hit
+                    self.memo[ikey] = vlog_rep
+                    print(
+                        f"[1-miss C6 collision!] solved q={ikey[1]} ({ikey[1].bit_length()}b) in O(1) with zero Stage-5B!",
+                        file=sys.stderr, flush=True,
+                    )
+                    return vlog_z, 0
+
+            # Descend largest unknown roots first with per-root budget
+            ordered = sorted(unknown, key=lambda item: item[0][1], reverse=True)
             visiting = set()
             failed = set()
             try:
@@ -952,6 +1099,19 @@ def selftest(table_dir: Path):
         ng_q, _ = m6.eval_norms((v[0], v[1], v[2]), (v[3], v[4], v[5]))
         assert ng_q % q_ell == 0, f"special-q vector norm not divisible by q={q_ell}"
     print(f"[PASS] Stage-5B 6D special-q LLL verified (q={q_ell}, shortest max|coord|={max(abs(x) for x in red_q[0])})")
+    # Verify batch squarefree product-tree smoothness screening
+    fb_p = [2, 3, 5, 7, 11, 13, 17, 19, 23]
+    sq_p = build_product_tree(fb_p)[-1][0]
+    screen_res = batch_smooth_screen([0, 2**5 * 3**3 * 23, 7 * 11 * 101, 1, 19**4, 29], sq_p)
+    assert screen_res == [False, True, False, True, True, False], f"batch_smooth_screen mismatch: {screen_res}"
+    # Verify OneMissTableC6 algebraic elimination
+    om6 = OneMissTableC6(max_bits=74)
+    zt, lrt = 1357913579 % R, 2468024680 % R
+    ck = (1, 1000003, 7, 13)
+    assert om6.add(ck, (2 * W6_POW[1]) % R, (zt - 2 * W6_POW[1] * lrt) % R) is None
+    hit6 = om6.add(ck, (4 * W6_POW[3]) % R, (zt - 4 * W6_POW[3] * lrt) % R)
+    assert hit6 == (zt, lrt), f"OneMissTableC6 mismatch: {hit6} != {(zt, lrt)}"
+    print("[PASS] Batch product-tree smoothness screen & OneMissTableC6 verified!")
     if (table_dir / "vlogs.bin").exists() and (table_dir / "verify_rels.bin").exists():
         verify_rels_from_scratch(table_dir, limit=25)
 

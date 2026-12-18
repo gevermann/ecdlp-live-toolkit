@@ -25,7 +25,7 @@ def main():
         t0 += derive_q.PERIOD
     rnd = round((t0 - derive_q.GENESIS) / derive_q.PERIOD) + 1
     path = "/%s/public/%d" % (derive_q.CHAIN, rnd)
-    relays = [h for h, _ in Beacon.RELAYS]
+    relays = [e[0] for e in Beacon.RELAYS if not (len(e) > 2 and e[2])]
     print("sweep round %d, T0 = now + %.1fs, path %s" % (rnd, t0 - now, path), flush=True)
 
     rows = []
