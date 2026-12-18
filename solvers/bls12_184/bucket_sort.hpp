@@ -5,12 +5,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <queue>
 #include <stdexcept>
 #include <string>
@@ -271,6 +273,7 @@ public:
         if (sorted.size() > std::numeric_limits<uint32_t>::max()) {
             throw std::overflow_error("bucket run exceeds uint32_t count limit");
         }
+        assert(std::is_sorted(sorted.begin(), sorted.end()));
         append_run(bucket_id, block_id, sorted);
     }
 
@@ -367,15 +370,21 @@ inline std::vector<CollisionHit> scan_bucket_collisions(
     uint32_t bucket_id,
     ScanStats* stats = nullptr,
     size_t run_buffer_elems = 8192) {
+    struct FileCloser {
+        void operator()(std::FILE* fp) const noexcept {
+            if (fp) std::fclose(fp);
+        }
+    };
     const std::string path = detail::bucket_filename(dir, bucket_id);
-    std::FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) {
+    std::unique_ptr<std::FILE, FileCloser> f_guard(std::fopen(path.c_str(), "rb"));
+    if (!f_guard) {
         if (errno == ENOENT) {
             return {};
         }
         throw std::runtime_error("failed to open bucket file for read: " + path +
                                  " (" + std::strerror(errno) + ")");
     }
+    std::FILE* f = f_guard.get();
 
     // Determine exact file size using 64-bit offsets so truncated trailing runs are ignored safely.
 #if defined(_POSIX_VERSION)
@@ -383,7 +392,6 @@ inline std::vector<CollisionHit> scan_bucket_collisions(
 #else
     if (std::fseek(f, 0, SEEK_END) != 0) {
 #endif
-        std::fclose(f);
         throw std::runtime_error("fseek(SEEK_END) failed on bucket file: " + path);
     }
 #if defined(_POSIX_VERSION)
@@ -392,7 +400,6 @@ inline std::vector<CollisionHit> scan_bucket_collisions(
     const long fsize_signed = std::ftell(f);
 #endif
     if (fsize_signed < 0) {
-        std::fclose(f);
         throw std::runtime_error("ftell failed on bucket file: " + path);
     }
     const uint64_t file_size = static_cast<uint64_t>(fsize_signed);
@@ -413,7 +420,6 @@ inline std::vector<CollisionHit> scan_bucket_collisions(
 #else
         if (std::fseek(f, static_cast<long>(pos), SEEK_SET) != 0) {
 #endif
-            std::fclose(f);
             throw std::runtime_error("fseek failed reading RunHeader: " + path);
         }
         RunHeader hdr{};
@@ -433,7 +439,6 @@ inline std::vector<CollisionHit> scan_bucket_collisions(
             cur.block_id = hdr.block_id;
             cur.offset = data_off;
             cur.remaining = hdr.count;
-            cur.buf.resize(std::min<size_t>(hdr.count, safe_buf_elems));
             runs.push_back(std::move(cur));
         }
         pos = data_off + data_bytes;
@@ -441,12 +446,19 @@ inline std::vector<CollisionHit> scan_bucket_collisions(
 
     std::vector<CollisionHit> hits;
     if (runs.empty()) {
-        std::fclose(f);
         if (stats) {
             stats->buckets_scanned += 1;
             stats->truncated_runs_ignored += truncated;
         }
         return hits;
+    }
+
+    // Cap total per-bucket read buffer to 64 MiB even with thousands of runs.
+    constexpr size_t kMaxBucketBufElems = (size_t(64) << 20) / sizeof(Hash9);
+    const size_t capped_buf_elems = std::min<size_t>(
+        safe_buf_elems, std::max<size_t>(256, kMaxBucketBufElems / runs.size()));
+    for (auto& cur : runs) {
+        cur.buf.resize(std::min<size_t>(cur.remaining, capped_buf_elems));
     }
 
     // Seed min-heap with the head element of each run.
@@ -487,7 +499,6 @@ inline std::vector<CollisionHit> scan_bucket_collisions(
         }
     }
 
-    std::fclose(f);
     if (stats) {
         stats->buckets_scanned += 1;
         stats->runs_scanned += runs.size();
