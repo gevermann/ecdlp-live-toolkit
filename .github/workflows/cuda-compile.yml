@@ -16,6 +16,7 @@ on:
       - '**/*.cuh'
       - '**/*.inc'
       - '**/walk109.h'
+      - 'solvers/mnt6_124/**'
       - 'tests/test_cuda_e2e.sh'
       - '.github/workflows/cuda-compile.yml'
   pull_request:
@@ -24,6 +25,7 @@ on:
       - '**/*.cuh'
       - '**/*.inc'
       - '**/walk109.h'
+      - 'solvers/mnt6_124/**'
       - 'tests/test_cuda_e2e.sh'
       - '.github/workflows/cuda-compile.yml'
   workflow_dispatch:
@@ -50,7 +52,7 @@ jobs:
         with:
           cuda: '12.8.0'    # sm_120 needs >= 12.8
           method: 'network'
-          sub-packages: '["nvcc"]'
+          sub-packages: '["nvcc", "cuda-cudart-dev"]'
 
       - run: nvcc --version
 
@@ -74,3 +76,9 @@ jobs:
                solvers/eccp109/src/rho109.cu -o "$RUNNER_TEMP/rho109" -lpthread
           cc -O3 -std=gnu11 -DW109_R116 -pthread -o "$RUNNER_TEMP/mkfilter109" \
              solvers/eccp109/src/mkfilter109.c -lm
+
+      - name: '[6/6] solvers/mnt6_124 (USE_CUDA=1 SM=${{ matrix.sm }})'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libgmp-dev
+          export CUDA_HOME="${CUDA_HOME:-${CUDA_PATH:-$(dirname "$(dirname "$(command -v nvcc)")")}}"
+          make -C solvers/mnt6_124 USE_CUDA=1 SM=${{ matrix.sm }}

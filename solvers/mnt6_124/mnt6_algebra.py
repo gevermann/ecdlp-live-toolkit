@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Clean-room MIT algebra, Tate pairing, C6 orbits, and Schirokauer maps for MNT6-124 SexTNFS.
 
-Tower construction (K_{3,7} + Phi_8, tau = 1):
+Tower construction (K_{3,7} + Phi_8, tau = 1, matching Raullen Chai / MachineFi Labs table):
   - Base field K_3 = Q[w] / (w^3 + w^2 - 2w - 1)   (disc = 49, class number 1, Gal = C_3)
-  - g-side:    K_g = K_3[X] / (X^2 - u),  u = 2*x = 4405882775696979186  (deg 6)
-  - f-side:    K_f = K_3[X] / (X^4 + 1)                                  (deg 12, Phi_8)
-  - Target:    F_{p^6} = F_{p^3}[X] / (X^2 - u), where F_{p^3} = F_p[w]/(w^3 + w^2 - 2w - 1)
-  - Common automorphism group: C_6 = C_3 (sigma(w) = w^2 - 2) x C_2 (X -> -X).
+  - g-side:    K_g = K_3[Z] / (Z^2 - M),  M = 4 - 2*x = 4405882775696979190  (deg 6)
+  - f-side:    K_f = K_3[Z] / (Z^4 - 8Z^2 + 17)                              (deg 12, (Z^2-4)^2+1)
+  - Target:    F_{p^6} = F_{p^3}[Z] / (Z^2 - M), where F_{p^3} = F_p[w]/(w^3 + w^2 - 2w - 1)
+  - Common automorphism group: C_6 = C_3 (sigma(w) = w^2 - 2) x C_2 (Z -> -Z).
 """
 import math
 import sys
@@ -20,8 +20,9 @@ R2 = R * R
 GX = 0x05
 GY = 0x0648A382F6F3D6663018F19F0A027C24
 
-X_PARAM = 2202941387848489593
-U_PARAM = 2 * X_PARAM  # 4405882775696979186; p = u^2 + 1, u is a non-square mod p
+X_PARAM = -2202941387848489593
+M_PARAM = 4 - 2 * X_PARAM  # 4405882775696979190; p = (M - 4)^2 + 1 = 4x^2 + 1, M non-square mod p
+U_PARAM = M_PARAM  # alias for compatibility with existing callers
 
 # Final exponentiation cofactor: (p^6 - 1) / R = (p^3 - 1) * (p + 1) * ((p^2 - p + 1) // R)
 E_FIN = (P**6 - 1) // R
@@ -264,13 +265,18 @@ def k3_norm(a):
 
 
 def eval_norms(a, b):
-    """Return (N_g(a + bX), N_f(a + bX)) for a, b in O_{K_{3,7}}."""
+    """Return (N_g(a + bZ), N_f(a + bZ)) for a, b in O_{K_{3,7}}."""
     a2 = k3_mul(a, a)
     b2 = k3_mul(b, b)
-    g = (a2[0] - U_PARAM * b2[0], a2[1] - U_PARAM * b2[1], a2[2] - U_PARAM * b2[2])
+    g = (a2[0] - M_PARAM * b2[0], a2[1] - M_PARAM * b2[1], a2[2] - M_PARAM * b2[2])
     a4 = k3_mul(a2, a2)
     b4 = k3_mul(b2, b2)
-    f = (a4[0] + b4[0], a4[1] + b4[1], a4[2] + b4[2])
+    a2b2 = k3_mul(a2, b2)
+    f = (
+        a4[0] - 8 * a2b2[0] + 17 * b4[0],
+        a4[1] - 8 * a2b2[1] + 17 * b4[1],
+        a4[2] - 8 * a2b2[2] + 17 * b4[2],
+    )
     return k3_norm(g), k3_norm(f)
 
 
@@ -382,8 +388,9 @@ def sm_g(a, b):
 
 
 def _kf_mul_mod(x, y, mod):
-    # x, y are 4-tuples of K_3 elements modulo X^4 + 1 (so X^4 = -1)
-    r = [[0, 0, 0] for _ in range(4)]
+    # x, y are 4-tuples of K_3 elements modulo Z^4 - 8Z^2 + 17
+    # Z^4 = 8Z^2 - 17, Z^5 = 8Z^3 - 17Z, Z^6 = 47Z^2 - 136
+    t = [[0, 0, 0] for _ in range(7)]
     for i in range(4):
         if x[i] == (0, 0, 0):
             continue
@@ -392,13 +399,15 @@ def _kf_mul_mod(x, y, mod):
                 continue
             prod = _k3_mul_mod(x[i], y[j], mod)
             k = i + j
-            if k < 4:
-                for t in range(3):
-                    r[k][t] = (r[k][t] + prod[t]) % mod
-            else:
-                for t in range(3):
-                    r[k - 4][t] = (r[k - 4][t] - prod[t]) % mod
-    return tuple(tuple(v) for v in r)
+            t[k][0] = (t[k][0] + prod[0]) % mod
+            t[k][1] = (t[k][1] + prod[1]) % mod
+            t[k][2] = (t[k][2] + prod[2]) % mod
+    for c in range(3):
+        t[2][c] = (t[2][c] + 47 * t[6][c] + 8 * t[4][c]) % mod
+        t[0][c] = (t[0][c] - 136 * t[6][c] - 17 * t[4][c]) % mod
+        t[3][c] = (t[3][c] + 8 * t[5][c]) % mod
+        t[1][c] = (t[1][c] - 17 * t[5][c]) % mod
+    return tuple(tuple(t[i]) for i in range(4))
 
 
 def _kf_pow_mod(x, e, mod):
@@ -413,18 +422,75 @@ def _kf_pow_mod(x, e, mod):
 
 
 def sm_f(a, b):
-    """Exact Schirokauer map on K_f = K_{3,7}[X]/(X^4 + 1) mod R (exponent E_f = R^6 - 1).
+    """Exact Schirokauer map on K_f = K_{3,7}[Z]/(Z^4 - 8Z^2 + 17) mod R (exponent E_f = R^12 - 1).
 
-    Returns 12-tuple in (Z/RZ)^12 where ((a + bX)^(R^6 - 1) - 1) / R mod R.
+    Returns 12-tuple in (Z/RZ)^12 where ((a + bZ)^(R^12 - 1) - 1) / R mod R.
     """
     x = (tuple(v % R2 for v in a), tuple(v % R2 for v in b), (0, 0, 0), (0, 0, 0))
-    pw = _kf_pow_mod(x, R**6 - 1, R2)
+    pw = _kf_pow_mod(x, R**12 - 1, R2)
     out = []
     for i in range(4):
         for t in range(3):
             v = pw[i][t] - (1 if (i == 0 and t == 0) else 0)
             out.append((v // R) % R)
     return tuple(out)
+
+
+def _proj_c6_sm(v):
+    """Project a K_3 Schirokauer coordinate triple onto the C_6 omega_6-eigenspace (matching vlogs.bin)."""
+    w2 = W6_POW[2]
+    w4 = W6_POW[4]
+    s1 = ((v[0] - 2 * v[1] + 3 * v[2]) % R, (-v[2]) % R, (v[1] - v[2]) % R)
+    s2 = ((s1[0] - 2 * s1[1] + 3 * s1[2]) % R, (-s1[2]) % R, (s1[1] - s1[2]) % R)
+    return (2 * (v[0] + w2 * s1[0] + w4 * s2[0])) % R
+
+
+def sm_projected_g(a, b):
+    """Return the g-side C_6-projected Schirokauer map coordinate (+L_g[3] mod R)."""
+    lg = sm_g(a, b)
+    return _proj_c6_sm(lg[3:6])
+
+
+def sm_projected_f(a, b):
+    """Return the two f-side C_6-projected Schirokauer map coordinates (-L_f[3], -L_f[9] mod R)."""
+    lf = sm_f(a, b)
+    return (-_proj_c6_sm(lf[3:6])) % R, (-_proj_c6_sm(lf[9:12])) % R
+
+
+def sm_projected_f_deg3(c0, c1, c2, c3):
+    """Return the two f-side C_6-projected Schirokauer map coordinates for degree-3 C(Z) = c0 + c1*Z + c2*Z^2 + c3*Z^3."""
+    x = (
+        tuple(v % R2 for v in c0),
+        tuple(v % R2 for v in c1),
+        tuple(v % R2 for v in c2),
+        tuple(v % R2 for v in c3),
+    )
+    pw = _kf_pow_mod(x, R**12 - 1, R2)
+    lf3 = tuple((pw[1][t] // R) % R for t in range(3))
+    lf9 = tuple((pw[3][t] // R) % R for t in range(3))
+    return (-_proj_c6_sm(lf3)) % R, (-_proj_c6_sm(lf9)) % R
+
+
+def eval_norm_f_deg3(c0, c1, c2, c3):
+    """Return exact Norm_{K_f / Q}(c0 + c1*Z + c2*Z^2 + c3*Z^3) for f(Z) = Z^4 - 8Z^2 + 17."""
+    def k3_add(x, y): return (x[0] + y[0], x[1] + y[1], x[2] + y[2])
+    def k3_sub(x, y): return (x[0] - y[0], x[1] - y[1], x[2] - y[2])
+    def k3_sc(x, s): return (x[0] * s, x[1] * s, x[2] * s)
+    c00, c22, c02 = k3_mul(c0, c0), k3_mul(c2, c2), k3_mul(c0, c2)
+    c11, c33, c13 = k3_mul(c1, c1), k3_mul(c3, c3), k3_mul(c1, c3)
+    a0 = k3_sub(c00, k3_sc(c22, 17))
+    a1 = k3_add(k3_sc(c02, 2), k3_sc(c22, 8))
+    b0 = k3_sub(c11, k3_sc(c33, 17))
+    b1 = k3_add(k3_sc(c13, 2), k3_sc(c33, 8))
+    u0 = k3_add(a0, k3_sc(b1, 17))
+    u1 = k3_sub(a1, k3_add(b0, k3_sc(b1, 8)))
+    res = k3_add(k3_add(k3_mul(u0, u0), k3_sc(k3_mul(u0, u1), 8)), k3_sc(k3_mul(u1, u1), 17))
+    return k3_norm(res)
+
+
+def sm_projected(a, b):
+    """Return the 3 C_6-projected Schirokauer map coordinates (+L_g[3], -L_f[3], -L_f[9] mod R)."""
+    return (sm_projected_g(a, b),) + sm_projected_f(a, b)
 
 
 def selftest():
@@ -450,8 +516,8 @@ def selftest():
         w_roots = [w for w in range(ell) if (w * w * w + w * w - 2 * w - 1) % ell == 0]
         if not w_roots:
             continue
-        g_roots = [r for r in range(ell) if (r * r - U_PARAM) % ell == 0]
-        f_roots = [r for r in range(ell) if (pow(r, 4, ell) + 1) % ell == 0]
+        g_roots = [r for r in range(ell) if (r * r - M_PARAM) % ell == 0]
+        f_roots = [r for r in range(ell) if ((r * r - 4) ** 2 + 1) % ell == 0]
         for side, r_roots in ((0, g_roots), (1, f_roots)):
             if not r_roots:
                 continue

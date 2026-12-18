@@ -144,6 +144,28 @@ jobs:
       - name: mnt4-126 without Metal (portable CPU path)
         run: make -C solvers/mnt4_126 clean && make -C solvers/mnt4_126 NO_METAL=1
 
+  mnt6-124:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: install GMP (Ubuntu)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libgmp-dev
+      - name: ensure GMP (macOS)
+        if: runner.os == 'macOS'
+        run: brew list gmp >/dev/null 2>&1 || brew install gmp
+      - name: build solvers/mnt6_124 (CPU path)
+        run: make -C solvers/mnt6_124
+      - name: mnt6-124 selftest
+        run: python3 solvers/mnt6_124/solve_mnt6.py selftest
+      - name: mnt6-124 unit & mocked serve tests
+        run: python3 tests/test_mnt6_124.py
+
   python:
     # Pinned, not ubuntu-latest: that is now Ubuntu 26.04, and
     # actions/setup-python has no prebuilt 3.9 for it ("The version '3.9'
