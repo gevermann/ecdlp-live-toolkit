@@ -10,7 +10,7 @@ endif
 
 CXXFLAGS ?= -O3 -std=c++20 -Wall -Wextra -Werror -pthread
 
-TARGETS := test_phase1 test_phase2 test_phase3_dlp ntt_bench
+TARGETS := test_phase1 test_phase2 test_phase3_dlp test_phase4_bucket ntt_bench
 BUILD_FLAGS := CXX=$(CXX) CXXFLAGS=$(CXXFLAGS) ARCHFLAGS=$(ARCHFLAGS)
 
 .PHONY: all test clean FORCE
@@ -29,6 +29,9 @@ test_phase2: test_phase2.cpp fp184.hpp pairing184.hpp ntt62.hpp poly_crt.hpp fro
 test_phase3_dlp: test_phase3_dlp.cpp fp184.hpp pairing184.hpp ntt62.hpp poly_crt.hpp frob_bsgs.hpp orbit_solver.hpp .build_flags
 	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -o $@ test_phase3_dlp.cpp
 
+test_phase4_bucket: test_phase4_bucket.cpp fp184.hpp ntt62.hpp bucket_sort.hpp .build_flags
+	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -o $@ test_phase4_bucket.cpp
+
 ntt_bench: ntt_bench.cpp ntt62.hpp .build_flags
 	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -o $@ ntt_bench.cpp
 
@@ -36,6 +39,7 @@ test: all
 	./test_phase1
 	./test_phase2
 	./test_phase3_dlp --quick
+	./test_phase4_bucket
 	./ntt_bench --suite smoke --verify
 	./ntt_bench --suite epyc --dry-run
 
