@@ -105,14 +105,14 @@ static int rebase_file(const char *in_path, const char *out_path, uint32_t dpb_o
   }
   int is16 = has_suffix(in_path, ".dp16");
   size_t rsz = is16 ? 16 : 32;
+  FILE *fi = fopen(in_path, "rb");
+  if (!fi) { perror(in_path); return -1; }
   struct stat st;
-  if (stat(in_path, &st) != 0) { perror(in_path); return -1; }
+  if (fstat(fileno(fi), &st) != 0) { perror(in_path); fclose(fi); return -1; }
   if ((size_t)st.st_size % rsz != 0) {
     fprintf(stderr, "dp_rebase: WARNING partial trailing record in %s (size=%lld, rsz=%zu)\n",
             in_path, (long long)st.st_size, rsz);
   }
-  FILE *fi = fopen(in_path, "rb");
-  if (!fi) { perror(in_path); return -1; }
 
   char tmp_out[4128];
   int pn = snprintf(tmp_out, sizeof(tmp_out), "%s.tmp.%ld", out_path, (long)getpid());
