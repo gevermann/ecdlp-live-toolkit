@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -201,9 +202,12 @@ public:
         const uint32_t num_local = shard_end_ - shard_begin_;
         std::vector<std::vector<Hash9>> local_buckets(num_local);
 
-        const size_t approx = std::max<size_t>(16, (count >> bucket_bits_) + 8);
-        for (auto& vec : local_buckets) {
-            vec.reserve(approx);
+        const size_t expected_per_bkt = (count >> bucket_bits_);
+        if (expected_per_bkt >= 4) {
+            const size_t approx = expected_per_bkt + (expected_per_bkt >> 2) + 8;
+            for (auto& vec : local_buckets) {
+                vec.reserve(approx);
+            }
         }
 
         for (size_t i = 0; i < count; ++i) {
@@ -264,6 +268,9 @@ public:
             throw std::out_of_range("bucket_id outside shard range");
         }
         if (sorted.empty()) return;
+        if (sorted.size() > std::numeric_limits<uint32_t>::max()) {
+            throw std::overflow_error("bucket run exceeds uint32_t count limit");
+        }
         append_run(bucket_id, block_id, sorted);
     }
 
@@ -322,7 +329,11 @@ struct RunCursor {
         }
         if (remaining == 0) return false;
         const size_t want = std::min<size_t>(remaining, buf.size());
+#if defined(_POSIX_VERSION)
+        if (::fseeko(fp, static_cast<off_t>(offset), SEEK_SET) != 0) {
+#else
         if (std::fseek(fp, static_cast<long>(offset), SEEK_SET) != 0) {
+#endif
             throw std::runtime_error("fseek failed while streaming bucket run");
         }
         const size_t got = std::fread(buf.data(), sizeof(Hash9), want, fp);
@@ -355,19 +366,31 @@ inline std::vector<CollisionHit> scan_bucket_collisions(
     const std::filesystem::path& dir,
     uint32_t bucket_id,
     ScanStats* stats = nullptr,
-    size_t run_buffer_elems = 2048) {
+    size_t run_buffer_elems = 8192) {
     const std::string path = detail::bucket_filename(dir, bucket_id);
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) {
-        return {};
+        if (errno == ENOENT) {
+            return {};
+        }
+        throw std::runtime_error("failed to open bucket file for read: " + path +
+                                 " (" + std::strerror(errno) + ")");
     }
 
-    // Determine exact file size so truncated trailing runs are ignored safely.
+    // Determine exact file size using 64-bit offsets so truncated trailing runs are ignored safely.
+#if defined(_POSIX_VERSION)
+    if (::fseeko(f, 0, SEEK_END) != 0) {
+#else
     if (std::fseek(f, 0, SEEK_END) != 0) {
+#endif
         std::fclose(f);
         throw std::runtime_error("fseek(SEEK_END) failed on bucket file: " + path);
     }
+#if defined(_POSIX_VERSION)
+    const off_t fsize_signed = ::ftello(f);
+#else
     const long fsize_signed = std::ftell(f);
+#endif
     if (fsize_signed < 0) {
         std::fclose(f);
         throw std::runtime_error("ftell failed on bucket file: " + path);
@@ -385,7 +408,11 @@ inline std::vector<CollisionHit> scan_bucket_collisions(
             ++truncated;
             break;
         }
+#if defined(_POSIX_VERSION)
+        if (::fseeko(f, static_cast<off_t>(pos), SEEK_SET) != 0) {
+#else
         if (std::fseek(f, static_cast<long>(pos), SEEK_SET) != 0) {
+#endif
             std::fclose(f);
             throw std::runtime_error("fseek failed reading RunHeader: " + path);
         }
@@ -477,7 +504,7 @@ inline std::vector<CollisionHit> scan_shard_collisions(
     uint32_t shard_end,
     ScanStats* stats = nullptr,
     unsigned threads = 0,
-    size_t run_buffer_elems = 2048) {
+    size_t run_buffer_elems = 8192) {
     if (shard_begin >= shard_end) {
         return {};
     }
