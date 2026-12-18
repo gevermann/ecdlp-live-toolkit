@@ -4,10 +4,15 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <thread>
 #include <vector>
+
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 namespace bls12_184 {
 
@@ -124,6 +129,18 @@ inline constexpr uint64_t mont_mul_lazy(uint64_t a, uint64_t b, const NTTPrime& 
 
 inline constexpr uint64_t mont_mul(uint64_t a, uint64_t b, const NTTPrime& p) {
     return reduce1q(mont_mul_lazy(a, b, p), p);
+}
+
+// Precompute Harvey/Shoup multiplier: floor(w * 2^64 / q) for w in [0, q).
+inline constexpr uint64_t shoup_precomp(uint64_t w, uint64_t q) {
+    return static_cast<uint64_t>((static_cast<__uint128_t>(w) << 64) / q);
+}
+
+// Harvey/Shoup lazy modular multiplication: for any a in [0, 2^64) and w in [0, q),
+// returns r in [0, 2q) with r == a * w (mod q). Uses 1 mulhi + 2 64-bit imuls, no carry chain.
+inline constexpr uint64_t shoup_mul_lazy(uint64_t a, uint64_t w, uint64_t w_shoup, uint64_t q) {
+    uint64_t t = static_cast<uint64_t>((static_cast<__uint128_t>(a) * w_shoup) >> 64);
+    return a * w - t * q;
 }
 
 inline constexpr uint64_t mont_add_lazy(uint64_t a, uint64_t b, const NTTPrime& p) {
@@ -321,41 +338,154 @@ inline void parallel_for(size_t count, unsigned threads, Fn&& fn) {
     }
 }
 
-// Build packed Stockham twiddle table of size R = 2^k for k >= 1.
+// RAII buffer backed by 2 MiB-aligned mmap + MADV_HUGEPAGE on Linux (for THP / reduced dTLB misses).
+// Deliberately does NOT zero-fill so callers can perform parallel first-touch for NUMA locality.
+template <typename T>
+class HugePageBuffer {
+public:
+    HugePageBuffer() = default;
+
+    explicit HugePageBuffer(size_t count) : size_(count) {
+        if (count == 0) return;
+        const size_t bytes = count * sizeof(T);
+#ifdef __linux__
+        constexpr size_t kHugePage = size_t(2) << 20;  // 2 MiB
+        if (bytes >= kHugePage) {
+            const size_t alloc_bytes = ((bytes + kHugePage - 1) & ~(kHugePage - 1)) + kHugePage;
+            void* raw = ::mmap(nullptr, alloc_bytes, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (raw != MAP_FAILED) {
+                const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(raw);
+                const uintptr_t aligned_addr = (raw_addr + kHugePage - 1) & ~(kHugePage - 1);
+                const size_t prefix = static_cast<size_t>(aligned_addr - raw_addr);
+                if (prefix > 0) {
+                    ::munmap(raw, prefix);
+                }
+                const size_t aligned_len = (bytes + kHugePage - 1) & ~(kHugePage - 1);
+                const size_t suffix = alloc_bytes - prefix - aligned_len;
+                if (suffix > 0) {
+                    ::munmap(reinterpret_cast<void*>(aligned_addr + aligned_len), suffix);
+                }
+                ::madvise(reinterpret_cast<void*>(aligned_addr), aligned_len, MADV_HUGEPAGE);
+                ptr_ = reinterpret_cast<T*>(aligned_addr);
+                mmap_len_ = aligned_len;
+                used_mmap_ = true;
+                return;
+            }
+        }
+#endif
+        void* p = nullptr;
+        if (::posix_memalign(&p, 64, bytes) != 0 || p == nullptr) {
+            throw std::bad_alloc();
+        }
+        ptr_ = static_cast<T*>(p);
+    }
+
+    ~HugePageBuffer() { release(); }
+
+    HugePageBuffer(const HugePageBuffer&) = delete;
+    HugePageBuffer& operator=(const HugePageBuffer&) = delete;
+
+    HugePageBuffer(HugePageBuffer&& other) noexcept
+        : ptr_(other.ptr_), size_(other.size_), mmap_len_(other.mmap_len_), used_mmap_(other.used_mmap_) {
+        other.ptr_ = nullptr;
+        other.size_ = 0;
+        other.mmap_len_ = 0;
+        other.used_mmap_ = false;
+    }
+
+    HugePageBuffer& operator=(HugePageBuffer&& other) noexcept {
+        if (this != &other) {
+            release();
+            ptr_ = other.ptr_;
+            size_ = other.size_;
+            mmap_len_ = other.mmap_len_;
+            used_mmap_ = other.used_mmap_;
+            other.ptr_ = nullptr;
+            other.size_ = 0;
+            other.mmap_len_ = 0;
+            other.used_mmap_ = false;
+        }
+        return *this;
+    }
+
+    T* data() noexcept { return ptr_; }
+    const T* data() const noexcept { return ptr_; }
+    size_t size() const noexcept { return size_; }
+    bool uses_hugepage_mmap() const noexcept { return used_mmap_; }
+
+    T& operator[](size_t i) noexcept { return ptr_[i]; }
+    const T& operator[](size_t i) const noexcept { return ptr_[i]; }
+
+private:
+    void release() noexcept {
+        if (!ptr_) return;
+#ifdef __linux__
+        if (used_mmap_) {
+            ::munmap(static_cast<void*>(ptr_), mmap_len_);
+            ptr_ = nullptr;
+            return;
+        }
+#endif
+        std::free(ptr_);
+        ptr_ = nullptr;
+    }
+
+    T* ptr_ = nullptr;
+    size_t size_ = 0;
+    size_t mmap_len_ = 0;
+    bool used_mmap_ = false;
+};
+
+// Build packed Stockham twiddle tables of size R = 2^k for k >= 1:
+// `tw` holds canonical roots w in [0, q), `tw_shoup` holds floor(w * 2^64 / q).
 // Stage s (0 <= s < k) reads twiddles at offset (1ULL << s) of length (1ULL << s).
-inline void build_stockham_twiddles(uint64_t* tw, size_t k, uint64_t root_mont, const NTTPrime& p) {
+inline void build_stockham_twiddles(
+    uint64_t* tw, uint64_t* tw_shoup, size_t k, uint64_t root_mont, const NTTPrime& p) {
     const size_t R = size_t(1) << k;
     if (k == 0) return;
-    tw[0] = p.one_mont;
+    tw[0] = 1ULL;
+    tw_shoup[0] = shoup_precomp(1ULL, p.q);
     const size_t half = R >> 1;
     uint64_t* top = tw + half;
-    // Compute top[0..half-1] = root_mont^i using 8-wide stepping when half >= 8
+    uint64_t* top_s = tw_shoup + half;
     if (half >= 8) {
-        uint64_t step8 = p.one_mont;
-        uint64_t cur = p.one_mont;
+        uint64_t cur_mont = p.one_mont;
+        uint64_t lane_mont[8];
         for (size_t lane = 0; lane < 8; ++lane) {
-            top[lane] = cur;
-            cur = mont_mul(cur, root_mont, p);
+            lane_mont[lane] = cur_mont;
+            const uint64_t w_canon = from_mont(cur_mont, p);
+            top[lane] = w_canon;
+            top_s[lane] = shoup_precomp(w_canon, p.q);
+            cur_mont = mont_mul(cur_mont, root_mont, p);
         }
-        step8 = cur;
+        const uint64_t step8 = cur_mont;
         for (size_t i = 8; i < half; i += 8) {
             for (size_t lane = 0; lane < 8; ++lane) {
-                top[i + lane] = mont_mul(top[i - 8 + lane], step8, p);
+                lane_mont[lane] = mont_mul(lane_mont[lane], step8, p);
+                const uint64_t w_canon = from_mont(lane_mont[lane], p);
+                top[i + lane] = w_canon;
+                top_s[i + lane] = shoup_precomp(w_canon, p.q);
             }
         }
     } else {
-        uint64_t cur = p.one_mont;
+        uint64_t cur_mont = p.one_mont;
         for (size_t i = 0; i < half; ++i) {
-            top[i] = cur;
-            cur = mont_mul(cur, root_mont, p);
+            const uint64_t w_canon = from_mont(cur_mont, p);
+            top[i] = w_canon;
+            top_s[i] = shoup_precomp(w_canon, p.q);
+            cur_mont = mont_mul(cur_mont, root_mont, p);
         }
     }
     for (size_t s = k - 1; s > 0; --s) {
         const size_t m = size_t(1) << (s - 1);
         const uint64_t* next_tw = tw + (m << 1);
+        const uint64_t* next_s = tw_shoup + (m << 1);
         uint64_t* cur_tw = tw + m;
+        uint64_t* cur_s = tw_shoup + m;
         for (size_t u = 0; u < m; ++u) {
             cur_tw[u] = next_tw[u << 1];
+            cur_s[u] = next_s[u << 1];
         }
     }
 }
@@ -378,8 +508,9 @@ inline void stockham_small(
 
     std::array<uint64_t, 4096> scratch{};
     std::array<uint64_t, 4096> tw{};
+    std::array<uint64_t, 4096> tw_shoup{};
     const uint64_t root_mont = inverse ? ctx.roots_inv_mont[k] : ctx.roots_fwd_mont[k];
-    build_stockham_twiddles(tw.data(), k, root_mont, p);
+    build_stockham_twiddles(tw.data(), tw_shoup.data(), k, root_mont, p);
 
     const bool apply_scale = (out_scale_mont != p.one_mont);
 
@@ -387,6 +518,7 @@ inline void stockham_small(
         const size_t m = size_t(1) << s;
         const size_t L = n >> (s + 1);
         const uint64_t* tw_s = tw.data() + m;
+        const uint64_t* tw_sh = tw_shoup.data() + m;
         const uint64_t* src = (s & 1) ? scratch.data() : a;
         uint64_t* dst = (s & 1) ? a : scratch.data();
 
@@ -394,9 +526,10 @@ inline void stockham_small(
             // Final stage writes directly to `a`; fuse scaling & canonical reduction
             for (size_t u0 = 0; u0 < m; ++u0) {
                 const uint64_t w = tw_s[u0];
+                const uint64_t ws = tw_sh[u0];
                 const uint64_t x = src[2 * u0];
                 const uint64_t y = src[2 * u0 + 1];
-                const uint64_t t = mont_mul_lazy(y, w, p);
+                const uint64_t t = shoup_mul_lazy(y, w, ws, p.q);
                 uint64_t v0 = mont_add_lazy(x, t, p);
                 uint64_t v1 = mont_sub_lazy(x, t, p);
                 if (apply_scale) {
@@ -409,15 +542,17 @@ inline void stockham_small(
         } else if (L == 1) {
             for (size_t u0 = 0; u0 < m; ++u0) {
                 const uint64_t w = tw_s[u0];
+                const uint64_t ws = tw_sh[u0];
                 const uint64_t x = src[2 * u0];
                 const uint64_t y = src[2 * u0 + 1];
-                const uint64_t t = mont_mul_lazy(y, w, p);
+                const uint64_t t = shoup_mul_lazy(y, w, ws, p.q);
                 dst[u0] = mont_add_lazy(x, t, p);
                 dst[u0 + m] = mont_sub_lazy(x, t, p);
             }
         } else {
             for (size_t u0 = 0; u0 < m; ++u0) {
                 const uint64_t w = tw_s[u0];
+                const uint64_t ws = tw_sh[u0];
                 const uint64_t* in0 = src + u0 * (2 * L);
                 const uint64_t* in1 = in0 + L;
                 uint64_t* out0 = dst + u0 * L;
@@ -425,7 +560,7 @@ inline void stockham_small(
                 for (size_t r = 0; r < L; ++r) {
                     const uint64_t x = in0[r];
                     const uint64_t y = in1[r];
-                    const uint64_t t = mont_mul_lazy(y, w, p);
+                    const uint64_t t = shoup_mul_lazy(y, w, ws, p.q);
                     out0[r] = mont_add_lazy(x, t, p);
                     out1[r] = mont_sub_lazy(x, t, p);
                 }
@@ -462,6 +597,7 @@ inline void row_stockham_ntt(
     uint64_t* scratch,
     size_t m,
     const uint64_t* tw,
+    const uint64_t* tw_shoup,
     const NTTPrime& p,
     bool apply_tw,
     uint64_t tw_base_mont,
@@ -476,12 +612,14 @@ inline void row_stockham_ntt(
         const size_t blk = size_t(1) << s;
         const size_t L = R >> (s + 1);
         const uint64_t* tw_s = tw + blk;
+        const uint64_t* tw_sh = tw_shoup + blk;
         const uint64_t* src = (s & 1) ? scratch : row;
         uint64_t* dst = (s & 1) ? row : scratch;
 
         if (L >= 8) {
             for (size_t u0 = 0; u0 < blk; ++u0) {
                 const uint64_t w = tw_s[u0];
+                const uint64_t ws = tw_sh[u0];
                 const uint64_t* in0 = src + u0 * (2 * L);
                 const uint64_t* in1 = in0 + L;
                 uint64_t* out0 = dst + u0 * L;
@@ -490,7 +628,7 @@ inline void row_stockham_ntt(
                     for (size_t lane = 0; lane < 8; ++lane) {
                         const uint64_t x = in0[r + lane];
                         const uint64_t y = in1[r + lane];
-                        const uint64_t t = mont_mul_lazy(y, w, p);
+                        const uint64_t t = shoup_mul_lazy(y, w, ws, p.q);
                         out0[r + lane] = mont_add_lazy(x, t, p);
                         out1[r + lane] = mont_sub_lazy(x, t, p);
                     }
@@ -499,6 +637,7 @@ inline void row_stockham_ntt(
         } else if (L > 1) {
             for (size_t u0 = 0; u0 < blk; ++u0) {
                 const uint64_t w = tw_s[u0];
+                const uint64_t ws = tw_sh[u0];
                 const uint64_t* in0 = src + u0 * (2 * L);
                 const uint64_t* in1 = in0 + L;
                 uint64_t* out0 = dst + u0 * L;
@@ -506,7 +645,7 @@ inline void row_stockham_ntt(
                 for (size_t r = 0; r < L; ++r) {
                     const uint64_t x = in0[r];
                     const uint64_t y = in1[r];
-                    const uint64_t t = mont_mul_lazy(y, w, p);
+                    const uint64_t t = shoup_mul_lazy(y, w, ws, p.q);
                     out0[r] = mont_add_lazy(x, t, p);
                     out1[r] = mont_sub_lazy(x, t, p);
                 }
@@ -529,7 +668,7 @@ inline void row_stockham_ntt(
                         const size_t idx = u0 + lane;
                         const uint64_t x = src[2 * idx];
                         const uint64_t y = src[2 * idx + 1];
-                        const uint64_t t = mont_mul_lazy(y, tw_s[idx], p);
+                        const uint64_t t = shoup_mul_lazy(y, tw_s[idx], tw_sh[idx], p.q);
                         const uint64_t v0 = mont_add_lazy(x, t, p);
                         const uint64_t v1 = mont_sub_lazy(x, t, p);
                         uint64_t z0 = mont_mul_lazy(v0, w_lo[lane], p);
@@ -550,7 +689,7 @@ inline void row_stockham_ntt(
                         const size_t idx = u0 + lane;
                         const uint64_t x = src[2 * idx];
                         const uint64_t y = src[2 * idx + 1];
-                        const uint64_t t = mont_mul_lazy(y, tw_s[idx], p);
+                        const uint64_t t = shoup_mul_lazy(y, tw_s[idx], tw_sh[idx], p.q);
                         uint64_t v0 = mont_add_lazy(x, t, p);
                         uint64_t v1 = mont_sub_lazy(x, t, p);
                         if (apply_scale) {
@@ -567,7 +706,7 @@ inline void row_stockham_ntt(
                         const size_t idx = u0 + lane;
                         const uint64_t x = src[2 * idx];
                         const uint64_t y = src[2 * idx + 1];
-                        const uint64_t t = mont_mul_lazy(y, tw_s[idx], p);
+                        const uint64_t t = shoup_mul_lazy(y, tw_s[idx], tw_sh[idx], p.q);
                         dst[idx] = mont_add_lazy(x, t, p);
                         dst[idx + half] = mont_sub_lazy(x, t, p);
                     }
@@ -653,15 +792,17 @@ inline void transpose_64x64_buf(uint64_t tile[64][65]) {
 }
 
 // In-place 64x64 cache-blocked square transpose of R x R matrix `a` (R >= 64, power of 2).
-// All indices use 64-bit size_t to support R up to 2^17 (N = 2^34..2^35).
+// Uses 512B contiguous row bursts (optimal for DRAM row buffers and cross-NUMA transfers) with
+// software prefetching to hide latency on power-of-2 row strides. All indices use 64-bit size_t.
 inline void transpose_square_inplace(uint64_t* a, size_t R, unsigned threads) {
+    constexpr size_t kTile = 64;
     const size_t B = R >> 6;  // R / 64 >= 1
     const size_t total_tiles = (B * (B + 1)) >> 1;
 
     parallel_for(total_tiles, threads, [a, R, B](size_t idx_begin, size_t idx_end, size_t) {
         struct TileScratch {
-            uint64_t tA[64][65];
-            uint64_t tB[64][65];
+            uint64_t tA[kTile][kTile + 1];
+            uint64_t tB[kTile][kTile + 1];
         };
         std::vector<TileScratch> storage(1);
         auto& buf = storage[0];
@@ -669,7 +810,6 @@ inline void transpose_square_inplace(uint64_t* a, size_t R, unsigned threads) {
         auto prefix = [B](size_t tr) -> size_t {
             return tr * B - ((tr * (tr - 1)) >> 1);
         };
-        // Binary search initial (tr, tc) for idx_begin
         size_t lo = 0;
         size_t hi = B;
         while (lo + 1 < hi) {
@@ -688,27 +828,34 @@ inline void transpose_square_inplace(uint64_t* a, size_t R, unsigned threads) {
             const size_t col_off = tc << 6;
 
             if (tr == tc) {
-                for (size_t i = 0; i < 64; ++i) {
-                    std::memcpy(buf.tA[i], a + (row_off + i) * R + col_off, 64 * sizeof(uint64_t));
+                for (size_t i = 0; i < kTile; ++i) {
+                    if (i + 4 < kTile) {
+                        __builtin_prefetch(a + (row_off + i + 4) * R + col_off, 0, 1);
+                    }
+                    std::memcpy(buf.tA[i], a + (row_off + i) * R + col_off, kTile * sizeof(uint64_t));
                 }
                 transpose_64x64_buf(buf.tA);
-                for (size_t i = 0; i < 64; ++i) {
-                    std::memcpy(a + (row_off + i) * R + col_off, buf.tA[i], 64 * sizeof(uint64_t));
+                for (size_t i = 0; i < kTile; ++i) {
+                    std::memcpy(a + (row_off + i) * R + col_off, buf.tA[i], kTile * sizeof(uint64_t));
                 }
             } else {
-                for (size_t i = 0; i < 64; ++i) {
-                    std::memcpy(buf.tA[i], a + (row_off + i) * R + col_off, 64 * sizeof(uint64_t));
-                }
-                for (size_t i = 0; i < 64; ++i) {
-                    std::memcpy(buf.tB[i], a + (col_off + i) * R + row_off, 64 * sizeof(uint64_t));
+                for (size_t i = 0; i < kTile; ++i) {
+                    if (i + 4 < kTile) {
+                        __builtin_prefetch(a + (row_off + i + 4) * R + col_off, 0, 1);
+                    }
+                    std::memcpy(buf.tA[i], a + (row_off + i) * R + col_off, kTile * sizeof(uint64_t));
                 }
                 transpose_64x64_buf(buf.tA);
-                transpose_64x64_buf(buf.tB);
-                for (size_t i = 0; i < 64; ++i) {
-                    std::memcpy(a + (col_off + i) * R + row_off, buf.tA[i], 64 * sizeof(uint64_t));
+                for (size_t i = 0; i < kTile; ++i) {
+                    if (i + 4 < kTile) {
+                        __builtin_prefetch(a + (col_off + i + 4) * R + row_off, 1, 1);
+                    }
+                    std::memcpy(buf.tB[i], a + (col_off + i) * R + row_off, kTile * sizeof(uint64_t));
+                    std::memcpy(a + (col_off + i) * R + row_off, buf.tA[i], kTile * sizeof(uint64_t));
                 }
-                for (size_t i = 0; i < 64; ++i) {
-                    std::memcpy(a + (row_off + i) * R + col_off, buf.tB[i], 64 * sizeof(uint64_t));
+                transpose_64x64_buf(buf.tB);
+                for (size_t i = 0; i < kTile; ++i) {
+                    std::memcpy(a + (row_off + i) * R + col_off, buf.tB[i], kTile * sizeof(uint64_t));
                 }
             }
 
@@ -732,7 +879,8 @@ inline void ntt_fwd_4step_even(
     const uint64_t w_2R = ctx.roots_fwd_mont[m + 1];
 
     std::vector<uint64_t> tw(R);
-    build_stockham_twiddles(tw.data(), m, ctx.roots_fwd_mont[m], p);
+    std::vector<uint64_t> tw_shoup(R);
+    build_stockham_twiddles(tw.data(), tw_shoup.data(), m, ctx.roots_fwd_mont[m], p);
 
     // Pre-allocate per-worker R-element scratch reused across Steps 2 and 4
     const size_t workers = std::min<size_t>(resolve_threads(threads), R);
@@ -748,7 +896,7 @@ inline void ntt_fwd_4step_even(
         uint64_t tw_half = pow_mod_mont(w_2R, r_begin, p);
         for (size_t r = r_begin; r < r_end; ++r) {
             row_stockham_ntt(
-                a + r * R, buf, m, tw.data(), p,
+                a + r * R, buf, m, tw.data(), tw_shoup.data(), p,
                 /*apply_tw=*/true, tw_base, tw_half, p.one_mont, /*canon_out=*/false);
             tw_base = mont_mul(tw_base, w_N, p);
             tw_half = mont_mul(tw_half, w_2R, p);
@@ -763,7 +911,7 @@ inline void ntt_fwd_4step_even(
         uint64_t* buf = worker_bufs[tid].data();
         for (size_t r = r_begin; r < r_end; ++r) {
             row_stockham_ntt(
-                a + r * R, buf, m, tw.data(), p,
+                a + r * R, buf, m, tw.data(), tw_shoup.data(), p,
                 /*apply_tw=*/false, 0ULL, 0ULL, p.one_mont, canon_out);
         }
     });
@@ -782,7 +930,8 @@ inline void ntt_inv_4step_even(
     const uint64_t total_scale_mont = mont_mul(ctx.inv_pow2_mont[k], extra_scale_mont, p);
 
     std::vector<uint64_t> tw(R);
-    build_stockham_twiddles(tw.data(), m, ctx.roots_inv_mont[m], p);
+    std::vector<uint64_t> tw_shoup(R);
+    build_stockham_twiddles(tw.data(), tw_shoup.data(), m, ctx.roots_inv_mont[m], p);
 
     const size_t workers = std::min<size_t>(resolve_threads(threads), R);
     std::vector<std::vector<uint64_t>> worker_bufs(workers, std::vector<uint64_t>(R));
@@ -794,7 +943,7 @@ inline void ntt_inv_4step_even(
         uint64_t tw_half = pow_mod_mont(w_2R_inv, r_begin, p);
         for (size_t r = r_begin; r < r_end; ++r) {
             row_stockham_ntt(
-                a + r * R, buf, m, tw.data(), p,
+                a + r * R, buf, m, tw.data(), tw_shoup.data(), p,
                 /*apply_tw=*/true, tw_base, tw_half, p.one_mont, /*canon_out=*/false);
             tw_base = mont_mul(tw_base, w_N_inv, p);
             tw_half = mont_mul(tw_half, w_2R_inv, p);
@@ -809,7 +958,7 @@ inline void ntt_inv_4step_even(
         uint64_t* buf = worker_bufs[tid].data();
         for (size_t r = r_begin; r < r_end; ++r) {
             row_stockham_ntt(
-                a + r * R, buf, m, tw.data(), p,
+                a + r * R, buf, m, tw.data(), tw_shoup.data(), p,
                 /*apply_tw=*/false, 0ULL, 0ULL, total_scale_mont, canon_out);
         }
     });
@@ -1045,7 +1194,7 @@ inline size_t ntt_scratch_bytes(size_t n, unsigned threads = 0) {
     const size_t k_sq = (k & 1) ? (k - 1) : k;
     const size_t R = size_t(1) << (k_sq >> 1);
     const size_t workers = std::min<size_t>(detail::resolve_threads(threads), R);
-    const size_t tw_bytes = R * sizeof(uint64_t);
+    const size_t tw_bytes = size_t(2) * R * sizeof(uint64_t);  // tw + tw_shoup
     const size_t row_scratch = workers * R * sizeof(uint64_t);
     const size_t tile_scratch = workers * size_t(2) * 64 * 65 * sizeof(uint64_t);
     return tw_bytes + std::max(row_scratch, tile_scratch);

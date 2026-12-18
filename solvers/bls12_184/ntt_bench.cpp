@@ -404,7 +404,7 @@ int main(int argc, char** argv) {
 
         const int iters = (explicit_iters > 0) ? explicit_iters : (k >= 32 ? 1 : 3);
 
-        std::vector<uint64_t> a(n);
+        detail::HugePageBuffer<uint64_t> a(n);
         const uint64_t seed = 0x55aa55aa11223344ULL + k;
 
         bool verify_ok = true;
