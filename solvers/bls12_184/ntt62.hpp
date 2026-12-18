@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -347,11 +349,16 @@ public:
 
     explicit HugePageBuffer(size_t count) : size_(count) {
         if (count == 0) return;
+        if (count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+            throw std::bad_alloc();
+        }
         const size_t bytes = count * sizeof(T);
 #ifdef __linux__
         constexpr size_t kHugePage = size_t(2) << 20;  // 2 MiB
-        if (bytes >= kHugePage) {
-            const size_t alloc_bytes = ((bytes + kHugePage - 1) & ~(kHugePage - 1)) + kHugePage;
+        if (bytes >= kHugePage &&
+            bytes <= std::numeric_limits<size_t>::max() - (2 * kHugePage - 1)) {
+            const size_t aligned_len = (bytes + kHugePage - 1) & ~(kHugePage - 1);
+            const size_t alloc_bytes = aligned_len + kHugePage;
             void* raw = ::mmap(nullptr, alloc_bytes, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (raw != MAP_FAILED) {
@@ -361,7 +368,6 @@ public:
                 if (prefix > 0) {
                     ::munmap(raw, prefix);
                 }
-                const size_t aligned_len = (bytes + kHugePage - 1) & ~(kHugePage - 1);
                 const size_t suffix = alloc_bytes - prefix - aligned_len;
                 if (suffix > 0) {
                     ::munmap(reinterpret_cast<void*>(aligned_addr + aligned_len), suffix);
@@ -423,12 +429,16 @@ private:
 #ifdef __linux__
         if (used_mmap_) {
             ::munmap(static_cast<void*>(ptr_), mmap_len_);
-            ptr_ = nullptr;
-            return;
+        } else {
+            std::free(ptr_);
         }
-#endif
+#else
         std::free(ptr_);
+#endif
         ptr_ = nullptr;
+        size_ = 0;
+        mmap_len_ = 0;
+        used_mmap_ = false;
     }
 
     T* ptr_ = nullptr;
