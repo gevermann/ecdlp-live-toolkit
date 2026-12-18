@@ -1,0 +1,43 @@
+# Self-contained C++20 BLS12-184 orbit-batch solver & 4-step 62-bit NTT benchmark
+UNAME_S := $(shell uname -s)
+CXX ?= c++
+
+ifeq ($(UNAME_S),Darwin)
+  ARCHFLAGS ?= -mcpu=native
+else
+  ARCHFLAGS ?= -march=native
+endif
+
+CXXFLAGS ?= -O3 -std=c++20 -Wall -Wextra -Werror -pthread
+
+TARGETS := test_phase1 test_phase2 test_phase3_dlp ntt_bench
+BUILD_FLAGS := CXX=$(CXX) CXXFLAGS=$(CXXFLAGS) ARCHFLAGS=$(ARCHFLAGS)
+
+.PHONY: all test clean FORCE
+
+all: $(TARGETS)
+
+.build_flags: FORCE
+	@printf '%s\n' '$(BUILD_FLAGS)' | cmp -s - $@ || printf '%s\n' '$(BUILD_FLAGS)' > $@
+
+test_phase1: test_phase1.cpp fp184.hpp pairing184.hpp .build_flags
+	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -o $@ test_phase1.cpp
+
+test_phase2: test_phase2.cpp fp184.hpp pairing184.hpp ntt62.hpp poly_crt.hpp frob_bsgs.hpp .build_flags
+	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -o $@ test_phase2.cpp
+
+test_phase3_dlp: test_phase3_dlp.cpp fp184.hpp pairing184.hpp ntt62.hpp poly_crt.hpp frob_bsgs.hpp orbit_solver.hpp .build_flags
+	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -o $@ test_phase3_dlp.cpp
+
+ntt_bench: ntt_bench.cpp ntt62.hpp .build_flags
+	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -o $@ ntt_bench.cpp
+
+test: all
+	./test_phase1
+	./test_phase2
+	./test_phase3_dlp --quick
+	./ntt_bench --suite smoke --verify
+	./ntt_bench --suite epyc --dry-run
+
+clean:
+	rm -f $(TARGETS) .build_flags
