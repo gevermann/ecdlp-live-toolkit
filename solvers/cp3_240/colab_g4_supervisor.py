@@ -29,6 +29,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -120,6 +121,82 @@ def parse_colab_sessions(text: str) -> List[Tuple[str, str]]:
             if left:
                 out.append((left, left))
     return out
+
+
+def select_attach_target(
+    sessions_text: str,
+    session_name: str,
+    gpu: str,
+    attach_endpoint: str = "",
+) -> Tuple[str, str, bool]:
+    """Select an existing Colab session to attach to from raw `colab sessions` output.
+
+    Returns (name_or_q, endpoint, needs_adopt).
+    `needs_adopt` is True when the target is an orphan/browser session (`[?]`).
+    """
+    entries: List[Tuple[str, str, str]] = []
+    for line in sessions_text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("[colab]"):
+            continue
+        m = _SESSION_LINE_RE.match(s)
+        if m:
+            entries.append((m.group(1).strip(), m.group(2).strip(), s))
+
+    if attach_endpoint:
+        for name, ep, _raw in entries:
+            if ep == attach_endpoint or name == attach_endpoint:
+                return (name, ep, name == "?")
+        raise RuntimeError(f"Requested --attach-endpoint '{attach_endpoint}' not found in active Colab sessions: {entries}")
+
+    # Prefer an already-named CLI session matching --session
+    for name, ep, _raw in entries:
+        if name == session_name:
+            return (name, ep, False)
+
+    # Otherwise match an orphan/browser session with the requested GPU (e.g. "Hardware: G4")
+    gpu_pat = re.compile(rf"Hardware:\s*{re.escape(gpu)}\b", re.IGNORECASE)
+    gpu_matches = [(name, ep) for name, ep, raw in entries if name == "?" and gpu_pat.search(raw)]
+    if len(gpu_matches) == 1:
+        name, ep = gpu_matches[0]
+        return (name, ep, True)
+    if len(gpu_matches) > 1:
+        eps = [ep for _, ep in gpu_matches]
+        raise RuntimeError(
+            f"Multiple active {gpu} browser sessions found ({eps}); pass --attach-endpoint <endpoint> to pick one."
+        )
+
+    # If there is exactly one active orphan session regardless of label, fail clearly if GPU mismatches
+    if entries:
+        summary = [(n, ep) for n, ep, _ in entries]
+        raise RuntimeError(
+            f"No active session named '{session_name}' or orphan {gpu} session found. Active sessions: {summary}"
+        )
+    raise RuntimeError(
+        f"No active Colab sessions found to attach to. Connect to a {gpu} runtime in the browser first "
+        f"(or omit --attach to allocate one via `colab new`)."
+    )
+
+
+def find_colab_python(colab_bin: str = "colab") -> str:
+    """Resolve the Python interpreter used by the `colab` CLI entrypoint shebang."""
+    resolved = shutil.which(colab_bin)
+    if not resolved:
+        raise RuntimeError(f"Could not locate '{colab_bin}' on PATH.")
+    real = os.path.realpath(resolved)
+    with open(real, "r", encoding="utf-8", errors="ignore") as f:
+        first = f.readline().strip()
+    if first.startswith("#!"):
+        interp = first[2:].strip().split()[0]
+        if interp == "/usr/bin/env":
+            parts = first[2:].strip().split()
+            if len(parts) >= 2:
+                env_py = shutil.which(parts[1])
+                if env_py:
+                    return env_py
+        elif os.path.exists(interp):
+            return interp
+    raise RuntimeError(f"Could not determine Python interpreter from '{real}' shebang: {first!r}")
 
 
 def build_source_bundle(src_dir: Path, out_tar_gz: Path) -> Path:
@@ -272,6 +349,8 @@ class ColabCLI:
 
     def __init__(self, colab_bin: str = "colab", auth: Optional[str] = None, public_api: bool = False):
         self.colab_bin = colab_bin
+        self.auth = auth
+        self.public_api = public_api
         self.base_flags: List[str] = []
         if auth:
             self.base_flags.extend(["--auth", auth])
@@ -304,9 +383,62 @@ class ColabCLI:
         res = self._run_retry(self._cmd("usage"), timeout=60.0, retries=3)
         return parse_colab_usage(res.stdout)
 
-    def sessions(self) -> List[Tuple[str, str]]:
+    def sessions_raw(self) -> str:
         res = self._run_retry(self._cmd("sessions"), timeout=60.0, retries=3)
-        return parse_colab_sessions(res.stdout)
+        return res.stdout
+
+    def sessions(self) -> List[Tuple[str, str]]:
+        return parse_colab_sessions(self.sessions_raw())
+
+    def adopt_assignment(self, endpoint: str, name: str) -> None:
+        """Register an existing server-side (browser/orphan) Colab assignment under `name`.
+
+        Uses colab_cli's own authenticated Client & StateStore inside colab's venv Python
+        so subsequent `colab upload`, `colab exec`, and `colab stop` work directly.
+        """
+        colab_py = find_colab_python(self.colab_bin)
+        auth_val = self.auth or "oauth2"
+        pub_val = "True" if self.public_api else "None"
+        helper = (
+            "import os, sys\n"
+            "from colab_cli.auth import AuthProvider, get_credentials\n"
+            "from colab_cli.client import Client, Prod\n"
+            "from colab_cli.state import SessionState, SettingsStore, StateStore\n"
+            "endpoint, name, auth_val, pub_raw = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
+            "settings_store = SettingsStore()\n"
+            "use_public = settings_store.load().use_public_api if pub_raw == 'None' else (pub_raw == 'True')\n"
+            "oauth_cfg = os.path.expanduser('~/.colab-cli-oauth-config.json')\n"
+            "creds = get_credentials(oauth_cfg, provider=AuthProvider(auth_val))\n"
+            "client = Client(Prod(), creds, use_public_api=use_public, settings_store=settings_store)\n"
+            "assignments = client.list_assignments()\n"
+            "match = next((a for a in assignments if a.endpoint == endpoint), None)\n"
+            "if match is None:\n"
+            "    sys.stderr.write(f'Assignment {endpoint} not found on server\\n')\n"
+            "    sys.exit(1)\n"
+            "info = match.runtime_proxy_info\n"
+            "s = SessionState(\n"
+            "    name=name,\n"
+            "    token=info.token,\n"
+            "    url=info.url,\n"
+            "    endpoint=match.endpoint,\n"
+            "    token_expires_at=info.expires_at(),\n"
+            "    variant=match.variant.value if hasattr(match.variant, 'value') else str(match.variant),\n"
+            "    accelerator=match.accelerator.value if hasattr(match.accelerator, 'value') else str(match.accelerator),\n"
+            "    machine_shape=match.machine_shape.name if hasattr(match.machine_shape, 'name') else str(match.machine_shape),\n"
+            ")\n"
+            "StateStore().add(s)\n"
+            "print(f'Adopted {match.endpoint} ({s.accelerator}) as {name}')\n"
+        )
+        res = subprocess.run(
+            [colab_py, "-c", helper, endpoint, name, auth_val, pub_val],
+            text=True,
+            capture_output=True,
+            timeout=60.0,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"Failed to adopt Colab assignment '{endpoint}': {res.stdout}\n{res.stderr}")
+        if res.stdout.strip():
+            log(res.stdout.strip())
 
     def new_session(self, name: str, gpu: str) -> None:
         res = subprocess.run(
@@ -512,51 +644,66 @@ def run_supervised_campaign(args: argparse.Namespace, cli: Optional[ColabCLI] = 
                 log("Target q range is now 100% covered on Hugging Face! Campaign complete.")
                 break
 
-            # Clean up any stale session with our name AND check for unrelated active sessions
-            existing = cli.sessions()
-            matching = [(n, ep) for n, ep in existing if n == args.session or ep == args.session]
-            others = [(n, ep) for n, ep in existing if n != args.session and ep != args.session]
-            if matching:
-                for n, ep in matching:
-                    log(f"Stopping stale session '{n}' ({ep}) before fresh allocation...")
-                    safe_stop_and_verify(cli, ep)
-                if stop_event.wait(timeout=3.0):
-                    break
-            if others and not args.force:
-                raise RuntimeError(
-                    f"Another Colab session is already active ({others}); "
-                    f"stop it first or pass --force."
+            attach_mode = bool(args.attach or args.attach_endpoint)
+            if attach_mode:
+                raw_sessions = cli.sessions_raw()
+                tgt_name, tgt_ep, needs_adopt = select_attach_target(
+                    raw_sessions, args.session, args.gpu, args.attach_endpoint
                 )
+                if needs_adopt:
+                    log(f"Adopting browser/orphan Colab session '{tgt_ep}' as '{args.session}'...")
+                    cli.adopt_assignment(tgt_ep, args.session)
+                else:
+                    log(f"Attaching to existing Colab session '{tgt_name}' ({tgt_ep})...")
+                active_session_name = args.session if needs_adopt else tgt_name
+                allocated = True
+            else:
+                active_session_name = args.session
+                # Clean up any stale session with our name AND check for unrelated active sessions
+                existing = cli.sessions()
+                matching = [(n, ep) for n, ep in existing if n == args.session or ep == args.session]
+                others = [(n, ep) for n, ep in existing if n != args.session and ep != args.session]
+                if matching:
+                    for n, ep in matching:
+                        log(f"Stopping stale session '{n}' ({ep}) before fresh allocation...")
+                        safe_stop_and_verify(cli, ep)
+                    if stop_event.wait(timeout=3.0):
+                        break
+                if others and not args.force:
+                    raise RuntimeError(
+                        f"Another Colab session is already active ({others}); "
+                        f"stop it first, pass --attach, or pass --force."
+                    )
 
-            known_endpoints = {ep for _, ep in others}
-            # Allocate fresh G4 VM with backoff on transient 503 (checking for orphans on timeout)
-            allocated = False
-            delay = 30.0
-            for attempt in range(1, args.alloc_retries + 1):
-                if stop_event.is_set():
-                    break
-                try:
-                    log(f"Provisioning Colab {args.gpu} session '{args.session}' (attempt {attempt}/{args.alloc_retries})...")
-                    cli.new_session(args.session, args.gpu)
-                    allocated = True
-                    break
-                except Exception as exc:
-                    log(f"Allocation attempt {attempt} failed: {exc}")
-                    # Guard against ReadTimeout having actually created a backend assignment
-                    # (which appears as "?" because sessions.json isn't written until return).
+                known_endpoints = {ep for _, ep in others}
+                # Allocate fresh G4 VM with backoff on transient 503 (checking for orphans on timeout)
+                allocated = False
+                delay = 30.0
+                for attempt in range(1, args.alloc_retries + 1):
+                    if stop_event.is_set():
+                        break
                     try:
-                        for n, ep in cli.sessions():
-                            if n == args.session or (n == "?" and ep not in known_endpoints):
-                                log(f"Cleaning up partial allocation '{n}' ({ep}) after error...")
-                                safe_stop_and_verify(cli, ep)
-                    except Exception:
-                        pass
-                    if attempt == args.alloc_retries:
+                        log(f"Provisioning Colab {args.gpu} session '{args.session}' (attempt {attempt}/{args.alloc_retries})...")
+                        cli.new_session(args.session, args.gpu)
+                        allocated = True
                         break
-                    log(f"Waiting {delay:.0f}s before retry...")
-                    if stop_event.wait(timeout=delay):
-                        break
-                    delay = min(delay * 2.0, 300.0)
+                    except Exception as exc:
+                        log(f"Allocation attempt {attempt} failed: {exc}")
+                        # Guard against ReadTimeout having actually created a backend assignment
+                        # (which appears as "?" because sessions.json isn't written until return).
+                        try:
+                            for n, ep in cli.sessions():
+                                if n == args.session or (n == "?" and ep not in known_endpoints):
+                                    log(f"Cleaning up partial allocation '{n}' ({ep}) after error...")
+                                    safe_stop_and_verify(cli, ep)
+                        except Exception:
+                            pass
+                        if attempt == args.alloc_retries:
+                            break
+                        log(f"Waiting {delay:.0f}s before retry...")
+                        if stop_event.wait(timeout=delay):
+                            break
+                        delay = min(delay * 2.0, 300.0)
 
             if not allocated:
                 if not stop_event.is_set():
@@ -565,8 +712,9 @@ def run_supervised_campaign(args: argparse.Namespace, cli: Optional[ColabCLI] = 
                 break
 
             if stop_event.is_set():
-                log("Stop requested right after allocation; terminating VM immediately...")
-                safe_stop_and_verify(cli, args.session)
+                if not args.no_stop_on_exit:
+                    log("Stop requested right after allocation; terminating VM immediately...")
+                    safe_stop_and_verify(cli, active_session_name)
                 break
 
             session_idx += 1
@@ -582,7 +730,7 @@ def run_supervised_campaign(args: argparse.Namespace, cli: Optional[ColabCLI] = 
                 tok_tmp: Optional[Path] = None
 
                 try:
-                    cli.upload(args.session, bundle_path, "/content/cp3_g4_bundle.tar.gz")
+                    cli.upload(active_session_name, bundle_path, "/content/cp3_g4_bundle.tar.gz")
 
                     worker_args = [
                         "--src-dir", "/content/cp3_src",
@@ -625,27 +773,38 @@ def run_supervised_campaign(args: argparse.Namespace, cli: Optional[ColabCLI] = 
                             os.write(fd, (token + "\n").encode("utf-8"))
                         finally:
                             os.close(fd)
-                        cli.upload(args.session, tok_tmp, "/content/.hf_token")
+                        cli.upload(active_session_name, tok_tmp, "/content/.hf_token")
                         tok_tmp.unlink(missing_ok=True)
                         worker_args.extend(["--hf-token-file", "/content/.hf_token", "--delete-token-file"])
 
                     bootstrap_path.write_text(generate_remote_bootstrap_script(worker_args), encoding="utf-8")
                     log(
-                        f"Running remote worker '{worker_id}' on '{args.session}' "
+                        f"Running remote worker '{worker_id}' on '{active_session_name}' "
                         f"(max {eff_hours:.2f}h, idle timeout {args.exec_idle_timeout:.0f}s)..."
                     )
                     rc = cli.exec_file(
-                        args.session,
+                        active_session_name,
                         bootstrap_path,
                         idle_timeout_sec=args.exec_idle_timeout,
                         stop_event=stop_event,
                     )
-                    log(f"Remote session '{args.session}' exited with rc={rc}")
+                    log(f"Remote session '{active_session_name}' exited with rc={rc}")
                 finally:
                     if tok_tmp is not None:
                         tok_tmp.unlink(missing_ok=True)
-                    log(f"Stopping Colab session '{args.session}' to prevent idle CU burn...")
-                    safe_stop_and_verify(cli, args.session)
+                    if args.no_stop_on_exit:
+                        log(
+                            f"WARNING: --no-stop-on-exit set; leaving Colab session '{active_session_name}' "
+                            f"RUNNING (still burning CUs until stopped)."
+                        )
+                    else:
+                        log(f"Stopping Colab session '{active_session_name}' to prevent idle CU burn...")
+                        safe_stop_and_verify(cli, active_session_name)
+
+            if attach_mode:
+                if rc != 0:
+                    exit_code = rc if rc > 0 else 1
+                break
 
             if stop_event.is_set():
                 break
@@ -756,6 +915,22 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--alloc-retries", type=int, default=6)
     p.add_argument("--cooldown-sec", type=float, default=30.0)
     p.add_argument("--force", action="store_true", help="Proceed even if another Colab session is active")
+    p.add_argument(
+        "--attach",
+        action="store_true",
+        help="Attach to an already-active session (named --session or sole browser [?] GPU runtime) instead of calling `colab new`",
+    )
+    p.add_argument(
+        "--attach-endpoint",
+        type=str,
+        default="",
+        help="Explicitly attach to an existing Colab runtime endpoint from `colab sessions`",
+    )
+    p.add_argument(
+        "--no-stop-on-exit",
+        action="store_true",
+        help="Leave the Colab session running after exit (useful with --attach when chaining runs on a warm G4)",
+    )
     p.add_argument("--dry-run", action="store_true", help="Check CU balance & HF uncovered work without allocating")
     p.add_argument("--print-notebook-cell", action="store_true", help="Print a pasteable Colab notebook cell and exit")
     return p.parse_args(argv)

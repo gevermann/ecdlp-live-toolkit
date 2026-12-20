@@ -503,6 +503,63 @@ class TestColabSupervisor(unittest.TestCase):
         self.assertEqual(rc3, 1)
         self.assertEqual(fail_runs[0], 2)
 
+    def test_select_attach_target_and_attach_flow(self) -> None:
+        raw = (
+            "[?] gpu-g4-s-use5b0-abc | Hardware: G4 | Shape: Standard | Variant: GPU\n"
+            "[other] m-s-t4 | Hardware: T4 | Shape: Standard | Variant: GPU\n"
+        )
+        self.assertEqual(
+            sup.select_attach_target(raw, "cp3-g4", "G4"),
+            ("?", "gpu-g4-s-use5b0-abc", True),
+        )
+        self.assertEqual(
+            sup.select_attach_target(raw, "other", "G4"),
+            ("other", "m-s-t4", False),
+        )
+        self.assertEqual(
+            sup.select_attach_target(raw, "cp3-g4", "G4", attach_endpoint="gpu-g4-s-use5b0-abc"),
+            ("?", "gpu-g4-s-use5b0-abc", True),
+        )
+        with self.assertRaises(RuntimeError):
+            sup.select_attach_target("[colab] No active sessions found on server.\n", "cp3-g4", "G4")
+
+        events = []
+
+        class AttachCLI:
+            def usage(self):
+                return (3000.0, 12.35, 1)
+
+            def sessions_raw(self):
+                return "[?] gpu-g4-s-use5b0-abc | Hardware: G4 | Shape: Standard | Variant: GPU\n"
+
+            def sessions(self):
+                return [("?", "gpu-g4-s-use5b0-abc")]
+
+            def adopt_assignment(self, endpoint, name):
+                events.append(("adopt", endpoint, name))
+
+            def new_session(self, name, gpu):
+                raise AssertionError("new_session must NOT be called in --attach mode!")
+
+            def upload(self, name, local_path, remote_path):
+                events.append(("upload", name, remote_path))
+
+            def exec_file(self, name, script_path, idle_timeout_sec=900.0, stop_event=None):
+                events.append(("exec", name))
+                return 0
+
+            def stop(self, name):
+                events.append(("stop", name))
+                return True
+
+        args = sup.parse_args(["--attach", "--no-stop-on-exit", "--no-upload"])
+        with mock.patch.object(sup, "query_uncovered_q_span", return_value=[(21_000_000, 22_000_000)]):
+            rc = sup.run_supervised_campaign(args, cli=AttachCLI())
+        self.assertEqual(rc, 0)
+        self.assertEqual(events[0], ("adopt", "gpu-g4-s-use5b0-abc", "cp3-g4"))
+        self.assertIn(("exec", "cp3-g4"), events)
+        self.assertFalse(any(ev[0] == "stop" for ev in events))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
