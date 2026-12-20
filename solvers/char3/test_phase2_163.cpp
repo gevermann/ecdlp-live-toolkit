@@ -1,6 +1,7 @@
 #include "descent_163.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <random>
@@ -108,6 +109,26 @@ int main() try {
         CHAR3_REQUIRE(matched, "Classical Special-Q identity failed mod I163");
         std::printf("[PASS] ClassQ deg %2d -> L_cof(deg %2d), R_real(deg %2d) in %6.1f ms (EXACT mod I163!)\n",
                     test_d, sp.L_cof.deg, sp.R_real.deg, ms);
+    }
+
+    //   2d) Verify Poly6_163::mul/mulmod/cube_mod lane-overflow guards on extreme degrees (deg 250 mod deg 1)
+    {
+        Poly6_163 big_a, big_b, small_m;
+        big_a.deg = 250; big_b.deg = 250;
+        for (int i = 0; i <= 250; ++i) {
+            big_a.c[i] = static_cast<uint16_t>(rng() % GF729::Q);
+            big_b.c[i] = static_cast<uint16_t>(rng() % GF729::Q);
+        }
+        big_a.trim(); big_b.trim();
+        small_m.deg = 1;
+        small_m.c[0] = 42; small_m.c[1] = 17;
+        Poly12 a12 = big_a.to_poly12(), b12 = big_b.to_poly12(), m12 = small_m.to_poly12();
+        CHAR3_REQUIRE(Poly6_163::mulmod(big_a, big_b, small_m).to_poly12() == Poly12::mulmod(a12, b12, m12),
+                      "Poly6_163::mulmod lane-guard mismatch on deg 250 mod deg 1");
+        Poly12 a3_ref = Poly12::mulmod(Poly12::mulmod(a12, a12, m12), a12, m12);
+        CHAR3_REQUIRE(Poly6_163::cube_mod(big_a, small_m).to_poly12() == a3_ref,
+                      "Poly6_163::cube_mod lane-guard mismatch on deg 250 mod deg 1");
+        std::printf("[PASS] Poly6_163::mulmod/cube_mod lane-overflow guards verified at deg 250 mod deg 1!\n");
     }
 
     std::printf("\n[ALL PHASE 2-163 + ALGEBRAIC DESCENT TESTS PASSED!]\n");

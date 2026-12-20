@@ -5,10 +5,9 @@
 #include "pairing3.hpp"
 
 #include <array>
-#include <cassert>
+#include <cstddef>
 #include <cstdint>
-#include <random>
-#include <string>
+#include <string_view>
 #include <vector>
 
 namespace char3 {
@@ -35,6 +34,13 @@ struct Char3_97FrobRep {
     // Exact degree-97 irreducible factor of X^163 + 2X + 2 over GF(3) (coeffs low to high)
     static constexpr const char* I97_COEFFS =
         "22220100011002001221211220001221021111122010201201021102010112000101222201212002200010112020121221";
+    // Precomputed root t_img(X) in GF(3)[X]/(I97) of T^97 + T^12 + 2 = 0 (algebraically verified at startup)
+    static constexpr const char* T_IMG_97_COEFFS =
+        "1210110002222211011001212202210120001001202001211020102101200100002101212111202100002111112112110";
+    static_assert(std::string_view(I97_COEFFS).size() == static_cast<size_t>(M + 1),
+                  "I97_COEFFS length must equal M + 1");
+    static_assert(std::string_view(T_IMG_97_COEFFS).size() == static_cast<size_t>(M),
+                  "T_IMG_97_COEFFS length must equal M");
 
     Poly12 I_poly;
     Poly12 h0_poly; // 1
@@ -301,205 +307,13 @@ private:
         num_orbits = static_cast<uint32_t>(orbit_rep.size());
     }
 
-    // Find a root t_img(X) in GF(3)[X]/(I97(X)) of f_curve(T) = T^97 + T^12 + 2 = 0
-    // Using GF(3^97) arithmetic directly inside L = GF(3)[X]/(I97) (bit-sliced poly over L[T])
-    // Even simpler: compute roots via Berlekamp/Cantor-Zassenhaus in GF(3^97)[T]!
+    // Load and algebraically verify t_img(X) in GF(3)[X]/(I97(X)) satisfying T^97 + T^12 + 2 == 0
     void compute_t_img() {
-        // Represent elements of L = GF(3)[X]/(I97(X)) as bit-sliced 2x64-bit limbs (since M=97 <= 128!)
-        struct LEl {
-            uint64_t lo[2]{};
-            uint64_t hi[2]{};
-            bool is_zero() const { return (lo[0] | lo[1] | hi[0] | hi[1]) == 0; }
-            bool is_one() const { return lo[0] == 1 && lo[1] == 0 && hi[0] == 0 && hi[1] == 0; }
-            bool operator==(const LEl& o) const {
-                return lo[0] == o.lo[0] && lo[1] == o.lo[1] && hi[0] == o.hi[0] && hi[1] == o.hi[1];
-            }
-            static LEl zero() { return LEl{}; }
-            static LEl one() { LEl r; r.lo[0] = 1; return r; }
-            static LEl two() { LEl r; r.hi[0] = 1; return r; }
-            LEl neg() const { return LEl{{hi[0], hi[1]}, {lo[0], lo[1]}}; }
-            static LEl add(const LEl& a, const LEl& b) {
-                LEl r;
-                f3_word_add(a.lo[0], a.hi[0], b.lo[0], b.hi[0], r.lo[0], r.hi[0]);
-                f3_word_add(a.lo[1], a.hi[1], b.lo[1], b.hi[1], r.lo[1], r.hi[1]);
-                return r;
-            }
-            static LEl sub(const LEl& a, const LEl& b) { return add(a, b.neg()); }
-        };
-
-        // Precompute I97 bit-sliced for fast reduction
-        LEl I_lo_part; // -(I97 - X^97) mod 3 (so X^97 == I_lo_part)
-        for (int i = 0; i < M; ++i) {
-            int c = I97_COEFFS[i] - '0';
-            int nc = (3 - c) % 3; // negate
-            if (nc == 1) I_lo_part.lo[i >> 6] |= (uint64_t(1) << (i & 63));
-            else if (nc == 2) I_lo_part.hi[i >> 6] |= (uint64_t(1) << (i & 63));
-        }
-
-        auto shl1_mod = [&](const LEl& a) -> LEl {
-            // Multiply a by X mod I97
-            int top1 = (a.lo[1] >> 32) & 1u; // bit 96 = bit 32 of limb 1
-            int top2 = (a.hi[1] >> 32) & 1u;
-            LEl r;
-            r.lo[1] = ((a.lo[1] << 1) | (a.lo[0] >> 63)) & ((uint64_t(1) << 33) - 1);
-            r.lo[0] = a.lo[0] << 1;
-            r.hi[1] = ((a.hi[1] << 1) | (a.hi[0] >> 63)) & ((uint64_t(1) << 33) - 1);
-            r.hi[0] = a.hi[0] << 1;
-            if (top1) r = LEl::add(r, I_lo_part);
-            else if (top2) r = LEl::add(r, I_lo_part.neg());
-            return r;
-        };
-
-        auto l_mul = [&](const LEl& a, const LEl& b) -> LEl {
-            LEl res = LEl::zero();
-            LEl cur = a;
-            for (int i = 0; i < M; ++i) {
-                int w = i >> 6, bt = i & 63;
-                if ((b.lo[w] >> bt) & 1u) res = LEl::add(res, cur);
-                else if ((b.hi[w] >> bt) & 1u) res = LEl::sub(res, cur);
-                cur = shl1_mod(cur);
-            }
-            return res;
-        };
-
-        auto l_cube = [&](const LEl& a) -> LEl { return l_mul(l_mul(a, a), a); };
-
-        auto l_inv = [&](const LEl& z) -> LEl {
-            // Itoh-Tsujii in L: z^(3^97 - 2)
-            LEl w = l_cube(l_mul(z, z)); // z^6
-            auto frob = [&](LEl x, int k) {
-                for (int i = 0; i < k; ++i) x = l_cube(x);
-                return x;
-            };
-            auto prod3 = [&](auto&& self, int cnt) -> LEl {
-                if (cnt == 1) return w;
-                int half = cnt >> 1;
-                LEl p = self(self, half);
-                LEl res = l_mul(p, frob(p, half));
-                if (cnt & 1) res = l_mul(w, l_cube(res));
-                return res;
-            };
-            return l_mul(z, prod3(prod3, M - 1));
-        };
-
-        // Polynomials in L[T]
-        using LPoly = std::vector<LEl>;
-        auto lp_trim = [](LPoly& p) { while (!p.empty() && p.back().is_zero()) p.pop_back(); };
-        auto lp_sub = [&](const LPoly& a, const LPoly& b) {
-            size_t n = std::max(a.size(), b.size());
-            LPoly r(n);
-            for (size_t i = 0; i < n; ++i) {
-                r[i] = LEl::sub(i < a.size() ? a[i] : LEl::zero(), i < b.size() ? b[i] : LEl::zero());
-            }
-            lp_trim(r);
-            return r;
-        };
-        auto lp_mul = [&](const LPoly& a, const LPoly& b) {
-            if (a.empty() || b.empty()) return LPoly{};
-            LPoly r(a.size() + b.size() - 1);
-            for (size_t i = 0; i < a.size(); ++i) {
-                if (a[i].is_zero()) continue;
-                for (size_t j = 0; j < b.size(); ++j) {
-                    if (b[j].is_zero()) continue;
-                    r[i + j] = LEl::add(r[i + j], l_mul(a[i], b[j]));
-                }
-            }
-            lp_trim(r);
-            return r;
-        };
-        auto lp_mod = [&](LPoly a, const LPoly& b) {
-            lp_trim(a);
-            int db = static_cast<int>(b.size()) - 1;
-            LEl inv_lc = l_inv(b.back());
-            while (static_cast<int>(a.size()) - 1 >= db) {
-                int sh = static_cast<int>(a.size()) - 1 - db;
-                LEl co = l_mul(a.back(), inv_lc);
-                for (int i = 0; i <= db; ++i) {
-                    if (!b[i].is_zero()) a[sh + i] = LEl::sub(a[sh + i], l_mul(co, b[i]));
-                }
-                lp_trim(a);
-            }
-            return a;
-        };
-        auto lp_gcd = [&](LPoly a, LPoly b) {
-            lp_trim(a); lp_trim(b);
-            while (!b.empty()) {
-                LPoly r = lp_mod(a, b);
-                a = std::move(b);
-                b = std::move(r);
-            }
-            if (!a.empty()) {
-                LEl inv_lc = l_inv(a.back());
-                for (auto& c : a) c = l_mul(c, inv_lc);
-            }
-            return a;
-        };
-        auto lp_cube_mod = [&](const LPoly& a, const LPoly& m) {
-            if (a.empty()) return LPoly{};
-            LPoly r(3 * (a.size() - 1) + 1);
-            for (size_t i = 0; i < a.size(); ++i) {
-                if (!a[i].is_zero()) r[3 * i] = l_cube(a[i]);
-            }
-            lp_trim(r);
-            return lp_mod(r, m);
-        };
-
-        // f(T) = T^97 + T^12 + 2 splits into 97 linear factors over L = GF(3^97)!
-        LPoly f(M + 1);
-        f[M] = LEl::one();
-        f[12] = LEl::one();
-        f[0] = LEl::two();
-
-        // Cantor-Zassenhaus: split f until deg == 1 using (T + alpha)^((3^97 - 1)/2) - 1 mod f
-        // Notice (T + alpha)^((3^97 - 1)/2) = prod_{j=0}^{96} (T + alpha)^(3^j) mod f!
-        std::mt19937_64 rng(0x123456789abcdef0ULL);
-        while (f.size() > 2) {
-            // Random alpha in L
-            LEl alpha;
-            for (int i = 0; i < M; ++i) {
-                uint64_t r = rng() % 3;
-                if (r == 1) alpha.lo[i >> 6] |= (uint64_t(1) << (i & 63));
-                else if (r == 2) alpha.hi[i >> 6] |= (uint64_t(1) << (i & 63));
-            }
-            LPoly cur = {alpha, LEl::one()}; // T + alpha
-            LPoly prod = cur;
-            for (int j = 1; j < M; ++j) {
-                cur = lp_cube_mod(cur, f);
-                prod = lp_mod(lp_mul(prod, cur), f);
-            }
-            LPoly g = lp_gcd(lp_sub(prod, LPoly{LEl::one()}), f);
-            if (g.size() > 1 && g.size() < f.size()) {
-                // Keep smaller factor for speed!
-                if (2 * (g.size() - 1) <= f.size() - 1) {
-                    f = std::move(g);
-                } else {
-                    // f = f / g
-                    LPoly rem = f;
-                    int dg = static_cast<int>(g.size()) - 1;
-                    LPoly q(rem.size() - dg);
-                    LEl inv_lc = l_inv(g.back());
-                    while (static_cast<int>(rem.size()) - 1 >= dg) {
-                        int sh = static_cast<int>(rem.size()) - 1 - dg;
-                        LEl co = l_mul(rem.back(), inv_lc);
-                        q[sh] = co;
-                        for (int i = 0; i <= dg; ++i) {
-                            rem[sh + i] = LEl::sub(rem[sh + i], l_mul(co, g[i]));
-                        }
-                        lp_trim(rem);
-                    }
-                    f = std::move(q);
-                }
-            }
-        }
-        CHAR3_REQUIRE(f.size() == 2 && f[1].is_one(), "char3-97: compute_t_img failed");
-        LEl root = f[0].neg(); // T - root = 0 => root = -f[0]
-
-        // Convert root into Poly12 over GF(3) subset of GF(3^12)
         t_img.c.assign(M, GF3_12::ZERO);
         for (int i = 0; i < M; ++i) {
-            int w = i >> 6, bt = i & 63;
-            if ((root.lo[w] >> bt) & 1u) t_img.c[i] = GF3_12::ONE;
-            else if ((root.hi[w] >> bt) & 1u) t_img.c[i] = GF3_12::TWO;
+            int tr = T_IMG_97_COEFFS[i] - '0';
+            CHAR3_REQUIRE(tr >= 0 && tr <= 2, "char3-97: invalid T_IMG_97_COEFFS digit");
+            t_img.c[i] = GF3_12::from_gf3(tr);
         }
         t_img.trim();
 
