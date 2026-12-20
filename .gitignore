@@ -7,6 +7,7 @@ __pycache__/
 *.raw
 *.bin
 *.bin.sidecar
+*.glog
 *.tbl
 *.manifest
 *.bf
@@ -34,6 +35,14 @@ solvers/*/mkfilter109
 solvers/*/build/
 solvers/pre96/hosttest96
 solvers/pre96/pre96
+solvers/char3/test_phase1
+solvers/char3/test_phase2
+solvers/char3/test_phase2_163
+solvers/char3/test_phase3
+solvers/char3/precompute_fb
+solvers/char3/precompute_fb_163
+solvers/char3/solve_char3_97
+solvers/char3/solve_char3_163
 .build_flags
 
 # Local unified workspace directories (never committed)
