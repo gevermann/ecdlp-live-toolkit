@@ -698,6 +698,7 @@ __global__ __launch_bounds__(256, 2) void k_sieve_resieve_block(
 
 // ============================================================================
 // Kernel 4a: Lightweight TD + Norm + Dead-Zone + PRP Filter (ZERO ECM/SQUFOF!)
+// Routes into d_done_q, d_q64 (<=64b), d_q96 (65..96b -> Mont96 PTX!), d_q128 (97..127b).
 // ============================================================================
 __global__ __launch_bounds__(128, 4) void k_cofac_td_filter(
     const DevicePoly *__restrict__ d_pp,
@@ -712,8 +713,8 @@ __global__ __launch_bounds__(128, 4) void k_cofac_td_filter(
     u32 *__restrict__ d_ov,
     DeviceCofacTask *__restrict__ d_tasks, u32 *__restrict__ d_task_cnt, u32 max_tasks,
     u32 *__restrict__ d_done_q, u32 *__restrict__ d_done_cnt,
-    u32 *__restrict__ d_q64, u32 *__restrict__ d_q64_cnt,
-    u32 *__restrict__ d_q128, u32 *__restrict__ d_q128_cnt)
+    u32 *__restrict__ d_q64, u32 *__restrict__ d_q96, u32 *__restrict__ d_q128,
+    u32 *__restrict__ d_qcnt)
 {
     u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_surv) return;
@@ -743,24 +744,27 @@ __global__ __launch_bounds__(128, 4) void k_cofac_td_filter(
         u32 s = atomicAdd(d_done_cnt, 1u);
         if (s < max_tasks) d_done_q[s] = tid_slot;
     } else if (rc == 2) {
-        u32 s = atomicAdd(d_q64_cnt, 1u);
+        u32 s = atomicAdd(&d_qcnt[0], 1u);
         if (s < max_tasks) d_q64[s] = tid_slot;
     } else if (rc == 3) {
-        u32 s = atomicAdd(d_q128_cnt, 1u);
+        u32 s = atomicAdd(&d_qcnt[1], 1u);
+        if (s < max_tasks) d_q96[s] = tid_slot;
+    } else if (rc == 4) {
+        u32 s = atomicAdd(&d_qcnt[2], 1u);
         if (s < max_tasks) d_q128[s] = tid_slot;
     }
 }
 
 // ============================================================================
-// Kernel 4b: 64-bit-Only Cofactorizer (ZERO Mont128 registers!)
+// Kernel 4b: 64-bit-Only Cofactorizer (ZERO Mont96/Mont128 registers!)
 // ============================================================================
 __global__ __launch_bounds__(128, 4) void k_cofac_split64(
     const DeviceSieveParams *__restrict__ d_sp,
     DeviceCofacTask *__restrict__ d_tasks,
     const u32 *__restrict__ d_in_q, u32 n_in, u32 max_tasks,
     u32 *__restrict__ d_done_q, u32 *__restrict__ d_done_cnt,
-    u32 *__restrict__ d_out_q64, u32 *__restrict__ d_out_q64_cnt,
-    u32 *__restrict__ d_out_q128, u32 *__restrict__ d_out_q128_cnt)
+    u32 *__restrict__ d_out_q64, u32 *__restrict__ d_out_q96, u32 *__restrict__ d_out_q128,
+    u32 *__restrict__ d_out_qcnt)
 {
     u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_in) return;
@@ -775,24 +779,83 @@ __global__ __launch_bounds__(128, 4) void k_cofac_split64(
         u32 s = atomicAdd(d_done_cnt, 1u);
         if (s < max_tasks) d_done_q[s] = task_id;
     } else if (rc == 2) {
-        u32 s = atomicAdd(d_out_q64_cnt, 1u);
+        u32 s = atomicAdd(&d_out_qcnt[0], 1u);
         if (s < max_tasks) d_out_q64[s] = task_id;
     } else if (rc == 3) {
-        u32 s = atomicAdd(d_out_q128_cnt, 1u);
+        u32 s = atomicAdd(&d_out_qcnt[1], 1u);
+        if (s < max_tasks) d_out_q96[s] = task_id;
+    } else if (rc == 4) {
+        u32 s = atomicAdd(&d_out_qcnt[2], 1u);
         if (s < max_tasks) d_out_q128[s] = task_id;
     }
 }
 
 // ============================================================================
-// Kernel 4c_pm1: 128-bit P-1 + Williams P+1 (uniform warp loops!)
+// Kernel 4c96_pm1: 2x-parallel 3-limb Mont96 P-1 (method 0) & Williams P+1 (method 1)!
+// Zero host sync before ECM96 waves; writes g_small directly into d_ecm_fac[t_idx]!
+// ============================================================================
+__global__ __launch_bounds__(128, 4) void k_cofac_pm1_pp1_96_wave(
+    const DeviceCofacTask *__restrict__ d_tasks,
+    const u32 *__restrict__ d_in_q, u32 n_in,
+    unsigned long long *__restrict__ d_ecm_fac)
+{
+    u64 gid = (u64)blockIdx.x * (u64)blockDim.x + (u64)threadIdx.x;
+    u64 total = (u64)n_in * 2ULL;
+    if (gid >= total) return;
+
+    u32 t_idx = (u32)(gid % (u64)n_in);
+    int method = (int)(gid / (u64)n_in);
+    if (atomicCAS(&d_ecm_fac[t_idx], 0ULL, 0ULL) != 0ULL) return;
+
+    const DeviceCofacTask &tk = d_tasks[d_in_q[t_idx]];
+    const u128 cur = tk.rem[tk.active_side];
+    u64 g_small = gpu_cofac_pm1_pp1_96_one(cur, method);
+    if (g_small > 1ULL) {
+        atomicCAS(&d_ecm_fac[t_idx], 0ULL, (unsigned long long)g_small);
+    }
+}
+
+// ============================================================================
+// Kernel 4c96_ecm: 3-limb inline-PTX Mont96 zero-invmod Suyama-12 ECM (100% lockstep!)
+// Launched in 3 uniform-(B1,B2) waves: [0..2), [2..5), [5..max_nc).
+// ============================================================================
+__global__ __launch_bounds__(128, 4) void k_cofac_ecm96_wave(
+    const DeviceSieveParams *__restrict__ d_sp,
+    const DeviceCofacTask *__restrict__ d_tasks,
+    const u32 *__restrict__ d_in_q, u32 n_in,
+    int wave_start, int wave_curves,
+    unsigned long long *__restrict__ d_ecm_fac)
+{
+    u64 gid = (u64)blockIdx.x * (u64)blockDim.x + (u64)threadIdx.x;
+    u64 total = (u64)n_in * (u64)wave_curves;
+    if (gid >= total) return;
+
+    u32 t_idx = (u32)(gid % (u64)n_in);
+    int ci = wave_start + (int)(gid / (u64)n_in);
+    if (atomicCAS(&d_ecm_fac[t_idx], 0ULL, 0ULL) != 0ULL) return;
+
+    const DeviceCofacTask &tk = d_tasks[d_in_q[t_idx]];
+    const int s = (int)tk.active_side;
+    const u128 cur = tk.rem[s];
+    const int max_c = gpu_ecm128_ncurves(bitlen128(cur), d_sp->lpb[s], d_sp->ncurves[s]);
+    if (ci >= max_c) return;
+
+    u64 g_small = gpu_cofac_ecm96_one_curve(cur, ci, d_sp->ecm_b1);
+    if (g_small > 1ULL) {
+        atomicCAS(&d_ecm_fac[t_idx], 0ULL, (unsigned long long)g_small);
+    }
+}
+
+// ============================================================================
+// Kernel 4c_pm1 (97..127-bit fallback): 128-bit P-1 + Williams P+1
 // ============================================================================
 __global__ __launch_bounds__(128, 3) void k_cofac_pm1_pp1_128(
     const DeviceSieveParams *__restrict__ d_sp,
     DeviceCofacTask *__restrict__ d_tasks,
     const u32 *__restrict__ d_in_q, u32 n_in, u32 max_tasks,
     u32 *__restrict__ d_done_q, u32 *__restrict__ d_done_cnt,
-    u32 *__restrict__ d_out_q64, u32 *__restrict__ d_out_q64_cnt,
-    u32 *__restrict__ d_out_q128, u32 *__restrict__ d_out_q128_cnt,
+    u32 *__restrict__ d_out_q64, u32 *__restrict__ d_out_q96, u32 *__restrict__ d_out_q128,
+    u32 *__restrict__ d_out_qcnt,
     u32 *__restrict__ d_ecm_q, u32 *__restrict__ d_ecm_cnt)
 {
     u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -803,8 +866,7 @@ __global__ __launch_bounds__(128, 3) void k_cofac_pm1_pp1_128(
     int rc = gpu_cofac_pm1_pp1_128_one(tk, *d_sp);
     if (rc == 0) return;
 
-    if (rc == 4) {
-        // Needs ECM128
+    if (rc == 5) {
         u32 s = atomicAdd(d_ecm_cnt, 1u);
         if (s < max_tasks) d_ecm_q[s] = task_id;
         return;
@@ -814,18 +876,19 @@ __global__ __launch_bounds__(128, 3) void k_cofac_pm1_pp1_128(
         u32 s = atomicAdd(d_done_cnt, 1u);
         if (s < max_tasks) d_done_q[s] = task_id;
     } else if (rc == 2) {
-        u32 s = atomicAdd(d_out_q64_cnt, 1u);
+        u32 s = atomicAdd(&d_out_qcnt[0], 1u);
         if (s < max_tasks) d_out_q64[s] = task_id;
     } else if (rc == 3) {
-        u32 s = atomicAdd(d_out_q128_cnt, 1u);
+        u32 s = atomicAdd(&d_out_qcnt[1], 1u);
+        if (s < max_tasks) d_out_q96[s] = task_id;
+    } else if (rc == 4) {
+        u32 s = atomicAdd(&d_out_qcnt[2], 1u);
         if (s < max_tasks) d_out_q128[s] = task_id;
     }
 }
 
 // ============================================================================
-// Kernel 4c_ecm: 1-thread-per-(task, curve) Suyama-128 ECM (100% lockstep warps!)
-// Launched in 3 uniform-(B1,B2) waves: [0..2), [2..5), [5..max_nc).
-// Coalesced mapping: t_idx = gid % n_ecm, ci = wave_start + (gid / n_ecm).
+// Kernel 4c_ecm (97..127-bit fallback): 1-thread-per-(task, curve) Suyama-128 ECM
 // ============================================================================
 __global__ __launch_bounds__(128, 3) void k_cofac_ecm128_wave(
     const DeviceSieveParams *__restrict__ d_sp,
@@ -856,24 +919,24 @@ __global__ __launch_bounds__(128, 3) void k_cofac_ecm128_wave(
 }
 
 // ============================================================================
-// Kernel 4c_reduce: Consume found ECM128 factors and route remaining sub-tasks
+// Kernel 4c_reduce: Unified factor consumer for BOTH q96 and q128!
 // ============================================================================
-__global__ __launch_bounds__(128, 4) void k_cofac_reduce128(
+__global__ __launch_bounds__(128, 4) void k_cofac_reduce(
     const DeviceSieveParams *__restrict__ d_sp,
     DeviceCofacTask *__restrict__ d_tasks,
-    const u32 *__restrict__ d_ecm_q, const unsigned long long *__restrict__ d_ecm_fac,
-    u32 n_ecm, u32 max_tasks,
+    const u32 *__restrict__ d_in_q, const unsigned long long *__restrict__ d_ecm_fac,
+    u32 n_in, u32 max_tasks,
     u32 *__restrict__ d_done_q, u32 *__restrict__ d_done_cnt,
-    u32 *__restrict__ d_out_q64, u32 *__restrict__ d_out_q64_cnt,
-    u32 *__restrict__ d_out_q128, u32 *__restrict__ d_out_q128_cnt)
+    u32 *__restrict__ d_out_q64, u32 *__restrict__ d_out_q96, u32 *__restrict__ d_out_q128,
+    u32 *__restrict__ d_out_qcnt)
 {
     u32 t_idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t_idx >= n_ecm) return;
+    if (t_idx >= n_in) return;
 
     u64 g_small = (u64)d_ecm_fac[t_idx];
     if (g_small <= 1ULL) return;
 
-    u32 task_id = d_ecm_q[t_idx];
+    u32 task_id = d_in_q[t_idx];
     DeviceCofacTask tk = d_tasks[task_id];
     int rc = gpu_cofac_reduce128_one(tk, *d_sp, g_small);
     if (rc == 0) return;
@@ -883,10 +946,13 @@ __global__ __launch_bounds__(128, 4) void k_cofac_reduce128(
         u32 s = atomicAdd(d_done_cnt, 1u);
         if (s < max_tasks) d_done_q[s] = task_id;
     } else if (rc == 2) {
-        u32 s = atomicAdd(d_out_q64_cnt, 1u);
+        u32 s = atomicAdd(&d_out_qcnt[0], 1u);
         if (s < max_tasks) d_out_q64[s] = task_id;
     } else if (rc == 3) {
-        u32 s = atomicAdd(d_out_q128_cnt, 1u);
+        u32 s = atomicAdd(&d_out_qcnt[1], 1u);
+        if (s < max_tasks) d_out_q96[s] = task_id;
+    } else if (rc == 4) {
+        u32 s = atomicAdd(&d_out_qcnt[2], 1u);
         if (s < max_tasks) d_out_q128[s] = task_id;
     }
 }
@@ -929,6 +995,134 @@ __global__ __launch_bounds__(128, 4) void k_emit_relations(
 }
 
 // ============================================================================
+// Live GPU Inline-PTX Mont96 & ECM96 Self-Test Kernel (--self-test)
+// Verifies PTX Mont96::add/sub/mul/sqr/halve/to/from bit-for-bit against Mont128
+// across boundary 96-bit moduli (2^96-1, 2^95+1, 2^64+1, 3, random) + ECM96 splits.
+// ============================================================================
+__global__ void k_mont96_self_test(u32 *d_res) {
+    // d_res[0]=fails, d_res[1]=ecm90_splits, d_res[2]=ecm96_splits, d_res[3]=pm1_splits, d_res[4]=pp1_splits
+    u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= 256u) return;
+
+    u128 mod = 0;
+    if (idx == 0u)      mod = (((u128)1 << 96) - 1);          // 2^96 - 1 (max 96-bit odd!)
+    else if (idx == 1u) mod = (((u128)1 << 95) + 1);          // 2^95 + 1
+    else if (idx == 2u) mod = (((u128)1 << 95) - 1);          // 2^95 - 1
+    else if (idx == 3u) mod = (((u128)1 << 64) + 1);          // 2^64 + 1
+    else if (idx == 4u) mod = 3;                              // smallest odd modulus
+    else if (idx == 5u) mod = (((u128)1 << 96) - 17);         // 96-bit prime
+    else {
+        u64 s1 = (u64)idx * 0x9e3779b97f4a7c15ULL + 0xbf58476d1ce4e5b9ULL;
+        s1 ^= s1 >> 30; s1 *= 0xbf58476d1ce4e5b9ULL; s1 ^= s1 >> 27;
+        u64 s2 = (u64)idx * 0x94d049bb133111ebULL + 0x2545f4914f6cdd1dULL;
+        s2 ^= s2 >> 30; s2 *= 0x94d049bb133111ebULL; s2 ^= s2 >> 27;
+        mod = (((u128)(s1 & 0xffffffffULL) << 64) | (u128)s2) | (u128)1;
+        if (idx % 3u == 0u) mod |= ((u128)1 << 95); // force 96-bit high bit set
+        if (mod < 3) mod = 3;
+    }
+
+    Mont96 M96(u96::from_u128(mod), true);
+    Mont128 M128(mod, true);
+
+    // Explicitly verify M96.to(u64) including x >= mod (e.g. mod=3) and sub(0, 1) borrow case!
+    const u64 probe_u64 = 12345678901234567ULL + (u64)idx;
+    if (M96.from(M96.to(probe_u64)).to_u128() != ((u128)probe_u64 % mod)) {
+        atomicAdd(&d_res[0], 1u); return;
+    }
+
+    u64 seed = (u64)idx * 0xd1b54a32d192ed03ULL + 123456789ULL;
+    auto next_u128 = [&]() -> u128 {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        u64 hi = seed;
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        u128 v = ((u128)(hi & 0xffffffffULL) << 64) | (u128)seed;
+        return v % mod;
+    };
+
+    for (int t = 0; t < 32; t++) {
+        u128 a = (t == 0) ? (mod - 1) : ((t == 1) ? (u128)0 : ((t == 2) ? (u128)0 : ((t == 3) ? (u128)1 : next_u128())));
+        u128 b = (t == 0) ? (mod - 1) : ((t == 1) ? (u128)1 : ((t == 2) ? (mod - 1) : ((t == 3) ? (mod - 1) : next_u128())));
+
+        u96 a96 = M96.to_u96(u96::from_u128(a));
+        u96 b96 = M96.to_u96(u96::from_u128(b));
+        u128 a128 = M128.to(a);
+        u128 b128 = M128.to(b);
+
+        if (M96.from(M96.add(a96, b96)).to_u128() != M128.from(M128.add(a128, b128))) {
+            atomicAdd(&d_res[0], 1u); return;
+        }
+        if (M96.from(M96.sub(a96, b96)).to_u128() != M128.from(M128.sub(a128, b128))) {
+            atomicAdd(&d_res[0], 1u); return;
+        }
+        if (M96.from(M96.mul(a96, b96)).to_u128() != M128.from(M128.mul(a128, b128))) {
+            atomicAdd(&d_res[0], 1u); return;
+        }
+        if (M96.from(M96.sqr(a96)).to_u128() != M128.from(M128.sqr(a128))) {
+            atomicAdd(&d_res[0], 1u); return;
+        }
+        u96 h96 = M96.halve(a96);
+        if (M96.from(M96.add(h96, h96)).to_u128() != a) {
+            atomicAdd(&d_res[0], 1u); return;
+        }
+    }
+
+    // Thread 0..23 verify live GPU ECM96 (90-bit & true 96-bit b==96!) + P-1 & P+1 splits!
+    if (idx < 24u) {
+        const u64 pA = 1000000007ULL; // pA + 1 is 167-smooth -> Williams P+1 splits!
+        const u64 pB = 1000000009ULL; // pB - 1 is 167-smooth -> Pollard P-1 splits!
+        const u64 pC = 1000000021ULL;
+        u128 comp90 = (u128)pA * (u128)pB * (u128)pC;
+        u64 g = gpu_cofac_ecm96_one_curve(comp90, (int)idx, 315u);
+        if (g > 1ULL) {
+            if (comp90 % (u128)g != 0 || (u128)g >= comp90) { atomicAdd(&d_res[0], 1u); return; }
+            atomicAdd(&d_res[1], 1u);
+        }
+        // True 96-bit product (bitlen == 96, in (2^95, 2^96)) exercising Mont96 b>=96 path!
+        const u64 q1 = 3800000003ULL;
+        const u64 q2 = 3800000041ULL;
+        const u64 q3 = 3800000051ULL;
+        u128 comp96 = (u128)q1 * (u128)q2 * (u128)q3;
+        u64 g96 = gpu_cofac_ecm96_one_curve(comp96, (int)idx, 315u);
+        if (g96 > 1ULL) {
+            if (comp96 % (u128)g96 != 0 || (u128)g96 >= comp96) { atomicAdd(&d_res[0], 1u); return; }
+            atomicAdd(&d_res[2], 1u);
+        }
+        if (idx < 2u) {
+            // 95-bit product: 2909907001-1 is 210-smooth (P-1), 2939006069+1 is 210-smooth w/ (2/p)=-1 (P+1)!
+            const u128 comp_pm = (u128)2909907001ULL * (u128)2939006069ULL * (u128)3800000003ULL;
+            u64 gp = gpu_cofac_pm1_pp1_96_one(comp_pm, (int)idx);
+            if (gp > 1ULL) {
+                if (comp_pm % (u128)gp != 0 || (u128)gp >= comp_pm) { atomicAdd(&d_res[0], 1u); return; }
+                atomicAdd(&d_res[3 + idx], 1u);
+            }
+        }
+    }
+}
+
+static int run_gpu_self_test(int device_id) {
+    CUDA_CHECK(cudaSetDevice(device_id));
+    cudaDeviceProp prop{};
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, device_id));
+    u32 *d_res = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_res, 5 * sizeof(u32)));
+    CUDA_CHECK(cudaMemset(d_res, 0, 5 * sizeof(u32)));
+    k_mont96_self_test<<<2, 128>>>(d_res);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    u32 h_res[5] = {1u, 0u, 0u, 0u, 0u};
+    CUDA_CHECK(cudaMemcpy(h_res, d_res, 5 * sizeof(u32), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaFree(d_res));
+    if (h_res[0] != 0u || h_res[1] == 0u || h_res[2] == 0u || h_res[3] == 0u || h_res[4] == 0u) {
+        fprintf(stderr, "FAIL: GPU Mont96 PTX self-test failed (fails=%u ecm90=%u ecm96=%u pm1=%u pp1=%u) on %s (SM %d.%d)\n",
+                h_res[0], h_res[1], h_res[2], h_res[3], h_res[4], prop.name, prop.major, prop.minor);
+        return 1;
+    }
+    printf("[PASS] GPU inline-PTX Mont96 + ECM96 self-test passed (256 moduli x 32 ops, splits: ecm90=%u ecm96=%u pm1=%u pp1=%u) on %s (SM %d.%d)!\n",
+           h_res[1], h_res[2], h_res[3], h_res[4], prop.name, prop.major, prop.minor);
+    return 0;
+}
+
+// ============================================================================
 // Host Driver & Multi-Stream VRAM Management
 // ============================================================================
 struct Config {
@@ -947,8 +1141,9 @@ struct Config {
     int ncurves[2] = {14, 16};
     u32 ecm_b1 = 315u;
     GaloisMode galois = GaloisMode::AUTOM3_2G;
-    int streams = 4;
+    int streams = 8;
     int device_id = 0;
+    bool self_test = false;
     bool verify_all = false;
     bool quiet = false;
 };
@@ -1098,9 +1293,9 @@ struct GpuStreamCtx {
     u32 *d_done_q = nullptr;
     u32 *d_done_cnt = nullptr;
     u32 *d_q64[2] = {};
-    u32 *d_q64_cnt[2] = {};
+    u32 *d_q96[2] = {};
     u32 *d_q128[2] = {};
-    u32 *d_q128_cnt[2] = {};
+    u32 *d_qcnt[2] = {}; // 3 x u32 per buffer: [0]=q64, [1]=q96, [2]=q128
     u32 *d_ecm_q = nullptr;
     u32 *d_ecm_cnt = nullptr;
     unsigned long long *d_ecm_fac = nullptr;
@@ -1140,9 +1335,9 @@ struct GpuStreamCtx {
         CUDA_CHECK(cudaMalloc(&d_done_cnt, sizeof(u32)));
         for (int b = 0; b < 2; b++) {
             CUDA_CHECK(cudaMalloc(&d_q64[b], MAX_BATCH_TASKS * sizeof(u32)));
-            CUDA_CHECK(cudaMalloc(&d_q64_cnt[b], sizeof(u32)));
+            CUDA_CHECK(cudaMalloc(&d_q96[b], MAX_BATCH_TASKS * sizeof(u32)));
             CUDA_CHECK(cudaMalloc(&d_q128[b], MAX_BATCH_TASKS * sizeof(u32)));
-            CUDA_CHECK(cudaMalloc(&d_q128_cnt[b], sizeof(u32)));
+            CUDA_CHECK(cudaMalloc(&d_qcnt[b], 3 * sizeof(u32)));
         }
         CUDA_CHECK(cudaMalloc(&d_ecm_q, MAX_BATCH_TASKS * sizeof(u32)));
         CUDA_CHECK(cudaMalloc(&d_ecm_cnt, sizeof(u32)));
@@ -1168,8 +1363,8 @@ struct GpuStreamCtx {
         cudaFree(d_tasks); cudaFree(d_task_cnt);
         cudaFree(d_done_q); cudaFree(d_done_cnt);
         for (int b = 0; b < 2; b++) {
-            cudaFree(d_q64[b]); cudaFree(d_q64_cnt[b]);
-            cudaFree(d_q128[b]); cudaFree(d_q128_cnt[b]);
+            cudaFree(d_q64[b]); cudaFree(d_q96[b]);
+            cudaFree(d_q128[b]); cudaFree(d_qcnt[b]);
         }
         cudaFree(d_ecm_q); cudaFree(d_ecm_cnt); cudaFree(d_ecm_fac);
         cudaFree(d_rels); cudaFreeHost(h_rels);
@@ -1194,8 +1389,7 @@ static void flush_survivor_batch_gpu(const PolyPair &pp, const SharedDeviceFB &d
     int cur = 0;
     CUDA_CHECK(cudaMemsetAsync(ctx.d_task_cnt, 0, sizeof(u32), ctx.stream));
     CUDA_CHECK(cudaMemsetAsync(ctx.d_done_cnt, 0, sizeof(u32), ctx.stream));
-    CUDA_CHECK(cudaMemsetAsync(ctx.d_q64_cnt[cur], 0, sizeof(u32), ctx.stream));
-    CUDA_CHECK(cudaMemsetAsync(ctx.d_q128_cnt[cur], 0, sizeof(u32), ctx.stream));
+    CUDA_CHECK(cudaMemsetAsync(ctx.d_qcnt[cur], 0, 3 * sizeof(u32), ctx.stream));
 
     // K4a: TD + norm + PRP filter (rejects ~93%)
     u32 grid4a = (n_surv + 127u) / 128u;
@@ -1206,50 +1400,75 @@ static void flush_survivor_batch_gpu(const PolyPair &pp, const SharedDeviceFB &d
         ctx.d_always_bkt[0], ctx.d_n_always[0], ctx.d_always_bkt[1], ctx.d_n_always[1],
         ctx.d_ov, ctx.d_tasks, ctx.d_task_cnt, MAX_BATCH_TASKS,
         ctx.d_done_q, ctx.d_done_cnt,
-        ctx.d_q64[cur], ctx.d_q64_cnt[cur],
-        ctx.d_q128[cur], ctx.d_q128_cnt[cur]);
+        ctx.d_q64[cur], ctx.d_q96[cur], ctx.d_q128[cur], ctx.d_qcnt[cur]);
     CUDA_CHECK(cudaGetLastError());
 
-    CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[0], ctx.d_q64_cnt[cur], sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
-    CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[1], ctx.d_q128_cnt[cur], sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
+    CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[0], ctx.d_qcnt[cur], 3 * sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
-    u32 n_q64 = std::min(ctx.h_counts[0], MAX_BATCH_TASKS);
-    u32 n_q128 = std::min(ctx.h_counts[1], MAX_BATCH_TASKS);
+    u32 n_q64  = std::min(ctx.h_counts[0], MAX_BATCH_TASKS);
+    u32 n_q96  = std::min(ctx.h_counts[1], MAX_BATCH_TASKS);
+    u32 n_q128 = std::min(ctx.h_counts[2], MAX_BATCH_TASKS);
 
     const int max_nc = std::max(cfg.ncurves[0], cfg.ncurves[1]);
-    for (int round = 0; round < 8 && (n_q64 > 0 || n_q128 > 0); round++) {
+    for (int round = 0; round < 8 && (n_q64 > 0 || n_q96 > 0 || n_q128 > 0); round++) {
         int nxt = 1 - cur;
-        CUDA_CHECK(cudaMemsetAsync(ctx.d_q64_cnt[nxt], 0, sizeof(u32), ctx.stream));
-        CUDA_CHECK(cudaMemsetAsync(ctx.d_q128_cnt[nxt], 0, sizeof(u32), ctx.stream));
+        CUDA_CHECK(cudaMemsetAsync(ctx.d_qcnt[nxt], 0, 3 * sizeof(u32), ctx.stream));
 
         if (n_q64 > 0) {
             u32 g64 = (n_q64 + 127u) / 128u;
             k_cofac_split64<<<g64, 128, 0, ctx.stream>>>(
                 ctx.d_sp, ctx.d_tasks, ctx.d_q64[cur], n_q64, MAX_BATCH_TASKS,
                 ctx.d_done_q, ctx.d_done_cnt,
-                ctx.d_q64[nxt], ctx.d_q64_cnt[nxt],
-                ctx.d_q128[nxt], ctx.d_q128_cnt[nxt]);
+                ctx.d_q64[nxt], ctx.d_q96[nxt], ctx.d_q128[nxt], ctx.d_qcnt[nxt]);
             CUDA_CHECK(cudaGetLastError());
         }
 
+        // Fast 3-limb inline-PTX Mont96 pipeline (ZERO mid-round host syncs!)
+        if (n_q96 > 0) {
+            CUDA_CHECK(cudaMemsetAsync(ctx.d_ecm_fac, 0, (size_t)n_q96 * sizeof(unsigned long long), ctx.stream));
+            u32 gpm96 = (u32)(((u64)n_q96 * 2ULL + 127ULL) / 128ULL);
+            k_cofac_pm1_pp1_96_wave<<<gpm96, 128, 0, ctx.stream>>>(
+                ctx.d_tasks, ctx.d_q96[cur], n_q96, ctx.d_ecm_fac);
+            CUDA_CHECK(cudaGetLastError());
+            if (max_nc > 0) {
+                const int w_starts[3] = {0, 2, 5};
+                const int w_ends[3]   = {std::min(2, max_nc), std::min(5, max_nc), max_nc};
+                for (int wi = 0; wi < 3; wi++) {
+                    int wc = w_ends[wi] - w_starts[wi];
+                    if (wc <= 0) continue;
+                    u64 tot_thr = (u64)n_q96 * (u64)wc;
+                    u32 gecm = (u32)((tot_thr + 127ULL) / 128ULL);
+                    k_cofac_ecm96_wave<<<gecm, 128, 0, ctx.stream>>>(
+                        ctx.d_sp, ctx.d_tasks, ctx.d_q96[cur], n_q96,
+                        w_starts[wi], wc, ctx.d_ecm_fac);
+                    CUDA_CHECK(cudaGetLastError());
+                }
+            }
+            u32 gred96 = (n_q96 + 127u) / 128u;
+            k_cofac_reduce<<<gred96, 128, 0, ctx.stream>>>(
+                ctx.d_sp, ctx.d_tasks, ctx.d_q96[cur], ctx.d_ecm_fac, n_q96, MAX_BATCH_TASKS,
+                ctx.d_done_q, ctx.d_done_cnt,
+                ctx.d_q64[nxt], ctx.d_q96[nxt], ctx.d_q128[nxt], ctx.d_qcnt[nxt]);
+            CUDA_CHECK(cudaGetLastError());
+        }
+
+        // Rare 97..127-bit fallback pipeline
         if (n_q128 > 0) {
             CUDA_CHECK(cudaMemsetAsync(ctx.d_ecm_cnt, 0, sizeof(u32), ctx.stream));
             u32 g128 = (n_q128 + 127u) / 128u;
             k_cofac_pm1_pp1_128<<<g128, 128, 0, ctx.stream>>>(
                 ctx.d_sp, ctx.d_tasks, ctx.d_q128[cur], n_q128, MAX_BATCH_TASKS,
                 ctx.d_done_q, ctx.d_done_cnt,
-                ctx.d_q64[nxt], ctx.d_q64_cnt[nxt],
-                ctx.d_q128[nxt], ctx.d_q128_cnt[nxt],
+                ctx.d_q64[nxt], ctx.d_q96[nxt], ctx.d_q128[nxt], ctx.d_qcnt[nxt],
                 ctx.d_ecm_q, ctx.d_ecm_cnt);
             CUDA_CHECK(cudaGetLastError());
 
             if (max_nc > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[2], ctx.d_ecm_cnt, sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
+                CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[3], ctx.d_ecm_cnt, sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
                 CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
-                u32 n_ecm = std::min(ctx.h_counts[2], MAX_BATCH_TASKS);
+                u32 n_ecm = std::min(ctx.h_counts[3], MAX_BATCH_TASKS);
                 if (n_ecm > 0) {
                     CUDA_CHECK(cudaMemsetAsync(ctx.d_ecm_fac, 0, (size_t)n_ecm * sizeof(unsigned long long), ctx.stream));
-                    // 3 uniform-(B1, B2) lockstep waves: [0..2), [2..5), [5..max_nc)
                     const int w_starts[3] = {0, 2, 5};
                     const int w_ends[3]   = {std::min(2, max_nc), std::min(5, max_nc), max_nc};
                     for (int wi = 0; wi < 3; wi++) {
@@ -1263,22 +1482,21 @@ static void flush_survivor_batch_gpu(const PolyPair &pp, const SharedDeviceFB &d
                         CUDA_CHECK(cudaGetLastError());
                     }
                     u32 gred = (n_ecm + 127u) / 128u;
-                    k_cofac_reduce128<<<gred, 128, 0, ctx.stream>>>(
+                    k_cofac_reduce<<<gred, 128, 0, ctx.stream>>>(
                         ctx.d_sp, ctx.d_tasks, ctx.d_ecm_q, ctx.d_ecm_fac, n_ecm, MAX_BATCH_TASKS,
                         ctx.d_done_q, ctx.d_done_cnt,
-                        ctx.d_q64[nxt], ctx.d_q64_cnt[nxt],
-                        ctx.d_q128[nxt], ctx.d_q128_cnt[nxt]);
+                        ctx.d_q64[nxt], ctx.d_q96[nxt], ctx.d_q128[nxt], ctx.d_qcnt[nxt]);
                     CUDA_CHECK(cudaGetLastError());
                 }
             }
         }
 
         cur = nxt;
-        CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[0], ctx.d_q64_cnt[cur], sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
-        CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[1], ctx.d_q128_cnt[cur], sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
+        CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[0], ctx.d_qcnt[cur], 3 * sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
         CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
-        n_q64 = std::min(ctx.h_counts[0], MAX_BATCH_TASKS);
-        n_q128 = std::min(ctx.h_counts[1], MAX_BATCH_TASKS);
+        n_q64  = std::min(ctx.h_counts[0], MAX_BATCH_TASKS);
+        n_q96  = std::min(ctx.h_counts[1], MAX_BATCH_TASKS);
+        n_q128 = std::min(ctx.h_counts[2], MAX_BATCH_TASKS);
     }
 
     // Emit final smooth relations in MAX_BATCH_RELS chunks (zero drops, zero stack DeviceRelation!)
@@ -1493,8 +1711,9 @@ static void print_usage(const char *prog) {
             "  --lambda0 F --lambda1 F Threshold multipliers (default: 2.95, 3.00)\n"
             "  --ncurves0 N --ncurves1 N ECM curve counts (default: 14, 16)\n"
             "  --galois none|autom3.2g|autom2.2g  Galois orbit filter (default: autom3.2g)\n"
-            "  --streams N           Concurrent CUDA streams (default: 4)\n"
+            "  --streams N           Concurrent CUDA streams (default: 8)\n"
             "  --device ID           CUDA device index (default: 0)\n"
+            "  --self-test           Run live GPU Mont96 PTX & ECM96 self-test and exit\n"
             "  --verify              Verify every emitted relation algebraically on host\n"
             "  --quiet               Suppress progress summary\n",
             prog);
@@ -1541,6 +1760,7 @@ int main(int argc, char **argv) {
                 else { fprintf(stderr, "Unknown galois mode: %s\n", g.c_str()); return 1; }
             } else if (a == "--streams" || a == "-s") cfg.streams = std::stoi(need("--streams"));
             else if (a == "--device" || a == "-d") cfg.device_id = std::stoi(need("--device"));
+            else if (a == "--self-test") cfg.self_test = true;
             else if (a == "--verify") cfg.verify_all = true;
             else if (a == "--quiet") cfg.quiet = true;
             else { print_usage(argv[0]); return 1; }
@@ -1548,6 +1768,10 @@ int main(int argc, char **argv) {
     } catch (const std::exception &e) {
         fprintf(stderr, "Invalid CLI numeric argument: %s\n", e.what());
         return 1;
+    }
+
+    if (cfg.self_test) {
+        return run_gpu_self_test(cfg.device_id);
     }
 
     if (cfg.poly_path.empty() || cfg.q0 < 2 || cfg.q1 <= cfg.q0 || cfg.q1 > (1ULL << 52)) {
@@ -1675,7 +1899,7 @@ int main(int argc, char **argv) {
     });
 
     if (!cfg.quiet) {
-        fprintf(stderr, "# las_gpu v2 (%s, SM %d.%d): poly=%s I=%d sqside=%d q=[%llu,%llu) sqs=%zu fb_bkt=(%u,%u) sm=(%u,%u) streams=%d fb=%.2fs\n",
+        fprintf(stderr, "# las_gpu v3 (%s, SM %d.%d): poly=%s I=%d sqside=%d q=[%llu,%llu) sqs=%zu fb_bkt=(%u,%u) sm=(%u,%u) streams=%d fb=%.2fs\n",
                 prop.name, prop.major, prop.minor, cfg.poly_path.c_str(), cfg.logI, cfg.sqside,
                 (unsigned long long)cfg.q0, (unsigned long long)cfg.q1, sqs.size(),
                 dfb.n_bfb[0], dfb.n_bfb[1], dfb.n_sm_raw[0], dfb.n_sm_raw[1], cfg.streams, t_fb);

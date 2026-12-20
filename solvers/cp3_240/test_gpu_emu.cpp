@@ -1,13 +1,13 @@
-// Host-emulation verification harness for the v2 CUDA GPU pipeline in las_gpu_kernels.h / las_gpu.cu.
-// Executes the EXACT v2 pipeline bit-for-bit on CPU under ASan/UBSan:
+// Host-emulation verification harness for the v3 CUDA GPU pipeline in las_gpu_kernels.h / las_gpu.cu.
+// Executes the EXACT v3 pipeline bit-for-bit on CPU under ASan/UBSan:
 //   - K0: GPU-side small/medium Tier-1 transform (d_tiny <= 256, d_med <= 32768, sm_horiz, horiz_bkt)
 //   - K1+K2: 256-band 2-level coarse->fine bucketing (GPU_BAND_BLOCKS=8)
 //   - K3: 39.0 KB (39,936 B) single-buffer SMEM sieve (Tier-1a chunk-owned non-atomic, Tier-1b,
 //     Tier-2, GPU_LOG_SCALE=0.75, 4 KB s0_mask, u8 surv_map[32768], Tier-1b + Tier-2 resieve)
-//   - K4: 5-stage compacted cofactorizer (K4a TD/PRP filter -> K4b split64 + K4c_pm1 ->
-//     K4c_ecm 3-wave curve-parallel Suyama-128 -> K4c_reduce -> K4_emit)
+//   - K4: 5-stage compacted cofactorizer (K4a TD/PRP filter -> K4b split64 + K4c96 Mont96 P-1/P+1/ECM96
+//     + K4c128 fallback -> K4c_reduce -> K4_emit)
 // Tested across I=12, I=13 CADO ground truth, I=15, I=16, sqside=0, empty bucket_fb, sat-add,
-// and forced OV_FINE overflow (verifying 0 composite corruption under verify_relation!).
+// forced OV_FINE, and explicit Mont96 / q128 fallback coverage!
 #include "las_gpu_kernels.h"
 
 #include <algorithm>
@@ -266,13 +266,13 @@ static std::vector<Relation> run_gpu_pipeline_emu(
         }
     };
 
-    // Emulate exact 5-stage compacted K4 pipeline on accumulated survivors!
+    // Emulate exact v3 5-stage compacted K4 pipeline (q64 + q96 Mont96 + q128 fallback)!
     auto flush_k4_emu = [&](const std::vector<DeviceSurvivor> &batch_survs) {
         if (batch_survs.empty()) return;
         bool global_ov = ((ov[OV_COARSE] | ov[OV_FINE] | ov[OV_HORIZ_BKT] |
                            ov[OV_ALWAYS_BKT] | ov[OV_SM_HORIZ]) != 0u);
         std::vector<DeviceCofacTask> tasks;
-        std::vector<u32> done_q, q64, q128;
+        std::vector<u32> done_q, q64, q96, q128;
 
         // K4a: TD + norm + PRP filter
         for (u32 si = 0; si < batch_survs.size(); si++) {
@@ -290,56 +290,90 @@ static std::vector<Relation> run_gpu_pipeline_emu(
             tasks.push_back(tk);
             if (rc == 1) done_q.push_back(tid_slot);
             else if (rc == 2) q64.push_back(tid_slot);
-            else if (rc == 3) q128.push_back(tid_slot);
+            else if (rc == 3) q96.push_back(tid_slot);
+            else if (rc == 4) q128.push_back(tid_slot);
         }
 
         const int max_nc = std::max(ncurves[0], ncurves[1]);
-        for (int round = 0; round < 8 && (!q64.empty() || !q128.empty()); round++) {
-            std::vector<u32> next_q64, next_q128, ecm_q;
+        for (int round = 0; round < 8 && (!q64.empty() || !q96.empty() || !q128.empty()); round++) {
+            std::vector<u32> next_q64, next_q96, next_q128, ecm128_q;
+            auto route_rc = [&](int rc, u32 tid_slot) {
+                if (rc == 1) done_q.push_back(tid_slot);
+                else if (rc == 2) next_q64.push_back(tid_slot);
+                else if (rc == 3) next_q96.push_back(tid_slot);
+                else if (rc == 4) next_q128.push_back(tid_slot);
+            };
             // K4b: split64
             for (u32 tid_slot : q64) {
-                int rc = gpu_cofac_split64_one(tasks[tid_slot], sp);
-                if (rc == 1) done_q.push_back(tid_slot);
-                else if (rc == 2) next_q64.push_back(tid_slot);
-                else if (rc == 3) next_q128.push_back(tid_slot);
+                route_rc(gpu_cofac_split64_one(tasks[tid_slot], sp), tid_slot);
             }
-            // K4c_pm1: P-1 + P+1
-            for (u32 tid_slot : q128) {
-                int rc = gpu_cofac_pm1_pp1_128_one(tasks[tid_slot], sp);
-                if (rc == 1) done_q.push_back(tid_slot);
-                else if (rc == 2) next_q64.push_back(tid_slot);
-                else if (rc == 3) next_q128.push_back(tid_slot);
-                else if (rc == 4) ecm_q.push_back(tid_slot);
-            }
-            // K4c_ecm: 3-wave lockstep curve-parallel Suyama-128
-            if (!ecm_q.empty() && max_nc > 0) {
-                std::vector<u64> ecm_fac(ecm_q.size(), 0ULL);
-                const int w_starts[3] = {0, 2, 5};
-                const int w_ends[3]   = {std::min(2, max_nc), std::min(5, max_nc), max_nc};
-                for (int wi = 0; wi < 3; wi++) {
-                    for (int ci = w_starts[wi]; ci < w_ends[wi]; ci++) {
-                        for (size_t ti = 0; ti < ecm_q.size(); ti++) {
-                            if (ecm_fac[ti] != 0ULL) continue;
-                            const auto &tk = tasks[ecm_q[ti]];
-                            int s = (int)tk.active_side;
-                            int mc = gpu_ecm128_ncurves(bitlen128(tk.rem[s]), sp.lpb[s], sp.ncurves[s]);
-                            if (ci >= mc) continue;
-                            u64 g = gpu_cofac_ecm128_one_curve(tk.rem[s], ci, sp.ecm_b1);
-                            if (g > 1ULL) ecm_fac[ti] = g;
+            // K4c96: 3-limb Mont96 P-1/P+1 + 3-wave ECM96 + unified reduce
+            if (!q96.empty()) {
+                std::vector<u64> fac96(q96.size(), 0ULL);
+                for (int method = 0; method < 2; method++) {
+                    for (size_t ti = 0; ti < q96.size(); ti++) {
+                        if (fac96[ti] != 0ULL) continue;
+                        const auto &tk = tasks[q96[ti]];
+                        u64 g = gpu_cofac_pm1_pp1_96_one(tk.rem[tk.active_side], method);
+                        if (g > 1ULL) fac96[ti] = g;
+                    }
+                }
+                if (max_nc > 0) {
+                    const int w_starts[3] = {0, 2, 5};
+                    const int w_ends[3]   = {std::min(2, max_nc), std::min(5, max_nc), max_nc};
+                    for (int wi = 0; wi < 3; wi++) {
+                        for (int ci = w_starts[wi]; ci < w_ends[wi]; ci++) {
+                            for (size_t ti = 0; ti < q96.size(); ti++) {
+                                if (fac96[ti] != 0ULL) continue;
+                                const auto &tk = tasks[q96[ti]];
+                                int s = (int)tk.active_side;
+                                int mc = gpu_ecm128_ncurves(bitlen128(tk.rem[s]), sp.lpb[s], sp.ncurves[s]);
+                                if (ci >= mc) continue;
+                                u64 g = gpu_cofac_ecm96_one_curve(tk.rem[s], ci, sp.ecm_b1);
+                                if (g > 1ULL) fac96[ti] = g;
+                            }
                         }
                     }
                 }
-                // K4c_reduce
-                for (size_t ti = 0; ti < ecm_q.size(); ti++) {
-                    if (ecm_fac[ti] <= 1ULL) continue;
-                    u32 tid_slot = ecm_q[ti];
-                    int rc = gpu_cofac_reduce128_one(tasks[tid_slot], sp, ecm_fac[ti]);
-                    if (rc == 1) done_q.push_back(tid_slot);
-                    else if (rc == 2) next_q64.push_back(tid_slot);
-                    else if (rc == 3) next_q128.push_back(tid_slot);
+                for (size_t ti = 0; ti < q96.size(); ti++) {
+                    if (fac96[ti] <= 1ULL) continue;
+                    u32 tid_slot = q96[ti];
+                    route_rc(gpu_cofac_reduce128_one(tasks[tid_slot], sp, fac96[ti]), tid_slot);
+                }
+            }
+            // K4c128: Rare 97..127-bit fallback
+            if (!q128.empty()) {
+                for (u32 tid_slot : q128) {
+                    int rc = gpu_cofac_pm1_pp1_128_one(tasks[tid_slot], sp);
+                    if (rc == 5) ecm128_q.push_back(tid_slot);
+                    else route_rc(rc, tid_slot);
+                }
+                if (!ecm128_q.empty() && max_nc > 0) {
+                    std::vector<u64> ecm_fac(ecm128_q.size(), 0ULL);
+                    const int w_starts[3] = {0, 2, 5};
+                    const int w_ends[3]   = {std::min(2, max_nc), std::min(5, max_nc), max_nc};
+                    for (int wi = 0; wi < 3; wi++) {
+                        for (int ci = w_starts[wi]; ci < w_ends[wi]; ci++) {
+                            for (size_t ti = 0; ti < ecm128_q.size(); ti++) {
+                                if (ecm_fac[ti] != 0ULL) continue;
+                                const auto &tk = tasks[ecm128_q[ti]];
+                                int s = (int)tk.active_side;
+                                int mc = gpu_ecm128_ncurves(bitlen128(tk.rem[s]), sp.lpb[s], sp.ncurves[s]);
+                                if (ci >= mc) continue;
+                                u64 g = gpu_cofac_ecm128_one_curve(tk.rem[s], ci, sp.ecm_b1);
+                                if (g > 1ULL) ecm_fac[ti] = g;
+                            }
+                        }
+                    }
+                    for (size_t ti = 0; ti < ecm128_q.size(); ti++) {
+                        if (ecm_fac[ti] <= 1ULL) continue;
+                        u32 tid_slot = ecm128_q[ti];
+                        route_rc(gpu_cofac_reduce128_one(tasks[tid_slot], sp, ecm_fac[ti]), tid_slot);
+                    }
                 }
             }
             q64.swap(next_q64);
+            q96.swap(next_q96);
             q128.swap(next_q128);
         }
 
@@ -360,7 +394,7 @@ static std::vector<Relation> run_gpu_pipeline_emu(
                 rel.p1.assign(dr.p1, dr.p1 + dr.n1);
                 std::string err;
                 if (!verify_relation(pp, rel, lpb[0], lpb[1], &err)) {
-                    fprintf(stderr, "FAIL: GPU v2-emu relation failed verify_relation: %s\n", err.c_str());
+                    fprintf(stderr, "FAIL: GPU v3-emu relation failed verify_relation: %s\n", err.c_str());
                     std::exit(1);
                 }
                 rels.push_back(std::move(rel));
@@ -667,7 +701,7 @@ static std::vector<Relation> run_gpu_pipeline_emu(
 } // namespace
 
 int main() {
-    printf("=== las_gpu v2 Host-Emulation Pipeline Verification ===\n");
+    printf("=== las_gpu v3 Host-Emulation Pipeline Verification ===\n");
     const std::string poly_p = find_cp3_poly();
     if (poly_p.empty()) {
         fprintf(stderr, "FAIL: cp3_240.poly not found\n");
@@ -732,7 +766,7 @@ int main() {
                     (unsigned long long)ov_s, (unsigned long long)ov_m, (unsigned long long)ov_sat);
             return 1;
         }
-        printf("[PASS] 2. CP3-240 I=12 GPU v2 pipeline (%zu rels): single-stripe == multi-stripe(32) == sat-add, 0 overflows!\n",
+        printf("[PASS] 2. CP3-240 I=12 GPU v3 pipeline (%zu rels): single-stripe == multi-stripe(32) == sat-add, 0 overflows!\n",
                set_single.size());
     }
 
@@ -774,7 +808,7 @@ int main() {
                     r_td64.size(), r_td2048.size());
             return 1;
         }
-        printf("[PASS] 3. Edge-case GPU v2 paths verified (I=15:%zu, I=16:%zu, sqside=0:%zu, td64:%zu, empty-FB:%zu, forced-OV:%zu rels, all 100%% valid)!\n",
+        printf("[PASS] 3. Edge-case GPU v3 paths verified (I=15:%zu, I=16:%zu, sqside=0:%zu, td64:%zu, empty-FB:%zu, forced-OV:%zu rels, all 100%% valid)!\n",
                r15.size(), r16.size(), r_s0.size(), r_td64.size(), r_emp.size(), r_ov.size());
     }
 
@@ -801,13 +835,125 @@ int main() {
             }
         }
         if (ov != 0 || !found_ab.count("7443659,37569447") || !found_ab.count("13927326,16968565")) {
-            fprintf(stderr, "FAIL: I=13 GPU v2-emu CADO parity failed (ov=%llu found=%zu)\n",
+            fprintf(stderr, "FAIL: I=13 GPU v3-emu CADO parity failed (ov=%llu found=%zu)\n",
                     (unsigned long long)ov, found_ab.size());
             return 1;
         }
-        printf("[PASS] 4. CP3-240 I=13 GPU v2 pipeline matched CADO-NFS ground truth (7443659,37569447) & (13927326,16968565) with 0 overflows!\n");
+        printf("[PASS] 4. CP3-240 I=13 GPU v3 pipeline matched CADO-NFS ground truth (7443659,37569447) & (13927326,16968565) with 0 overflows!\n");
     }
 
-    printf("=== ALL GPU v2 HOST-EMULATION TESTS PASSED ===\n");
+    // 5. Direct Mont96 / ECM96 (sigma clamp + boundary moduli) AND >96-bit q128 fallback test!
+    {
+        const u128 mods[5] = {
+            (((u128)1 << 96) - 1),
+            (((u128)1 << 95) + 1),
+            (((u128)1 << 64) + 1),
+            (u128)3,
+            (u128)1000000007ULL * 1000000009ULL * 1000000021ULL
+        };
+        for (u128 mod : mods) {
+            Mont96 M96(u96::from_u128(mod), true);
+            Mont128 M128(mod, true);
+            u128 a = mod - 1;
+            u128 b = (mod > 5) ? (mod - 2) : 1;
+            u96 a96 = M96.to_u96(u96::from_u128(a)), b96 = M96.to_u96(u96::from_u128(b));
+            u128 a128 = M128.to(a), b128 = M128.to(b);
+            if (M96.from(M96.add(a96, b96)).to_u128() != M128.from(M128.add(a128, b128)) ||
+                M96.from(M96.sub(a96, b96)).to_u128() != M128.from(M128.sub(a128, b128)) ||
+                M96.from(M96.mul(a96, b96)).to_u128() != M128.from(M128.mul(a128, b128)) ||
+                M96.from(M96.add(M96.halve(a96), M96.halve(a96))).to_u128() != a) {
+                fprintf(stderr, "FAIL: Mont96 vs Mont128 boundary mismatch!\n");
+                return 1;
+            }
+        }
+        // Test ECM96 across wide sigma values including out-of-range clamping (0, 5, 150, 300, 9999)
+        u128 comp90 = (u128)1000000007ULL * 1000000009ULL * 1000000021ULL;
+        Mont96 M90(u96::from_u128(comp90), true);
+        const u64 test_sigmas[7] = {0, 5, 6, 11, 150, 300, 9999};
+        bool any_split90 = false;
+        for (u64 sig : test_sigmas) {
+            u64 g = ecm_suyama_curve_96(M90, sig, 210u, 2100u);
+            if (g > 1ULL) {
+                if (comp90 % (u128)g != 0 || (u128)g >= comp90) {
+                    fprintf(stderr, "FAIL: ecm_suyama_curve_96 invalid divisor for sigma=%llu\n", (unsigned long long)sig);
+                    return 1;
+                }
+                any_split90 = true;
+            }
+        }
+        if (!any_split90) {
+            for (u64 sig = 7; sig < 30 && !any_split90; sig++) {
+                u64 g = ecm_suyama_curve_96(M90, sig, 210u, 2100u);
+                if (g > 1ULL && comp90 % (u128)g == 0 && (u128)g < comp90) any_split90 = true;
+            }
+        }
+        if (!any_split90) {
+            fprintf(stderr, "FAIL: ecm_suyama_curve_96 failed to split 90-bit 3LP composite!\n");
+            return 1;
+        }
+        // Also verify true 96-bit (bitlen == 96) comp96 splits via ECM96 curves 0..23 & comp_pm splits via P-1 + P+1!
+        u128 comp96 = (u128)3800000003ULL * (u128)3800000041ULL * (u128)3800000051ULL;
+        u32 ecm96_splits = 0;
+        for (int ci = 0; ci < 24; ci++) {
+            u64 g = gpu_cofac_ecm96_one_curve(comp96, ci, 315u);
+            if (g > 1ULL && comp96 % (u128)g == 0 && (u128)g < comp96) ecm96_splits++;
+        }
+        u128 comp_pm = (u128)2909907001ULL * (u128)2939006069ULL * (u128)3800000003ULL;
+        u64 gpm1 = gpu_cofac_pm1_pp1_96_one(comp_pm, 0);
+        u64 gpp1 = gpu_cofac_pm1_pp1_96_one(comp_pm, 1);
+        if (bitlen128(comp96) != 96 || ecm96_splits == 0 ||
+            gpm1 <= 1ULL || comp_pm % (u128)gpm1 != 0 ||
+            gpp1 <= 1ULL || comp_pm % (u128)gpp1 != 0) {
+            fprintf(stderr, "FAIL: 96-bit ECM96 (%u) or comp_pm P-1(%llu)/P+1(%llu) check failed!\n",
+                    ecm96_splits, (unsigned long long)gpm1, (unsigned long long)gpp1);
+            return 1;
+        }
+        // Test >96-bit q128 routing + fallback pipeline on a 100-bit 3-prime product (34b x 34b x 34b)
+        const u64 qA = 10000000019ULL; // 34-bit prime
+        const u64 qB = 10000000033ULL; // 34-bit prime
+        const u64 qC = 10000000061ULL; // 34-bit prime -> ~100-bit product > 2^96!
+        u128 comp100 = (u128)qA * (u128)qB * (u128)qC;
+        if (gpu_route_rem(comp100) != 4 || gpu_route_rem(comp90) != 3 || gpu_route_rem((u128)qA * 3) != 2) {
+            fprintf(stderr, "FAIL: gpu_route_rem classification mismatch!\n");
+            return 1;
+        }
+        DeviceSieveParams sp128{};
+        sp128.lpb[0] = 35; sp128.lpb[1] = 35;
+        sp128.mfb[0] = 105; sp128.mfb[1] = 105;
+        sp128.ncurves[0] = 24; sp128.ncurves[1] = 24;
+        sp128.ecm_b1 = 315u;
+        DeviceCofacTask tk128{};
+        tk128.rem[0] = 1; tk128.rem[1] = comp100;
+        tk128.eff_min_p[0] = 1000; tk128.eff_min_p[1] = 1000;
+        tk128.done_mask = 1u; tk128.active_side = 1u;
+        int rc = gpu_cofac_pm1_pp1_128_one(tk128, sp128);
+        if (rc == 5) {
+            u64 g = 0;
+            for (int ci = 0; ci < 24 && g == 0; ci++) {
+                g = gpu_cofac_ecm128_one_curve(tk128.rem[1], ci, sp128.ecm_b1);
+            }
+            if (g <= 1ULL) {
+                fprintf(stderr, "FAIL: q128 fallback ECM128 failed to split 100-bit 3LP!\n");
+                return 1;
+            }
+            rc = gpu_cofac_reduce128_one(tk128, sp128, g);
+        }
+        if (rc == 2) rc = gpu_cofac_split64_one(tk128, sp128);
+        else if (rc == 3) {
+            u64 g2 = 0;
+            for (int m = 0; m < 2 && g2 == 0; m++) g2 = gpu_cofac_pm1_pp1_96_one(tk128.rem[1], m);
+            for (int ci = 0; ci < 24 && g2 == 0; ci++) g2 = gpu_cofac_ecm96_one_curve(tk128.rem[1], ci, sp128.ecm_b1);
+            rc = gpu_cofac_reduce128_one(tk128, sp128, g2);
+            if (rc == 2) rc = gpu_cofac_split64_one(tk128, sp128);
+        }
+        if (rc != 1 || tk128.n_lp[1] != 3) {
+            fprintf(stderr, "FAIL: q128 fallback pipeline did not finish 100-bit 3LP (rc=%d n_lp=%u)\n",
+                    rc, (unsigned)tk128.n_lp[1]);
+            return 1;
+        }
+        printf("[PASS] 5. Mont96 boundary/ECM96 sigma-clamp AND 100-bit q128->q96/q64 fallback pipeline verified!\n");
+    }
+
+    printf("=== ALL GPU v3 HOST-EMULATION TESTS PASSED ===\n");
     return 0;
 }

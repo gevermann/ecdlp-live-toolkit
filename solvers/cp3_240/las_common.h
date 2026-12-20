@@ -22,8 +22,14 @@
 
 #ifdef __CUDACC__
 #define LAS_HD __host__ __device__ __forceinline__
+#define LAS_UNROLL _Pragma("unroll")
 #else
 #define LAS_HD inline
+#if defined(__clang__)
+#define LAS_UNROLL _Pragma("unroll")
+#else
+#define LAS_UNROLL
+#endif
 #endif
 
 namespace las {
@@ -590,6 +596,15 @@ LAS_HD bool is_prime64(u64 n) {
     return true;
 }
 
+LAS_HD int ctz64(u64 x) {
+    if (!x) return 64;
+#ifdef __CUDA_ARCH__
+    return __ffsll((long long)x) - 1;
+#else
+    return __builtin_ctzll(x);
+#endif
+}
+
 LAS_HD int ctz128(u128 x) {
     u64 lo = (u64)x;
 #ifdef __CUDA_ARCH__
@@ -743,6 +758,291 @@ struct Mont128 {
         if (inv_raw == 0) return 0;
         return mul(mul(inv_raw, r2), r2);
     }
+};
+
+// 32-bit odd Hensel inverse: a^(-1) mod 2^32
+LAS_HD u32 inv_mod_2_32(u32 a) {
+    u32 x = a;
+    x *= 2u - a * x;
+    x *= 2u - a * x;
+    x *= 2u - a * x;
+    x *= 2u - a * x;
+    return x;
+}
+
+// 96-bit unsigned integer (3 x 32-bit limbs) for ultra-fast GPU/CPU Montgomery cofactorization (mfb <= 96)
+struct u96 {
+    u32 w[3];
+    u96() = default;
+    LAS_HD u96(u32 v) : w{v, 0u, 0u} {}
+    LAS_HD static u96 zero() { return u96(0u); }
+    LAS_HD static u96 from_u64(u64 x) { u96 r; r.w[0] = (u32)x; r.w[1] = (u32)(x >> 32); r.w[2] = 0u; return r; }
+    LAS_HD static u96 from_u128(u128 x) { u96 r; r.w[0] = (u32)x; r.w[1] = (u32)(x >> 32); r.w[2] = (u32)(x >> 64); return r; }
+    LAS_HD u128 to_u128() const { return (u128)w[0] | ((u128)w[1] << 32) | ((u128)w[2] << 64); }
+    LAS_HD bool is_zero() const { return (w[0] | w[1] | w[2]) == 0u; }
+    LAS_HD bool operator==(const u96 &o) const { return w[0] == o.w[0] && w[1] == o.w[1] && w[2] == o.w[2]; }
+    LAS_HD bool operator!=(const u96 &o) const { return !(*this == o); }
+    LAS_HD bool operator==(u32 v) const { return w[2] == 0u && w[1] == 0u && w[0] == v; }
+    LAS_HD bool operator!=(u32 v) const { return !(*this == v); }
+    LAS_HD bool operator>(u32 v) const { return w[2] != 0u || w[1] != 0u || w[0] > v; }
+    LAS_HD bool operator<(const u96 &o) const {
+        if (w[2] != o.w[2]) return w[2] < o.w[2];
+        if (w[1] != o.w[1]) return w[1] < o.w[1];
+        return w[0] < o.w[0];
+    }
+    LAS_HD bool operator>=(const u96 &o) const { return !(*this < o); }
+};
+
+LAS_HD int bitlen96(const u96 &x) {
+    if (x.w[2]) {
+#ifdef __CUDA_ARCH__
+        return 96 - __clz((int)x.w[2]);
+#else
+        return 96 - __builtin_clz(x.w[2]);
+#endif
+    }
+    if (x.w[1]) {
+#ifdef __CUDA_ARCH__
+        return 64 - __clz((int)x.w[1]);
+#else
+        return 64 - __builtin_clz(x.w[1]);
+#endif
+    }
+    if (x.w[0]) {
+#ifdef __CUDA_ARCH__
+        return 32 - __clz((int)x.w[0]);
+#else
+        return 32 - __builtin_clz(x.w[0]);
+#endif
+    }
+    return 0;
+}
+
+// 96-bit 3-limb CIOS Montgomery arithmetic (requires odd modulus n in [3, 2^96 - 1]).
+// Uses inline PTX mad.lo.cc/madc.hi.cc on CUDA (18 32-bit mads/mul, 0 stack, ~64-80 regs!).
+struct Mont96 {
+    using Uint = u96;
+    u96 n;
+    u32 ninv; // -n^(-1) mod 2^32
+    u96 one;  // 2^96 mod n
+    u96 r2;   // 2^192 mod n
+
+    LAS_HD explicit Mont96(u96 mod, bool need_r2 = true) : n(mod) {
+        ninv = 0u - inv_mod_2_32(mod.w[0]);
+        int b = bitlen96(mod); // 2..96
+        u96 r;
+        if (b >= 96) {
+            // 2^96 - mod
+            u64 bw = (u64)0u - (u64)mod.w[0];
+            r.w[0] = (u32)bw;
+            bw = (u64)0u - (u64)mod.w[1] - ((bw >> 63) & 1u);
+            r.w[1] = (u32)bw;
+            bw = (u64)0u - (u64)mod.w[2] - ((bw >> 63) & 1u);
+            r.w[2] = (u32)bw;
+        } else {
+            u128 m128 = mod.to_u128();
+            u128 r128 = ((u128)1 << b) - m128;
+            for (int i = b; i < 96; i++) {
+                r128 <<= 1;
+                if (r128 >= m128) r128 -= m128;
+            }
+            r = u96::from_u128(r128);
+        }
+        one = r;
+        if (need_r2) {
+            // 2^3 * R -> 5 squarings -> 2^96 * R = 2^192 mod n!
+            u96 t = add(one, one);
+            t = add(t, t);
+            t = add(t, t); // 2^3 * R
+            t = sqr(t);    // 2^6 * R
+            t = sqr(t);    // 2^12 * R
+            t = sqr(t);    // 2^24 * R
+            t = sqr(t);    // 2^48 * R
+            r2 = sqr(t);   // 2^96 * R = 2^192 mod n
+        } else {
+            r2 = u96::zero();
+        }
+    }
+
+    LAS_HD u96 add(u96 a, u96 b) const {
+#if defined(__NVCC__) && defined(__CUDA_ARCH__)
+        u32 s0, s1, s2, c;
+        asm("add.cc.u32  %0, %4, %7;\n\t"
+            "addc.cc.u32 %1, %5, %8;\n\t"
+            "addc.cc.u32 %2, %6, %9;\n\t"
+            "addc.u32    %3, 0, 0;\n\t"
+            : "=&r"(s0), "=&r"(s1), "=&r"(s2), "=r"(c)
+            : "r"(a.w[0]), "r"(a.w[1]), "r"(a.w[2]),
+              "r"(b.w[0]), "r"(b.w[1]), "r"(b.w[2]));
+        u32 d0, d1, d2, bw;
+        asm("sub.cc.u32  %0, %4, %7;\n\t"
+            "subc.cc.u32 %1, %5, %8;\n\t"
+            "subc.cc.u32 %2, %6, %9;\n\t"
+            "subc.u32    %3, 0, 0;\n\t"
+            : "=&r"(d0), "=&r"(d1), "=&r"(d2), "=r"(bw)
+            : "r"(s0), "r"(s1), "r"(s2),
+              "r"(n.w[0]), "r"(n.w[1]), "r"(n.w[2]));
+        u96 res;
+        bool use_d = (c != 0u || bw == 0u);
+        res.w[0] = use_d ? d0 : s0;
+        res.w[1] = use_d ? d1 : s1;
+        res.w[2] = use_d ? d2 : s2;
+        return res;
+#else
+        u64 s0 = (u64)a.w[0] + b.w[0];
+        u64 s1 = (s0 >> 32) + (u64)a.w[1] + b.w[1];
+        u64 s2 = (s1 >> 32) + (u64)a.w[2] + b.w[2];
+        u32 c = (u32)(s2 >> 32);
+        u96 s; s.w[0] = (u32)s0; s.w[1] = (u32)s1; s.w[2] = (u32)s2;
+        if (c || s >= n) {
+            u64 d0 = (u64)s.w[0] - n.w[0];
+            u64 d1 = (u64)s.w[1] - n.w[1] - ((d0 >> 63) & 1u);
+            u64 d2 = (u64)s.w[2] - n.w[2] - ((d1 >> 63) & 1u);
+            s.w[0] = (u32)d0; s.w[1] = (u32)d1; s.w[2] = (u32)d2;
+        }
+        return s;
+#endif
+    }
+
+    LAS_HD u96 sub(u96 a, u96 b) const {
+#if defined(__NVCC__) && defined(__CUDA_ARCH__)
+        u32 d0, d1, d2, bw;
+        asm("sub.cc.u32  %0, %4, %7;\n\t"
+            "subc.cc.u32 %1, %5, %8;\n\t"
+            "subc.cc.u32 %2, %6, %9;\n\t"
+            "subc.u32    %3, 0, 0;\n\t"
+            : "=&r"(d0), "=&r"(d1), "=&r"(d2), "=r"(bw)
+            : "r"(a.w[0]), "r"(a.w[1]), "r"(a.w[2]),
+              "r"(b.w[0]), "r"(b.w[1]), "r"(b.w[2]));
+        u32 m0 = n.w[0] & bw, m1 = n.w[1] & bw, m2 = n.w[2] & bw;
+        asm("add.cc.u32  %0, %0, %3;\n\t"
+            "addc.cc.u32 %1, %1, %4;\n\t"
+            "addc.u32    %2, %2, %5;\n\t"
+            : "+&r"(d0), "+&r"(d1), "+&r"(d2)
+            : "r"(m0), "r"(m1), "r"(m2));
+        u96 res; res.w[0] = d0; res.w[1] = d1; res.w[2] = d2;
+        return res;
+#else
+        u64 d0 = (u64)a.w[0] - b.w[0];
+        u64 d1 = (u64)a.w[1] - b.w[1] - ((d0 >> 63) & 1u);
+        u64 d2 = (u64)a.w[2] - b.w[2] - ((d1 >> 63) & 1u);
+        u96 r; r.w[0] = (u32)d0; r.w[1] = (u32)d1; r.w[2] = (u32)d2;
+        if ((d2 >> 63) & 1u) {
+            u64 s0 = (u64)r.w[0] + n.w[0];
+            u64 s1 = (s0 >> 32) + (u64)r.w[1] + n.w[1];
+            u64 s2 = (s1 >> 32) + (u64)r.w[2] + n.w[2];
+            r.w[0] = (u32)s0; r.w[1] = (u32)s1; r.w[2] = (u32)s2;
+        }
+        return r;
+#endif
+    }
+
+    // Divide x by 2 mod odd n (1 cycle!)
+    LAS_HD u96 halve(u96 x) const {
+        u32 carry = 0u;
+        if (x.w[0] & 1u) {
+            u64 s0 = (u64)x.w[0] + n.w[0];
+            u64 s1 = (s0 >> 32) + (u64)x.w[1] + n.w[1];
+            u64 s2 = (s1 >> 32) + (u64)x.w[2] + n.w[2];
+            x.w[0] = (u32)s0; x.w[1] = (u32)s1; x.w[2] = (u32)s2;
+            carry = (u32)(s2 >> 32);
+        }
+        u96 r;
+        r.w[0] = (x.w[0] >> 1) | (x.w[1] << 31);
+        r.w[1] = (x.w[1] >> 1) | (x.w[2] << 31);
+        r.w[2] = (x.w[2] >> 1) | (carry << 31);
+        return r;
+    }
+
+    LAS_HD u96 mul(u96 a, u96 b) const {
+        const u32 b0 = b.w[0], b1 = b.w[1], b2 = b.w[2];
+        const u32 n0 = n.w[0], n1 = n.w[1], n2 = n.w[2];
+        u32 t0 = 0u, t1 = 0u, t2 = 0u, t3 = 0u;
+#if defined(__NVCC__) && defined(__CUDA_ARCH__)
+        #pragma unroll
+        for (int i = 0; i < 3; i++) {
+            u32 ai = a.w[i];
+            u32 t4 = 0u;
+            asm("mad.lo.cc.u32  %0, %5, %6, %0;\n\t"
+                "madc.lo.cc.u32 %1, %5, %7, %1;\n\t"
+                "madc.lo.cc.u32 %2, %5, %8, %2;\n\t"
+                "addc.cc.u32    %3, %3, 0;\n\t"
+                "addc.u32       %4, %4, 0;\n\t"
+                "mad.hi.cc.u32  %1, %5, %6, %1;\n\t"
+                "madc.hi.cc.u32 %2, %5, %7, %2;\n\t"
+                "madc.hi.cc.u32 %3, %5, %8, %3;\n\t"
+                "addc.u32       %4, %4, 0;\n\t"
+                : "+&r"(t0), "+&r"(t1), "+&r"(t2), "+&r"(t3), "+&r"(t4)
+                : "r"(ai), "r"(b0), "r"(b1), "r"(b2));
+            u32 m = t0 * ninv;
+            asm("mad.lo.cc.u32  %0, %5, %6, %0;\n\t"
+                "madc.lo.cc.u32 %1, %5, %7, %1;\n\t"
+                "madc.lo.cc.u32 %2, %5, %8, %2;\n\t"
+                "addc.cc.u32    %3, %3, 0;\n\t"
+                "addc.u32       %4, %4, 0;\n\t"
+                "mad.hi.cc.u32  %0, %5, %6, %1;\n\t"
+                "madc.hi.cc.u32 %1, %5, %7, %2;\n\t"
+                "madc.hi.cc.u32 %2, %5, %8, %3;\n\t"
+                "addc.u32       %3, %4, 0;\n\t"
+                : "+&r"(t0), "+&r"(t1), "+&r"(t2), "+&r"(t3), "+&r"(t4)
+                : "r"(m), "r"(n0), "r"(n1), "r"(n2));
+        }
+        u32 d0, d1, d2, bw;
+        asm("sub.cc.u32  %0, %4, %7;\n\t"
+            "subc.cc.u32 %1, %5, %8;\n\t"
+            "subc.cc.u32 %2, %6, %9;\n\t"
+            "subc.u32    %3, 0, 0;\n\t"
+            : "=&r"(d0), "=&r"(d1), "=&r"(d2), "=r"(bw)
+            : "r"(t0), "r"(t1), "r"(t2), "r"(n0), "r"(n1), "r"(n2));
+        u96 res;
+        bool use_d = (t3 != 0u || bw == 0u);
+        res.w[0] = use_d ? d0 : t0;
+        res.w[1] = use_d ? d1 : t1;
+        res.w[2] = use_d ? d2 : t2;
+        return res;
+#else
+        for (int i = 0; i < 3; i++) {
+            u32 ai = a.w[i];
+            u64 acc = (u64)t0 + (u64)ai * b0;
+            t0 = (u32)acc;
+            acc = (acc >> 32) + (u64)t1 + (u64)ai * b1;
+            t1 = (u32)acc;
+            acc = (acc >> 32) + (u64)t2 + (u64)ai * b2;
+            t2 = (u32)acc;
+            acc = (acc >> 32) + (u64)t3;
+            t3 = (u32)acc;
+            u32 t4 = (u32)(acc >> 32);
+
+            u32 m = t0 * ninv;
+            acc = (u64)t0 + (u64)m * n0;
+            acc = (acc >> 32) + (u64)t1 + (u64)m * n1;
+            t0 = (u32)acc;
+            acc = (acc >> 32) + (u64)t2 + (u64)m * n2;
+            t1 = (u32)acc;
+            acc = (acc >> 32) + (u64)t3;
+            t2 = (u32)acc;
+            t3 = t4 + (u32)(acc >> 32);
+        }
+        u96 res; res.w[0] = t0; res.w[1] = t1; res.w[2] = t2;
+        if (t3 || res >= n) {
+            u64 d0 = (u64)res.w[0] - n0;
+            u64 d1 = (u64)res.w[1] - n1 - ((d0 >> 63) & 1u);
+            u64 d2 = (u64)res.w[2] - n2 - ((d1 >> 63) & 1u);
+            res.w[0] = (u32)d0; res.w[1] = (u32)d1; res.w[2] = (u32)d2;
+        }
+        return res;
+#endif
+    }
+
+    LAS_HD u96 sqr(u96 a) const { return mul(a, a); }
+    LAS_HD u96 to(u64 x) const {
+        u96 v = u96::from_u64(x);
+        if (v >= n) v = u96::from_u128((u128)x % n.to_u128());
+        return mul(v, r2);
+    }
+    LAS_HD u96 to_u96(u96 x) const { return mul(x, r2); }
+    LAS_HD u96 from(u96 x) const { return mul(x, u96(1u)); }
+    LAS_HD u96 gcd_n(u96 x) const { return u96::from_u128(gcd128(x.to_u128(), n.to_u128())); }
 };
 
 // Ultra-fast 1-base strong-PRP for odd integers < 2^127
@@ -928,12 +1228,14 @@ LAS_HD typename MontT::Uint pm1_stage12(const MontT &M, u32 B1, u32 B2) {
     for (u32 m = m_min; m <= m_max; m++) {
         u8 mask = pm1_mask_d30(m - 1u);
         U prev_acc = acc;
+        LAS_UNROLL
         for (int j = 0; j < 8; j++) {
             if ((mask >> j) & 1u) acc = M.mul(acc, M.sub(G, S[j]));
         }
         if (acc == 0) {
             U g = M.gcd_n(M.from(prev_acc));
             if (g > 1 && g < M.n) return g;
+            LAS_UNROLL
             for (int j = 0; j < 8; j++) {
                 if ((mask >> j) & 1u) {
                     U g2 = M.gcd_n(M.from(M.sub(G, S[j])));
@@ -1022,12 +1324,14 @@ LAS_HD typename MontT::Uint pp1_stage12(const MontT &M, u64 P0_raw, u32 B1, u32 
     for (u32 m = m_min; m <= m_max; m++) {
         u8 mask = sym_mask_d30(m);
         U prev_acc = acc;
+        LAS_UNROLL
         for (int j = 0; j < 4; j++) {
             if ((mask >> j) & 1u) acc = M.mul(acc, M.sub(G_cur, Vr[j]));
         }
         if (acc == 0) {
             U g = M.gcd_n(M.from(prev_acc));
             if (g > 1 && g < M.n) return g;
+            LAS_UNROLL
             for (int j = 0; j < 4; j++) {
                 if ((mask >> j) & 1u) {
                     U g2 = M.gcd_n(M.from(M.sub(G_cur, Vr[j])));
@@ -1077,6 +1381,12 @@ template <typename MontT>
 LAS_HD XZ<typename MontT::Uint> xmul(const MontT &M, XZ<typename MontT::Uint> P, u32 k, typename MontT::Uint a24) {
     if (k == 1) return P;
     if (k == 2) return xdbl(M, P, a24);
+    if (k == 3) return xadd(M, xdbl(M, P, a24), P, P);
+    if (k == 5) {
+        XZ<typename MontT::Uint> P2 = xdbl(M, P, a24);
+        XZ<typename MontT::Uint> P3 = xadd(M, P2, P, P);
+        return xadd(M, P3, P2, P);
+    }
     XZ<typename MontT::Uint> R0 = P;
     XZ<typename MontT::Uint> R1 = xdbl(M, P, a24);
 #ifdef __CUDA_ARCH__
@@ -1189,6 +1499,153 @@ LAS_HD typename MontT::Uint ecm_suyama_curve(const MontT &M, u64 sigma, u32 B1, 
     }
     g = M.gcd_n(M.from(acc));
     return (g > 1 && g < M.n) ? g : 0;
+}
+
+// Fast zero-invmod96 Suyama Torsion-12 ECM curve on 3-limb Mont96!
+// - Curve a24 = (v-u)^3*(3u+v) / (16*u^3*v) computed via 64-bit Euclid + 3-mul Hensel exact div (ZERO 96-bit GCD!).
+// - Stage 1 multiplies prime powers sequentially (faster on 3^5, 5^3 with fast xmul3/xmul5).
+// - Stage 2 uses projective Gx*Qjz - Gz*Qjx in scalar registers (ZERO Stage-2 inversion, ZERO stack arrays!).
+// Returns smaller nontrivial factor g_small = min(g, n/g) (< 2^48 <= u64!), or 0 if not split.
+LAS_HD u64 ecm_suyama_curve_96(const Mont96 &M, u64 sigma, u32 B1, u32 B2) {
+    if (sigma < 6ULL || sigma > 150ULL) sigma = 6ULL + (sigma % 145ULL);
+    // 1. Exact small-integer Suyama rational a24 = -abs_num / (2^tz * d_odd)
+    // For all sigma in [6, 150]: u_u = sigma^2 - 5 > v_u = 4*sigma, abs_num < 2^60, den_raw < 2^57.
+    const u64 u_u = sigma * sigma - 5ULL;
+    const u64 v_u = 4ULL * sigma;
+    const u64 uv = u_u - v_u; // u - v > 0 for all sigma >= 6
+    const u64 abs_num = uv * uv * uv * (3ULL * u_u + v_u);
+    const u64 den_raw = 16ULL * u_u * u_u * u_u * v_u;
+    const u64 g_nd = gcd64(abs_num, den_raw);
+    const u64 num_u = abs_num / g_nd;
+    const u64 den_u = den_raw / g_nd;
+    const int tz = ctz64(den_u);
+    const u64 d_odd = den_u >> tz;
+
+    // Check gcd(n, d_odd) and compute d_odd^(-1) mod n via 64-bit Euclid + 3-step Hensel div!
+    u96 inv_d_m = M.one;
+    if (d_odd > 1ULL) {
+        u64 r;
+        if (d_odd <= 0xffffffffULL) {
+            r = (u64)M.n.w[2] % d_odd;
+            r = ((r << 32) | (u64)M.n.w[1]) % d_odd;
+            r = ((r << 32) | (u64)M.n.w[0]) % d_odd;
+        } else {
+            r = (u64)(M.n.to_u128() % (u128)d_odd);
+        }
+        u64 g = gcd64(r, d_odd);
+        if (g > 1ULL) {
+            u128 n128 = M.n.to_u128();
+            if ((u128)g < n128) {
+                u128 q = n128 / (u128)g;
+                return (u64)(((u128)g <= q) ? (u128)g : q);
+            }
+            return 0ULL;
+        }
+        u64 inv_r = invmod64(r, d_odd);
+        if (inv_r == 0ULL) return 0ULL;
+        u64 k = d_odd - inv_r;
+        // Low 96 bits of (k * n + 1) divided by odd d_odd via 3x32-bit Hensel exact division
+        u128 kn = ((u128)k * M.n.to_u128() + 1) & (((u128)1 << 96) - 1);
+        u32 di32 = inv_mod_2_32((u32)d_odd);
+        u32 q0 = (u32)kn * di32;
+        kn = (kn - (u128)q0 * (u128)d_odd) >> 32;
+        u32 q1 = (u32)kn * di32;
+        kn = (kn - (u128)q1 * (u128)d_odd) >> 32;
+        u32 q2 = (u32)kn * di32;
+        u96 inv_d; inv_d.w[0] = q0; inv_d.w[1] = q1; inv_d.w[2] = q2;
+        inv_d_m = M.to_u96(inv_d);
+    }
+
+    u96 num_m = M.to(num_u);
+    if (!num_m.is_zero()) num_m = M.sub(u96::zero(), num_m);
+    u96 a24 = M.mul(num_m, inv_d_m);
+    for (int t = 0; t < tz; t++) a24 = M.halve(a24);
+
+    // Starting point P = (u^3 : v^3)
+    u96 um = M.to(u_u);
+    u96 vm = M.to(v_u);
+    XZ<u96> P = {M.mul(M.sqr(um), um), M.mul(M.sqr(vm), vm)};
+
+    // 2. Stage 1 (B1): sequential prime powers
+    for (u32 pe = 2u; pe <= B1; pe <<= 1) P = xdbl(M, P, a24);
+    for (int i = 1; i < 97; i++) {
+        u32 p = cofac_sp(i);
+        if (p > B1) break;
+        u32 pe = p;
+        for (;;) {
+            P = xmul(M, P, p, a24);
+            if (pe > B1 / p) break;
+            pe *= p;
+        }
+    }
+    if (P.z.is_zero()) return 0ULL;
+    u128 n128 = M.n.to_u128();
+    u128 g = gcd128(M.from(P.z).to_u128(), n128);
+    if (g > 1 && g < n128) {
+        u128 q = n128 / g;
+        return (u64)((g <= q) ? g : q);
+    }
+    if (B2 <= B1) return 0ULL;
+
+    // 3. Stage 2 (D=30 symmetric wheel, ZERO inversion, ZERO stack arrays!)
+    XZ<u96> Q1  = P;
+    XZ<u96> Q2  = xdbl(M, Q1, a24);
+    XZ<u96> Q3  = xadd(M, Q2, Q1, Q1);
+    XZ<u96> Q4  = xdbl(M, Q2, a24);
+    XZ<u96> Q6  = xdbl(M, Q3, a24);
+    XZ<u96> Q7  = xadd(M, Q4, Q3, Q1);
+    XZ<u96> Q11 = xadd(M, Q7, Q4, Q3);
+    XZ<u96> Q13 = xadd(M, Q7, Q6, Q1);
+    XZ<u96> Q15 = xadd(M, Q13, Q2, Q11);
+    XZ<u96> Q30 = xdbl(M, Q15, a24);
+
+    // Pre-absorb Q7.z * Q11.z * Q13.z into acc so any baby step hitting inf mod p is guaranteed caught!
+    u96 acc = M.mul(M.mul(Q7.z, Q11.z), Q13.z);
+    if (acc.is_zero()) {
+        g = gcd128(M.from(Q7.z).to_u128(), n128);
+        if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); }
+        g = gcd128(M.from(Q11.z).to_u128(), n128);
+        if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); }
+        g = gcd128(M.from(Q13.z).to_u128(), n128);
+        if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); }
+        return 0ULL;
+    }
+
+    u32 m_min = (B1 + 17u) / 30u;
+    if (m_min < 2u) m_min = 2u;
+    u32 m_max = (B2 + 13u) / 30u;
+    if (m_max >= 150u) m_max = 149u;
+    if (m_min <= m_max) {
+        XZ<u96> G_prev = xmul(M, Q30, m_min - 1u, a24);
+        XZ<u96> G_cur  = xmul(M, Q30, m_min, a24);
+
+        for (u32 m = m_min; m <= m_max; m++) {
+            u8 mask = sym_mask_d30(m);
+            u96 prev_acc = acc;
+            if (mask & 1u) acc = M.mul(acc, M.sub(M.mul(G_cur.x, Q1.z),  M.mul(G_cur.z, Q1.x)));
+            if (mask & 2u) acc = M.mul(acc, M.sub(M.mul(G_cur.x, Q7.z),  M.mul(G_cur.z, Q7.x)));
+            if (mask & 4u) acc = M.mul(acc, M.sub(M.mul(G_cur.x, Q11.z), M.mul(G_cur.z, Q11.x)));
+            if (mask & 8u) acc = M.mul(acc, M.sub(M.mul(G_cur.x, Q13.z), M.mul(G_cur.z, Q13.x)));
+            if (acc.is_zero()) {
+                g = gcd128(M.from(prev_acc).to_u128(), n128);
+                if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); }
+                if (mask & 1u) { g = gcd128(M.from(M.sub(M.mul(G_cur.x, Q1.z),  M.mul(G_cur.z, Q1.x))).to_u128(), n128);  if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); } }
+                if (mask & 2u) { g = gcd128(M.from(M.sub(M.mul(G_cur.x, Q7.z),  M.mul(G_cur.z, Q7.x))).to_u128(), n128);  if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); } }
+                if (mask & 4u) { g = gcd128(M.from(M.sub(M.mul(G_cur.x, Q11.z), M.mul(G_cur.z, Q11.x))).to_u128(), n128); if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); } }
+                if (mask & 8u) { g = gcd128(M.from(M.sub(M.mul(G_cur.x, Q13.z), M.mul(G_cur.z, Q13.x))).to_u128(), n128); if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); } }
+                return 0ULL;
+            }
+            XZ<u96> G_next = xadd(M, G_cur, Q30, G_prev);
+            G_prev = G_cur;
+            G_cur = G_next;
+        }
+    }
+    g = gcd128(M.from(acc).to_u128(), n128);
+    if (g > 1 && g < n128) {
+        u128 q = n128 / g;
+        return (u64)((g <= q) ? g : q);
+    }
+    return 0ULL;
 }
 
 // Fast exact integer square roots (overflow-safe across full u64 / u128 ranges)

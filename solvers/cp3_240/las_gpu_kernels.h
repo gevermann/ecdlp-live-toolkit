@@ -567,9 +567,18 @@ LAS_HD bool gpu_strip_known_side(const DevicePoly &pp, const DeviceSieveParams &
     return true;
 }
 
+// Route remaining cofactor into queue: 2 = q64 (<=64b when ncurves==0), 3 = q96 (<=96b Mont96 PTX), 4 = q128 (97..127b).
+LAS_HD int gpu_route_rem(u128 v, int ncurves = 0) {
+    if ((v >> 96) == 0) {
+        if (v <= ~0ULL && ncurves <= 0) return 2;
+        return 3;
+    }
+    return 4;
+}
+
 // K4a: Ultra-lightweight TD + norm + dead-zone + PRP filter (ZERO ECM/SQUFOF/DeviceRelation on stack!).
 // Rejects ~93% of survivors immediately.
-// Returns: 0 = reject, 1 = done (0LP/1LP smooth!), 2 = push to q64, 3 = push to q128.
+// Returns: 0 = reject, 1 = done (0LP/1LP smooth!), 2 = q64, 3 = q96 (<=96b), 4 = q128 (>96b).
 LAS_HD int gpu_cofac_td_filter_one(const DevicePoly &pp, const DeviceSieveParams &sp,
                                    const DeviceSurvivor &sv, u32 surv_idx,
                                    const DeviceSmallTDPrime *td_p0, const u32 *td_r0,
@@ -671,11 +680,11 @@ LAS_HD int gpu_cofac_td_filter_one(const DevicePoly &pp, const DeviceSieveParams
     else if (done_mask == 2u) act = 0;
     else act = (bitlen128(rem128[0]) <= bitlen128(rem128[1])) ? 0 : 1;
     out_tk.active_side = act;
-    return (rem128[act] <= ~0ULL) ? 2 : 3;
+    return gpu_route_rem(rem128[act], sp.ncurves[act]);
 }
 
 // Helper: advance task state when active_side was split into fac_a * fac_b (1 < fac_a <= fac_b).
-// Returns: 0 = reject, 1 = done (both sides smooth), 2 = needs q64, 3 = needs q128.
+// Returns: 0 = reject, 1 = done (both sides smooth), 2 = q64, 3 = q96, 4 = q128.
 LAS_HD int gpu_task_advance_split(DeviceCofacTask &tk, const DeviceSieveParams &sp,
                                   u128 fac_a, u128 fac_b) {
     const int s = (int)tk.active_side;
@@ -716,7 +725,7 @@ LAS_HD int gpu_task_advance_split(DeviceCofacTask &tk, const DeviceSieveParams &
         if (tk.done_mask == 3u) return 1;
         u8 other = (u8)(1 - s);
         tk.active_side = other;
-        return (tk.rem[other] <= ~0ULL) ? 2 : 3;
+        return gpu_route_rem(tk.rem[other], sp.ncurves[other]);
     }
     if (!a_done && !b_done) {
         // Since fac_a <= fac_b and fac_a * fac_b < 2^128, fac_a ALWAYS fits in u64!
@@ -724,15 +733,15 @@ LAS_HD int gpu_task_advance_split(DeviceCofacTask &tk, const DeviceSieveParams &
             return 0;
         }
         tk.rem[s] = fac_b;
-        return (fac_b <= ~0ULL) ? 2 : 3;
+        return gpu_route_rem(fac_b, sp.ncurves[s]);
     }
     u128 rem_c = a_done ? fac_b : fac_a;
     tk.rem[s] = rem_c;
-    return (rem_c <= ~0ULL) ? 2 : 3;
+    return gpu_route_rem(rem_c, sp.ncurves[s]);
 }
 
-// K4b: 64-bit-only cofactorizer (ZERO Mont128 registers!).
-// Returns: 0 = reject, 1 = done, 2 = q64 (other side), 3 = q128 (other side).
+// K4b: 64-bit-only cofactorizer (ZERO Mont96/Mont128 registers!).
+// Returns: 0 = reject, 1 = done, 2 = q64, 3 = q96, 4 = q128.
 LAS_HD int gpu_cofac_split64_one(DeviceCofacTask &tk, const DeviceSieveParams &sp) {
     const int s = (int)tk.active_side;
     const u64 lpb_lim = 1ULL << sp.lpb[s];
@@ -745,19 +754,36 @@ LAS_HD int gpu_cofac_split64_one(DeviceCofacTask &tk, const DeviceSieveParams &s
     if (tk.done_mask == 3u) return 1;
     u8 other = (u8)(1 - s);
     tk.active_side = other;
-    return (tk.rem[other] <= ~0ULL) ? 2 : 3;
+    return gpu_route_rem(tk.rem[other], sp.ncurves[other]);
 }
 
-// K4c_pm1: 128-bit P-1 + Williams P+1 (100% uniform loop counts across warps!).
-// Returns: 0 = reject, 1 = done, 2 = q64, 3 = q128 (split into smaller >64b), 4 = needs ECM128!
+// K4c96_pm1: Run EITHER P-1 (method==0) OR Williams P+1 (method==1) on 3-limb Mont96!
+// Returns smaller nontrivial factor g_small (< 2^48 <= u64), or 0 if not split.
+LAS_HD u64 gpu_cofac_pm1_pp1_96_one(u128 cur, int method) {
+    if ((cur & 1) == 0 || cur < 3 || (cur >> 96) != 0) return 0ULL;
+    if (method == 0 && cur <= ~0ULL) {
+        u64 sq = isqrt64((u64)cur);
+        if (sq > 1ULL && sq * sq == (u64)cur) return sq;
+    }
+    Mont96 M(u96::from_u128(cur), true);
+    u96 d = (method == 0) ? pm1_stage12(M, 210u, 2100u) : pp1_stage12(M, 6ULL, 210u, 2100u);
+    u128 d128 = d.to_u128();
+    if (d128 <= 1 || d128 >= cur) return 0ULL;
+    u128 q = cur / d128;
+    return (u64)((d128 <= q) ? d128 : q);
+}
+
+// K4c_pm1 (97..127-bit fallback): 128-bit P-1 + Williams P+1!
+// Returns: 0 = reject, 1 = done, 2 = q64, 3 = q96, 4 = q128, 5 = needs ECM128!
 LAS_HD int gpu_cofac_pm1_pp1_128_one(DeviceCofacTask &tk, const DeviceSieveParams &sp) {
     const int s = (int)tk.active_side;
     const u128 cur = tk.rem[s];
     if (cur <= ~0ULL) return 2;
+    if ((cur >> 96) == 0) return 3;
     Mont128 M(cur, true);
     u128 d = pm1_stage12(M, 210u, 2100u);
     if (d == 0) d = pp1_stage12(M, 6ULL, 210u, 2100u);
-    if (d == 0 || d == cur) return 4;
+    if (d == 0 || d == cur) return 5;
     u128 q = cur / d;
     u128 fa = (d <= q) ? d : q;
     u128 fb = (d <= q) ? q : d;
@@ -786,7 +812,18 @@ LAS_HD void gpu_ecm128_curve_params(int ci, u32 ecm_b1, u64 &sigma, u32 &b1, u32
     else             { b1 = (hi_b1 < 256u) ? hi_b1 : 256u; b2 = 3150u; }
 }
 
-// K4c_ecm: Run ONE Suyama Torsion-12 curve ci on cur (100% lockstep across warps!).
+// K4c96_ecm: Run ONE zero-invmod Suyama Torsion-12 curve ci on 3-limb Mont96 (<= 96-bit)!
+// Returns smaller factor g_small = min(d, cur/d) (< 2^48 <= u64!), or 0 if not split.
+LAS_HD u64 gpu_cofac_ecm96_one_curve(u128 cur, int ci, u32 ecm_b1) {
+    if ((cur & 1) == 0 || cur < 3 || (cur >> 96) != 0) return 0ULL;
+    u64 sigma = 11;
+    u32 b1 = 105u, b2 = 1260u;
+    gpu_ecm128_curve_params(ci, ecm_b1, sigma, b1, b2);
+    Mont96 M(u96::from_u128(cur), true);
+    return ecm_suyama_curve_96(M, sigma, b1, b2);
+}
+
+// K4c_ecm (97..127-bit fallback): Run ONE Suyama Torsion-12 curve ci on cur (100% lockstep across warps!).
 // Returns smaller factor g_small = min(d, cur/d) (guaranteed < 2^64!), or 0 if not split.
 LAS_HD u64 gpu_cofac_ecm128_one_curve(u128 cur, int ci, u32 ecm_b1) {
     u64 sigma = 11;

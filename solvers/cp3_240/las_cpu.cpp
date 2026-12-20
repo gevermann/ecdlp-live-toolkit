@@ -1358,7 +1358,34 @@ static int run_self_test() {
                 }
             }
         }
-        printf("[PASS] 1. Fast Barrett, Hensel divexact, Mont64 (2^64-1), Mont128::sqr, & 4x invmod/FK verified!\n");
+        // Verify Mont96 against Mont128 on boundary 96-bit moduli (2^96-1, 2^95+1, 90-bit 3LP) & ecm_suyama_curve_96!
+        {
+            const u128 m96_mods[3] = {
+                (((u128)1 << 96) - 1),
+                (((u128)1 << 95) + 1),
+                (u128)1000000007ULL * 1000000009ULL * 1000000021ULL
+            };
+            for (u128 mn : m96_mods) {
+                Mont128 M128(mn, true);
+                Mont96 M96(u96::from_u128(mn), true);
+                u128 a = (mn - 123456789ULL) % mn;
+                u128 b = (mn / 3 + 987654321ULL) % mn;
+                u128 r128 = M128.from(M128.mul(M128.to(a), M128.to(b)));
+                u128 r96  = M96.from(M96.mul(M96.to_u96(u96::from_u128(a)), M96.to_u96(u96::from_u128(b)))).to_u128();
+                if (r128 != r96 || M128.sqr(M128.to(a)) != M128.mul(M128.to(a), M128.to(a))) {
+                    fprintf(stderr, "FAIL: Mont96/Mont128 parity mismatch!\n");
+                    return 1;
+                }
+            }
+            Mont96 M96(u96::from_u128(m96_mods[2]), true);
+            u64 g96 = 0;
+            for (u64 sig = 6; sig < 30 && g96 == 0; sig++) g96 = ecm_suyama_curve_96(M96, sig, 256u, 3150u);
+            if (g96 <= 1ULL || (m96_mods[2] % (u128)g96) != 0) {
+                fprintf(stderr, "FAIL: ecm_suyama_curve_96 failed to split 90-bit 3LP!\n");
+                return 1;
+            }
+        }
+        printf("[PASS] 1. Fast Barrett, Hensel divexact, Mont64/96/128, ECM96, & 4x invmod/FK verified!\n");
     }
 
     // 2. Exhaustive Franke-Kleinjung 2D walk exactness check across random (p >= W, r) pairs
