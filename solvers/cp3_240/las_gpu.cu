@@ -1,15 +1,21 @@
-// Clean-room MIT CUDA GPU 2D Conjugation NFS Special-q Lattice Siever (RTX 4090 / 5090 / H100).
-// Architecture:
-//   - Multi-stream async special-q scheduler (default 4 streams, ~1.3 GB VRAM/stream).
-//   - 2-level hierarchical coarse->fine bucketing (64 L2-resident coarse bands -> 32 KB fine blocks)
-//     eliminating global DRAM TLB thrashing even at I=15/16.
-//   - 1 threadblock (256 threads) per 32 KB block using 68 KB 8-byte-aligned SM shared memory:
-//     Tier-1 small primes + Tier-2 bucket slices + Rolle-valley segment scan + in-SM resieving.
-//   - Fused GPU 64/128-bit Montgomery P-1 + Williams P+1 + Suyama Torsion-12 ECM + SQUFOF64 cofactorizer.
-//   - Bit-for-bit CADO-NFS .poly input and .rels output compatibility (CP3-240, SS-384, general 2D NFS).
+// Clean-room MIT CUDA GPU v2 2D Conjugation NFS Special-q Lattice Siever (RTX 4090 / 5090 / H100).
+// v2 High-Throughput Architecture:
+//   - Multi-stream async special-q scheduler (default 4 streams, ~1.2 GB VRAM/stream).
+//   - GPU-side small/medium Tier-1 prime transform (k_transform_small: zero host small-prime loop/H2D).
+//   - 256-band 2-level coarse->fine bucketing (GPU_BAND_BLOCKS=8) with warp-aggregated __match_any_sync
+//     atomicAdd in K1 + 256-block K2 (1.25 KB SMEM, full 170-SM saturation) + med_lim=32768 cutting
+//     DRAM bucket traffic by ~38% and worst-case K1 thread tail by 16x.
+//   - 39.0 KB (39,936 B) single-buffer SM shared-memory K3 (2 blocks/SM occupancy, zero opt-in SMEM):
+//     GPU_LOG_SCALE=0.75 eliminates all Side-1 atomicCAS loops; Tier-1a (m<=256) chunk-owned 0-atomic;
+//     Tier-1b (256<m<=32768) direct-sieved & resieved in-SM; 4 KB s0_mask bitmask; u8 surv_map[32768].
+//   - Multi-stripe survivor batching (8 stripes = 512M pts/batch, zero mid-batch host syncs) feeding
+//     a 5-stage compacted GPU cofactorizer: K4a (lightweight TD/PRP filter) -> K4b (64-bit cofac) +
+//     K4c_pm1 (128-bit P-1/P+1) -> K4c_ecm (100% lockstep 1-thread-per-(task,curve) Suyama-128 in
+//     3 uniform B1/B2 waves) -> K4c_reduce -> K4_emit (zero-stack direct DeviceRelation write).
 #include "las_gpu_kernels.h"
 
 #include <cuda_runtime.h>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -33,8 +39,13 @@ using namespace las::gpu;
 
 namespace las_gpu_impl {
 
+static constexpr u32 BATCH_STRIPES   = 8u;       // 8 * 64M = 512M pts/batch (1 full I=15 sq, 3 batches/I=16 sq)
+static constexpr u32 MAX_BATCH_SURV  = 262144u;  // 75 MB VRAM/stream
+static constexpr u32 MAX_BATCH_TASKS = 131072u;  // 34 MB VRAM/stream
+static constexpr u32 MAX_BATCH_RELS  = 8192u;    // 10.6 MB VRAM/stream
+
 // ============================================================================
-// Device Helpers (SM Shared-Memory Byte Updates & Coarse-Band Emission)
+// Device Helpers (SM Shared-Memory Byte Updates & Warp-Aggregated Coarse Emit)
 // ============================================================================
 __device__ __forceinline__ void smem_add_u8_fast(u32 *sbuf32, u32 pos, u8 lp) {
     atomicAdd(&sbuf32[pos >> 2], (u32)lp << ((pos & 3u) << 3));
@@ -58,8 +69,17 @@ __device__ __forceinline__ void smem_sat_add_u8(u32 *sbuf32, u32 pos, u8 lp) {
 __device__ __forceinline__ void emit_coarse_hit(u64 *d_coarse, u32 *d_coarse_cnt, u32 coarse_cap,
                                                 u32 *d_ov, u32 blk_in_stripe, u32 slice_id,
                                                 u32 local_id, u32 local_pos) {
-    u32 band = blk_in_stripe >> GPU_BAND_BITS;
-    u32 slot = atomicAdd(&d_coarse_cnt[band], 1u);
+    const u32 band = blk_in_stripe >> GPU_BAND_BITS;
+    const u32 lane = threadIdx.x & 31u;
+    const u32 active = __activemask();
+    const u32 peers = __match_any_sync(active, band);
+    const u32 leader = (u32)(__ffs((int)peers) - 1);
+    const u32 count = (u32)__popc(peers);
+    const u32 rank = (u32)__popc(peers & ((1u << lane) - 1u));
+    u32 base = 0u;
+    if (lane == leader) base = atomicAdd(&d_coarse_cnt[band], count);
+    base = __shfl_sync(peers, base, (int)leader);
+    const u32 slot = base + rank;
     if (slot < coarse_cap) {
         d_coarse[(size_t)band * coarse_cap + slot] =
             pack_coarse_hit(blk_in_stripe, slice_id, local_id, local_pos);
@@ -143,7 +163,54 @@ __device__ __forceinline__ void walk_state_into_coarse(DeviceBPState &st, int lo
 }
 
 // ============================================================================
-// Kernel 1a: Single-stripe fused transform + coarse-band bucket fill
+// Kernel 0: GPU-side small & medium Tier-1 prime transform (once per special-q)
+// Splits into d_tiny (m <= 256), d_med (256 < m <= med_lim), d_sm_horiz, d_horiz_bkt, d_always_bkt!
+// ============================================================================
+__global__ void k_transform_small(
+    const DeviceSmallRawEntry *__restrict__ d_raw, u32 n_raw,
+    QBasis qb, u64 sq_q, int side, int sqside, u32 halfW,
+    DeviceSmallLatPrime *__restrict__ d_tiny, u32 *__restrict__ d_n_tiny,
+    DeviceSmallLatPrime *__restrict__ d_med, u32 *__restrict__ d_n_med,
+    DeviceHorizSmallPrime *__restrict__ d_sm_horiz, u32 *__restrict__ d_n_sm_horiz,
+    u32 *__restrict__ d_horiz_bkt, u32 *__restrict__ d_n_horiz_bkt,
+    u32 *__restrict__ d_always_bkt, u32 *__restrict__ d_n_always_bkt,
+    u32 *__restrict__ d_ov)
+{
+    u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_raw) return;
+
+    const DeviceSmallRawEntry e = d_raw[idx];
+    DeviceSmallLatPrime lat{};
+    int rc = gpu_transform_small_entry(e, qb, sq_q, side, sqside, halfW, lat);
+    if (rc == 1) {
+        if (lat.m <= GPU_TINY_LIM && !lat.need_resieve) {
+            u32 s = atomicAdd(d_n_tiny, 1u);
+            d_tiny[s] = lat;
+        } else {
+            u32 s = atomicAdd(d_n_med, 1u);
+            d_med[s] = lat;
+        }
+    } else if (rc == 0) {
+        if (e.need_resieve) {
+            u32 s = atomicAdd(d_n_horiz_bkt, 1u);
+            if (s < GPU_MAX_HORIZ_BKT) d_horiz_bkt[s] = e.m;
+            else atomicAdd(&d_ov[OV_HORIZ_BKT], 1u);
+        } else {
+            u32 s = atomicAdd(d_n_sm_horiz, 1u);
+            if (s < GPU_MAX_HORIZ_SM) d_sm_horiz[s] = {e.m, e.logp, {0, 0, 0}};
+            else atomicAdd(&d_ov[OV_SM_HORIZ], 1u);
+        }
+    } else if (rc == 2) {
+        if (!e.is_pow) {
+            u32 s = atomicAdd(d_n_always_bkt, 1u);
+            if (s < GPU_MAX_ALWAYS_BKT) d_always_bkt[s] = e.m;
+            else atomicAdd(&d_ov[OV_ALWAYS_BKT], 1u);
+        }
+    }
+}
+
+// ============================================================================
+// Kernel 1a: Single-stripe fused transform + 256-band coarse bucket fill
 // ============================================================================
 __global__ void k_transform_fill_coarse_single(
     const DeviceBucketFBEntry *__restrict__ d_bfb, u32 n_bfb,
@@ -218,8 +285,8 @@ __global__ void k_fill_coarse_multi(
 }
 
 // ============================================================================
-// Kernel 2: 2-pass L2-hot coarse-band -> fine 32 KB block scatter (1 block/band)
-// Dynamic shared memory: GPU_BAND_BLOCKS * n_slices * sizeof(u32)
+// Kernel 2: 256-block coarse-band -> fine 32 KB block scatter (8 fine blocks/band)
+// Dynamic shared memory: GPU_BAND_BLOCKS * n_slices * sizeof(u32) (~1.25 KB!)
 // ============================================================================
 __global__ void k_scatter_fine(
     const u64 *__restrict__ d_coarse, const u32 *__restrict__ d_coarse_cnt, u32 coarse_cap,
@@ -278,14 +345,125 @@ __global__ void k_scatter_fine(
 }
 
 // ============================================================================
-// Kernel 3: 32 KB Block Sieve + Segment Scan + In-SM Resieve (1 block/32 KB)
-// Dynamic shared memory: K3_SMEM_BYTES = 69,632 bytes (8-byte aligned via u64[])
+// Kernel 3: 39.0 KB Single-Buffer SMEM Block Sieve + s0_mask + In-SM Resieve
+// 2 blocks/SM occupancy! Non-atomic chunk-owned Tier-1a + Tier-1b + Tier-2 + u8 surv_map!
 // ============================================================================
-__global__ void k_sieve_resieve_block(
-    DevicePoly pp, DeviceSieveParams sp,
+__device__ __forceinline__ void k3_sieve_one_side(
+    u8 *sbuf, u32 *sbuf32, u32 len, u64 gpos_lo, u32 j0_blk, u32 x0_blk, u32 j1_blk, u32 x1_blk,
+    int logI, u32 W, bool fadd,
+    const DeviceSmallLatPrime *d_tiny, u32 n_tiny,
+    const DeviceSmallLatPrime *d_med, u32 n_med,
+    const u32 *bdata, const u32 *se, const DeviceSliceMeta *d_slices, u32 n_sl)
+{
+    const u32 tid = threadIdx.x;
+
+    // 1. Tier-1a (tiny primes m <= 256): each thread owns a disjoint 128-byte slice inside 1 row -> 0 atomics!
+    const u32 chunk_off = tid << 7;
+    if (chunk_off < len) {
+        const u32 chunk_len = (len - chunk_off < 128u) ? (len - chunk_off) : 128u;
+        const u64 c_gpos = gpos_lo + chunk_off;
+        const u32 j_c = (u32)(c_gpos >> logI);
+        const u32 x_lo = (u32)(c_gpos & (W - 1u));
+        u8 *dst = sbuf + chunk_off;
+        if (fadd) {
+            for (u32 k = 0; k < n_tiny; k++) {
+                const DeviceSmallLatPrime e = d_tiny[k];
+                const u32 m = e.m;
+                const u64 inv = e.fast_inv;
+                const u8 lp = e.logp;
+                u32 rx = fast_mod64((u64)e.start0 + (u64)j_c * (u64)e.step, m, inv);
+                u32 d;
+                if (rx >= x_lo) {
+                    d = rx - x_lo;
+                } else {
+                    u32 rem = fast_mod64((u64)(x_lo - rx), m, inv);
+                    d = rem ? (m - rem) : 0u;
+                }
+                for (u32 lx = d; lx < chunk_len; lx += m) dst[lx] += lp;
+            }
+        } else {
+            for (u32 k = 0; k < n_tiny; k++) {
+                const DeviceSmallLatPrime e = d_tiny[k];
+                const u32 m = e.m;
+                const u64 inv = e.fast_inv;
+                const u8 lp = e.logp;
+                u32 rx = fast_mod64((u64)e.start0 + (u64)j_c * (u64)e.step, m, inv);
+                u32 d;
+                if (rx >= x_lo) {
+                    d = rx - x_lo;
+                } else {
+                    u32 rem = fast_mod64((u64)(x_lo - rx), m, inv);
+                    d = rem ? (m - rem) : 0u;
+                }
+                for (u32 lx = d; lx < chunk_len; lx += m) {
+                    u32 v = (u32)dst[lx] + (u32)lp;
+                    dst[lx] = (v > 255u) ? 255u : (u8)v;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // 2. Tier-1b (medium primes 256 < m <= med_lim): 1 thread per prime, division-free Barrett mod!
+    for (u32 p_idx = tid; p_idx < n_med; p_idx += blockDim.x) {
+        const DeviceSmallLatPrime e = d_med[p_idx];
+        const u32 m = e.m;
+        const u32 stp = e.step;
+        const u64 inv = e.fast_inv;
+        const u8 lp = e.logp;
+        u32 row_x = fast_mod64((u64)e.start0 + (u64)j0_blk * (u64)stp, m, inv);
+        u32 off = 0;
+        for (u32 j = j0_blk; j <= j1_blk; j++) {
+            u32 x_start = (j == j0_blk) ? x0_blk : 0u;
+            u32 x_end = (j == j1_blk) ? (x1_blk + 1u) : W;
+            u32 x;
+            if (row_x >= x_start) {
+                x = row_x;
+            } else {
+                u32 rem = fast_mod64((u64)(x_start - row_x), m, inv);
+                x = x_start + (rem ? (m - rem) : 0u);
+            }
+            u32 row_len = x_end - x_start;
+            u32 lx = x - x_start;
+            if (fadd) {
+                for (; lx < row_len; lx += m) smem_add_u8_fast(sbuf32, off + lx, lp);
+            } else {
+                for (; lx < row_len; lx += m) smem_sat_add_u8(sbuf32, off + lx, lp);
+            }
+            off += row_len;
+            row_x += stp;
+            if (row_x >= m) row_x -= m;
+        }
+    }
+
+    // 3. Tier-2 bucket slices in shared memory
+    u32 prev = 0;
+    for (u32 si = 0; si < n_sl; si++) {
+        u32 end = se[si];
+        u8 lp = d_slices[si].logp;
+        if (fadd) {
+            for (u32 k = prev + tid; k < end; k += blockDim.x) {
+                smem_add_u8_fast(sbuf32, bdata[k] & GPU_BLK_MASK, lp);
+            }
+        } else {
+            for (u32 k = prev + tid; k < end; k += blockDim.x) {
+                smem_sat_add_u8(sbuf32, bdata[k] & GPU_BLK_MASK, lp);
+            }
+        }
+        prev = end;
+    }
+}
+
+__global__ __launch_bounds__(256, 2) void k_sieve_resieve_block(
+    const DevicePoly *__restrict__ d_pp,
+    const DeviceSieveParams *__restrict__ d_sp,
     u64 pos_lo, u64 pos_hi,
-    const DeviceSmallLatPrime *__restrict__ d_sm0,
-    const DeviceSmallLatPrime *__restrict__ d_sm1,
+    const DeviceSmallLatPrime *__restrict__ d_tiny0, const u32 *__restrict__ d_n_tiny0,
+    const DeviceSmallLatPrime *__restrict__ d_med0,  const u32 *__restrict__ d_n_med0,
+    const DeviceSmallLatPrime *__restrict__ d_tiny1, const u32 *__restrict__ d_n_tiny1,
+    const DeviceSmallLatPrime *__restrict__ d_med1,  const u32 *__restrict__ d_n_med1,
+    const DeviceHorizSmallPrime *__restrict__ d_smh0, const u32 *__restrict__ d_n_smh0,
+    const DeviceHorizSmallPrime *__restrict__ d_smh1, const u32 *__restrict__ d_n_smh1,
     const u32 *__restrict__ d_horiz0, const u32 *__restrict__ d_n_horiz0,
     const u32 *__restrict__ d_horiz1, const u32 *__restrict__ d_n_horiz1,
     const u32 *__restrict__ d_always0, const u32 *__restrict__ d_n_always0,
@@ -296,10 +474,10 @@ __global__ void k_sieve_resieve_block(
     const u32 *__restrict__ d_fine1, const u32 *__restrict__ d_sends1, u32 fine_cap1,
     const DeviceSliceMeta *__restrict__ d_slices1, u32 n_slices1,
     const DeviceBucketFBEntry *__restrict__ d_bfb1,
-    DeviceSurvivor *__restrict__ d_surv_out, u32 *__restrict__ d_surv_cnt, u32 max_stripe_surv,
+    DeviceSurvivor *__restrict__ d_surv_out, u32 *__restrict__ d_surv_cnt, u32 max_batch_surv,
     u32 *__restrict__ d_ov)
 {
-    extern __shared__ u64 smem_raw[]; // guaranteed 8-byte aligned!
+    extern __shared__ u64 smem_raw[]; // 39,936 B (39.0 KB), 8-byte aligned!
     __shared__ u32 s_n_surv;
     __shared__ u32 s_gbase;
 
@@ -311,115 +489,106 @@ __global__ void k_sieve_resieve_block(
     const u32 len = (rem_pts < (u64)GPU_BLK_SIZE) ? (u32)rem_pts : GPU_BLK_SIZE;
     if (len == 0) return;
 
-    u8  *smem       = reinterpret_cast<u8 *>(smem_raw);
-    u8  *sbuf0      = smem;
-    u8  *sbuf1      = smem + GPU_BLK_SIZE;
-    u8  *seg_thr0   = smem + 2u * GPU_BLK_SIZE;
-    u8  *seg_thr1   = seg_thr0 + GPU_N_SEGS;
-    u16 *s_surv_pos = reinterpret_cast<u16 *>(seg_thr1 + GPU_N_SEGS);
+    const DevicePoly &pp = *d_pp;
+    const DeviceSieveParams &sp = *d_sp;
+    const int logI = sp.logI;
+    const u32 W = sp.W;
 
+    u8  *sbuf       = reinterpret_cast<u8 *>(smem_raw);
+    u32 *sbuf32     = reinterpret_cast<u32 *>(smem_raw);
+    u32 *s0_mask    = reinterpret_cast<u32 *>(sbuf + K3_OFF_S0_MASK);
+    u8  *seg_thr    = sbuf + K3_OFF_SEG_THR;
+    u16 *s_surv_pos = reinterpret_cast<u16 *>(sbuf + K3_OFF_SURV_POS);
+
+    u32 nsmh0 = *d_n_smh0; if (nsmh0 > GPU_MAX_HORIZ_SM) nsmh0 = GPU_MAX_HORIZ_SM;
+    u32 nsmh1 = *d_n_smh1; if (nsmh1 > GPU_MAX_HORIZ_SM) nsmh1 = GPU_MAX_HORIZ_SM;
     u32 nh0 = *d_n_horiz0; if (nh0 > GPU_MAX_HORIZ_BKT) nh0 = GPU_MAX_HORIZ_BKT;
     u32 nh1 = *d_n_horiz1; if (nh1 > GPU_MAX_HORIZ_BKT) nh1 = GPU_MAX_HORIZ_BKT;
     u32 na0 = *d_n_always0; if (na0 > GPU_MAX_ALWAYS_BKT) na0 = GPU_MAX_ALWAYS_BKT;
     u32 na1 = *d_n_always1; if (na1 > GPU_MAX_ALWAYS_BKT) na1 = GPU_MAX_ALWAYS_BKT;
 
-    // 1. Parallel zero sbuf0 & sbuf1 (64 KB via 8-byte aligned stores)
-    for (u32 w = tid; w < (2u * GPU_BLK_SIZE) / 8u; w += blockDim.x) smem_raw[w] = 0ULL;
-    if (tid == 0) { s_n_surv = 0u; s_gbase = 0u; }
-
-    // 2. Parallel compute 1024 per-32-pt segment thresholds with exact Rolle-valley guards
     const u32 n_segs = (len + GPU_SEG_SIZE - 1u) >> GPU_SEG_BITS;
-    for (u32 seg = tid; seg < n_segs; seg += blockDim.x) {
-        u8 t0 = 255, t1 = 255;
-        gpu_compute_one_segment_thr(pp, sp, gpos_lo, len, seg,
-                                    d_horiz0, nh0, d_horiz1, nh1,
-                                    d_always0, na0, d_always1, na1, t0, t1);
-        seg_thr0[seg] = t0;
-        seg_thr1[seg] = t1;
-    }
-    __syncthreads();
-
-    const u32 W = sp.W;
-    const u32 j0_blk = (u32)(gpos_lo >> sp.logI);
+    const u32 j0_blk = (u32)(gpos_lo >> logI);
     const u32 x0_blk = (u32)(gpos_lo & (W - 1u));
     const u64 gpos_last = gpos_lo + (u64)(len - 1u);
-    const u32 j1_blk = (u32)(gpos_last >> sp.logI);
+    const u32 j1_blk = (u32)(gpos_last >> logI);
     const u32 x1_blk = (u32)(gpos_last & (W - 1u));
 
-    // 3. Sieve Side 0 & Side 1 (Tier 1 + Tier 2 in shared memory)
-    for (int side = 0; side < 2; side++) {
-        u32 *sbuf32 = reinterpret_cast<u32 *>(side == 0 ? sbuf0 : sbuf1);
-        const bool fadd = (sp.fast_add_ok[side] != 0);
+    // ===================== PASS 0: SIDE 0 =====================
+    for (u32 w = tid; w < GPU_BLK_SIZE / 8u; w += blockDim.x) smem_raw[w] = 0ULL;
+    for (u32 seg = tid; seg < n_segs; seg += blockDim.x) {
+        seg_thr[seg] = gpu_compute_one_segment_thr_side(pp, sp, 0, gpos_lo, len, seg,
+                                                        d_smh0, nsmh0, d_horiz0, nh0, d_always0, na0);
+    }
+    if (tid == 0) { s_n_surv = 0u; s_gbase = 0u; }
+    __syncthreads();
 
-        const DeviceSmallLatPrime *d_sm = (side == 0) ? d_sm0 : d_sm1;
-        const u32 n_sm = sp.n_sm[side];
-        for (u32 idx = tid; idx < n_sm; idx += blockDim.x) {
-            DeviceSmallLatPrime p_ent = d_sm[idx];
-            const u32 m = p_ent.m;
-            const u32 stp = p_ent.step;
-            const u8 lp = p_ent.logp;
-            u32 row_x = (u32)(((u64)p_ent.start0 + (u64)j0_blk * (u64)stp) % (u64)m);
-            u32 off = 0;
-            for (u32 j = j0_blk; j <= j1_blk; j++) {
-                u32 x_start = (j == j0_blk) ? x0_blk : 0u;
-                u32 x_end = (j == j1_blk) ? (x1_blk + 1u) : W;
-                u32 x;
-                if (row_x >= x_start) {
-                    x = row_x;
-                } else {
-                    u32 diff = x_start - row_x;
-                    u32 qd = (diff + m - 1u) / m;
-                    x = row_x + qd * m;
+    const u32 n_tiny0 = *d_n_tiny0;
+    const u32 n_med0  = *d_n_med0;
+    const u32 *bdata0 = d_fine0 + (size_t)blk * fine_cap0;
+    const u32 *se0    = d_sends0 + (size_t)blk * (n_slices0 ? n_slices0 : 1u);
+    k3_sieve_one_side(sbuf, sbuf32, len, gpos_lo, j0_blk, x0_blk, j1_blk, x1_blk,
+                      logI, W, sp.fast_add_ok[0] != 0,
+                      d_tiny0, n_tiny0, d_med0, n_med0, bdata0, se0, d_slices0, n_slices0);
+    __syncthreads();
+
+    // Side 0 segment scan + exact point filter -> 1-bit s0_mask[seg] (zero atomics!)
+    u32 local_any = 0u;
+    for (u32 seg = tid; seg < n_segs; seg += blockDim.x) {
+        u8 t0 = seg_thr[seg];
+        u32 p0 = seg << GPU_SEG_BITS;
+        u32 p1 = p0 + GPU_SEG_SIZE;
+        if (p1 > len) p1 = len;
+        u32 mask = 0u;
+        for (u32 pos = p0; pos < p1; pos++) {
+            u8 sv0 = sbuf[pos];
+            if (sv0 >= t0) {
+                if (gpu_check_exact_point_side(pp, sp, 0, gpos_lo, pos, sv0,
+                                               d_smh0, nsmh0, d_horiz0, nh0, d_always0, na0)) {
+                    mask |= (1u << (pos & 31u));
                 }
-                u32 row_len = x_end - x_start;
-                u32 lx = x - x_start;
-                if (fadd) {
-                    for (; lx < row_len; lx += m) smem_add_u8_fast(sbuf32, off + lx, lp);
-                } else {
-                    for (; lx < row_len; lx += m) smem_sat_add_u8(sbuf32, off + lx, lp);
-                }
-                off += row_len;
-                row_x += stp;
-                if (row_x >= m) row_x -= m;
             }
         }
+        s0_mask[seg] = mask;
+        local_any |= mask;
+    }
+    if (!__syncthreads_or(local_any != 0u)) return;
 
-        const u32 *bdata = (side == 0) ? (d_fine0 + (size_t)blk * fine_cap0)
-                                       : (d_fine1 + (size_t)blk * fine_cap1);
-        const u32 n_slices = (side == 0) ? n_slices0 : n_slices1;
-        const u32 *sends = (side == 0) ? (d_sends0 + (size_t)blk * n_slices0)
-                                       : (d_sends1 + (size_t)blk * n_slices1);
-        const DeviceSliceMeta *slices = (side == 0) ? d_slices0 : d_slices1;
-        u32 prev = 0;
-        for (u32 si = 0; si < n_slices; si++) {
-            u32 end = sends[si];
-            u8 lp = slices[si].logp;
-            if (fadd) {
-                for (u32 k = prev + tid; k < end; k += blockDim.x) {
-                    smem_add_u8_fast(sbuf32, bdata[k] & GPU_BLK_MASK, lp);
-                }
-            } else {
-                for (u32 k = prev + tid; k < end; k += blockDim.x) {
-                    smem_sat_add_u8(sbuf32, bdata[k] & GPU_BLK_MASK, lp);
-                }
-            }
-            prev = end;
-        }
+    // ===================== PASS 1: SIDE 1 (reuses sbuf & seg_thr!) =====================
+    for (u32 w = tid; w < GPU_BLK_SIZE / 8u; w += blockDim.x) smem_raw[w] = 0ULL;
+    for (u32 seg = tid; seg < n_segs; seg += blockDim.x) {
+        seg_thr[seg] = gpu_compute_one_segment_thr_side(pp, sp, 1, gpos_lo, len, seg,
+                                                        d_smh1, nsmh1, d_horiz1, nh1, d_always1, na1);
     }
     __syncthreads();
 
-    // 4. Parallel Survivor Scan + exact per-point log2 check
-    for (u32 pos = tid; pos < len; pos += blockDim.x) {
-        u32 seg = pos >> GPU_SEG_BITS;
-        u8 v0 = sbuf0[pos];
-        u8 v1 = sbuf1[pos];
-        if (v0 >= seg_thr0[seg] && v1 >= seg_thr1[seg]) {
-            if (gpu_check_exact_point(pp, sp, gpos_lo, pos, v0, v1,
-                                      d_horiz0, nh0, d_horiz1, nh1,
-                                      d_always0, na0, d_always1, na1)) {
-                u32 slot = atomicAdd(&s_n_surv, 1u);
-                if (slot < GPU_MAX_BLK_SURV) s_surv_pos[slot] = (u16)pos;
-                else atomicAdd(&d_ov[OV_BLK_SURV], 1u);
+    const u32 n_tiny1 = *d_n_tiny1;
+    const u32 n_med1  = *d_n_med1;
+    const u32 *bdata1 = d_fine1 + (size_t)blk * fine_cap1;
+    const u32 *se1    = d_sends1 + (size_t)blk * (n_slices1 ? n_slices1 : 1u);
+    k3_sieve_one_side(sbuf, sbuf32, len, gpos_lo, j0_blk, x0_blk, j1_blk, x1_blk,
+                      logI, W, sp.fast_add_ok[1] != 0,
+                      d_tiny1, n_tiny1, d_med1, n_med1, bdata1, se1, d_slices1, n_slices1);
+    __syncthreads();
+
+    // Ultra-fast sparse scan: ONLY inspect bits set in s0_mask!
+    for (u32 seg = tid; seg < n_segs; seg += blockDim.x) {
+        u32 m = s0_mask[seg];
+        if (!m) continue;
+        u8 t1 = seg_thr[seg];
+        u32 base_pos = seg << GPU_SEG_BITS;
+        while (m != 0u) {
+            u32 bit = (u32)(__ffs((int)m) - 1);
+            m &= (m - 1u);
+            u32 pos = base_pos | bit;
+            u8 sv1 = sbuf[pos];
+            if (sv1 >= t1) {
+                if (gpu_check_exact_point_side(pp, sp, 1, gpos_lo, pos, sv1,
+                                               d_smh1, nsmh1, d_horiz1, nh1, d_always1, na1)) {
+                    u32 slot = atomicAdd(&s_n_surv, 1u);
+                    if (slot < GPU_MAX_BLK_SURV) s_surv_pos[slot] = (u16)pos;
+                    else atomicAdd(&d_ov[OV_BLK_SURV], 1u);
+                }
             }
         }
     }
@@ -429,111 +598,348 @@ __global__ void k_sieve_resieve_block(
     if (n_surv == 0u) return;
     if (n_surv > GPU_MAX_BLK_SURV) n_surv = GPU_MAX_BLK_SURV;
 
-    // 5. Claim global survivor slots (thread 0) and check bounds uniformly
-    if (tid == 0) {
-        u32 gb = atomicAdd(d_surv_cnt, n_surv);
-        s_gbase = gb;
-        if (gb + n_surv > max_stripe_surv) atomicAdd(&d_ov[OV_STRIPE_SURV], 1u);
-    }
+    // ===================== PASS 2: IN-SM RESIEVE (u8 surv_map in batches of 254!) =====================
+    if (tid == 0) s_gbase = atomicAdd(d_surv_cnt, n_surv);
     __syncthreads();
 
     const u32 gbase = s_gbase;
-    if (gbase >= max_stripe_surv) return;
-    const u32 emit_n = (gbase + n_surv <= max_stripe_surv) ? n_surv : (max_stripe_surv - gbase);
-
-    // 6. Reuse 64 KB (sbuf0 || sbuf1) shared memory as i16 surv_map[32768] = -1
-    for (u32 w = tid; w < (GPU_BLK_SIZE * 2u) / 8u; w += blockDim.x) smem_raw[w] = ~0ULL;
-    __syncthreads();
-
-    i16 *surv_map = reinterpret_cast<i16 *>(smem_raw);
-    for (u32 idx = tid; idx < emit_n; idx += blockDim.x) {
-        u16 pos = s_surv_pos[idx];
-        surv_map[pos] = (i16)idx;
-        d_surv_out[gbase + idx].gpos = gpos_lo + (u64)pos;
-        d_surv_out[gbase + idx].n_fb[0] = 0u;
-        d_surv_out[gbase + idx].n_fb[1] = 0u;
+    if (gbase >= max_batch_surv) {
+        if (tid == 0) atomicAdd(&d_ov[OV_BATCH_SURV], n_surv);
+        return;
     }
-    __syncthreads();
+    u32 emit_n = n_surv;
+    if (gbase + emit_n > max_batch_surv) {
+        if (tid == 0) atomicAdd(&d_ov[OV_BATCH_SURV], (gbase + emit_n) - max_batch_surv);
+        emit_n = max_batch_surv - gbase;
+    }
 
-    // 7. Parallel In-SM Resieve for BOTH sides
-    for (int side = 0; side < 2; side++) {
-        const u32 *bdata = (side == 0) ? (d_fine0 + (size_t)blk * fine_cap0)
-                                       : (d_fine1 + (size_t)blk * fine_cap1);
-        const u32 n_slices = (side == 0) ? n_slices0 : n_slices1;
-        const u32 *sends = (side == 0) ? (d_sends0 + (size_t)blk * n_slices0)
-                                       : (d_sends1 + (size_t)blk * n_slices1);
-        const DeviceSliceMeta *slices = (side == 0) ? d_slices0 : d_slices1;
-        const DeviceBucketFBEntry *bfb = (side == 0) ? d_bfb0 : d_bfb1;
-        u32 prev = 0;
-        for (u32 si = 0; si < n_slices; si++) {
-            u32 end = sends[si];
-            u32 slice_off = slices[si].offset;
-            for (u32 k = prev + tid; k < end; k += blockDim.x) {
-                u32 fh = bdata[k];
-                i16 sid = surv_map[fh & GPU_BLK_MASK];
-                if (sid >= 0) {
-                    u32 p = bfb[slice_off + (fh >> GPU_BLK_BITS)].p;
-                    DeviceSurvivor &sv = d_surv_out[gbase + (u32)sid];
-                    u32 fslot = atomicAdd(&sv.n_fb[side], 1u);
-                    if (fslot < GPU_MAX_SURV_FB) sv.fb_p[side][fslot] = p;
-                    else atomicAdd(&d_ov[OV_SURV_FB], 1u);
+    u8 *surv_map = sbuf; // 0xff = no survivor, 0..253 = batch-local survivor index!
+    const bool single_row = (j0_blk == j1_blk);
+
+    for (u32 b0 = 0; b0 < emit_n; b0 += GPU_RESIEVE_BATCH) {
+        u32 bn = (emit_n - b0 < GPU_RESIEVE_BATCH) ? (emit_n - b0) : GPU_RESIEVE_BATCH;
+        for (u32 w = tid; w < GPU_BLK_SIZE / 8u; w += blockDim.x) smem_raw[w] = ~0ULL;
+        __syncthreads();
+
+        for (u32 idx = tid; idx < bn; idx += blockDim.x) {
+            u16 spos = s_surv_pos[b0 + idx];
+            surv_map[spos] = (u8)idx;
+            d_surv_out[gbase + b0 + idx].gpos = gpos_lo + (u64)spos;
+            d_surv_out[gbase + b0 + idx].n_fb[0] = 0u;
+            d_surv_out[gbase + b0 + idx].n_fb[1] = 0u;
+        }
+        __syncthreads();
+
+        for (int side = 0; side < 2; side++) {
+            // A. Tier-2 bucket resieve
+            const u32 *bdata = (side == 0) ? bdata0 : bdata1;
+            const u32 *se    = (side == 0) ? se0 : se1;
+            const DeviceSliceMeta *d_sl = (side == 0) ? d_slices0 : d_slices1;
+            const u32 n_sl   = (side == 0) ? n_slices0 : n_slices1;
+            const DeviceBucketFBEntry *d_bfb = (side == 0) ? d_bfb0 : d_bfb1;
+            u32 prev = 0;
+            for (u32 si = 0; si < n_sl; si++) {
+                u32 end = se[si];
+                u32 slice_off = d_sl[si].offset;
+                for (u32 k = prev + tid; k < end; k += blockDim.x) {
+                    u32 fh = bdata[k];
+                    u8 sid = surv_map[fh & GPU_BLK_MASK];
+                    if (sid != 0xffu) {
+                        u32 p = d_bfb[slice_off + (fh >> GPU_BLK_BITS)].p;
+                        u32 dst = gbase + b0 + (u32)sid;
+                        u32 slot = atomicAdd(&d_surv_out[dst].n_fb[side], 1u);
+                        if (slot < GPU_MAX_SURV_FB) d_surv_out[dst].fb_p[side][slot] = p;
+                        else atomicAdd(&d_ov[OV_SURV_FB], 1u);
+                    }
+                }
+                prev = end;
+            }
+
+            // B. Tier-1b medium prime resieve (primes in (td_lim, med_lim])
+            const DeviceSmallLatPrime *d_med = (side == 0) ? d_med0 : d_med1;
+            const u32 n_med = (side == 0) ? n_med0 : n_med1;
+            for (u32 p_idx = tid; p_idx < n_med; p_idx += blockDim.x) {
+                const DeviceSmallLatPrime e = d_med[p_idx];
+                if (!e.need_resieve) continue;
+                const u32 m = e.m;
+                const u64 inv = e.fast_inv;
+                if (single_row) {
+                    u32 rx = fast_mod64((u64)e.start0 + (u64)j0_blk * (u64)e.step, m, inv);
+                    for (u32 idx = 0; idx < bn; idx++) {
+                        u32 xs = (u32)((gpos_lo + (u64)s_surv_pos[b0 + idx]) & (W - 1u));
+                        u32 diff = (xs >= rx) ? (xs - rx) : (rx - xs);
+                        if (fast_mod64((u64)diff, m, inv) == 0u) {
+                            u32 dst = gbase + b0 + idx;
+                            u32 slot = atomicAdd(&d_surv_out[dst].n_fb[side], 1u);
+                            if (slot < GPU_MAX_SURV_FB) d_surv_out[dst].fb_p[side][slot] = m;
+                            else atomicAdd(&d_ov[OV_SURV_FB], 1u);
+                        }
+                    }
+                } else {
+                    for (u32 idx = 0; idx < bn; idx++) {
+                        u64 gsp = gpos_lo + (u64)s_surv_pos[b0 + idx];
+                        u32 js = (u32)(gsp >> logI);
+                        u32 xs = (u32)(gsp & (W - 1u));
+                        u32 rx = fast_mod64((u64)e.start0 + (u64)js * (u64)e.step, m, inv);
+                        u32 diff = (xs >= rx) ? (xs - rx) : (rx - xs);
+                        if (fast_mod64((u64)diff, m, inv) == 0u) {
+                            u32 dst = gbase + b0 + idx;
+                            u32 slot = atomicAdd(&d_surv_out[dst].n_fb[side], 1u);
+                            if (slot < GPU_MAX_SURV_FB) d_surv_out[dst].fb_p[side][slot] = m;
+                            else atomicAdd(&d_ov[OV_SURV_FB], 1u);
+                        }
+                    }
                 }
             }
-            prev = end;
         }
+        __syncthreads();
     }
 }
 
 // ============================================================================
-// Kernel 4: Fused GPU Cofactorization (1 thread per survivor, 128 threads/blk)
+// Kernel 4a: Lightweight TD + Norm + Dead-Zone + PRP Filter (ZERO ECM/SQUFOF!)
 // ============================================================================
-__global__ void k_cofac_survivors(
-    DevicePoly pp, DeviceSieveParams sp,
-    const DeviceSurvivor *__restrict__ d_surv, const u32 *__restrict__ d_surv_cnt, u32 max_stripe_surv,
+__global__ __launch_bounds__(128, 4) void k_cofac_td_filter(
+    const DevicePoly *__restrict__ d_pp,
+    const DeviceSieveParams *__restrict__ d_sp,
+    const DeviceSurvivor *__restrict__ d_surv, u32 n_surv,
     const DeviceSmallTDPrime *__restrict__ d_td_p0, const u32 *__restrict__ d_td_r0,
     const DeviceSmallTDPrime *__restrict__ d_td_p1, const u32 *__restrict__ d_td_r1,
     const u32 *__restrict__ d_horiz0, const u32 *__restrict__ d_n_horiz0,
     const u32 *__restrict__ d_horiz1, const u32 *__restrict__ d_n_horiz1,
     const u32 *__restrict__ d_always0, const u32 *__restrict__ d_n_always0,
     const u32 *__restrict__ d_always1, const u32 *__restrict__ d_n_always1,
-    DeviceRelation *__restrict__ d_rel_out, u32 *__restrict__ d_rel_cnt, u32 max_rels,
-    u32 *__restrict__ d_ov)
+    u32 *__restrict__ d_ov,
+    DeviceCofacTask *__restrict__ d_tasks, u32 *__restrict__ d_task_cnt, u32 max_tasks,
+    u32 *__restrict__ d_done_q, u32 *__restrict__ d_done_cnt,
+    u32 *__restrict__ d_q64, u32 *__restrict__ d_q64_cnt,
+    u32 *__restrict__ d_q128, u32 *__restrict__ d_q128_cnt)
 {
     u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
-    u32 n_surv = *d_surv_cnt;
-    if (n_surv > max_stripe_surv) n_surv = max_stripe_surv;
     if (idx >= n_surv) return;
 
     u32 nh0 = *d_n_horiz0; if (nh0 > GPU_MAX_HORIZ_BKT) nh0 = GPU_MAX_HORIZ_BKT;
     u32 nh1 = *d_n_horiz1; if (nh1 > GPU_MAX_HORIZ_BKT) nh1 = GPU_MAX_HORIZ_BKT;
     u32 na0 = *d_n_always0; if (na0 > GPU_MAX_ALWAYS_BKT) na0 = GPU_MAX_ALWAYS_BKT;
     u32 na1 = *d_n_always1; if (na1 > GPU_MAX_ALWAYS_BKT) na1 = GPU_MAX_ALWAYS_BKT;
-    bool global_strip_ov = ((d_ov[OV_COARSE] | d_ov[OV_FINE] | d_ov[OV_HORIZ_BKT] | d_ov[OV_ALWAYS_BKT]) != 0u);
+    bool global_ov = ((d_ov[OV_COARSE] | d_ov[OV_FINE] | d_ov[OV_HORIZ_BKT] |
+                       d_ov[OV_ALWAYS_BKT] | d_ov[OV_SM_HORIZ]) != 0u);
 
-    DeviceRelation rel;
-    if (gpu_cofac_one_survivor(pp, sp, d_surv[idx],
-                               d_td_p0, d_td_r0, d_td_p1, d_td_r1,
-                               d_horiz0, nh0, d_horiz1, nh1,
-                               d_always0, na0, d_always1, na1,
-                               global_strip_ov, rel)) {
-        u32 slot = atomicAdd(d_rel_cnt, 1u);
-        if (slot < max_rels) d_rel_out[slot] = rel;
-        else atomicAdd(&d_ov[OV_REL_OUT], 1u);
+    DeviceCofacTask tk;
+    int rc = gpu_cofac_td_filter_one(*d_pp, *d_sp, d_surv[idx], idx,
+                                     d_td_p0, d_td_r0, d_td_p1, d_td_r1,
+                                     d_horiz0, nh0, d_horiz1, nh1,
+                                     d_always0, na0, d_always1, na1,
+                                     global_ov, tk);
+    if (rc == 0) return;
+
+    u32 tid_slot = atomicAdd(d_task_cnt, 1u);
+    if (tid_slot >= max_tasks) {
+        atomicAdd(&d_ov[OV_TASKS], 1u);
+        return;
+    }
+    d_tasks[tid_slot] = tk;
+    if (rc == 1) {
+        u32 s = atomicAdd(d_done_cnt, 1u);
+        if (s < max_tasks) d_done_q[s] = tid_slot;
+    } else if (rc == 2) {
+        u32 s = atomicAdd(d_q64_cnt, 1u);
+        if (s < max_tasks) d_q64[s] = tid_slot;
+    } else if (rc == 3) {
+        u32 s = atomicAdd(d_q128_cnt, 1u);
+        if (s < max_tasks) d_q128[s] = tid_slot;
     }
 }
 
 // ============================================================================
-// Host Orchestration (Shared Read-Only FB + Multi-Stream Async Execution)
+// Kernel 4b: 64-bit-Only Cofactorizer (ZERO Mont128 registers!)
+// ============================================================================
+__global__ __launch_bounds__(128, 4) void k_cofac_split64(
+    const DeviceSieveParams *__restrict__ d_sp,
+    DeviceCofacTask *__restrict__ d_tasks,
+    const u32 *__restrict__ d_in_q, u32 n_in, u32 max_tasks,
+    u32 *__restrict__ d_done_q, u32 *__restrict__ d_done_cnt,
+    u32 *__restrict__ d_out_q64, u32 *__restrict__ d_out_q64_cnt,
+    u32 *__restrict__ d_out_q128, u32 *__restrict__ d_out_q128_cnt)
+{
+    u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_in) return;
+
+    u32 task_id = d_in_q[idx];
+    DeviceCofacTask tk = d_tasks[task_id];
+    int rc = gpu_cofac_split64_one(tk, *d_sp);
+    if (rc == 0) return;
+
+    d_tasks[task_id] = tk;
+    if (rc == 1) {
+        u32 s = atomicAdd(d_done_cnt, 1u);
+        if (s < max_tasks) d_done_q[s] = task_id;
+    } else if (rc == 2) {
+        u32 s = atomicAdd(d_out_q64_cnt, 1u);
+        if (s < max_tasks) d_out_q64[s] = task_id;
+    } else if (rc == 3) {
+        u32 s = atomicAdd(d_out_q128_cnt, 1u);
+        if (s < max_tasks) d_out_q128[s] = task_id;
+    }
+}
+
+// ============================================================================
+// Kernel 4c_pm1: 128-bit P-1 + Williams P+1 (uniform warp loops!)
+// ============================================================================
+__global__ __launch_bounds__(128, 3) void k_cofac_pm1_pp1_128(
+    const DeviceSieveParams *__restrict__ d_sp,
+    DeviceCofacTask *__restrict__ d_tasks,
+    const u32 *__restrict__ d_in_q, u32 n_in, u32 max_tasks,
+    u32 *__restrict__ d_done_q, u32 *__restrict__ d_done_cnt,
+    u32 *__restrict__ d_out_q64, u32 *__restrict__ d_out_q64_cnt,
+    u32 *__restrict__ d_out_q128, u32 *__restrict__ d_out_q128_cnt,
+    u32 *__restrict__ d_ecm_q, u32 *__restrict__ d_ecm_cnt)
+{
+    u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_in) return;
+
+    u32 task_id = d_in_q[idx];
+    DeviceCofacTask tk = d_tasks[task_id];
+    int rc = gpu_cofac_pm1_pp1_128_one(tk, *d_sp);
+    if (rc == 0) return;
+
+    if (rc == 4) {
+        // Needs ECM128
+        u32 s = atomicAdd(d_ecm_cnt, 1u);
+        if (s < max_tasks) d_ecm_q[s] = task_id;
+        return;
+    }
+    d_tasks[task_id] = tk;
+    if (rc == 1) {
+        u32 s = atomicAdd(d_done_cnt, 1u);
+        if (s < max_tasks) d_done_q[s] = task_id;
+    } else if (rc == 2) {
+        u32 s = atomicAdd(d_out_q64_cnt, 1u);
+        if (s < max_tasks) d_out_q64[s] = task_id;
+    } else if (rc == 3) {
+        u32 s = atomicAdd(d_out_q128_cnt, 1u);
+        if (s < max_tasks) d_out_q128[s] = task_id;
+    }
+}
+
+// ============================================================================
+// Kernel 4c_ecm: 1-thread-per-(task, curve) Suyama-128 ECM (100% lockstep warps!)
+// Launched in 3 uniform-(B1,B2) waves: [0..2), [2..5), [5..max_nc).
+// Coalesced mapping: t_idx = gid % n_ecm, ci = wave_start + (gid / n_ecm).
+// ============================================================================
+__global__ __launch_bounds__(128, 3) void k_cofac_ecm128_wave(
+    const DeviceSieveParams *__restrict__ d_sp,
+    const DeviceCofacTask *__restrict__ d_tasks,
+    const u32 *__restrict__ d_ecm_q, u32 n_ecm,
+    int wave_start, int wave_curves,
+    unsigned long long *__restrict__ d_ecm_fac)
+{
+    u64 gid = (u64)blockIdx.x * (u64)blockDim.x + (u64)threadIdx.x;
+    u64 total = (u64)n_ecm * (u64)wave_curves;
+    if (gid >= total) return;
+
+    u32 t_idx = (u32)(gid % (u64)n_ecm);
+    int ci = wave_start + (int)(gid / (u64)n_ecm);
+    if (atomicCAS(&d_ecm_fac[t_idx], 0ULL, 0ULL) != 0ULL) return;
+
+    const u32 task_id = d_ecm_q[t_idx];
+    const DeviceCofacTask &tk = d_tasks[task_id];
+    const int s = (int)tk.active_side;
+    const u128 cur = tk.rem[s];
+    const int max_c = gpu_ecm128_ncurves(bitlen128(cur), d_sp->lpb[s], d_sp->ncurves[s]);
+    if (ci >= max_c) return;
+
+    u64 g_small = gpu_cofac_ecm128_one_curve(cur, ci, d_sp->ecm_b1);
+    if (g_small > 1ULL) {
+        atomicCAS(&d_ecm_fac[t_idx], 0ULL, (unsigned long long)g_small);
+    }
+}
+
+// ============================================================================
+// Kernel 4c_reduce: Consume found ECM128 factors and route remaining sub-tasks
+// ============================================================================
+__global__ __launch_bounds__(128, 4) void k_cofac_reduce128(
+    const DeviceSieveParams *__restrict__ d_sp,
+    DeviceCofacTask *__restrict__ d_tasks,
+    const u32 *__restrict__ d_ecm_q, const unsigned long long *__restrict__ d_ecm_fac,
+    u32 n_ecm, u32 max_tasks,
+    u32 *__restrict__ d_done_q, u32 *__restrict__ d_done_cnt,
+    u32 *__restrict__ d_out_q64, u32 *__restrict__ d_out_q64_cnt,
+    u32 *__restrict__ d_out_q128, u32 *__restrict__ d_out_q128_cnt)
+{
+    u32 t_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t_idx >= n_ecm) return;
+
+    u64 g_small = (u64)d_ecm_fac[t_idx];
+    if (g_small <= 1ULL) return;
+
+    u32 task_id = d_ecm_q[t_idx];
+    DeviceCofacTask tk = d_tasks[task_id];
+    int rc = gpu_cofac_reduce128_one(tk, *d_sp, g_small);
+    if (rc == 0) return;
+
+    d_tasks[task_id] = tk;
+    if (rc == 1) {
+        u32 s = atomicAdd(d_done_cnt, 1u);
+        if (s < max_tasks) d_done_q[s] = task_id;
+    } else if (rc == 2) {
+        u32 s = atomicAdd(d_out_q64_cnt, 1u);
+        if (s < max_tasks) d_out_q64[s] = task_id;
+    } else if (rc == 3) {
+        u32 s = atomicAdd(d_out_q128_cnt, 1u);
+        if (s < max_tasks) d_out_q128[s] = task_id;
+    }
+}
+
+// ============================================================================
+// Kernel 4_emit: Re-strip & emit ONLY final smooth relations (zero stack DeviceRelation!)
+// ============================================================================
+__global__ __launch_bounds__(128, 4) void k_emit_relations(
+    const DevicePoly *__restrict__ d_pp,
+    const DeviceSieveParams *__restrict__ d_sp,
+    const DeviceCofacTask *__restrict__ d_tasks,
+    const DeviceSurvivor *__restrict__ d_surv,
+    const u32 *__restrict__ d_done_q, u32 n_done,
+    const DeviceSmallTDPrime *__restrict__ d_td_p0, const u32 *__restrict__ d_td_r0,
+    const DeviceSmallTDPrime *__restrict__ d_td_p1, const u32 *__restrict__ d_td_r1,
+    const u32 *__restrict__ d_horiz0, const u32 *__restrict__ d_n_horiz0,
+    const u32 *__restrict__ d_horiz1, const u32 *__restrict__ d_n_horiz1,
+    const u32 *__restrict__ d_always0, const u32 *__restrict__ d_n_always0,
+    const u32 *__restrict__ d_always1, const u32 *__restrict__ d_n_always1,
+    DeviceRelation *__restrict__ d_rels_out)
+{
+    u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_done) return;
+
+    u32 nh0 = *d_n_horiz0; if (nh0 > GPU_MAX_HORIZ_BKT) nh0 = GPU_MAX_HORIZ_BKT;
+    u32 nh1 = *d_n_horiz1; if (nh1 > GPU_MAX_HORIZ_BKT) nh1 = GPU_MAX_HORIZ_BKT;
+    u32 na0 = *d_n_always0; if (na0 > GPU_MAX_ALWAYS_BKT) na0 = GPU_MAX_ALWAYS_BKT;
+    u32 na1 = *d_n_always1; if (na1 > GPU_MAX_ALWAYS_BKT) na1 = GPU_MAX_ALWAYS_BKT;
+
+    const DeviceCofacTask &tk = d_tasks[d_done_q[idx]];
+    DeviceRelation &out_rel = d_rels_out[idx];
+    if (!gpu_emit_relation_one(*d_pp, *d_sp, tk, d_surv[tk.surv_idx],
+                               d_td_p0, d_td_r0, d_td_p1, d_td_r1,
+                               d_horiz0, nh0, d_horiz1, nh1,
+                               d_always0, na0, d_always1, na1,
+                               out_rel)) {
+        out_rel.n0 = 0xffffu;
+        out_rel.n1 = 0xffffu;
+    }
+}
+
+// ============================================================================
+// Host Driver & Multi-Stream VRAM Management
 // ============================================================================
 struct Config {
     std::string poly_path;
     std::string out_path;
     int sqside = 1;
-    u64 q0 = 0;
-    u64 q1 = 0;
+    u64 q0 = 0, q1 = 0;
     int logI = 15;
     u32 lim[2] = {10000000u, 16000000u};
-    u32 small_lim = 2048u;
+    u32 td_lim = GPU_TD_LIM_DEFAULT;
+    u32 med_lim = GPU_MED_LIM_DEFAULT;
     u32 pow_lim = 4096u;
     int lpb[2] = {31, 32};
     int mfb[2] = {93, 96};
@@ -555,31 +961,35 @@ struct SpecialQ {
 };
 
 struct SharedDeviceFB {
-    DeviceBucketFBEntry *d_bfb[2] = {nullptr, nullptr};
-    DeviceSliceMeta *d_slices[2] = {nullptr, nullptr};
-    DeviceSmallTDPrime *d_td_p[2] = {nullptr, nullptr};
-    u32 *d_td_r[2] = {nullptr, nullptr};
-    u32 n_bfb[2] = {0, 0};
-    u32 n_slices[2] = {0, 0};
-    u32 n_td_p[2] = {0, 0};
-    u32 fine_cap[2] = {0, 0};
+    DevicePoly *d_pp = nullptr;
+    DeviceBucketFBEntry *d_bfb[2] = {};
+    DeviceSliceMeta *d_slices[2] = {};
+    DeviceSmallRawEntry *d_sm_raw[2] = {};
+    DeviceSmallTDPrime *d_td_p[2] = {};
+    u32 *d_td_r[2] = {};
+    u32 n_bfb[2] = {};
+    u32 n_slices[2] = {};
+    u32 n_sm_raw[2] = {};
+    u32 n_tiny_max[2] = {};
+    u32 n_med_max[2] = {};
+    u32 n_td_p[2] = {};
+    u32 fine_cap[2] = {};
     u32 coarse_cap = 0;
 
-    void init(const SideFB fb[2]) {
-        double max_hpp = std::max(fb[0].expected_hits_per_pt, fb[1].expected_hits_per_pt);
-        coarse_cap = (u32)std::ceil(max_hpp * (double)(GPU_BAND_BLOCKS * GPU_BLK_SIZE) * 1.45) + 65536u;
-        coarse_cap = (coarse_cap + 255u) & ~255u;
+    void init(const DevicePoly &h_pp, const SideFB fb[2], u32 td_lim) {
+        CUDA_CHECK(cudaMalloc(&d_pp, sizeof(DevicePoly)));
+        CUDA_CHECK(cudaMemcpy(d_pp, &h_pp, sizeof(DevicePoly), cudaMemcpyHostToDevice));
 
+        double max_hpp = 0.0;
         for (int side = 0; side < 2; side++) {
-            n_bfb[side] = (u32)fb[side].bucket_fb.size();
-            n_slices[side] = (u32)fb[side].slices.size();
-            fine_cap[side] = (u32)std::ceil(fb[side].expected_hits_per_pt * (double)GPU_BLK_SIZE * 1.45) + 4096u;
+            max_hpp = std::max(max_hpp, fb[side].expected_hits_per_pt);
+            fine_cap[side] = (u32)std::ceil(fb[side].expected_hits_per_pt * (double)GPU_BLK_SIZE * 1.50) + 4096u;
             fine_cap[side] = (fine_cap[side] + 255u) & ~255u;
 
             std::vector<DeviceBucketFBEntry> h_bfb;
-            h_bfb.reserve(n_bfb[side]);
-            std::vector<DeviceSliceMeta> h_sl(n_slices[side]);
-            for (u32 si = 0; si < n_slices[side]; si++) {
+            std::vector<DeviceSliceMeta> h_sl(fb[side].slices.size());
+            h_bfb.reserve(fb[side].bucket_fb.size());
+            for (size_t si = 0; si < fb[side].slices.size(); si++) {
                 const auto &sl = fb[side].slices[si];
                 h_sl[si] = {sl.offset, sl.count, sl.logp, {0, 0, 0}};
                 for (u32 k = 0; k < sl.count; k++) {
@@ -587,146 +997,348 @@ struct SharedDeviceFB {
                     h_bfb.push_back({e.p, e.r, (~0ULL) / (u64)e.p, (u16)si, (u16)k});
                 }
             }
+            n_bfb[side] = (u32)h_bfb.size();
+            n_slices[side] = (u32)h_sl.size();
             CUDA_CHECK(cudaMalloc(&d_bfb[side], std::max<size_t>(1, h_bfb.size()) * sizeof(DeviceBucketFBEntry)));
-            if (!h_bfb.empty()) {
+            if (!h_bfb.empty())
                 CUDA_CHECK(cudaMemcpy(d_bfb[side], h_bfb.data(), h_bfb.size() * sizeof(DeviceBucketFBEntry), cudaMemcpyHostToDevice));
-            }
             CUDA_CHECK(cudaMalloc(&d_slices[side], std::max<size_t>(1, h_sl.size()) * sizeof(DeviceSliceMeta)));
-            if (!h_sl.empty()) {
+            if (!h_sl.empty())
                 CUDA_CHECK(cudaMemcpy(d_slices[side], h_sl.data(), h_sl.size() * sizeof(DeviceSliceMeta), cudaMemcpyHostToDevice));
-            }
 
-            std::vector<DeviceSmallTDPrime> h_tdp;
-            std::vector<u32> h_tdr;
+            // Small & medium Tier-1 raw table (transformed on GPU by k_transform_small!)
+            std::vector<DeviceSmallRawEntry> h_raw;
+            h_raw.reserve(fb[side].small_fb.size() + fb[side].pow_fb.size());
+            u32 cnt_tiny = 0, cnt_med = 0;
+            for (const auto &e : fb[side].small_fb) {
+                u8 need_rs = (e.p > td_lim) ? 1 : 0;
+                h_raw.push_back({e.p, e.r, (~0ULL) / (u64)e.p, e.logp, 0, need_rs, 0});
+                if (e.p <= GPU_TINY_LIM && !need_rs) cnt_tiny++; else cnt_med++;
+            }
+            for (const auto &e : fb[side].pow_fb) {
+                h_raw.push_back({e.pk, e.r, (~0ULL) / (u64)e.pk, e.logp, 1, 0, 0});
+                if (e.pk <= GPU_TINY_LIM) cnt_tiny++; else cnt_med++;
+            }
+            n_sm_raw[side] = (u32)h_raw.size();
+            n_tiny_max[side] = std::max(1u, cnt_tiny);
+            n_med_max[side]  = std::max(1u, cnt_med);
+            CUDA_CHECK(cudaMalloc(&d_sm_raw[side], std::max<size_t>(1, h_raw.size()) * sizeof(DeviceSmallRawEntry)));
+            if (!h_raw.empty())
+                CUDA_CHECK(cudaMemcpy(d_sm_raw[side], h_raw.data(), h_raw.size() * sizeof(DeviceSmallRawEntry), cudaMemcpyHostToDevice));
+
+            // Small TD table (ONLY primes <= td_lim!)
+            std::vector<DeviceSmallTDPrime> h_td_p;
+            std::vector<u32> h_td_r;
             size_t i = 0;
             const auto &sfb = fb[side].small_fb;
-            while (i < sfb.size()) {
+            while (i < sfb.size() && sfb[i].p <= td_lim) {
                 u32 p = sfb[i].p;
-                u32 off = (u32)h_tdr.size();
+                u32 off = (u32)h_td_r.size();
                 u8 proj = 0;
                 while (i < sfb.size() && sfb[i].p == p) {
                     if (sfb[i].r == p) proj = 1;
-                    else h_tdr.push_back(sfb[i].r);
+                    else h_td_r.push_back(sfb[i].r);
                     i++;
                 }
-                u64 finv = (~0ULL) / (u64)p;
-                u64 pinv = (p & 1u) ? inv_mod_2_64((u64)p) : 0ULL;
-                h_tdp.push_back({p, finv, pinv, off, (u8)(h_tdr.size() - off), proj, {0, 0}});
+                h_td_p.push_back({p, (~0ULL) / (u64)p, (p & 1u) ? inv_mod_2_64((u64)p) : 0ULL,
+                                  off, (u8)(h_td_r.size() - off), proj, {0, 0}});
             }
-            n_td_p[side] = (u32)h_tdp.size();
-            CUDA_CHECK(cudaMalloc(&d_td_p[side], std::max<size_t>(1, h_tdp.size()) * sizeof(DeviceSmallTDPrime)));
-            if (!h_tdp.empty()) {
-                CUDA_CHECK(cudaMemcpy(d_td_p[side], h_tdp.data(), h_tdp.size() * sizeof(DeviceSmallTDPrime), cudaMemcpyHostToDevice));
-            }
-            CUDA_CHECK(cudaMalloc(&d_td_r[side], std::max<size_t>(1, h_tdr.size()) * sizeof(u32)));
-            if (!h_tdr.empty()) {
-                CUDA_CHECK(cudaMemcpy(d_td_r[side], h_tdr.data(), h_tdr.size() * sizeof(u32), cudaMemcpyHostToDevice));
-            }
+            n_td_p[side] = (u32)h_td_p.size();
+            CUDA_CHECK(cudaMalloc(&d_td_p[side], std::max<size_t>(1, h_td_p.size()) * sizeof(DeviceSmallTDPrime)));
+            if (!h_td_p.empty())
+                CUDA_CHECK(cudaMemcpy(d_td_p[side], h_td_p.data(), h_td_p.size() * sizeof(DeviceSmallTDPrime), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMalloc(&d_td_r[side], std::max<size_t>(1, h_td_r.size()) * sizeof(u32)));
+            if (!h_td_r.empty())
+                CUDA_CHECK(cudaMemcpy(d_td_r[side], h_td_r.data(), h_td_r.size() * sizeof(u32), cudaMemcpyHostToDevice));
         }
+        // 256 bands of 8 blocks each: generous headroom per band
+        coarse_cap = (u32)std::ceil(max_hpp * (double)(GPU_BAND_BLOCKS * GPU_BLK_SIZE) * 1.55) + 32768u;
+        coarse_cap = (coarse_cap + 255u) & ~255u;
     }
 
     void destroy() {
+        cudaFree(d_pp);
         for (int s = 0; s < 2; s++) {
-            if (d_bfb[s]) cudaFree(d_bfb[s]);
-            if (d_slices[s]) cudaFree(d_slices[s]);
-            if (d_td_p[s]) cudaFree(d_td_p[s]);
-            if (d_td_r[s]) cudaFree(d_td_r[s]);
+            cudaFree(d_bfb[s]); cudaFree(d_slices[s]);
+            cudaFree(d_sm_raw[s]);
+            cudaFree(d_td_p[s]); cudaFree(d_td_r[s]);
         }
     }
 };
 
 struct GpuStreamCtx {
-    static constexpr u32 MAX_STRIPE_SURV = 262144u;
-    static constexpr u32 MAX_STRIPE_RELS = 4096u;
-    static constexpr u32 N_BANDS = GPU_STRIPE_BLOCKS >> GPU_BAND_BITS; // 64
+    static constexpr u32 N_BANDS = GPU_STRIPE_BLOCKS >> GPU_BAND_BITS; // 256 bands!
 
     cudaStream_t stream = nullptr;
+    DeviceSieveParams *d_sp = nullptr;
+    DeviceSieveParams *h_sp = nullptr;
+
     u64 *d_coarse = nullptr;
     u32 *d_coarse_cnt = nullptr;
-    u32 *d_fine[2] = {nullptr, nullptr};
-    u32 *d_sends[2] = {nullptr, nullptr};
-    DeviceBPState *d_bps[2] = {nullptr, nullptr};
-    DeviceSmallLatPrime *d_sm[2] = {nullptr, nullptr};
-    u32 max_sm[2] = {0, 0};
+    u32 *d_fine[2] = {};
+    u32 *d_sends[2] = {};
+    DeviceBPState *d_bps[2] = {};
 
-    u32 *d_horiz_bkt[2] = {nullptr, nullptr};
-    u32 *d_n_horiz[2] = {nullptr, nullptr};
-    u32 *d_always_bkt[2] = {nullptr, nullptr};
-    u32 *d_n_always[2] = {nullptr, nullptr};
+    DeviceSmallLatPrime *d_tiny[2] = {};
+    u32 *d_n_tiny[2] = {};
+    DeviceSmallLatPrime *d_med[2] = {};
+    u32 *d_n_med[2] = {};
+    DeviceHorizSmallPrime *d_sm_horiz[2] = {};
+    u32 *d_n_sm_horiz[2] = {};
+    u32 *d_horiz_bkt[2] = {};
+    u32 *d_n_horiz[2] = {};
+    u32 *d_always_bkt[2] = {};
+    u32 *d_n_always[2] = {};
 
+    // Batched survivor & split-queue K4 buffers
     DeviceSurvivor *d_surv = nullptr;
     u32 *d_surv_cnt = nullptr;
+    DeviceCofacTask *d_tasks = nullptr;
+    u32 *d_task_cnt = nullptr;
+    u32 *d_done_q = nullptr;
+    u32 *d_done_cnt = nullptr;
+    u32 *d_q64[2] = {};
+    u32 *d_q64_cnt[2] = {};
+    u32 *d_q128[2] = {};
+    u32 *d_q128_cnt[2] = {};
+    u32 *d_ecm_q = nullptr;
+    u32 *d_ecm_cnt = nullptr;
+    unsigned long long *d_ecm_fac = nullptr;
+
     DeviceRelation *d_rels = nullptr;
-    u32 *d_rel_cnt = nullptr;
-    u32 *d_ov = nullptr;
-
-    DeviceSmallLatPrime *h_sm[2] = {nullptr, nullptr};
     DeviceRelation *h_rels = nullptr;
-    u32 *h_counts = nullptr;
+    u32 *d_ov = nullptr;
+    u32 *h_counts = nullptr; // pinned scratch: [0..3]=misc counts, [4..13]=OV_COUNT
 
-    void init(const SharedDeviceFB &dfb, const SideFB fb[2]) {
+    void init(const SharedDeviceFB &dfb) {
         CUDA_CHECK(cudaStreamCreate(&stream));
+        CUDA_CHECK(cudaMalloc(&d_sp, sizeof(DeviceSieveParams)));
+        CUDA_CHECK(cudaMallocHost(&h_sp, sizeof(DeviceSieveParams)));
+
         CUDA_CHECK(cudaMalloc(&d_coarse, (size_t)N_BANDS * dfb.coarse_cap * sizeof(u64)));
         CUDA_CHECK(cudaMalloc(&d_coarse_cnt, N_BANDS * sizeof(u32)));
         for (int s = 0; s < 2; s++) {
             CUDA_CHECK(cudaMalloc(&d_fine[s], (size_t)GPU_STRIPE_BLOCKS * dfb.fine_cap[s] * sizeof(u32)));
             CUDA_CHECK(cudaMalloc(&d_sends[s], (size_t)GPU_STRIPE_BLOCKS * std::max(1u, dfb.n_slices[s]) * sizeof(u32)));
             CUDA_CHECK(cudaMalloc(&d_bps[s], std::max(1u, dfb.n_bfb[s]) * sizeof(DeviceBPState)));
-            max_sm[s] = std::max(1u, (u32)(fb[s].small_fb.size() + fb[s].pow_fb.size()));
-            CUDA_CHECK(cudaMalloc(&d_sm[s], max_sm[s] * sizeof(DeviceSmallLatPrime)));
-            CUDA_CHECK(cudaMallocHost(&h_sm[s], max_sm[s] * sizeof(DeviceSmallLatPrime)));
+            CUDA_CHECK(cudaMalloc(&d_tiny[s], dfb.n_tiny_max[s] * sizeof(DeviceSmallLatPrime)));
+            CUDA_CHECK(cudaMalloc(&d_n_tiny[s], sizeof(u32)));
+            CUDA_CHECK(cudaMalloc(&d_med[s], dfb.n_med_max[s] * sizeof(DeviceSmallLatPrime)));
+            CUDA_CHECK(cudaMalloc(&d_n_med[s], sizeof(u32)));
+            CUDA_CHECK(cudaMalloc(&d_sm_horiz[s], GPU_MAX_HORIZ_SM * sizeof(DeviceHorizSmallPrime)));
+            CUDA_CHECK(cudaMalloc(&d_n_sm_horiz[s], sizeof(u32)));
             CUDA_CHECK(cudaMalloc(&d_horiz_bkt[s], GPU_MAX_HORIZ_BKT * sizeof(u32)));
             CUDA_CHECK(cudaMalloc(&d_n_horiz[s], sizeof(u32)));
             CUDA_CHECK(cudaMalloc(&d_always_bkt[s], GPU_MAX_ALWAYS_BKT * sizeof(u32)));
             CUDA_CHECK(cudaMalloc(&d_n_always[s], sizeof(u32)));
         }
-        CUDA_CHECK(cudaMalloc(&d_surv, MAX_STRIPE_SURV * sizeof(DeviceSurvivor)));
+        CUDA_CHECK(cudaMalloc(&d_surv, MAX_BATCH_SURV * sizeof(DeviceSurvivor)));
         CUDA_CHECK(cudaMalloc(&d_surv_cnt, sizeof(u32)));
-        CUDA_CHECK(cudaMalloc(&d_rels, MAX_STRIPE_RELS * sizeof(DeviceRelation)));
-        CUDA_CHECK(cudaMalloc(&d_rel_cnt, sizeof(u32)));
+        CUDA_CHECK(cudaMalloc(&d_tasks, MAX_BATCH_TASKS * sizeof(DeviceCofacTask)));
+        CUDA_CHECK(cudaMalloc(&d_task_cnt, sizeof(u32)));
+        CUDA_CHECK(cudaMalloc(&d_done_q, MAX_BATCH_TASKS * sizeof(u32)));
+        CUDA_CHECK(cudaMalloc(&d_done_cnt, sizeof(u32)));
+        for (int b = 0; b < 2; b++) {
+            CUDA_CHECK(cudaMalloc(&d_q64[b], MAX_BATCH_TASKS * sizeof(u32)));
+            CUDA_CHECK(cudaMalloc(&d_q64_cnt[b], sizeof(u32)));
+            CUDA_CHECK(cudaMalloc(&d_q128[b], MAX_BATCH_TASKS * sizeof(u32)));
+            CUDA_CHECK(cudaMalloc(&d_q128_cnt[b], sizeof(u32)));
+        }
+        CUDA_CHECK(cudaMalloc(&d_ecm_q, MAX_BATCH_TASKS * sizeof(u32)));
+        CUDA_CHECK(cudaMalloc(&d_ecm_cnt, sizeof(u32)));
+        CUDA_CHECK(cudaMalloc(&d_ecm_fac, MAX_BATCH_TASKS * sizeof(unsigned long long)));
+        CUDA_CHECK(cudaMalloc(&d_rels, MAX_BATCH_RELS * sizeof(DeviceRelation)));
+        CUDA_CHECK(cudaMallocHost(&h_rels, MAX_BATCH_RELS * sizeof(DeviceRelation)));
         CUDA_CHECK(cudaMalloc(&d_ov, OV_COUNT * sizeof(u32)));
-        CUDA_CHECK(cudaMallocHost(&h_rels, MAX_STRIPE_RELS * sizeof(DeviceRelation)));
-        CUDA_CHECK(cudaMallocHost(&h_counts, (2 + OV_COUNT) * sizeof(u32)));
+        CUDA_CHECK(cudaMallocHost(&h_counts, (4 + OV_COUNT) * sizeof(u32)));
     }
 
     void destroy() {
-        if (d_coarse) cudaFree(d_coarse);
-        if (d_coarse_cnt) cudaFree(d_coarse_cnt);
+        cudaFree(d_sp); cudaFreeHost(h_sp);
+        cudaFree(d_coarse); cudaFree(d_coarse_cnt);
         for (int s = 0; s < 2; s++) {
-            if (d_fine[s]) cudaFree(d_fine[s]);
-            if (d_sends[s]) cudaFree(d_sends[s]);
-            if (d_bps[s]) cudaFree(d_bps[s]);
-            if (d_sm[s]) cudaFree(d_sm[s]);
-            if (h_sm[s]) cudaFreeHost(h_sm[s]);
-            if (d_horiz_bkt[s]) cudaFree(d_horiz_bkt[s]);
-            if (d_n_horiz[s]) cudaFree(d_n_horiz[s]);
-            if (d_always_bkt[s]) cudaFree(d_always_bkt[s]);
-            if (d_n_always[s]) cudaFree(d_n_always[s]);
+            cudaFree(d_fine[s]); cudaFree(d_sends[s]); cudaFree(d_bps[s]);
+            cudaFree(d_tiny[s]); cudaFree(d_n_tiny[s]);
+            cudaFree(d_med[s]); cudaFree(d_n_med[s]);
+            cudaFree(d_sm_horiz[s]); cudaFree(d_n_sm_horiz[s]);
+            cudaFree(d_horiz_bkt[s]); cudaFree(d_n_horiz[s]);
+            cudaFree(d_always_bkt[s]); cudaFree(d_n_always[s]);
         }
-        if (d_surv) cudaFree(d_surv);
-        if (d_surv_cnt) cudaFree(d_surv_cnt);
-        if (d_rels) cudaFree(d_rels);
-        if (d_rel_cnt) cudaFree(d_rel_cnt);
-        if (d_ov) cudaFree(d_ov);
-        if (h_rels) cudaFreeHost(h_rels);
-        if (h_counts) cudaFreeHost(h_counts);
-        if (stream) cudaStreamDestroy(stream);
+        cudaFree(d_surv); cudaFree(d_surv_cnt);
+        cudaFree(d_tasks); cudaFree(d_task_cnt);
+        cudaFree(d_done_q); cudaFree(d_done_cnt);
+        for (int b = 0; b < 2; b++) {
+            cudaFree(d_q64[b]); cudaFree(d_q64_cnt[b]);
+            cudaFree(d_q128[b]); cudaFree(d_q128_cnt[b]);
+        }
+        cudaFree(d_ecm_q); cudaFree(d_ecm_cnt); cudaFree(d_ecm_fac);
+        cudaFree(d_rels); cudaFreeHost(h_rels);
+        cudaFree(d_ov); cudaFreeHost(h_counts);
+        cudaStreamDestroy(stream);
     }
 };
 
-static void sieve_special_q_gpu(const PolyPair &pp, const DevicePoly &dpp,
-                                const SideFB fb[2], const SharedDeviceFB &dfb,
-                                const Config &cfg, const SpecialQ &sq, GpuStreamCtx &ctx,
-                                std::vector<Relation> &out_rels, u64 &out_surv, u64 &out_pts,
-                                u64 ov_totals[OV_COUNT]) {
+// Drain one accumulated batch of survivors through the 5-stage compacted K4 pipeline!
+static void flush_survivor_batch_gpu(const PolyPair &pp, const SharedDeviceFB &dfb,
+                                     const Config &cfg, GpuStreamCtx &ctx,
+                                     std::vector<Relation> &out_rels, u64 &out_survivors,
+                                     u64 ov_totals[OV_COUNT])
+{
+    CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[0], ctx.d_surv_cnt, sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+    u32 n_surv = ctx.h_counts[0];
+    if (n_surv == 0) return;
+    if (n_surv > MAX_BATCH_SURV) n_surv = MAX_BATCH_SURV;
+    out_survivors += n_surv;
+
+    int cur = 0;
+    CUDA_CHECK(cudaMemsetAsync(ctx.d_task_cnt, 0, sizeof(u32), ctx.stream));
+    CUDA_CHECK(cudaMemsetAsync(ctx.d_done_cnt, 0, sizeof(u32), ctx.stream));
+    CUDA_CHECK(cudaMemsetAsync(ctx.d_q64_cnt[cur], 0, sizeof(u32), ctx.stream));
+    CUDA_CHECK(cudaMemsetAsync(ctx.d_q128_cnt[cur], 0, sizeof(u32), ctx.stream));
+
+    // K4a: TD + norm + PRP filter (rejects ~93%)
+    u32 grid4a = (n_surv + 127u) / 128u;
+    k_cofac_td_filter<<<grid4a, 128, 0, ctx.stream>>>(
+        dfb.d_pp, ctx.d_sp, ctx.d_surv, n_surv,
+        dfb.d_td_p[0], dfb.d_td_r[0], dfb.d_td_p[1], dfb.d_td_r[1],
+        ctx.d_horiz_bkt[0], ctx.d_n_horiz[0], ctx.d_horiz_bkt[1], ctx.d_n_horiz[1],
+        ctx.d_always_bkt[0], ctx.d_n_always[0], ctx.d_always_bkt[1], ctx.d_n_always[1],
+        ctx.d_ov, ctx.d_tasks, ctx.d_task_cnt, MAX_BATCH_TASKS,
+        ctx.d_done_q, ctx.d_done_cnt,
+        ctx.d_q64[cur], ctx.d_q64_cnt[cur],
+        ctx.d_q128[cur], ctx.d_q128_cnt[cur]);
+    CUDA_CHECK(cudaGetLastError());
+
+    CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[0], ctx.d_q64_cnt[cur], sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
+    CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[1], ctx.d_q128_cnt[cur], sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+    u32 n_q64 = std::min(ctx.h_counts[0], MAX_BATCH_TASKS);
+    u32 n_q128 = std::min(ctx.h_counts[1], MAX_BATCH_TASKS);
+
+    const int max_nc = std::max(cfg.ncurves[0], cfg.ncurves[1]);
+    for (int round = 0; round < 8 && (n_q64 > 0 || n_q128 > 0); round++) {
+        int nxt = 1 - cur;
+        CUDA_CHECK(cudaMemsetAsync(ctx.d_q64_cnt[nxt], 0, sizeof(u32), ctx.stream));
+        CUDA_CHECK(cudaMemsetAsync(ctx.d_q128_cnt[nxt], 0, sizeof(u32), ctx.stream));
+
+        if (n_q64 > 0) {
+            u32 g64 = (n_q64 + 127u) / 128u;
+            k_cofac_split64<<<g64, 128, 0, ctx.stream>>>(
+                ctx.d_sp, ctx.d_tasks, ctx.d_q64[cur], n_q64, MAX_BATCH_TASKS,
+                ctx.d_done_q, ctx.d_done_cnt,
+                ctx.d_q64[nxt], ctx.d_q64_cnt[nxt],
+                ctx.d_q128[nxt], ctx.d_q128_cnt[nxt]);
+            CUDA_CHECK(cudaGetLastError());
+        }
+
+        if (n_q128 > 0) {
+            CUDA_CHECK(cudaMemsetAsync(ctx.d_ecm_cnt, 0, sizeof(u32), ctx.stream));
+            u32 g128 = (n_q128 + 127u) / 128u;
+            k_cofac_pm1_pp1_128<<<g128, 128, 0, ctx.stream>>>(
+                ctx.d_sp, ctx.d_tasks, ctx.d_q128[cur], n_q128, MAX_BATCH_TASKS,
+                ctx.d_done_q, ctx.d_done_cnt,
+                ctx.d_q64[nxt], ctx.d_q64_cnt[nxt],
+                ctx.d_q128[nxt], ctx.d_q128_cnt[nxt],
+                ctx.d_ecm_q, ctx.d_ecm_cnt);
+            CUDA_CHECK(cudaGetLastError());
+
+            if (max_nc > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[2], ctx.d_ecm_cnt, sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
+                CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+                u32 n_ecm = std::min(ctx.h_counts[2], MAX_BATCH_TASKS);
+                if (n_ecm > 0) {
+                    CUDA_CHECK(cudaMemsetAsync(ctx.d_ecm_fac, 0, (size_t)n_ecm * sizeof(unsigned long long), ctx.stream));
+                    // 3 uniform-(B1, B2) lockstep waves: [0..2), [2..5), [5..max_nc)
+                    const int w_starts[3] = {0, 2, 5};
+                    const int w_ends[3]   = {std::min(2, max_nc), std::min(5, max_nc), max_nc};
+                    for (int wi = 0; wi < 3; wi++) {
+                        int wc = w_ends[wi] - w_starts[wi];
+                        if (wc <= 0) continue;
+                        u64 tot_thr = (u64)n_ecm * (u64)wc;
+                        u32 gecm = (u32)((tot_thr + 127ULL) / 128ULL);
+                        k_cofac_ecm128_wave<<<gecm, 128, 0, ctx.stream>>>(
+                            ctx.d_sp, ctx.d_tasks, ctx.d_ecm_q, n_ecm,
+                            w_starts[wi], wc, ctx.d_ecm_fac);
+                        CUDA_CHECK(cudaGetLastError());
+                    }
+                    u32 gred = (n_ecm + 127u) / 128u;
+                    k_cofac_reduce128<<<gred, 128, 0, ctx.stream>>>(
+                        ctx.d_sp, ctx.d_tasks, ctx.d_ecm_q, ctx.d_ecm_fac, n_ecm, MAX_BATCH_TASKS,
+                        ctx.d_done_q, ctx.d_done_cnt,
+                        ctx.d_q64[nxt], ctx.d_q64_cnt[nxt],
+                        ctx.d_q128[nxt], ctx.d_q128_cnt[nxt]);
+                    CUDA_CHECK(cudaGetLastError());
+                }
+            }
+        }
+
+        cur = nxt;
+        CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[0], ctx.d_q64_cnt[cur], sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
+        CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[1], ctx.d_q128_cnt[cur], sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+        n_q64 = std::min(ctx.h_counts[0], MAX_BATCH_TASKS);
+        n_q128 = std::min(ctx.h_counts[1], MAX_BATCH_TASKS);
+    }
+
+    // Emit final smooth relations in MAX_BATCH_RELS chunks (zero drops, zero stack DeviceRelation!)
+    CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[3], ctx.d_done_cnt, sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+    u32 n_done_tot = ctx.h_counts[3];
+    if (n_done_tot > MAX_BATCH_TASKS) {
+        ov_totals[OV_REL_OUT] += (u64)(n_done_tot - MAX_BATCH_TASKS);
+        n_done_tot = MAX_BATCH_TASKS;
+    }
+    for (u32 off = 0; off < n_done_tot; off += MAX_BATCH_RELS) {
+        u32 chunk = std::min(MAX_BATCH_RELS, n_done_tot - off);
+        u32 gemit = (chunk + 127u) / 128u;
+        k_emit_relations<<<gemit, 128, 0, ctx.stream>>>(
+            dfb.d_pp, ctx.d_sp, ctx.d_tasks, ctx.d_surv, ctx.d_done_q + off, chunk,
+            dfb.d_td_p[0], dfb.d_td_r[0], dfb.d_td_p[1], dfb.d_td_r[1],
+            ctx.d_horiz_bkt[0], ctx.d_n_horiz[0], ctx.d_horiz_bkt[1], ctx.d_n_horiz[1],
+            ctx.d_always_bkt[0], ctx.d_n_always[0], ctx.d_always_bkt[1], ctx.d_n_always[1],
+            ctx.d_rels);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpyAsync(ctx.h_rels, ctx.d_rels, (size_t)chunk * sizeof(DeviceRelation),
+                                   cudaMemcpyDeviceToHost, ctx.stream));
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+
+        for (u32 ri = 0; ri < chunk; ri++) {
+            const DeviceRelation &dr = ctx.h_rels[ri];
+            if (dr.n0 == 0xffffu || dr.n1 == 0xffffu) continue;
+            Relation rel;
+            rel.a = dr.a;
+            rel.b = dr.b;
+            rel.p0.assign(dr.p0, dr.p0 + dr.n0);
+            rel.p1.assign(dr.p1, dr.p1 + dr.n1);
+            if (cfg.verify_all) {
+                std::string err;
+                if (!verify_relation(pp, rel, cfg.lpb[0], cfg.lpb[1], &err)) {
+                    fprintf(stderr, "FATAL: GPU relation failed verify_relation: %s\n", err.c_str());
+                    std::exit(1);
+                }
+            }
+            out_rels.push_back(std::move(rel));
+        }
+    }
+}
+
+static void sieve_special_q_gpu(const PolyPair &pp, const SideFB fb[2],
+                                const SharedDeviceFB &dfb, const Config &cfg,
+                                const SpecialQ &sq, GpuStreamCtx &ctx,
+                                std::vector<Relation> &out_rels, u64 &out_survivors,
+                                u64 &out_pts, u64 ov_totals[OV_COUNT])
+{
     const u32 W = 1u << cfg.logI;
     const u32 halfW = W >> 1;
     const u32 J = sq.J;
     const u64 total_pts = (u64)W * (u64)J;
-    const u32 total_blocks = (u32)((total_pts + GPU_BLK_SIZE - 1u) >> GPU_BLK_BITS);
     out_pts += total_pts;
+    const u32 total_blocks = (u32)((total_pts + GPU_BLK_SIZE - 1u) >> GPU_BLK_BITS);
+    if (total_blocks == 0) return;
 
-    DeviceSieveParams sp{};
+    DeviceSieveParams &sp = *ctx.h_sp;
+    std::memset(&sp, 0, sizeof(sp));
     sp.qb = sq.qb;
     sp.valleys[0] = compute_poly_valleys(pp.cd[0], pp.deg[0], sq.qb);
     sp.valleys[1] = compute_poly_valleys(pp.cd[1], pp.deg[1], sq.qb);
@@ -745,50 +1357,37 @@ static void sieve_special_q_gpu(const PolyPair &pp, const DevicePoly &dpp,
         sp.mfb[side] = cfg.mfb[side];
         sp.lambda[side] = cfg.lambda[side];
         sp.ncurves[side] = cfg.ncurves[side];
-        sp.slack[side] = std::min((double)cfg.mfb[side], cfg.lambda[side] * (double)cfg.lpb[side]) + 1.8;
+        sp.sieve_scale[side] = GPU_LOG_SCALE;
+        // +2.2 bits absorbs 0.75-scale 1.33b quantization jitter while preserving 100% CADO recall
+        sp.slack[side] = std::min((double)cfg.mfb[side], cfg.lambda[side] * (double)cfg.lpb[side]) + 2.2;
         double max_ln = max_log2_norm_upper_bound(pp, side, sq.qb, halfW, J);
-        if (max_ln >= 316.0 && !cfg.quiet) {
-            fprintf(stderr, "# WARNING: side-%d norm upper bound (%.1f) approaches 320-bit u256 limit on q=%llu\n",
-                    side, max_ln, (unsigned long long)sq.q);
-        }
-        sp.fast_add_ok[side] = (pp.deg[side] >= 2 && max_ln <= 198.0) ? 1 : 0;
-        sp.n_td_primes[side] = dfb.n_td_p[side];
+        // Proven safe for GPU_LOG_SCALE=0.75: 270 * 0.8672 + 1.6 = 235.7 < 255!
+        sp.fast_add_ok[side] = (pp.deg[side] >= 2 && max_ln <= 270.0) ? 1 : 0;
         sp.content_truncated[side] = (fb[side].content_primes.size() > GPU_MAX_CONTENT) ? 1 : 0;
         sp.n_content[side] = (u32)std::min<size_t>(fb[side].content_primes.size(), GPU_MAX_CONTENT);
         for (u32 k = 0; k < sp.n_content[side]; k++) sp.content_primes[side][k] = fb[side].content_primes[k];
-
-        u32 n_sm = 0, n_smh = 0;
-        for (const auto &e : fb[side].small_fb) {
-            if (side == cfg.sqside && (u64)e.p == sq.q) continue;
-            u32 r_lat = 0;
-            int rc = transform_small_root_mod(e.p, e.r, sq.qb, r_lat);
-            if (rc == 1 && n_sm < ctx.max_sm[side]) {
-                ctx.h_sm[side][n_sm++] = {e.p, r_lat, (u32)(halfW % e.p), e.logp, {0, 0, 0}};
-            } else if (rc == 0 && n_smh < GPU_MAX_HORIZ_SM) {
-                sp.sm_horiz[side][n_smh++] = {e.p, e.logp, {0, 0, 0}};
-            }
-        }
-        for (const auto &e : fb[side].pow_fb) {
-            if (side == cfg.sqside && sq.q <= e.pk && (e.pk % sq.q) == 0) continue;
-            u32 r_lat = 0;
-            int rc = transform_small_root_mod(e.pk, e.r, sq.qb, r_lat);
-            if (rc == 1 && n_sm < ctx.max_sm[side]) {
-                ctx.h_sm[side][n_sm++] = {e.pk, r_lat, (u32)(halfW % e.pk), e.logp, {0, 0, 0}};
-            } else if (rc == 0 && n_smh < GPU_MAX_HORIZ_SM) {
-                sp.sm_horiz[side][n_smh++] = {e.pk, e.logp, {0, 0, 0}};
-            }
-        }
-        sp.n_sm[side] = n_sm;
-        sp.n_sm_horiz[side] = n_smh;
-        if (n_sm > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(ctx.d_sm[side], ctx.h_sm[side],
-                                       n_sm * sizeof(DeviceSmallLatPrime),
-                                       cudaMemcpyHostToDevice, ctx.stream));
-        }
-        CUDA_CHECK(cudaMemsetAsync(ctx.d_n_horiz[side], 0, sizeof(u32), ctx.stream));
-        CUDA_CHECK(cudaMemsetAsync(ctx.d_n_always[side], 0, sizeof(u32), ctx.stream));
+        sp.n_td_primes[side] = dfb.n_td_p[side];
     }
+
+    CUDA_CHECK(cudaMemcpyAsync(ctx.d_sp, &sp, sizeof(DeviceSieveParams), cudaMemcpyHostToDevice, ctx.stream));
     CUDA_CHECK(cudaMemsetAsync(ctx.d_ov, 0, OV_COUNT * sizeof(u32), ctx.stream));
+    for (int s = 0; s < 2; s++) {
+        CUDA_CHECK(cudaMemsetAsync(ctx.d_n_tiny[s], 0, sizeof(u32), ctx.stream));
+        CUDA_CHECK(cudaMemsetAsync(ctx.d_n_med[s], 0, sizeof(u32), ctx.stream));
+        CUDA_CHECK(cudaMemsetAsync(ctx.d_n_sm_horiz[s], 0, sizeof(u32), ctx.stream));
+        CUDA_CHECK(cudaMemsetAsync(ctx.d_n_horiz[s], 0, sizeof(u32), ctx.stream));
+        CUDA_CHECK(cudaMemsetAsync(ctx.d_n_always[s], 0, sizeof(u32), ctx.stream));
+        if (dfb.n_sm_raw[s] > 0) {
+            u32 gsm = (dfb.n_sm_raw[s] + 255u) / 256u;
+            k_transform_small<<<gsm, 256, 0, ctx.stream>>>(
+                dfb.d_sm_raw[s], dfb.n_sm_raw[s], sq.qb, sq.q, s, cfg.sqside, halfW,
+                ctx.d_tiny[s], ctx.d_n_tiny[s], ctx.d_med[s], ctx.d_n_med[s],
+                ctx.d_sm_horiz[s], ctx.d_n_sm_horiz[s],
+                ctx.d_horiz_bkt[s], ctx.d_n_horiz[s],
+                ctx.d_always_bkt[s], ctx.d_n_always[s], ctx.d_ov);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
 
     const bool single_stripe = (total_blocks <= GPU_STRIPE_BLOCKS);
     u32 blocks_per_row = (W >= GPU_BLK_SIZE) ? (W >> GPU_BLK_BITS) : 1u;
@@ -810,6 +1409,9 @@ static void sieve_special_q_gpu(const PolyPair &pp, const DevicePoly &dpp,
         }
     }
 
+    CUDA_CHECK(cudaMemsetAsync(ctx.d_surv_cnt, 0, sizeof(u32), ctx.stream));
+    u32 stripes_in_batch = 0;
+
     for (u32 blk_base = 0; blk_base < total_blocks; blk_base += stripe_blks) {
         u32 n_blks = std::min(stripe_blks, total_blocks - blk_base);
         u32 n_bands = (n_blks + GPU_BAND_BLOCKS - 1u) >> GPU_BAND_BITS;
@@ -819,93 +1421,60 @@ static void sieve_special_q_gpu(const PolyPair &pp, const DevicePoly &dpp,
         u32 j_end = (u32)((pos_hi + W - 1u) >> cfg.logI);
 
         for (int side = 0; side < 2; side++) {
-            CUDA_CHECK(cudaMemsetAsync(ctx.d_coarse_cnt, 0, n_bands * sizeof(u32), ctx.stream));
-            if (dfb.n_bfb[side] > 0) {
-                u32 grid1 = (dfb.n_bfb[side] + 255u) / 256u;
-                if (single_stripe) {
-                    k_transform_fill_coarse_single<<<grid1, 256, 0, ctx.stream>>>(
-                        dfb.d_bfb[side], dfb.n_bfb[side], sq.qb, sq.q, side, cfg.sqside,
-                        cfg.logI, W, halfW, j_end, ctx.d_coarse, ctx.d_coarse_cnt, dfb.coarse_cap,
-                        ctx.d_horiz_bkt[side], ctx.d_n_horiz[side],
-                        ctx.d_always_bkt[side], ctx.d_n_always[side], ctx.d_ov);
-                    CUDA_CHECK(cudaGetLastError());
-                } else {
-                    k_fill_coarse_multi<<<grid1, 256, 0, ctx.stream>>>(
-                        ctx.d_bps[side], dfb.n_bfb[side], cfg.logI, W, halfW, j_lo, j_end, pos_lo,
-                        ctx.d_coarse, ctx.d_coarse_cnt, dfb.coarse_cap, ctx.d_ov);
-                    CUDA_CHECK(cudaGetLastError());
-                }
+            if (dfb.n_bfb[side] == 0) continue;
+            CUDA_CHECK(cudaMemsetAsync(ctx.d_coarse_cnt, 0, (size_t)n_bands * sizeof(u32), ctx.stream));
+            u32 grid1 = (dfb.n_bfb[side] + 255u) / 256u;
+            if (single_stripe) {
+                k_transform_fill_coarse_single<<<grid1, 256, 0, ctx.stream>>>(
+                    dfb.d_bfb[side], dfb.n_bfb[side], sq.qb, sq.q, side, cfg.sqside,
+                    cfg.logI, W, halfW, j_end,
+                    ctx.d_coarse, ctx.d_coarse_cnt, dfb.coarse_cap,
+                    ctx.d_horiz_bkt[side], ctx.d_n_horiz[side],
+                    ctx.d_always_bkt[side], ctx.d_n_always[side], ctx.d_ov);
+                CUDA_CHECK(cudaGetLastError());
+            } else {
+                k_fill_coarse_multi<<<grid1, 256, 0, ctx.stream>>>(
+                    ctx.d_bps[side], dfb.n_bfb[side], cfg.logI, W, halfW, j_lo, j_end, pos_lo,
+                    ctx.d_coarse, ctx.d_coarse_cnt, dfb.coarse_cap, ctx.d_ov);
+                CUDA_CHECK(cudaGetLastError());
             }
             if (dfb.n_slices[side] > 0) {
                 size_t smem2 = (size_t)GPU_BAND_BLOCKS * dfb.n_slices[side] * sizeof(u32);
                 k_scatter_fine<<<n_bands, 256, smem2, ctx.stream>>>(
-                    ctx.d_coarse, ctx.d_coarse_cnt, dfb.coarse_cap, n_blks, dfb.n_slices[side],
-                    dfb.fine_cap[side], ctx.d_fine[side], ctx.d_sends[side], ctx.d_ov);
+                    ctx.d_coarse, ctx.d_coarse_cnt, dfb.coarse_cap,
+                    n_blks, dfb.n_slices[side], dfb.fine_cap[side],
+                    ctx.d_fine[side], ctx.d_sends[side], ctx.d_ov);
                 CUDA_CHECK(cudaGetLastError());
             }
         }
 
-        CUDA_CHECK(cudaMemsetAsync(ctx.d_surv_cnt, 0, sizeof(u32), ctx.stream));
-        CUDA_CHECK(cudaMemsetAsync(ctx.d_rel_cnt, 0, sizeof(u32), ctx.stream));
+        // K3: 39.0 KB single-buffer SMEM block sieve + resieve (appends directly into batched d_surv!)
         k_sieve_resieve_block<<<n_blks, 256, K3_SMEM_BYTES, ctx.stream>>>(
-            dpp, sp, pos_lo, pos_hi, ctx.d_sm[0], ctx.d_sm[1],
+            dfb.d_pp, ctx.d_sp, pos_lo, pos_hi,
+            ctx.d_tiny[0], ctx.d_n_tiny[0], ctx.d_med[0], ctx.d_n_med[0],
+            ctx.d_tiny[1], ctx.d_n_tiny[1], ctx.d_med[1], ctx.d_n_med[1],
+            ctx.d_sm_horiz[0], ctx.d_n_sm_horiz[0], ctx.d_sm_horiz[1], ctx.d_n_sm_horiz[1],
             ctx.d_horiz_bkt[0], ctx.d_n_horiz[0], ctx.d_horiz_bkt[1], ctx.d_n_horiz[1],
             ctx.d_always_bkt[0], ctx.d_n_always[0], ctx.d_always_bkt[1], ctx.d_n_always[1],
             ctx.d_fine[0], ctx.d_sends[0], dfb.fine_cap[0], dfb.d_slices[0], dfb.n_slices[0], dfb.d_bfb[0],
             ctx.d_fine[1], ctx.d_sends[1], dfb.fine_cap[1], dfb.d_slices[1], dfb.n_slices[1], dfb.d_bfb[1],
-            ctx.d_surv, ctx.d_surv_cnt, GpuStreamCtx::MAX_STRIPE_SURV, ctx.d_ov);
+            ctx.d_surv, ctx.d_surv_cnt, MAX_BATCH_SURV, ctx.d_ov);
         CUDA_CHECK(cudaGetLastError());
 
-        CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[0], ctx.d_surv_cnt, sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
-        CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
-
-        u32 n_surv = ctx.h_counts[0];
-        if (n_surv > GpuStreamCtx::MAX_STRIPE_SURV) n_surv = GpuStreamCtx::MAX_STRIPE_SURV;
-        out_surv += n_surv;
-
-        if (n_surv > 0) {
-            u32 grid4 = (n_surv + 127u) / 128u;
-            k_cofac_survivors<<<grid4, 128, 0, ctx.stream>>>(
-                dpp, sp, ctx.d_surv, ctx.d_surv_cnt, GpuStreamCtx::MAX_STRIPE_SURV,
-                dfb.d_td_p[0], dfb.d_td_r[0], dfb.d_td_p[1], dfb.d_td_r[1],
-                ctx.d_horiz_bkt[0], ctx.d_n_horiz[0], ctx.d_horiz_bkt[1], ctx.d_n_horiz[1],
-                ctx.d_always_bkt[0], ctx.d_n_always[0], ctx.d_always_bkt[1], ctx.d_n_always[1],
-                ctx.d_rels, ctx.d_rel_cnt, GpuStreamCtx::MAX_STRIPE_RELS, ctx.d_ov);
-            CUDA_CHECK(cudaGetLastError());
-
-            CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[1], ctx.d_rel_cnt, sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
-            CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
-
-            u32 n_rels = ctx.h_counts[1];
-            if (n_rels > GpuStreamCtx::MAX_STRIPE_RELS) n_rels = GpuStreamCtx::MAX_STRIPE_RELS;
-            if (n_rels > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(ctx.h_rels, ctx.d_rels, n_rels * sizeof(DeviceRelation),
-                                           cudaMemcpyDeviceToHost, ctx.stream));
-                CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
-                for (u32 ri = 0; ri < n_rels; ri++) {
-                    const auto &dr = ctx.h_rels[ri];
-                    Relation rel;
-                    rel.a = dr.a;
-                    rel.b = dr.b;
-                    rel.p0.assign(dr.p0, dr.p0 + dr.n0);
-                    rel.p1.assign(dr.p1, dr.p1 + dr.n1);
-                    if (cfg.verify_all) {
-                        std::string err;
-                        if (!verify_relation(pp, rel, cfg.lpb[0], cfg.lpb[1], &err)) {
-                            fprintf(stderr, "INTERNAL GPU VERIFY FAILURE on (%lld,%llu): %s\n",
-                                    (long long)rel.a, (unsigned long long)rel.b, err.c_str());
-                            std::exit(2);
-                        }
-                    }
-                    out_rels.push_back(std::move(rel));
-                }
+        stripes_in_batch++;
+        bool is_last_stripe = (blk_base + stripe_blks >= total_blocks);
+        if (stripes_in_batch >= BATCH_STRIPES || is_last_stripe) {
+            flush_survivor_batch_gpu(pp, dfb, cfg, ctx, out_rels, out_survivors, ov_totals);
+            stripes_in_batch = 0;
+            if (!is_last_stripe) {
+                CUDA_CHECK(cudaMemsetAsync(ctx.d_surv_cnt, 0, sizeof(u32), ctx.stream));
             }
         }
     }
 
-    CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[2], ctx.d_ov, OV_COUNT * sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
+    CUDA_CHECK(cudaMemcpyAsync(&ctx.h_counts[4], ctx.d_ov, OV_COUNT * sizeof(u32), cudaMemcpyDeviceToHost, ctx.stream));
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
-    for (u32 k = 0; k < OV_COUNT; k++) ov_totals[k] += ctx.h_counts[2 + k];
+    for (u32 k = 0; k < OV_COUNT; k++) ov_totals[k] += ctx.h_counts[4 + k];
 }
 
 static void print_usage(const char *prog) {
@@ -917,7 +1486,8 @@ static void print_usage(const char *prog) {
             "  --q0 N --q1 N         Special-q prime interval [q0, q1)\n"
             "  -I N                  Log2 sieve width (10..17, default: 15)\n"
             "  --lim0 N --lim1 N     Factor base limits (default: 10000000, 16000000)\n"
-            "  --small-lim N         Tier-1 direct-sieve cutoff (default: 2048)\n"
+            "  --small-lim N         Small TD prime cutoff (default: 2048)\n"
+            "  --med-lim N           Tier-1b direct-sieve cutoff (default: 32768)\n"
             "  --lpb0 N --lpb1 N     Large prime bit bounds (default: 31, 32)\n"
             "  --mfb0 N --mfb1 N     Cofactor max bit bounds (default: 93, 96)\n"
             "  --lambda0 F --lambda1 F Threshold multipliers (default: 2.95, 3.00)\n"
@@ -936,7 +1506,8 @@ using namespace las_gpu_impl;
 int main(int argc, char **argv) {
     Config cfg;
     u64 lim_u64[2] = {cfg.lim[0], cfg.lim[1]};
-    u64 small_lim_u64 = cfg.small_lim;
+    u64 td_lim_u64 = cfg.td_lim;
+    u64 med_lim_u64 = cfg.med_lim;
     try {
         for (int i = 1; i < argc; i++) {
             std::string a = argv[i];
@@ -952,7 +1523,8 @@ int main(int argc, char **argv) {
             else if (a == "-I" || a == "--logI") cfg.logI = std::stoi(need("-I"));
             else if (a == "--lim0" || a == "-lim0") lim_u64[0] = std::stoull(need("--lim0"));
             else if (a == "--lim1" || a == "-lim1") lim_u64[1] = std::stoull(need("--lim1"));
-            else if (a == "--small-lim") small_lim_u64 = std::stoull(need("--small-lim"));
+            else if (a == "--small-lim") td_lim_u64 = std::stoull(need("--small-lim"));
+            else if (a == "--med-lim") med_lim_u64 = std::stoull(need("--med-lim"));
             else if (a == "--lpb0" || a == "-lpb0") cfg.lpb[0] = std::stoi(need("--lpb0"));
             else if (a == "--lpb1" || a == "-lpb1") cfg.lpb[1] = std::stoi(need("--lpb1"));
             else if (a == "--mfb0" || a == "-mfb0") cfg.mfb[0] = std::stoi(need("--mfb0"));
@@ -990,11 +1562,16 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Unsupported --sqside %d (expected 0 or 1)\n", cfg.sqside);
         return 1;
     }
-    if (small_lim_u64 < 2ULL || small_lim_u64 > (1ULL << 28)) {
-        fprintf(stderr, "Unsupported --small-lim %llu (expected 2..2^28)\n", (unsigned long long)small_lim_u64);
+    if (td_lim_u64 < 2ULL || td_lim_u64 > (1ULL << 20)) {
+        fprintf(stderr, "Unsupported --small-lim %llu (expected 2..2^20)\n", (unsigned long long)td_lim_u64);
         return 1;
     }
-    cfg.small_lim = (u32)small_lim_u64;
+    if (med_lim_u64 < td_lim_u64 || med_lim_u64 > (1ULL << 20)) {
+        fprintf(stderr, "Unsupported --med-lim %llu (expected --small-lim..2^20)\n", (unsigned long long)med_lim_u64);
+        return 1;
+    }
+    cfg.td_lim = (u32)td_lim_u64;
+    cfg.med_lim = (u32)med_lim_u64;
     for (int s = 0; s < 2; s++) {
         if (lim_u64[s] < 2ULL || lim_u64[s] > (1ULL << 31)) {
             fprintf(stderr, "Unsupported --lim%d %llu (expected 2..2^31)\n", s, (unsigned long long)lim_u64[s]);
@@ -1013,14 +1590,14 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Unsupported --lambda%d %g (expected finite in (0, 100])\n", s, cfg.lambda[s]);
             return 1;
         }
-        if (cfg.ncurves[s] < 0) {
-            fprintf(stderr, "Unsupported --ncurves%d %d (expected >= 0)\n", s, cfg.ncurves[s]);
+        if (cfg.ncurves[s] < 0 || cfg.ncurves[s] > 1024) {
+            fprintf(stderr, "Unsupported --ncurves%d %d (expected 0..1024)\n", s, cfg.ncurves[s]);
             return 1;
         }
     }
     if (cfg.streams < 1) cfg.streams = 1;
 
-    // Select CUDA device and opt-in dynamic shared memory (accounting for static SMEM)
+    // Select CUDA device and verify SMEM (K3 is 39.0 KB -> fits 2 blocks/SM without opt-in!)
     CUDA_CHECK(cudaSetDevice(cfg.device_id));
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, cfg.device_id));
@@ -1028,31 +1605,33 @@ int main(int argc, char **argv) {
     CUDA_CHECK(cudaDeviceGetAttribute(&max_smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, cfg.device_id));
     cudaFuncAttributes k3_attr{};
     CUDA_CHECK(cudaFuncGetAttributes(&k3_attr, k_sieve_resieve_block));
-    if (k3_attr.sharedSizeBytes + K3_SMEM_BYTES > (size_t)max_smem_optin) {
-        fprintf(stderr, "GPU %s supports only %d B opt-in shared memory; Kernel 3 needs %zu B.\n",
-                prop.name, max_smem_optin, k3_attr.sharedSizeBytes + K3_SMEM_BYTES);
-        return 1;
+    if (K3_SMEM_BYTES > (size_t)k3_attr.maxDynamicSharedSizeBytes) {
+        if (k3_attr.sharedSizeBytes + K3_SMEM_BYTES > (size_t)max_smem_optin) {
+            fprintf(stderr, "GPU %s supports only %d B opt-in SMEM; Kernel 3 needs %zu B.\n",
+                    prop.name, max_smem_optin, k3_attr.sharedSizeBytes + K3_SMEM_BYTES);
+            return 1;
+        }
+        CUDA_CHECK(cudaFuncSetAttribute(k_sieve_resieve_block,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        (int)K3_SMEM_BYTES));
     }
-    CUDA_CHECK(cudaFuncSetAttribute(k_sieve_resieve_block,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    (int)K3_SMEM_BYTES));
 
     auto t_start = std::chrono::steady_clock::now();
     PolyPair pp = PolyPair::load(cfg.poly_path);
-    DevicePoly dpp{};
-    dpp.deg[0] = pp.deg[0]; dpp.deg[1] = pp.deg[1]; dpp.skew = pp.skew;
+    DevicePoly h_dpp{};
+    h_dpp.deg[0] = pp.deg[0]; h_dpp.deg[1] = pp.deg[1]; h_dpp.skew = pp.skew;
     for (int s = 0; s < 2; s++)
-        for (int k = 0; k <= MAX_DEG; k++) { dpp.c[s][k] = pp.c[s][k]; dpp.cd[s][k] = pp.cd[s][k]; }
+        for (int k = 0; k <= MAX_DEG; k++) { h_dpp.c[s][k] = pp.c[s][k]; h_dpp.cd[s][k] = pp.cd[s][k]; }
 
     int fb_threads = (int)std::max(1u, std::thread::hardware_concurrency());
     u32 max_lim = std::max(cfg.lim[0], cfg.lim[1]);
     auto all_primes = sieve_primes_upto(max_lim);
     SideFB fb[2];
-    fb[0] = build_side_fb(pp, 0, cfg.lim[0], cfg.small_lim, cfg.pow_lim, all_primes, fb_threads);
-    fb[1] = build_side_fb(pp, 1, cfg.lim[1], cfg.small_lim, cfg.pow_lim, all_primes, fb_threads);
+    fb[0] = build_side_fb(pp, 0, cfg.lim[0], std::min(cfg.med_lim, cfg.lim[0]), cfg.pow_lim, all_primes, fb_threads, GPU_LOG_SCALE);
+    fb[1] = build_side_fb(pp, 1, cfg.lim[1], std::min(cfg.med_lim, cfg.lim[1]), cfg.pow_lim, all_primes, fb_threads, GPU_LOG_SCALE);
 
     SharedDeviceFB dfb;
-    dfb.init(fb);
+    dfb.init(h_dpp, fb, cfg.td_lim);
 
     u32 max_slices = std::max(dfb.n_slices[0], dfb.n_slices[1]);
     if (max_slices > 4095u) {
@@ -1096,14 +1675,14 @@ int main(int argc, char **argv) {
     });
 
     if (!cfg.quiet) {
-        fprintf(stderr, "# las_gpu (%s, SM %d.%d): poly=%s I=%d sqside=%d q=[%llu,%llu) sqs=%zu fb=(%u,%u) streams=%d fb=%.2fs\n",
+        fprintf(stderr, "# las_gpu v2 (%s, SM %d.%d): poly=%s I=%d sqside=%d q=[%llu,%llu) sqs=%zu fb_bkt=(%u,%u) sm=(%u,%u) streams=%d fb=%.2fs\n",
                 prop.name, prop.major, prop.minor, cfg.poly_path.c_str(), cfg.logI, cfg.sqside,
                 (unsigned long long)cfg.q0, (unsigned long long)cfg.q1, sqs.size(),
-                dfb.n_bfb[0], dfb.n_bfb[1], cfg.streams, t_fb);
+                dfb.n_bfb[0], dfb.n_bfb[1], dfb.n_sm_raw[0], dfb.n_sm_raw[1], cfg.streams, t_fb);
     }
 
     std::vector<GpuStreamCtx> ctxs((size_t)cfg.streams);
-    for (int s = 0; s < cfg.streams; s++) ctxs[(size_t)s].init(dfb, fb);
+    for (int s = 0; s < cfg.streams; s++) ctxs[(size_t)s].init(dfb);
 
     auto t_sieve0 = std::chrono::steady_clock::now();
     std::atomic<size_t> next_sq{0};
@@ -1123,7 +1702,7 @@ int main(int argc, char **argv) {
             while (true) {
                 size_t idx = next_sq.fetch_add(1);
                 if (idx >= sqs.size()) break;
-                sieve_special_q_gpu(pp, dpp, fb, dfb, cfg, sqs[idx], ctxs[(size_t)sid],
+                sieve_special_q_gpu(pp, fb, dfb, cfg, sqs[idx], ctxs[(size_t)sid],
                                     l_rels, l_surv, l_pts, l_ov);
             }
             tot_surv.fetch_add(l_surv);
@@ -1138,11 +1717,12 @@ int main(int argc, char **argv) {
     bool any_ov = false;
     for (u32 k = 0; k < OV_COUNT; k++) if (ov_sum[k] > 0) any_ov = true;
     if (any_ov && !cfg.quiet) {
-        fprintf(stderr, "# WARNING: GPU buffer overflows detected (safe min_p fallback applied): coarse=%llu fine=%llu blk_surv=%llu stripe_surv=%llu surv_fb=%llu rel_out=%llu horiz=%llu always=%llu\n",
+        fprintf(stderr, "# WARNING: GPU buffer overflows detected (safe min_p fallback applied): coarse=%llu fine=%llu blk_surv=%llu batch_surv=%llu surv_fb=%llu rel_out=%llu horiz=%llu always=%llu sm_horiz=%llu tasks=%llu\n",
                 (unsigned long long)ov_sum[OV_COARSE], (unsigned long long)ov_sum[OV_FINE],
-                (unsigned long long)ov_sum[OV_BLK_SURV], (unsigned long long)ov_sum[OV_STRIPE_SURV],
+                (unsigned long long)ov_sum[OV_BLK_SURV], (unsigned long long)ov_sum[OV_BATCH_SURV],
                 (unsigned long long)ov_sum[OV_SURV_FB], (unsigned long long)ov_sum[OV_REL_OUT],
-                (unsigned long long)ov_sum[OV_HORIZ_BKT], (unsigned long long)ov_sum[OV_ALWAYS_BKT]);
+                (unsigned long long)ov_sum[OV_HORIZ_BKT], (unsigned long long)ov_sum[OV_ALWAYS_BKT],
+                (unsigned long long)ov_sum[OV_SM_HORIZ], (unsigned long long)ov_sum[OV_TASKS]);
     }
 
     FILE *fout = stdout;

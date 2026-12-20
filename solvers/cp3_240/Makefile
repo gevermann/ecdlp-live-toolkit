@@ -1,9 +1,15 @@
 CXX          ?= c++
 NVCC         ?= nvcc
 SM           ?= 89
-CXXFLAGS     ?= -O3 -std=c++20 -pthread -Wall -Wextra -Werror
+UNAME_M      := $(shell uname -m)
+ifneq (,$(filter arm64 aarch64,$(UNAME_M)))
+ARCH_FLAGS   ?= -mcpu=native
+else
+ARCH_FLAGS   ?= -march=native
+endif
+CXXFLAGS     ?= -O3 $(ARCH_FLAGS) -std=c++20 -pthread -Wall -Wextra -Werror
 EMU_CXXFLAGS ?= -O3 -std=c++17 -pthread -Wall -Wextra -Werror
-NVCCFLAGS    ?= -O3 -std=c++17 -arch=sm_$(SM) -Xcompiler "-pthread -Wall -Wextra"
+NVCCFLAGS    ?= -O3 -std=c++17 -arch=sm_$(SM) --use_fast_math -Xcompiler "-pthread -Wall -Wextra"
 
 .PHONY: all clean test test-gpu-emu gpu
 

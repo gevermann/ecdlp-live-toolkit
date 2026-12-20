@@ -1,8 +1,13 @@
-// Host-emulation verification harness for the 4-stage CUDA GPU pipeline in las_gpu_kernels.h / las_gpu.cu.
-// Executes the EXACT 2-level coarse->fine bucketing, 32 KB SM-shared-memory block sieve (both fast u32-word
-// atomicAdd and saturating byte-CAS paths), in-place surv_map resieve, and DeviceSurvivor->DeviceRelation
-// cofactorizer on CPU across I=12, I=13, I=15 (sh_row_to_blk==0), I=16 (W > BLK_SIZE), sqside=0,
-// empty bucket_fb, and forced buffer overflow (verifying zero composite corruption under verify_relation!).
+// Host-emulation verification harness for the v2 CUDA GPU pipeline in las_gpu_kernels.h / las_gpu.cu.
+// Executes the EXACT v2 pipeline bit-for-bit on CPU under ASan/UBSan:
+//   - K0: GPU-side small/medium Tier-1 transform (d_tiny <= 256, d_med <= 32768, sm_horiz, horiz_bkt)
+//   - K1+K2: 256-band 2-level coarse->fine bucketing (GPU_BAND_BLOCKS=8)
+//   - K3: 39.0 KB (39,936 B) single-buffer SMEM sieve (Tier-1a chunk-owned non-atomic, Tier-1b,
+//     Tier-2, GPU_LOG_SCALE=0.75, 4 KB s0_mask, u8 surv_map[32768], Tier-1b + Tier-2 resieve)
+//   - K4: 5-stage compacted cofactorizer (K4a TD/PRP filter -> K4b split64 + K4c_pm1 ->
+//     K4c_ecm 3-wave curve-parallel Suyama-128 -> K4c_reduce -> K4_emit)
+// Tested across I=12, I=13 CADO ground truth, I=15, I=16, sqside=0, empty bucket_fb, sat-add,
+// and forced OV_FINE overflow (verifying 0 composite corruption under verify_relation!).
 #include "las_gpu_kernels.h"
 
 #include <algorithm>
@@ -39,9 +44,9 @@ static std::string find_cp3_poly() {
     return "";
 }
 
-// Run the exact 4-kernel GPU pipeline in CPU host emulation on one special-q!
+// Run the exact v2 GPU pipeline in CPU host emulation on one special-q!
 static std::vector<Relation> run_gpu_pipeline_emu(
-    const PolyPair &pp, const SideFB fb[2],
+    const PolyPair &pp, const SideFB fb[2], u32 td_lim,
     u64 sq_q, u64 sq_rho, int sqside, int logI,
     const u32 lim[2], const int lpb[2], const int mfb[2],
     const double lambda[2], const int ncurves[2],
@@ -63,9 +68,9 @@ static std::vector<Relation> run_gpu_pipeline_emu(
 
     std::vector<DeviceBucketFBEntry> d_bfb[2];
     std::vector<DeviceSliceMeta> d_slices[2];
+    std::vector<DeviceSmallRawEntry> d_sm_raw[2];
     std::vector<DeviceSmallTDPrime> d_td_p[2];
     std::vector<u32> d_td_r[2];
-    std::vector<DeviceSmallLatPrime> d_sm[2];
     u32 fine_cap[2] = {0, 0};
 
     DeviceSieveParams sp{};
@@ -82,9 +87,10 @@ static std::vector<Relation> run_gpu_pipeline_emu(
         sp.mfb[side] = mfb[side];
         sp.lambda[side] = lambda[side];
         sp.ncurves[side] = ncurves[side];
-        sp.slack[side] = std::min((double)mfb[side], lambda[side] * (double)lpb[side]) + 1.8;
+        sp.sieve_scale[side] = GPU_LOG_SCALE;
+        sp.slack[side] = std::min((double)mfb[side], lambda[side] * (double)lpb[side]) + 2.2;
         double max_ln = max_log2_norm_upper_bound(pp, side, qb, halfW, J);
-        sp.fast_add_ok[side] = (!force_sat_add && pp.deg[side] >= 2 && max_ln <= 198.0) ? 1 : 0;
+        sp.fast_add_ok[side] = (!force_sat_add && pp.deg[side] >= 2 && max_ln <= 270.0) ? 1 : 0;
         sp.content_truncated[side] = (fb[side].content_primes.size() > GPU_MAX_CONTENT) ? 1 : 0;
         sp.n_content[side] = (u32)std::min<size_t>(fb[side].content_primes.size(), GPU_MAX_CONTENT);
         for (u32 k = 0; k < sp.n_content[side]; k++) sp.content_primes[side][k] = fb[side].content_primes[k];
@@ -92,7 +98,7 @@ static std::vector<Relation> run_gpu_pipeline_emu(
         if (force_fine_cap > 0) {
             fine_cap[side] = force_fine_cap;
         } else {
-            fine_cap[side] = (u32)std::ceil(fb[side].expected_hits_per_pt * (double)GPU_BLK_SIZE * 1.45) + 4096u;
+            fine_cap[side] = (u32)std::ceil(fb[side].expected_hits_per_pt * (double)GPU_BLK_SIZE * 1.50) + 4096u;
             fine_cap[side] = (fine_cap[side] + 255u) & ~255u;
         }
 
@@ -105,9 +111,15 @@ static std::vector<Relation> run_gpu_pipeline_emu(
                 d_bfb[side].push_back({e.p, e.r, (~0ULL) / (u64)e.p, (u16)si, (u16)k});
             }
         }
+        for (const auto &e : fb[side].small_fb) {
+            d_sm_raw[side].push_back({e.p, e.r, (~0ULL) / (u64)e.p, e.logp, 0, (u8)(e.p > td_lim ? 1 : 0), 0});
+        }
+        for (const auto &e : fb[side].pow_fb) {
+            d_sm_raw[side].push_back({e.pk, e.r, (~0ULL) / (u64)e.pk, e.logp, 1, 0, 0});
+        }
         size_t i = 0;
         const auto &sfb = fb[side].small_fb;
-        while (i < sfb.size()) {
+        while (i < sfb.size() && sfb[i].p <= td_lim) {
             u32 p = sfb[i].p;
             u32 off = (u32)d_td_r[side].size();
             u8 proj = 0;
@@ -120,28 +132,38 @@ static std::vector<Relation> run_gpu_pipeline_emu(
                                     off, (u8)(d_td_r[side].size() - off), proj, {0, 0}});
         }
         sp.n_td_primes[side] = (u32)d_td_p[side].size();
+    }
 
-        u32 n_smh = 0;
-        for (const auto &e : fb[side].small_fb) {
-            if (side == sqside && (u64)e.p == sq_q) continue;
-            u32 r_lat = 0;
-            int rc = transform_small_root_mod(e.p, e.r, qb, r_lat);
-            if (rc == 1) d_sm[side].push_back({e.p, r_lat, (u32)(halfW % e.p), e.logp, {0, 0, 0}});
-            else if (rc == 0 && n_smh < GPU_MAX_HORIZ_SM) sp.sm_horiz[side][n_smh++] = {e.p, e.logp, {0, 0, 0}};
+    // Kernel 0: Transform small/med primes -> d_tiny, d_med, sm_horiz, horiz_bkt, always_bkt
+    std::vector<DeviceSmallLatPrime> d_tiny[2], d_med[2];
+    std::vector<DeviceHorizSmallPrime> sm_horiz[2];
+    std::vector<u32> horiz_bkt[2], always_bkt[2];
+    u32 ov[OV_COUNT] = {};
+
+    for (int side = 0; side < 2; side++) {
+        for (const auto &e : d_sm_raw[side]) {
+            DeviceSmallLatPrime lat{};
+            int rc = gpu_transform_small_entry(e, qb, sq_q, side, sqside, halfW, lat);
+            if (rc == 1) {
+                if (lat.m <= GPU_TINY_LIM && !lat.need_resieve) d_tiny[side].push_back(lat);
+                else d_med[side].push_back(lat);
+            } else if (rc == 0) {
+                if (e.need_resieve) {
+                    if (horiz_bkt[side].size() < GPU_MAX_HORIZ_BKT) horiz_bkt[side].push_back(e.m);
+                    else ov[OV_HORIZ_BKT]++;
+                } else {
+                    if (sm_horiz[side].size() < GPU_MAX_HORIZ_SM) sm_horiz[side].push_back({e.m, e.logp, {0, 0, 0}});
+                    else ov[OV_SM_HORIZ]++;
+                }
+            } else if (rc == 2 && !e.is_pow) {
+                if (always_bkt[side].size() < GPU_MAX_ALWAYS_BKT) always_bkt[side].push_back(e.m);
+                else ov[OV_ALWAYS_BKT]++;
+            }
         }
-        for (const auto &e : fb[side].pow_fb) {
-            if (side == sqside && sq_q <= e.pk && (e.pk % sq_q) == 0) continue;
-            u32 r_lat = 0;
-            int rc = transform_small_root_mod(e.pk, e.r, qb, r_lat);
-            if (rc == 1) d_sm[side].push_back({e.pk, r_lat, (u32)(halfW % e.pk), e.logp, {0, 0, 0}});
-            else if (rc == 0 && n_smh < GPU_MAX_HORIZ_SM) sp.sm_horiz[side][n_smh++] = {e.pk, e.logp, {0, 0, 0}};
-        }
-        sp.n_sm[side] = (u32)d_sm[side].size();
-        sp.n_sm_horiz[side] = n_smh;
     }
 
     double max_hpp = std::max(fb[0].expected_hits_per_pt, fb[1].expected_hits_per_pt);
-    u32 coarse_cap = (u32)std::ceil(max_hpp * (double)(GPU_BAND_BLOCKS * GPU_BLK_SIZE) * 1.45) + 65536u;
+    u32 coarse_cap = (u32)std::ceil(max_hpp * (double)(GPU_BAND_BLOCKS * GPU_BLK_SIZE) * 1.55) + 32768u;
     coarse_cap = (coarse_cap + 255u) & ~255u;
 
     const bool single_stripe = (total_blocks <= stripe_blocks_limit);
@@ -153,9 +175,6 @@ static std::vector<Relation> run_gpu_pipeline_emu(
     }
 
     std::vector<DeviceBPState> d_bps[2];
-    std::vector<u32> horiz_bkt[2], always_bkt[2];
-    u32 ov[OV_COUNT] = {};
-
     auto record_deg = [&](int side, int deg_kind, u32 p) {
         if (deg_kind == 1) {
             if (horiz_bkt[side].size() < GPU_MAX_HORIZ_BKT) horiz_bkt[side].push_back(p);
@@ -247,6 +266,111 @@ static std::vector<Relation> run_gpu_pipeline_emu(
         }
     };
 
+    // Emulate exact 5-stage compacted K4 pipeline on accumulated survivors!
+    auto flush_k4_emu = [&](const std::vector<DeviceSurvivor> &batch_survs) {
+        if (batch_survs.empty()) return;
+        bool global_ov = ((ov[OV_COARSE] | ov[OV_FINE] | ov[OV_HORIZ_BKT] |
+                           ov[OV_ALWAYS_BKT] | ov[OV_SM_HORIZ]) != 0u);
+        std::vector<DeviceCofacTask> tasks;
+        std::vector<u32> done_q, q64, q128;
+
+        // K4a: TD + norm + PRP filter
+        for (u32 si = 0; si < batch_survs.size(); si++) {
+            DeviceCofacTask tk{};
+            int rc = gpu_cofac_td_filter_one(
+                dpp, sp, batch_survs[si], si,
+                d_td_p[0].data(), d_td_r[0].data(), d_td_p[1].data(), d_td_r[1].data(),
+                horiz_bkt[0].data(), (u32)horiz_bkt[0].size(),
+                horiz_bkt[1].data(), (u32)horiz_bkt[1].size(),
+                always_bkt[0].data(), (u32)always_bkt[0].size(),
+                always_bkt[1].data(), (u32)always_bkt[1].size(),
+                global_ov, tk);
+            if (rc == 0) continue;
+            u32 tid_slot = (u32)tasks.size();
+            tasks.push_back(tk);
+            if (rc == 1) done_q.push_back(tid_slot);
+            else if (rc == 2) q64.push_back(tid_slot);
+            else if (rc == 3) q128.push_back(tid_slot);
+        }
+
+        const int max_nc = std::max(ncurves[0], ncurves[1]);
+        for (int round = 0; round < 8 && (!q64.empty() || !q128.empty()); round++) {
+            std::vector<u32> next_q64, next_q128, ecm_q;
+            // K4b: split64
+            for (u32 tid_slot : q64) {
+                int rc = gpu_cofac_split64_one(tasks[tid_slot], sp);
+                if (rc == 1) done_q.push_back(tid_slot);
+                else if (rc == 2) next_q64.push_back(tid_slot);
+                else if (rc == 3) next_q128.push_back(tid_slot);
+            }
+            // K4c_pm1: P-1 + P+1
+            for (u32 tid_slot : q128) {
+                int rc = gpu_cofac_pm1_pp1_128_one(tasks[tid_slot], sp);
+                if (rc == 1) done_q.push_back(tid_slot);
+                else if (rc == 2) next_q64.push_back(tid_slot);
+                else if (rc == 3) next_q128.push_back(tid_slot);
+                else if (rc == 4) ecm_q.push_back(tid_slot);
+            }
+            // K4c_ecm: 3-wave lockstep curve-parallel Suyama-128
+            if (!ecm_q.empty() && max_nc > 0) {
+                std::vector<u64> ecm_fac(ecm_q.size(), 0ULL);
+                const int w_starts[3] = {0, 2, 5};
+                const int w_ends[3]   = {std::min(2, max_nc), std::min(5, max_nc), max_nc};
+                for (int wi = 0; wi < 3; wi++) {
+                    for (int ci = w_starts[wi]; ci < w_ends[wi]; ci++) {
+                        for (size_t ti = 0; ti < ecm_q.size(); ti++) {
+                            if (ecm_fac[ti] != 0ULL) continue;
+                            const auto &tk = tasks[ecm_q[ti]];
+                            int s = (int)tk.active_side;
+                            int mc = gpu_ecm128_ncurves(bitlen128(tk.rem[s]), sp.lpb[s], sp.ncurves[s]);
+                            if (ci >= mc) continue;
+                            u64 g = gpu_cofac_ecm128_one_curve(tk.rem[s], ci, sp.ecm_b1);
+                            if (g > 1ULL) ecm_fac[ti] = g;
+                        }
+                    }
+                }
+                // K4c_reduce
+                for (size_t ti = 0; ti < ecm_q.size(); ti++) {
+                    if (ecm_fac[ti] <= 1ULL) continue;
+                    u32 tid_slot = ecm_q[ti];
+                    int rc = gpu_cofac_reduce128_one(tasks[tid_slot], sp, ecm_fac[ti]);
+                    if (rc == 1) done_q.push_back(tid_slot);
+                    else if (rc == 2) next_q64.push_back(tid_slot);
+                    else if (rc == 3) next_q128.push_back(tid_slot);
+                }
+            }
+            q64.swap(next_q64);
+            q128.swap(next_q128);
+        }
+
+        // K4_emit
+        for (u32 tid_slot : done_q) {
+            DeviceRelation dr{};
+            if (gpu_emit_relation_one(
+                    dpp, sp, tasks[tid_slot], batch_survs[tasks[tid_slot].surv_idx],
+                    d_td_p[0].data(), d_td_r[0].data(), d_td_p[1].data(), d_td_r[1].data(),
+                    horiz_bkt[0].data(), (u32)horiz_bkt[0].size(),
+                    horiz_bkt[1].data(), (u32)horiz_bkt[1].size(),
+                    always_bkt[0].data(), (u32)always_bkt[0].size(),
+                    always_bkt[1].data(), (u32)always_bkt[1].size(), dr)) {
+                Relation rel;
+                rel.a = dr.a;
+                rel.b = dr.b;
+                rel.p0.assign(dr.p0, dr.p0 + dr.n0);
+                rel.p1.assign(dr.p1, dr.p1 + dr.n1);
+                std::string err;
+                if (!verify_relation(pp, rel, lpb[0], lpb[1], &err)) {
+                    fprintf(stderr, "FAIL: GPU v2-emu relation failed verify_relation: %s\n", err.c_str());
+                    std::exit(1);
+                }
+                rels.push_back(std::move(rel));
+            }
+        }
+    };
+
+    std::vector<DeviceSurvivor> batch_survs;
+    u32 stripes_in_batch = 0;
+
     for (u32 blk_base = 0; blk_base < total_blocks; blk_base += stripe_blks) {
         u32 n_blks = std::min(stripe_blks, total_blocks - blk_base);
         u32 n_bands = (n_blks + GPU_BAND_BLOCKS - 1u) >> GPU_BAND_BITS;
@@ -316,88 +440,157 @@ static std::vector<Relation> run_gpu_pipeline_emu(
             }
         }
 
-        // Kernel 3: 32 KB block sieve + segment scan + in-SM surv_map resieve (8-byte aligned u64 backing!)
-        std::vector<DeviceSurvivor> stripe_survs;
+        // Kernel 3: 39.0 KB single-buffer SMEM sieve (Tier-1a chunk + Tier-1b + Tier-2 + s0_mask + batched u8 surv_map)
         alignas(64) u64 smem_raw[K3_SMEM_BYTES / 8];
-        u8 *smem = reinterpret_cast<u8 *>(smem_raw);
+        u8  *sbuf       = reinterpret_cast<u8 *>(smem_raw);
+        u32 *sbuf32     = reinterpret_cast<u32 *>(smem_raw);
+        u32 *s0_mask    = reinterpret_cast<u32 *>(sbuf + K3_OFF_S0_MASK);
+        u8  *seg_thr    = sbuf + K3_OFF_SEG_THR;
+        u16 *s_surv_pos = reinterpret_cast<u16 *>(sbuf + K3_OFF_SURV_POS);
+
+        auto emu_sieve_side = [&](int side, u32 blk, u64 gpos_lo, u32 len, u32 j0_blk, u32 x0_blk, u32 j1_blk, u32 x1_blk) {
+            bool fadd = (sp.fast_add_ok[side] != 0);
+            // Tier-1a: chunk-owned 128-byte slices
+            for (u32 tid = 0; tid < 256u; tid++) {
+                u32 chunk_off = tid << 7;
+                if (chunk_off >= len) continue;
+                u32 chunk_len = std::min(128u, len - chunk_off);
+                u64 c_gpos = gpos_lo + chunk_off;
+                u32 j_c = (u32)(c_gpos >> logI);
+                u32 x_lo = (u32)(c_gpos & (W - 1u));
+                u8 *dst = sbuf + chunk_off;
+                for (const auto &e : d_tiny[side]) {
+                    u32 rx = fast_mod64((u64)e.start0 + (u64)j_c * (u64)e.step, e.m, e.fast_inv);
+                    u32 d;
+                    if (rx >= x_lo) {
+                        d = rx - x_lo;
+                    } else {
+                        u32 rem = fast_mod64((u64)(x_lo - rx), e.m, e.fast_inv);
+                        d = rem ? (e.m - rem) : 0u;
+                    }
+                    if (fadd) {
+                        for (u32 lx = d; lx < chunk_len; lx += e.m) dst[lx] += e.logp;
+                    } else {
+                        for (u32 lx = d; lx < chunk_len; lx += e.m) {
+                            u32 v = (u32)dst[lx] + (u32)e.logp;
+                            dst[lx] = (v > 255u) ? 255u : (u8)v;
+                        }
+                    }
+                }
+            }
+            // Tier-1b: medium primes
+            for (const auto &e : d_med[side]) {
+                u32 row_x = fast_mod64((u64)e.start0 + (u64)j0_blk * (u64)e.step, e.m, e.fast_inv);
+                u32 off = 0;
+                for (u32 j = j0_blk; j <= j1_blk; j++) {
+                    u32 x_start = (j == j0_blk) ? x0_blk : 0u;
+                    u32 x_end = (j == j1_blk) ? (x1_blk + 1u) : W;
+                    u32 x;
+                    if (row_x >= x_start) {
+                        x = row_x;
+                    } else {
+                        u32 rem = fast_mod64((u64)(x_start - row_x), e.m, e.fast_inv);
+                        x = x_start + (rem ? (e.m - rem) : 0u);
+                    }
+                    u32 row_len = x_end - x_start;
+                    u32 lx = x - x_start;
+                    if (fadd) {
+                        for (; lx < row_len; lx += e.m) emu_smem_add_u8_fast(sbuf32, off + lx, e.logp);
+                    } else {
+                        for (; lx < row_len; lx += e.m) emu_smem_sat_add_u8(sbuf32, off + lx, e.logp);
+                    }
+                    off += row_len;
+                    row_x += e.step;
+                    if (row_x >= e.m) row_x -= e.m;
+                }
+            }
+            // Tier-2: bucket slices
+            const u32 *bdata = fine_arena[side].data() + (size_t)blk * fine_cap[side];
+            u32 n_sl = (u32)d_slices[side].size();
+            const u32 *se = sends[side].data() + (size_t)blk * std::max(1u, n_sl);
+            u32 prev = 0;
+            for (u32 si = 0; si < n_sl; si++) {
+                u32 end = se[si];
+                u8 lp = d_slices[side][si].logp;
+                if (fadd) {
+                    for (u32 k = prev; k < end; k++) emu_smem_add_u8_fast(sbuf32, bdata[k] & GPU_BLK_MASK, lp);
+                } else {
+                    for (u32 k = prev; k < end; k++) emu_smem_sat_add_u8(sbuf32, bdata[k] & GPU_BLK_MASK, lp);
+                }
+                prev = end;
+            }
+        };
+
         for (u32 blk = 0; blk < n_blks; blk++) {
             u64 gpos_lo = pos_lo + ((u64)blk << GPU_BLK_BITS);
             if (gpos_lo >= pos_hi) continue;
             u32 len = (u32)std::min<u64>(GPU_BLK_SIZE, pos_hi - gpos_lo);
             if (len == 0) continue;
 
-            u8 *sbuf0 = smem;
-            u8 *sbuf1 = smem + GPU_BLK_SIZE;
-            u8 *seg_thr0 = smem + 2u * GPU_BLK_SIZE;
-            u8 *seg_thr1 = seg_thr0 + GPU_N_SEGS;
-            u16 *s_surv_pos = reinterpret_cast<u16 *>(seg_thr1 + GPU_N_SEGS);
+            const u32 n_segs = (len + GPU_SEG_SIZE - 1u) >> GPU_SEG_BITS;
+            const u32 j0_blk = (u32)(gpos_lo >> logI);
+            const u32 x0_blk = (u32)(gpos_lo & (W - 1u));
+            const u64 gpos_last = gpos_lo + (u64)(len - 1u);
+            const u32 j1_blk = (u32)(gpos_last >> logI);
+            const u32 x1_blk = (u32)(gpos_last & (W - 1u));
 
-            std::memset(smem_raw, 0, 2u * GPU_BLK_SIZE);
-            u32 n_segs = (len + GPU_SEG_SIZE - 1u) >> GPU_SEG_BITS;
+            // Pass 0: Side 0
+            std::memset(sbuf, 0, GPU_BLK_SIZE);
             for (u32 seg = 0; seg < n_segs; seg++) {
-                gpu_compute_one_segment_thr(dpp, sp, gpos_lo, len, seg,
-                                            horiz_bkt[0].data(), (u32)horiz_bkt[0].size(),
-                                            horiz_bkt[1].data(), (u32)horiz_bkt[1].size(),
-                                            always_bkt[0].data(), (u32)always_bkt[0].size(),
-                                            always_bkt[1].data(), (u32)always_bkt[1].size(),
-                                            seg_thr0[seg], seg_thr1[seg]);
+                seg_thr[seg] = gpu_compute_one_segment_thr_side(
+                    dpp, sp, 0, gpos_lo, len, seg,
+                    sm_horiz[0].data(), (u32)sm_horiz[0].size(),
+                    horiz_bkt[0].data(), (u32)horiz_bkt[0].size(),
+                    always_bkt[0].data(), (u32)always_bkt[0].size());
             }
+            emu_sieve_side(0, blk, gpos_lo, len, j0_blk, x0_blk, j1_blk, x1_blk);
 
-            u32 j0_blk = (u32)(gpos_lo >> logI);
-            u32 x0_blk = (u32)(gpos_lo & (W - 1u));
-            u64 gpos_last = gpos_lo + (u64)(len - 1u);
-            u32 j1_blk = (u32)(gpos_last >> logI);
-            u32 x1_blk = (u32)(gpos_last & (W - 1u));
-
-            for (int side = 0; side < 2; side++) {
-                u32 *sbuf32 = reinterpret_cast<u32 *>(side == 0 ? sbuf0 : sbuf1);
-                bool fadd = (sp.fast_add_ok[side] != 0);
-                for (const auto &p_ent : d_sm[side]) {
-                    u32 m = p_ent.m, stp = p_ent.step;
-                    u8 lp = p_ent.logp;
-                    u32 row_x = (u32)(((u64)p_ent.start0 + (u64)j0_blk * (u64)stp) % (u64)m);
-                    u32 off = 0;
-                    for (u32 j = j0_blk; j <= j1_blk; j++) {
-                        u32 x_start = (j == j0_blk) ? x0_blk : 0u;
-                        u32 x_end = (j == j1_blk) ? (x1_blk + 1u) : W;
-                        u32 x = (row_x >= x_start) ? row_x : (row_x + ((x_start - row_x + m - 1u) / m) * m);
-                        u32 row_len = x_end - x_start;
-                        u32 lx = x - x_start;
-                        if (fadd) {
-                            for (; lx < row_len; lx += m) emu_smem_add_u8_fast(sbuf32, off + lx, lp);
-                        } else {
-                            for (; lx < row_len; lx += m) emu_smem_sat_add_u8(sbuf32, off + lx, lp);
-                        }
-                        off += row_len;
-                        row_x += stp;
-                        if (row_x >= m) row_x -= m;
+            u32 any_s0 = 0u;
+            for (u32 seg = 0; seg < n_segs; seg++) {
+                u8 t0 = seg_thr[seg];
+                u32 p0 = seg << GPU_SEG_BITS;
+                u32 p1 = std::min(len, p0 + GPU_SEG_SIZE);
+                u32 mask = 0u;
+                for (u32 pos = p0; pos < p1; pos++) {
+                    if (sbuf[pos] >= t0 && gpu_check_exact_point_side(
+                            dpp, sp, 0, gpos_lo, pos, sbuf[pos],
+                            sm_horiz[0].data(), (u32)sm_horiz[0].size(),
+                            horiz_bkt[0].data(), (u32)horiz_bkt[0].size(),
+                            always_bkt[0].data(), (u32)always_bkt[0].size())) {
+                        mask |= (1u << (pos & 31u));
                     }
                 }
-                const u32 *bdata = fine_arena[side].data() + (size_t)blk * fine_cap[side];
-                u32 n_sl = (u32)d_slices[side].size();
-                const u32 *se = sends[side].data() + (size_t)blk * std::max(1u, n_sl);
-                u32 prev = 0;
-                for (u32 si = 0; si < n_sl; si++) {
-                    u32 end = se[si];
-                    u8 lp = d_slices[side][si].logp;
-                    if (fadd) {
-                        for (u32 k = prev; k < end; k++) emu_smem_add_u8_fast(sbuf32, bdata[k] & GPU_BLK_MASK, lp);
-                    } else {
-                        for (u32 k = prev; k < end; k++) emu_smem_sat_add_u8(sbuf32, bdata[k] & GPU_BLK_MASK, lp);
-                    }
-                    prev = end;
-                }
+                s0_mask[seg] = mask;
+                any_s0 |= mask;
             }
+            if (any_s0 == 0u) continue;
+
+            // Pass 1: Side 1 (reuses sbuf & seg_thr)
+            std::memset(sbuf, 0, GPU_BLK_SIZE);
+            for (u32 seg = 0; seg < n_segs; seg++) {
+                seg_thr[seg] = gpu_compute_one_segment_thr_side(
+                    dpp, sp, 1, gpos_lo, len, seg,
+                    sm_horiz[1].data(), (u32)sm_horiz[1].size(),
+                    horiz_bkt[1].data(), (u32)horiz_bkt[1].size(),
+                    always_bkt[1].data(), (u32)always_bkt[1].size());
+            }
+            emu_sieve_side(1, blk, gpos_lo, len, j0_blk, x0_blk, j1_blk, x1_blk);
 
             u32 n_surv = 0;
-            for (u32 pos = 0; pos < len; pos++) {
-                u32 seg = pos >> GPU_SEG_BITS;
-                if (sbuf0[pos] >= seg_thr0[seg] && sbuf1[pos] >= seg_thr1[seg]) {
-                    if (gpu_check_exact_point(dpp, sp, gpos_lo, pos, sbuf0[pos], sbuf1[pos],
-                                              horiz_bkt[0].data(), (u32)horiz_bkt[0].size(),
-                                              horiz_bkt[1].data(), (u32)horiz_bkt[1].size(),
-                                              always_bkt[0].data(), (u32)always_bkt[0].size(),
-                                              always_bkt[1].data(), (u32)always_bkt[1].size())) {
+            for (u32 seg = 0; seg < n_segs; seg++) {
+                u32 m = s0_mask[seg];
+                if (!m) continue;
+                u8 t1 = seg_thr[seg];
+                u32 base_pos = seg << GPU_SEG_BITS;
+                while (m != 0u) {
+                    u32 bit = (u32)__builtin_ctz(m);
+                    m &= (m - 1u);
+                    u32 pos = base_pos | bit;
+                    if (sbuf[pos] >= t1 && gpu_check_exact_point_side(
+                            dpp, sp, 1, gpos_lo, pos, sbuf[pos],
+                            sm_horiz[1].data(), (u32)sm_horiz[1].size(),
+                            horiz_bkt[1].data(), (u32)horiz_bkt[1].size(),
+                            always_bkt[1].data(), (u32)always_bkt[1].size())) {
                         if (n_surv < GPU_MAX_BLK_SURV) s_surv_pos[n_surv++] = (u16)pos;
                         else ov[OV_BLK_SURV]++;
                     }
@@ -405,65 +598,65 @@ static std::vector<Relation> run_gpu_pipeline_emu(
             }
             if (n_surv == 0) continue;
 
-            std::memset(smem_raw, 0xff, GPU_BLK_SIZE * 2u);
-            i16 *surv_map = reinterpret_cast<i16 *>(smem_raw);
-            size_t gbase = stripe_survs.size();
-            stripe_survs.resize(gbase + n_surv);
-            for (u32 idx = 0; idx < n_surv; idx++) {
-                surv_map[s_surv_pos[idx]] = (i16)idx;
-                stripe_survs[gbase + idx].gpos = gpos_lo + s_surv_pos[idx];
-                stripe_survs[gbase + idx].n_fb[0] = 0;
-                stripe_survs[gbase + idx].n_fb[1] = 0;
-            }
-            for (int side = 0; side < 2; side++) {
-                const u32 *bdata = fine_arena[side].data() + (size_t)blk * fine_cap[side];
-                u32 n_sl = (u32)d_slices[side].size();
-                const u32 *se = sends[side].data() + (size_t)blk * std::max(1u, n_sl);
-                u32 prev = 0;
-                for (u32 si = 0; si < n_sl; si++) {
-                    u32 end = se[si];
-                    u32 slice_off = d_slices[side][si].offset;
-                    for (u32 k = prev; k < end; k++) {
-                        u32 fh = bdata[k];
-                        i16 sid = surv_map[fh & GPU_BLK_MASK];
-                        if (sid >= 0) {
-                            u32 p = d_bfb[side][slice_off + (fh >> GPU_BLK_BITS)].p;
-                            auto &sv = stripe_survs[gbase + (size_t)sid];
-                            u32 slot = sv.n_fb[side]++;
-                            if (slot < GPU_MAX_SURV_FB) sv.fb_p[side][slot] = p;
-                            else ov[OV_SURV_FB]++;
+            // Pass 2: In-SM resieve (u8 surv_map in batches of 254, reusing sbuf!)
+            size_t gbase = batch_survs.size();
+            batch_survs.resize(gbase + n_surv);
+            for (u32 b0 = 0; b0 < n_surv; b0 += GPU_RESIEVE_BATCH) {
+                u32 bn = std::min(GPU_RESIEVE_BATCH, n_surv - b0);
+                std::memset(sbuf, 0xff, GPU_BLK_SIZE);
+                for (u32 idx = 0; idx < bn; idx++) {
+                    sbuf[s_surv_pos[b0 + idx]] = (u8)idx;
+                    batch_survs[gbase + b0 + idx].gpos = gpos_lo + s_surv_pos[b0 + idx];
+                    batch_survs[gbase + b0 + idx].n_fb[0] = 0;
+                    batch_survs[gbase + b0 + idx].n_fb[1] = 0;
+                }
+                for (int side = 0; side < 2; side++) {
+                    const u32 *bdata = fine_arena[side].data() + (size_t)blk * fine_cap[side];
+                    u32 n_sl = (u32)d_slices[side].size();
+                    const u32 *se = sends[side].data() + (size_t)blk * std::max(1u, n_sl);
+                    u32 prev = 0;
+                    for (u32 si = 0; si < n_sl; si++) {
+                        u32 end = se[si];
+                        u32 slice_off = d_slices[side][si].offset;
+                        for (u32 k = prev; k < end; k++) {
+                            u32 fh = bdata[k];
+                            u8 sid = sbuf[fh & GPU_BLK_MASK];
+                            if (sid != 0xffu) {
+                                u32 p = d_bfb[side][slice_off + (fh >> GPU_BLK_BITS)].p;
+                                auto &sv = batch_survs[gbase + b0 + (size_t)sid];
+                                u32 slot = sv.n_fb[side]++;
+                                if (slot < GPU_MAX_SURV_FB) sv.fb_p[side][slot] = p;
+                                else ov[OV_SURV_FB]++;
+                            }
+                        }
+                        prev = end;
+                    }
+                    for (const auto &e : d_med[side]) {
+                        if (!e.need_resieve) continue;
+                        for (u32 idx = 0; idx < bn; idx++) {
+                            u64 gsp = gpos_lo + s_surv_pos[b0 + idx];
+                            u32 js = (u32)(gsp >> logI);
+                            u32 xs = (u32)(gsp & (W - 1u));
+                            u32 rx = fast_mod64((u64)e.start0 + (u64)js * (u64)e.step, e.m, e.fast_inv);
+                            u32 diff = (xs >= rx) ? (xs - rx) : (rx - xs);
+                            if (fast_mod64((u64)diff, e.m, e.fast_inv) == 0u) {
+                                auto &sv = batch_survs[gbase + b0 + idx];
+                                u32 slot = sv.n_fb[side]++;
+                                if (slot < GPU_MAX_SURV_FB) sv.fb_p[side][slot] = e.m;
+                                else ov[OV_SURV_FB]++;
+                            }
                         }
                     }
-                    prev = end;
                 }
             }
         }
 
-        // Kernel 4: Fused GPU Cofactorizer (with safe overflow min_p fallback!)
-        bool global_strip_ov = ((ov[OV_COARSE] | ov[OV_FINE] | ov[OV_HORIZ_BKT] | ov[OV_ALWAYS_BKT]) != 0u);
-        for (const auto &sv : stripe_survs) {
-            DeviceRelation dr{};
-            if (gpu_cofac_one_survivor(
-                    dpp, sp, sv,
-                    d_td_p[0].data(), d_td_r[0].data(), d_td_p[1].data(), d_td_r[1].data(),
-                    horiz_bkt[0].data(), (u32)horiz_bkt[0].size(),
-                    horiz_bkt[1].data(), (u32)horiz_bkt[1].size(),
-                    always_bkt[0].data(), (u32)always_bkt[0].size(),
-                    always_bkt[1].data(), (u32)always_bkt[1].size(),
-                    global_strip_ov, dr)) {
-                Relation rel;
-                rel.a = dr.a;
-                rel.b = dr.b;
-                rel.p0.assign(dr.p0, dr.p0 + dr.n0);
-                rel.p1.assign(dr.p1, dr.p1 + dr.n1);
-                // Verify DeviceRelation is ALREADY sorted and 100% algebraically exact!
-                std::string err;
-                if (!verify_relation(pp, rel, lpb[0], lpb[1], &err)) {
-                    fprintf(stderr, "FAIL: GPU-emu relation failed verify_relation: %s\n", err.c_str());
-                    std::exit(1);
-                }
-                rels.push_back(std::move(rel));
-            }
+        stripes_in_batch++;
+        bool is_last = (blk_base + stripe_blks >= total_blocks);
+        if (stripes_in_batch >= 8u || is_last) {
+            flush_k4_emu(batch_survs);
+            batch_survs.clear();
+            stripes_in_batch = 0;
         }
     }
 
@@ -474,7 +667,7 @@ static std::vector<Relation> run_gpu_pipeline_emu(
 } // namespace
 
 int main() {
-    printf("=== las_gpu Host-Emulation Pipeline Verification ===\n");
+    printf("=== las_gpu v2 Host-Emulation Pipeline Verification ===\n");
     const std::string poly_p = find_cp3_poly();
     if (poly_p.empty()) {
         fprintf(stderr, "FAIL: cp3_240.poly not found\n");
@@ -503,7 +696,7 @@ int main() {
         printf("[PASS] 1. 64-bit CoarseHit & 32-bit FineHit bit-packing verified across all boundaries!\n");
     }
 
-    // Build moderate FB for fast multi-mode coverage tests
+    // Build moderate FB with GPU v2 parameters (med_lim=32768, GPU_LOG_SCALE=0.75)
     const u32 lim_sm[2] = {2000000u, 4000000u};
     const int lpb[2] = {31, 32};
     const int mfb[2] = {90, 93};
@@ -511,8 +704,8 @@ int main() {
     const int nc[2] = {10, 12};
     auto all_p4 = sieve_primes_upto(4000000u);
     SideFB fb_sm[2];
-    fb_sm[0] = build_side_fb(pp, 0, lim_sm[0], 2048u, 4096u, all_p4, 4);
-    fb_sm[1] = build_side_fb(pp, 1, lim_sm[1], 2048u, 4096u, all_p4, 4);
+    fb_sm[0] = build_side_fb(pp, 0, lim_sm[0], GPU_MED_LIM_DEFAULT, 4096u, all_p4, 4, GPU_LOG_SCALE);
+    fb_sm[1] = build_side_fb(pp, 1, lim_sm[1], GPU_MED_LIM_DEFAULT, 4096u, all_p4, 4, GPU_LOG_SCALE);
 
     // 2. Single-stripe vs forced multi-stripe (32 blks) vs sat-add parity on CP3-240 I=12
     {
@@ -525,9 +718,9 @@ int main() {
         std::set<std::string> set_single, set_multi, set_sat;
         u64 ov_s = 0, ov_m = 0, ov_sat = 0;
         for (const auto &sq : sqs) {
-            auto r1 = run_gpu_pipeline_emu(pp, fb_sm, sq.first, sq.second, 1, 12, lim_sm, lpb, mfb, lam, nc, 2048u, false, 0, 0, ov_s);
-            auto r2 = run_gpu_pipeline_emu(pp, fb_sm, sq.first, sq.second, 1, 12, lim_sm, lpb, mfb, lam, nc, 32u, false, 0, 0, ov_m);
-            auto r3 = run_gpu_pipeline_emu(pp, fb_sm, sq.first, sq.second, 1, 12, lim_sm, lpb, mfb, lam, nc, 2048u, true, 0, 0, ov_sat);
+            auto r1 = run_gpu_pipeline_emu(pp, fb_sm, GPU_TD_LIM_DEFAULT, sq.first, sq.second, 1, 12, lim_sm, lpb, mfb, lam, nc, 2048u, false, 0, 0, ov_s);
+            auto r2 = run_gpu_pipeline_emu(pp, fb_sm, GPU_TD_LIM_DEFAULT, sq.first, sq.second, 1, 12, lim_sm, lpb, mfb, lam, nc, 32u, false, 0, 0, ov_m);
+            auto r3 = run_gpu_pipeline_emu(pp, fb_sm, GPU_TD_LIM_DEFAULT, sq.first, sq.second, 1, 12, lim_sm, lpb, mfb, lam, nc, 2048u, true, 0, 0, ov_sat);
             for (const auto &r : r1) set_single.insert(r.to_cado_line());
             for (const auto &r : r2) set_multi.insert(r.to_cado_line());
             for (const auto &r : r3) set_sat.insert(r.to_cado_line());
@@ -539,11 +732,11 @@ int main() {
                     (unsigned long long)ov_s, (unsigned long long)ov_m, (unsigned long long)ov_sat);
             return 1;
         }
-        printf("[PASS] 2. CP3-240 I=12 GPU pipeline (%zu rels): single-stripe == multi-stripe(32) == sat-add, 0 overflows!\n",
+        printf("[PASS] 2. CP3-240 I=12 GPU v2 pipeline (%zu rels): single-stripe == multi-stripe(32) == sat-add, 0 overflows!\n",
                set_single.size());
     }
 
-    // 3. Edge-case coverage: I=15 (sh_row_to_blk==0), I=16 (W > BLK_SIZE), sqside=0, empty bucket_fb, forced OV_FINE!
+    // 3. Edge-case coverage: I=15, I=16, sqside=0, empty bucket_fb, forced OV_FINE!
     {
         u64 q_test = 2100001339ULL;
         auto rs1 = filter_galois_roots(find_poly_roots_mod(pp, 1, q_test), q_test, GaloisMode::AUTOM3_2G);
@@ -558,31 +751,31 @@ int main() {
             fprintf(stderr, "FAIL: could not find special-q roots for edge-case test\n");
             return 1;
         }
-        u64 ov15 = 0, ov16 = 0, ov_s0 = 0, ov_empty = 0, ov_forced = 0;
+        u64 ov15 = 0, ov16 = 0, ov_s0 = 0, ov_empty = 0, ov_forced = 0, ov_td64 = 0;
 
-        // I=15 (W == BLK_SIZE, sh_row_to_blk == 0, multi-stripe 32 blks, capped J=64 rows)
-        auto r15 = run_gpu_pipeline_emu(pp, fb_sm, q_test, rs1[0], 1, 15, lim_sm, lpb, mfb, lam, nc, 32u, false, 0, 64u, ov15);
-        // I=16 (W == 65536 > BLK_SIZE, sh_row_to_blk == -1, 2 blocks/row, multi-stripe 32 blks, capped J=32 rows)
-        auto r16 = run_gpu_pipeline_emu(pp, fb_sm, q_test, rs1[0], 1, 16, lim_sm, lpb, mfb, lam, nc, 32u, false, 0, 32u, ov16);
-        // sqside = 0
-        auto r_s0 = run_gpu_pipeline_emu(pp, fb_sm, q0_test, rs0[0], 0, 12, lim_sm, lpb, mfb, lam, nc, 2048u, false, 0, 128u, ov_s0);
-        // Empty bucket_fb (lim == small_lim == 2048 -> n_slices == 0)
+        auto r15 = run_gpu_pipeline_emu(pp, fb_sm, GPU_TD_LIM_DEFAULT, q_test, rs1[0], 1, 15, lim_sm, lpb, mfb, lam, nc, 32u, false, 0, 64u, ov15);
+        auto r16 = run_gpu_pipeline_emu(pp, fb_sm, GPU_TD_LIM_DEFAULT, q_test, rs1[0], 1, 16, lim_sm, lpb, mfb, lam, nc, 32u, false, 0, 32u, ov16);
+        auto r_s0 = run_gpu_pipeline_emu(pp, fb_sm, GPU_TD_LIM_DEFAULT, q0_test, rs0[0], 0, 12, lim_sm, lpb, mfb, lam, nc, 2048u, false, 0, 128u, ov_s0);
+        // td_lim = 64 (< GPU_TINY_LIM = 256): verifies primes in (64, 256] route to d_med and are resieved!
+        auto r_td64 = run_gpu_pipeline_emu(pp, fb_sm, 64u, q_test, rs1[0], 1, 12, lim_sm, lpb, mfb, lam, nc, 2048u, false, 0, 128u, ov_td64);
+        auto r_td2048 = run_gpu_pipeline_emu(pp, fb_sm, GPU_TD_LIM_DEFAULT, q_test, rs1[0], 1, 12, lim_sm, lpb, mfb, lam, nc, 2048u, false, 0, 128u, ov_td64);
         SideFB fb_empty[2];
         const u32 lim_tiny[2] = {2048u, 2048u};
-        fb_empty[0] = build_side_fb(pp, 0, 2048u, 2048u, 4096u, all_p4, 2);
-        fb_empty[1] = build_side_fb(pp, 1, 2048u, 2048u, 4096u, all_p4, 2);
-        auto r_emp = run_gpu_pipeline_emu(pp, fb_empty, q_test, rs1[0], 1, 12, lim_tiny, lpb, mfb, lam, nc, 2048u, false, 0, 128u, ov_empty);
-        // Forced OV_FINE overflow (fine_cap = 512 hits/blk!) -> MUST trigger safe min_p fallback & emit 0 corrupt rels!
-        auto r_ov = run_gpu_pipeline_emu(pp, fb_sm, q_test, rs1[0], 1, 12, lim_sm, lpb, mfb, lam, nc, 2048u, false, 512u, 256u, ov_forced);
+        fb_empty[0] = build_side_fb(pp, 0, 2048u, 2048u, 4096u, all_p4, 2, GPU_LOG_SCALE);
+        fb_empty[1] = build_side_fb(pp, 1, 2048u, 2048u, 4096u, all_p4, 2, GPU_LOG_SCALE);
+        auto r_emp = run_gpu_pipeline_emu(pp, fb_empty, 2048u, q_test, rs1[0], 1, 12, lim_tiny, lpb, mfb, lam, nc, 2048u, false, 0, 128u, ov_empty);
+        auto r_ov = run_gpu_pipeline_emu(pp, fb_sm, GPU_TD_LIM_DEFAULT, q_test, rs1[0], 1, 12, lim_sm, lpb, mfb, lam, nc, 2048u, false, 256u, 256u, ov_forced);
 
-        if (ov15 != 0 || ov16 != 0 || ov_s0 != 0 || ov_empty != 0 || ov_forced == 0) {
-            fprintf(stderr, "FAIL: edge-case overflow expectations failed (%llu,%llu,%llu,%llu,%llu)\n",
+        if (ov15 != 0 || ov16 != 0 || ov_s0 != 0 || ov_empty != 0 || ov_td64 != 0 || ov_forced == 0 ||
+            r_td64.size() != r_td2048.size()) {
+            fprintf(stderr, "FAIL: edge-case overflow/td64 expectations failed (%llu,%llu,%llu,%llu,%llu,%llu td=%zu/%zu)\n",
                     (unsigned long long)ov15, (unsigned long long)ov16, (unsigned long long)ov_s0,
-                    (unsigned long long)ov_empty, (unsigned long long)ov_forced);
+                    (unsigned long long)ov_empty, (unsigned long long)ov_td64, (unsigned long long)ov_forced,
+                    r_td64.size(), r_td2048.size());
             return 1;
         }
-        printf("[PASS] 3. Edge-case GPU paths verified (I=15:%zu, I=16:%zu, sqside=0:%zu, empty-FB:%zu, forced-OV:%zu rels, all 100%% valid)!\n",
-               r15.size(), r16.size(), r_s0.size(), r_emp.size(), r_ov.size());
+        printf("[PASS] 3. Edge-case GPU v2 paths verified (I=15:%zu, I=16:%zu, sqside=0:%zu, td64:%zu, empty-FB:%zu, forced-OV:%zu rels, all 100%% valid)!\n",
+               r15.size(), r16.size(), r_s0.size(), r_td64.size(), r_emp.size(), r_ov.size());
     }
 
     // 4. Exact CADO-NFS I=13 ground-truth parity on q=2100000263 & q=2100001339 (full 10M/16M FB!)
@@ -592,8 +785,8 @@ int main() {
         const int nc13[2] = {10, 10};
         auto all_p = sieve_primes_upto(16000000u);
         SideFB fb[2];
-        fb[0] = build_side_fb(pp, 0, lim[0], 2048u, 4096u, all_p, 8);
-        fb[1] = build_side_fb(pp, 1, lim[1], 2048u, 4096u, all_p, 8);
+        fb[0] = build_side_fb(pp, 0, lim[0], GPU_MED_LIM_DEFAULT, 4096u, all_p, 8, GPU_LOG_SCALE);
+        fb[1] = build_side_fb(pp, 1, lim[1], GPU_MED_LIM_DEFAULT, 4096u, all_p, 8, GPU_LOG_SCALE);
 
         const u64 test_qs[2] = {2100000263ULL, 2100001339ULL};
         std::set<std::string> found_ab;
@@ -601,20 +794,20 @@ int main() {
         for (u64 q : test_qs) {
             auto rs = filter_galois_roots(find_poly_roots_mod(pp, 1, q), q, GaloisMode::AUTOM3_2G);
             for (u64 r : rs) {
-                auto rels = run_gpu_pipeline_emu(pp, fb, q, r, 1, 13, lim, lpb, mfb, lam13, nc13, 2048u, false, 0, 0, ov);
+                auto rels = run_gpu_pipeline_emu(pp, fb, GPU_TD_LIM_DEFAULT, q, r, 1, 13, lim, lpb, mfb, lam13, nc13, 2048u, false, 0, 0, ov);
                 for (const auto &rel : rels) {
                     found_ab.insert(std::to_string(rel.a) + "," + std::to_string(rel.b));
                 }
             }
         }
         if (ov != 0 || !found_ab.count("7443659,37569447") || !found_ab.count("13927326,16968565")) {
-            fprintf(stderr, "FAIL: I=13 GPU-emu CADO parity failed (ov=%llu found=%zu)\n",
+            fprintf(stderr, "FAIL: I=13 GPU v2-emu CADO parity failed (ov=%llu found=%zu)\n",
                     (unsigned long long)ov, found_ab.size());
             return 1;
         }
-        printf("[PASS] 4. CP3-240 I=13 GPU pipeline matched CADO-NFS ground truth (7443659,37569447) & (13927326,16968565) with 0 overflows!\n");
+        printf("[PASS] 4. CP3-240 I=13 GPU v2 pipeline matched CADO-NFS ground truth (7443659,37569447) & (13927326,16968565) with 0 overflows!\n");
     }
 
-    printf("=== ALL GPU HOST-EMULATION TESTS PASSED ===\n");
+    printf("=== ALL GPU v2 HOST-EMULATION TESTS PASSED ===\n");
     return 0;
 }

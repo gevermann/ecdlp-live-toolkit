@@ -1363,6 +1363,69 @@ struct CofacOut {
     int count;
 };
 
+// Compact 64-bit-only bounded cofactorization (zero Mont128 registers; ALWAYS calls is_prime64!)
+LAS_HD bool cofac_split_u64(u64 n, u64 lpb_lim, u64 min_p,
+                            u64 *out_primes, u8 &out_count, u8 max_out) {
+    if (n == 0) return false;
+    while ((n & 1ULL) == 0) {
+        if (lpb_lim < 2ULL || out_count >= max_out) return false;
+        out_primes[out_count++] = 2ULL;
+        n >>= 1;
+    }
+    if (n == 1) return true;
+    const u128 min_p2 = (min_p > 1ULL) ? ((u128)min_p * min_p) : 0;
+    const u128 lpb2   = (u128)lpb_lim * lpb_lim;
+    const u128 min_p3 = (min_p > 1ULL && min_p < (1ULL << 42)) ? (min_p2 * min_p) : 0;
+
+    u64 stack[12];
+    int sp = 0;
+    stack[sp++] = n;
+    while (sp > 0) {
+        u64 cur = stack[--sp];
+        if (cur == 1) continue;
+        if (cur <= lpb_lim) {
+            if (is_prime64(cur)) {
+                if (out_count >= max_out) return false;
+                out_primes[out_count++] = cur;
+                continue;
+            }
+        } else {
+            if (min_p2 > 0 && (u128)cur < min_p2) return false;
+            if (min_p3 > 0 && (u128)cur > lpb2 && (u128)cur < min_p3) return false;
+            if (is_prp64_base2(cur)) return false;
+        }
+        u64 d = split_composite64(cur);
+        if (d <= 1 || d >= cur) return false;
+        u64 q = cur / d;
+        u64 a = (d <= q) ? d : q;
+        u64 b = (d <= q) ? q : d;
+        if (b > lpb_lim) {
+            if (min_p2 > 0 && (u128)b < min_p2) return false;
+            if (min_p3 > 0 && (u128)b > lpb2 && (u128)b < min_p3) return false;
+            if (is_prp64_base2(b)) return false;
+        }
+        if (a > lpb_lim) {
+            if (min_p2 > 0 && (u128)a < min_p2) return false;
+            if (min_p3 > 0 && (u128)a > lpb2 && (u128)a < min_p3) return false;
+            if (is_prp64_base2(a)) return false;
+        }
+        bool b_done = false, a_done = false;
+        if (b <= lpb_lim && is_prime64(b)) {
+            if (out_count >= max_out) return false;
+            out_primes[out_count++] = b;
+            b_done = true;
+        }
+        if (a <= lpb_lim && is_prime64(a)) {
+            if (out_count >= max_out) return false;
+            out_primes[out_count++] = a;
+            a_done = true;
+        }
+        if (!b_done) { if (sp >= 12) return false; stack[sp++] = b; }
+        if (!a_done) { if (sp >= 12) return false; stack[sp++] = a; }
+    }
+    return true;
+}
+
 LAS_HD bool cofac_split_u128(u128 n, u64 lpb_lim, int mfb, int ncurves, u32 ecm_b1,
                              CofacOut &out, u64 min_p = 1ULL) {
     out.count = 0;
@@ -2056,7 +2119,8 @@ inline bool hensel_lift_root(const PolyPair &pp, int side, u64 p, u64 pk, u64 &r
 }
 
 inline SideFB build_side_fb(const PolyPair &pp, int side, u32 lim, u32 small_lim, u32 pow_lim,
-                            const std::vector<u32> &all_primes, int nthreads = 1) {
+                            const std::vector<u32> &all_primes, int nthreads = 1,
+                            double log_scale = LOG_SCALE) {
     SideFB fb;
     fb.lim = lim;
     fb.small_lim = small_lim;
@@ -2083,7 +2147,7 @@ inline SideFB build_side_fb(const PolyPair &pp, int side, u32 lim, u32 small_lim
                 lc.push_back(p);
                 continue;
             }
-            u8 lp_val = (u8)std::max(1L, std::lround(std::log2((double)p) * LOG_SCALE));
+            u8 lp_val = (u8)std::max(1L, std::lround(std::log2((double)p) * log_scale));
             auto roots = find_poly_roots_mod(pp, side, p);
             bool proj = (pp.coeff_mod(side, pp.deg[side], p) == 0);
             if (p <= small_lim) {
