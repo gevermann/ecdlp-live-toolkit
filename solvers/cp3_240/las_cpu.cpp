@@ -19,6 +19,9 @@ namespace {
 static constexpr u32 BLK_BITS = 15;
 static constexpr u32 BLK_SIZE = 1u << BLK_BITS; // 32,768 bytes (L1-resident & GPU SM shared-mem matched)
 static constexpr u32 BLK_MASK = BLK_SIZE - 1u;
+static constexpr u32 SEG_BITS = 6;
+static constexpr u32 SEG_SIZE = 1u << SEG_BITS; // 64 points per log-norm segment (512 segments per 32 KB block)
+static constexpr u32 N_SEGS   = BLK_SIZE >> SEG_BITS;
 
 struct Config {
     std::string poly_path;
@@ -127,10 +130,40 @@ struct ThreadWork {
     std::vector<std::vector<u32>> buckets[2]; // buckets[side][blk_in_stripe] -> packed (local_id << 15 | local_pos)
     std::vector<u32> slice_ends[2];           // flat [blk_in_stripe * n_slices + slice]
     alignas(64) u8 sbuf[2][BLK_SIZE];
+    alignas(64) u8 seg_thr[2][N_SEGS];
     alignas(64) i16 surv_map[BLK_SIZE];
     std::vector<u32> surv_pos_list;
     std::vector<std::vector<u32>> surv_fb_primes[2];
 };
+
+// Precomputed small-prime root table for fast O(1) root-congruence trial division!
+struct SmallTDPrime {
+    u32 p;
+    u32 r_off; // offset in roots array
+    u8  n_roots;
+    bool has_proj;
+};
+struct SideSmallTD {
+    std::vector<SmallTDPrime> primes;
+    std::vector<u32> roots;
+};
+static SideSmallTD build_small_td(const SideFB &fb) {
+    SideSmallTD td;
+    size_t i = 0;
+    const auto &sfb = fb.small_fb;
+    while (i < sfb.size()) {
+        u32 p = sfb[i].p;
+        u32 off = (u32)td.roots.size();
+        bool proj = false;
+        while (i < sfb.size() && sfb[i].p == p) {
+            if (sfb[i].r == p) proj = true;
+            else td.roots.push_back(sfb[i].r);
+            i++;
+        }
+        td.primes.push_back({p, off, (u8)(td.roots.size() - off), proj});
+    }
+    return td;
+}
 
 static u32 compute_J(const QBasis &qb, int logI, double skew) {
     u32 halfW = 1u << (logI - 1);
@@ -145,40 +178,58 @@ static u32 compute_J(const QBasis &qb, int logI, double skew) {
     return J;
 }
 
-// Compute log-norm thresholds for every 32 KB block in [j_start, j_end)
-// Uses exact double evaluation at 5 sample points per block (takes minimum so near-root/near-origin
-// drops in norm are never missed!).
-static void compute_block_thresholds(const PolyPair &pp, const QBasis &qb, u64 sq_q, int sqside,
-                                     u32 W, u32 halfW, u32 j_blk_lo, u32 j_blk_hi,
-                                     u32 x_blk_lo, u32 x_blk_hi,
-                                     const Config &cfg, u8 &thr0, u8 &thr1) {
-    double min_l[2] = {1e9, 1e9};
-    const double fx_pts[3] = {(double)((i64)x_blk_lo - (i64)halfW),
-                              (double)((i64)((x_blk_lo + x_blk_hi) / 2) - (i64)halfW),
-                              (double)((i64)x_blk_hi - (i64)halfW)};
-    const double fj_pts[2] = {(double)std::max(1u, j_blk_lo), (double)std::max(1u, j_blk_hi)};
-    for (int side = 0; side < 2; side++) {
-        u64 sq_div = (side == sqside) ? sq_q : 1ULL;
-        for (int xi = 0; xi < 3; xi++) {
-            for (int ji = 0; ji < 2; ji++) {
-                double ln = eval_log2_norm_d(pp, side, qb, fx_pts[xi], fj_pts[ji], sq_div);
+// Compute fine-grained per-64-point segment thresholds across a 32 KB block!
+// Evaluates exact float log2 norm at segment endpoints and midpoint so near-root norm dips
+// stay localized to a single 64-point segment instead of lowering the whole 32 KB block.
+static void compute_segment_thresholds(const PolyPair &pp, const QBasis &qb, u64 sq_q, int sqside,
+                                       int logI, u32 halfW, u64 gpos_lo, u32 len,
+                                       const Config &cfg, u8 seg_thr[2][N_SEGS]) {
+    const u32 W_mask = (1u << logI) - 1u;
+    const u32 n_segs = (len + SEG_SIZE - 1u) >> SEG_BITS;
+    const double slack0 = cfg.lambda[0] * (double)cfg.lpb[0] + 2.5;
+    const double slack1 = cfg.lambda[1] * (double)cfg.lpb[1] + 2.5;
+    const double inv_sq = (sq_q > 1) ? (1.0 / (double)sq_q) : 1.0;
+
+    for (u32 seg = 0; seg < n_segs; seg++) {
+        u32 p0 = seg << SEG_BITS;
+        u32 p1 = std::min(len - 1u, p0 + SEG_SIZE - 1u);
+        u32 pm = (p0 + p1) >> 1;
+        const u32 pts[3] = {p0, pm, p1};
+        double min_l[2] = {1e9, 1e9};
+        for (int pi = 0; pi < 3; pi++) {
+            u64 gp = gpos_lo + pts[pi];
+            double fj = (double)std::max(1u, (u32)(gp >> logI));
+            double fi = (double)((i32)(gp & W_mask) - (i32)halfW);
+            double a = fi * (double)qb.a0 + fj * (double)qb.a1;
+            double b = fi * (double)qb.b0 + fj * (double)qb.b1;
+            // Fast Horner evaluation for both sides
+            for (int side = 0; side < 2; side++) {
+                int deg = pp.deg[side];
+                double acc = 0.0, ap = 1.0;
+                double bpow[MAX_DEG + 1];
+                bpow[0] = 1.0;
+                for (int k = 1; k <= deg; k++) bpow[k] = bpow[k - 1] * b;
+                for (int k = 0; k <= deg; k++) {
+                    acc += pp.cd[side][k] * ap * bpow[deg - k];
+                    ap *= a;
+                }
+                double av = std::fabs(acc);
+                if (side == sqside) av *= inv_sq;
+                double ln = (av <= 1.0) ? 0.0 : std::log2(av);
                 if (ln < min_l[side]) min_l[side] = ln;
             }
         }
-        // Guard margin: allow lambda * lpb unsieved bits + 3.0 bits slack for quantization/un-sieved powers
-        double bound = min_l[side] - cfg.lambda[side] * (double)cfg.lpb[side] - 3.5;
-        int t = (int)std::floor(bound * LOG_SCALE);
-        if (t < 0) t = 0;
-        if (t > 245) t = 245;
-        if (side == 0) thr0 = (u8)t;
-        else thr1 = (u8)t;
+        int t0 = (int)std::floor((min_l[0] - slack0) * LOG_SCALE);
+        int t1 = (int)std::floor((min_l[1] - slack1) * LOG_SCALE);
+        seg_thr[0][seg] = (u8)std::clamp(t0, 0, 245);
+        seg_thr[1][seg] = (u8)std::clamp(t1, 0, 245);
     }
-    (void)W;
 }
 
-static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const Config &cfg,
-                            const SpecialQ &sq, ThreadWork &tw, std::vector<Relation> &out_rels,
-                            u64 &out_survivors, u64 &out_points, PhaseStats *pstats = nullptr) {
+static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const SideSmallTD std_td[2],
+                            const Config &cfg, const SpecialQ &sq, ThreadWork &tw,
+                            std::vector<Relation> &out_rels, u64 &out_survivors, u64 &out_points,
+                            PhaseStats *pstats = nullptr) {
     auto now_s = []() -> double {
         return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     };
@@ -368,11 +419,8 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const Config
             u32 j1_blk = (u32)(gpos_last >> cfg.logI);
             u32 x1_blk = (u32)(gpos_last & (W - 1u));
 
-            u8 thr[2];
-            compute_block_thresholds(pp, qb, sq.q, cfg.sqside, W, halfW,
-                                     j0_blk, j1_blk, (j0_blk == j1_blk ? x0_blk : 0u),
-                                     (j0_blk == j1_blk ? x1_blk : W - 1u),
-                                     cfg, thr[0], thr[1]);
+            compute_segment_thresholds(pp, qb, sq.q, cfg.sqside, cfg.logI, halfW,
+                                       gpos_lo, len, cfg, tw.seg_thr);
 
             for (int side = 0; side < 2; side++) {
                 u8 *S = tw.sbuf[side];
@@ -427,21 +475,27 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const Config
                 if (pstats) { double tn = now_s(); pstats->t_tier2 += tn - ts; ts = tn; }
             }
 
-            // Scan for joint survivors passing BOTH thr[0] and thr[1]
+            // Scan for joint survivors passing BOTH fine per-64-pt segment thresholds!
             if (pstats) ts = now_s();
             tw.surv_pos_list.clear();
             const u8 *S0 = tw.sbuf[0];
             const u8 *S1 = tw.sbuf[1];
-            const u8 t0 = thr[0], t1 = thr[1];
-            for (u32 pos = 0; pos < len; pos++) {
-                if (S0[pos] >= t0 && S1[pos] >= t1) {
-                    u64 gp = gpos_lo + pos;
-                    u32 j = (u32)(gp >> cfg.logI);
-                    if (j == 0) continue; // skip j = 0
-                    i32 i = (i32)(gp & (W - 1u)) - (i32)halfW;
-                    u32 abs_i = (i < 0) ? (u32)(-i) : (u32)i;
-                    if (gcd32(abs_i, j) != 1u) continue;
-                    tw.surv_pos_list.push_back(pos);
+            const u32 n_segs = (len + SEG_SIZE - 1u) >> SEG_BITS;
+            for (u32 seg = 0; seg < n_segs; seg++) {
+                const u8 t0 = tw.seg_thr[0][seg];
+                const u8 t1 = tw.seg_thr[1][seg];
+                const u32 p_lo = seg << SEG_BITS;
+                const u32 p_hi = std::min(len, p_lo + SEG_SIZE);
+                for (u32 pos = p_lo; pos < p_hi; pos++) {
+                    if (S0[pos] >= t0 && S1[pos] >= t1) {
+                        u64 gp = gpos_lo + pos;
+                        u32 j = (u32)(gp >> cfg.logI);
+                        if (j == 0) continue;
+                        i32 i = (i32)(gp & (W - 1u)) - (i32)halfW;
+                        u32 abs_i = (i < 0) ? (u32)(-i) : (u32)i;
+                        if (gcd32(abs_i, j) != 1u) continue;
+                        tw.surv_pos_list.push_back(pos);
+                    }
                 }
             }
             if (pstats) { double tn = now_s(); pstats->t_scan += tn - ts; ts = tn; }
@@ -482,7 +536,8 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const Config
 
             if (pstats) { double tn = now_s(); pstats->t_resieve += tn - ts; ts = tn; }
 
-            // Cofactorize each survivor!
+            // Cofactorize each survivor: strip BOTH sides first (fast root-congruence TD)
+            // and reject mfb/prime failures BEFORE running expensive P-1/ECM on EITHER side!
             for (size_t si = 0; si < n_surv; si++) {
                 out_survivors++;
                 u64 gp = gpos_lo + tw.surv_pos_list[si];
@@ -496,20 +551,15 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const Config
                 u64 abs_a = (a < 0) ? (u64)(-(a + 1)) + 1ULL : (u64)a;
                 if (gcd64(abs_a, (u64)b_val) != 1ULL) continue;
 
-                // Try side with harder cofactor first (sqside usually, or side 0 if smaller)
+                u256 rem[2];
                 std::vector<u64> facs[2];
-                bool both_ok = true;
-                // Check sqside first, then other side (or side 1 then side 0)
-                const int order[2] = {cfg.sqside, 1 - cfg.sqside};
-                for (int oi = 0; oi < 2; oi++) {
-                    int side = order[oi];
+                bool pre_ok = true;
+                for (int side = 0; side < 2; side++) {
                     u256 val = eval_homog_abs_u256(pp.c[side], pp.deg[side], a, b_val);
-                    if (val.is_zero()) { both_ok = false; break; }
+                    if (val.is_zero()) { pre_ok = false; break; }
                     auto &flist = facs[side];
-                    flist.clear();
                     flist.reserve(32);
 
-                    // Divide out special-q on sqside
                     if (side == cfg.sqside) {
                         u256 q_out;
                         if (divrem_u256_u64(val, sq.q, q_out) == 0) {
@@ -526,35 +576,64 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const Config
                             flist.push_back(p);
                         }
                     }
-                    // Divide out small primes <= small_lim
-                    for (u32 p : fb[side].small_primes) {
+                    // Fast root-congruence small-prime stripping: only divide when (a - r*b) == 0 mod p!
+                    const auto &td = std_td[side];
+                    for (const auto &tp : td.primes) {
                         if (val.is_one()) break;
-                        u256 q_out;
-                        if (divrem_u256_u64(val, p, q_out) == 0) {
-                            val = q_out;
-                            flist.push_back(p);
+                        u32 p = tp.p;
+                        u32 bm = (u32)((u64)b_val % p);
+                        bool hits = false;
+                        if (bm == 0) {
+                            hits = tp.has_proj;
+                        } else {
+                            i64 am_s = a % (i64)p;
+                            u32 am = (u32)(am_s < 0 ? am_s + (i64)p : am_s);
+                            for (u8 ri = 0; ri < tp.n_roots; ri++) {
+                                u32 r = td.roots[tp.r_off + ri];
+                                if (((u64)bm * r) % p == am) { hits = true; break; }
+                            }
+                        }
+                        if (hits) {
+                            u256 q_out;
                             while (divrem_u256_u64(val, p, q_out) == 0) {
                                 val = q_out;
                                 flist.push_back(p);
                             }
                         }
                     }
-                    // Check remaining cofactor size against mfb[side]
-                    int rem_bits = val.bit_length();
-                    if (rem_bits > cfg.mfb[side] || !val.fits_u128()) {
+                    int rbits = val.bit_length();
+                    if (rbits > cfg.mfb[side] || !val.fits_u128()) { pre_ok = false; break; }
+                    // Quick prime > lpb rejection before running ANY ECM!
+                    if (!val.is_one()) {
+                        u64 lpb_lim = (side == 0) ? lpb_lim0 : lpb_lim1;
+                        u128 v128 = val.to_u128();
+                        if (v128 > lpb_lim) {
+                            if (v128 <= ~0ULL) {
+                                if (is_prime64((u64)v128)) { pre_ok = false; break; }
+                            } else {
+                                if (is_prime128(v128)) { pre_ok = false; break; }
+                            }
+                        }
+                    }
+                    rem[side] = val;
+                }
+                if (!pre_ok) continue;
+
+                // Now cofactorize the smaller remaining cofactor first!
+                int first = (rem[0].bit_length() <= rem[1].bit_length()) ? 0 : 1;
+                const int corder[2] = {first, 1 - first};
+                bool both_ok = true;
+                for (int oi = 0; oi < 2; oi++) {
+                    int side = corder[oi];
+                    if (rem[side].is_one()) continue;
+                    CofacOut co;
+                    u64 lpb_lim = (side == 0) ? lpb_lim0 : lpb_lim1;
+                    if (!cofac_split_u128(rem[side].to_u128(), lpb_lim, cfg.mfb[side],
+                                          cfg.ncurves[side], cfg.ecm_b1, co)) {
                         both_ok = false;
                         break;
                     }
-                    if (!val.is_one()) {
-                        CofacOut co;
-                        u64 lpb_lim = (side == 0) ? lpb_lim0 : lpb_lim1;
-                        if (!cofac_split_u128(val.to_u128(), lpb_lim, cfg.mfb[side],
-                                              cfg.ncurves[side], cfg.ecm_b1, co)) {
-                            both_ok = false;
-                            break;
-                        }
-                        for (int ci = 0; ci < co.count; ci++) flist.push_back(co.primes[ci]);
-                    }
+                    for (int ci = 0; ci < co.count; ci++) facs[side].push_back(co.primes[ci]);
                 }
                 if (!both_ok) continue;
                 std::sort(facs[0].begin(), facs[0].end());
@@ -680,6 +759,7 @@ static int run_self_test() {
             SideFB fb[2];
             fb[0] = build_side_fb(pp, 0, cfg.lim[0], cfg.small_lim, cfg.pow_lim, all_p, 4);
             fb[1] = build_side_fb(pp, 1, cfg.lim[1], cfg.small_lim, cfg.pow_lim, all_p, 4);
+            SideSmallTD std_td[2] = {build_small_td(fb[0]), build_small_td(fb[1])};
 
             // Pick first 12 special-q primes >= 21,000,000
             std::vector<SpecialQ> sqs;
@@ -693,7 +773,7 @@ static int run_self_test() {
             std::vector<Relation> rels;
             u64 surv = 0, pts = 0;
             for (const auto &sq : sqs) {
-                sieve_special_q(pp, fb, cfg, sq, tw, rels, surv, pts);
+                sieve_special_q(pp, fb, std_td, cfg, sq, tw, rels, surv, pts);
             }
             if (rels.empty()) {
                 fprintf(stderr, "FAIL: CP3-240 mini-sieve produced 0 relations!\n");
@@ -821,6 +901,7 @@ int main(int argc, char **argv) {
     SideFB fb[2];
     fb[0] = build_side_fb(pp, 0, cfg.lim[0], cfg.small_lim, cfg.pow_lim, all_primes, cfg.threads);
     fb[1] = build_side_fb(pp, 1, cfg.lim[1], cfg.small_lim, cfg.pow_lim, all_primes, cfg.threads);
+    SideSmallTD std_td[2] = {build_small_td(fb[0]), build_small_td(fb[1])};
     double t_fb = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
 
     // Enumerate special-q primes in [q0, q1)
@@ -865,7 +946,7 @@ int main(int argc, char **argv) {
             while (true) {
                 size_t idx = next_sq.fetch_add(1);
                 if (idx >= sqs.size()) break;
-                sieve_special_q(pp, fb, cfg, sqs[idx], tw, l_rels, l_surv, l_pts, ps);
+                sieve_special_q(pp, fb, std_td, cfg, sqs[idx], tw, l_rels, l_surv, l_pts, ps);
             }
             tot_surv.fetch_add(l_surv);
             tot_pts.fetch_add(l_pts);
