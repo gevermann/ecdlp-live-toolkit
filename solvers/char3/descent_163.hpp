@@ -9,6 +9,8 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -18,6 +20,7 @@
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace char3 {
@@ -27,6 +30,7 @@ namespace char3 {
 // ============================================================================
 struct Poly6_163 {
     static constexpr int MAX_CAP = 256;
+    static_assert(2 * MAX_CAP - 1 <= 511, "Poly6_163 fast_smooth_test accumulators must fit in 10-bit lanes");
     int deg = -1;
     uint16_t c[MAX_CAP]{};
 
@@ -116,16 +120,17 @@ struct Poly6_163 {
         Poly6_163 r;
         r.deg = a.deg + b.deg;
         CHAR3_REQUIRE(r.deg < MAX_CAP, "Poly6_163::mul: product degree exceeds MAX_CAP");
-        for (int i = 0; i <= r.deg; ++i) r.c[i] = GF729::ZERO;
+        uint64_t buf[MAX_CAP];
+        for (int i = 0; i <= r.deg; ++i) buf[i] = 0;
+        uint16_t b_idx[MAX_CAP];
+        for (int j = 0; j <= b.deg; ++j) b_idx[j] = GF729::to_exp_idx(b.c[j]);
         for (int i = 0; i <= a.deg; ++i) {
             uint16_t ai = a.c[i];
             if (ai == GF729::ZERO) continue;
-            for (int j = 0; j <= b.deg; ++j) {
-                uint16_t bj = b.c[j];
-                if (bj == GF729::ZERO) continue;
-                r.c[i + j] = F.add(r.c[i + j], GF729::mul(ai, bj));
-            }
+            const uint64_t* row = F.exp64 + ai;
+            for (int j = 0; j <= b.deg; ++j) buf[i + j] += row[b_idx[j]];
         }
+        for (int i = 0; i <= r.deg; ++i) r.c[i] = F.reduce_acc64(buf[i]);
         r.trim();
         return r;
     }
@@ -133,36 +138,51 @@ struct Poly6_163 {
     static Poly6_163 mulmod(const Poly6_163& a, const Poly6_163& b, const Poly6_163& m) {
         CHAR3_REQUIRE(m.deg >= 0 && m.deg < MAX_CAP, "Poly6_163::mulmod: invalid modulus degree");
         if (a.deg < 0 || b.deg < 0) return zero();
+        CHAR3_REQUIRE(a.deg < MAX_CAP && b.deg < MAX_CAP, "Poly6_163::mulmod: operand degree exceeds MAX_CAP");
         const auto& F = GF729::instance();
         int prod_deg = a.deg + b.deg;
         CHAR3_REQUIRE(prod_deg < 2 * MAX_CAP, "Poly6_163::mulmod: product degree exceeds buffer");
-        uint16_t buf[2 * MAX_CAP];
-        for (int i = 0; i <= prod_deg; ++i) buf[i] = GF729::ZERO;
+        uint64_t buf[2 * MAX_CAP];
+        for (int i = 0; i <= prod_deg; ++i) buf[i] = 0;
+        uint16_t b_idx[MAX_CAP];
+        for (int j = 0; j <= b.deg; ++j) b_idx[j] = GF729::to_exp_idx(b.c[j]);
         for (int i = 0; i <= a.deg; ++i) {
             uint16_t ai = a.c[i];
             if (ai == GF729::ZERO) continue;
-            for (int j = 0; j <= b.deg; ++j) {
-                uint16_t bj = b.c[j];
-                if (bj == GF729::ZERO) continue;
-                buf[i + j] = F.add(buf[i + j], GF729::mul(ai, bj));
-            }
+            const uint64_t* row = F.exp64 + ai;
+            for (int j = 0; j <= b.deg; ++j) buf[i + j] += row[b_idx[j]];
         }
         int dm = m.deg;
-        uint16_t inv_lc = (m.c[dm] == GF729::ONE) ? GF729::ONE : GF729::inv(m.c[dm]);
-        for (int i = prod_deg; i >= dm; --i) {
-            uint16_t v = buf[i];
-            if (v == GF729::ZERO) continue;
-            uint16_t co = (inv_lc == GF729::ONE) ? v : GF729::mul(v, inv_lc);
-            int sh = i - dm;
-            buf[i] = GF729::ZERO;
-            for (int j = 0; j < dm; ++j) {
-                uint16_t mj = m.c[j];
-                if (mj != GF729::ZERO) buf[sh + j] = F.sub(buf[sh + j], GF729::mul(co, mj));
+        if (prod_deg >= dm) {
+            if (a.deg + 1 + (prod_deg - dm + 1) > 500) {
+                for (int k = 0; k <= prod_deg; ++k) {
+                    uint16_t v = F.reduce_acc64(buf[k]);
+                    buf[k] = (v == GF729::ZERO) ? 0 : F.exp64[v];
+                }
+            }
+            uint16_t inv_lc = (m.c[dm] == GF729::ONE) ? GF729::ONE : GF729::inv(m.c[dm]);
+            uint16_t m_idx[MAX_CAP];
+            for (int j = 0; j < dm; ++j) m_idx[j] = GF729::to_exp_idx(m.c[j]);
+            const bool need_guard = (prod_deg - dm > 450);
+            int steps = 0;
+            for (int i = prod_deg; i >= dm; --i) {
+                uint16_t v = F.reduce_acc64(buf[i]);
+                if (v == GF729::ZERO) continue;
+                uint16_t co = (inv_lc == GF729::ONE) ? v : GF729::mul(v, inv_lc);
+                const uint64_t* row = F.exp64 + GF729::neg(co);
+                int sh = i - dm;
+                for (int j = 0; j < dm; ++j) buf[sh + j] += row[m_idx[j]];
+                if (need_guard && (++steps & 255) == 0) {
+                    for (int k = 0; k < i; ++k) {
+                        uint16_t rv = F.reduce_acc64(buf[k]);
+                        buf[k] = (rv == GF729::ZERO) ? 0 : F.exp64[rv];
+                    }
+                }
             }
         }
         Poly6_163 r;
         r.deg = std::min(prod_deg, dm - 1);
-        for (int i = 0; i <= r.deg; ++i) r.c[i] = buf[i];
+        for (int i = 0; i <= r.deg; ++i) r.c[i] = F.reduce_acc64(buf[i]);
         r.trim();
         return r;
     }
@@ -195,30 +215,40 @@ struct Poly6_163 {
     static Poly6_163 cube_mod(const Poly6_163& a, const Poly6_163& m) {
         CHAR3_REQUIRE(m.deg >= 0 && m.deg < MAX_CAP, "Poly6_163::cube_mod: invalid modulus degree");
         if (a.deg < 0) return zero();
+        CHAR3_REQUIRE(a.deg < MAX_CAP, "Poly6_163::cube_mod: operand degree exceeds MAX_CAP");
         const auto& F = GF729::instance();
         int top = 3 * a.deg;
         CHAR3_REQUIRE(top < 3 * MAX_CAP, "Poly6_163::cube_mod: degree exceeds buffer");
-        uint16_t buf[3 * MAX_CAP];
-        for (int i = 0; i <= top; ++i) buf[i] = GF729::ZERO;
+        uint64_t buf[3 * MAX_CAP];
+        for (int i = 0; i <= top; ++i) buf[i] = 0;
         for (int i = 0; i <= a.deg; ++i) {
-            if (a.c[i] != GF729::ZERO) buf[3 * i] = GF729::cube(a.c[i]);
+            if (a.c[i] != GF729::ZERO) buf[3 * i] = F.exp64[GF729::cube(a.c[i])];
         }
         int dm = m.deg;
-        uint16_t inv_lc = (m.c[dm] == GF729::ONE) ? GF729::ONE : GF729::inv(m.c[dm]);
-        for (int i = top; i >= dm; --i) {
-            uint16_t v = buf[i];
-            if (v == GF729::ZERO) continue;
-            uint16_t co = (inv_lc == GF729::ONE) ? v : GF729::mul(v, inv_lc);
-            int sh = i - dm;
-            buf[i] = GF729::ZERO;
-            for (int j = 0; j < dm; ++j) {
-                uint16_t mj = m.c[j];
-                if (mj != GF729::ZERO) buf[sh + j] = F.sub(buf[sh + j], GF729::mul(co, mj));
+        if (top >= dm) {
+            uint16_t inv_lc = (m.c[dm] == GF729::ONE) ? GF729::ONE : GF729::inv(m.c[dm]);
+            uint16_t m_idx[MAX_CAP];
+            for (int j = 0; j < dm; ++j) m_idx[j] = GF729::to_exp_idx(m.c[j]);
+            const bool need_guard = (top - dm > 450);
+            int steps = 0;
+            for (int i = top; i >= dm; --i) {
+                uint16_t v = F.reduce_acc64(buf[i]);
+                if (v == GF729::ZERO) continue;
+                uint16_t co = (inv_lc == GF729::ONE) ? v : GF729::mul(v, inv_lc);
+                const uint64_t* row = F.exp64 + GF729::neg(co);
+                int sh = i - dm;
+                for (int j = 0; j < dm; ++j) buf[sh + j] += row[m_idx[j]];
+                if (need_guard && (++steps & 255) == 0) {
+                    for (int k = 0; k < i; ++k) {
+                        uint16_t rv = F.reduce_acc64(buf[k]);
+                        buf[k] = (rv == GF729::ZERO) ? 0 : F.exp64[rv];
+                    }
+                }
             }
         }
         Poly6_163 r;
         r.deg = std::min(top, dm - 1);
-        for (int i = 0; i <= r.deg; ++i) r.c[i] = buf[i];
+        for (int i = 0; i <= r.deg; ++i) r.c[i] = F.reduce_acc64(buf[i]);
         r.trim();
         return r;
     }
@@ -259,29 +289,65 @@ struct Poly6_163 {
         int max_k = 0;
         for (int k : check_degs) if (k > max_k) max_k = k;
 
+        const auto& F = GF729::instance();
+        uint16_t f_idx[MAX_CAP];
+        for (int j = 0; j < n; ++j) f_idx[j] = GF729::to_exp_idx(f.c[j]);
+
         Poly6_163 x729 = x();
         for (int s = 0; s < 6; ++s) x729 = cube_mod(x729, f);
 
-        thread_local std::vector<Poly6_163> xp;
-        if (static_cast<int>(xp.size()) < n) xp.resize(static_cast<size_t>(n));
-        xp[0] = constant(GF729::ONE);
-        xp[1] = x729;
-        for (int i = 2; i < n; ++i) xp[i] = mulmod(xp[i - 1], x729, f);
+        thread_local std::vector<uint16_t> xp_idx;
+        if (static_cast<int>(xp_idx.size()) < n * n) xp_idx.resize(static_cast<size_t>(n) * n);
+        uint16_t x729_idx[MAX_CAP];
+        for (int j = 0; j < n; ++j) {
+            x729_idx[j] = (j <= x729.deg) ? GF729::to_exp_idx(x729.c[j]) : GF729::EXP_ZERO;
+            xp_idx[j] = (j == 0) ? GF729::ONE : GF729::EXP_ZERO;
+            xp_idx[n + j] = x729_idx[j];
+        }
+        Poly6_163 cur = x729;
+        uint64_t buf[2 * MAX_CAP];
+        for (int i = 2; i < n; ++i) {
+            int prod_deg = (cur.deg >= 0 && x729.deg >= 0) ? (cur.deg + x729.deg) : -1;
+            if (prod_deg < 0) {
+                cur = zero();
+            } else {
+                for (int k = 0; k <= prod_deg; ++k) buf[k] = 0;
+                for (int a = 0; a <= cur.deg; ++a) {
+                    uint16_t ca = cur.c[a];
+                    if (ca == GF729::ZERO) continue;
+                    const uint64_t* row = F.exp64 + ca;
+                    for (int b = 0; b <= x729.deg; ++b) buf[a + b] += row[x729_idx[b]];
+                }
+                for (int k = prod_deg; k >= n; --k) {
+                    uint16_t v = F.reduce_acc64(buf[k]);
+                    if (v == GF729::ZERO) continue;
+                    const uint64_t* row = F.exp64 + GF729::neg(v);
+                    int sh = k - n;
+                    for (int b = 0; b < n; ++b) buf[sh + b] += row[f_idx[b]];
+                }
+                cur.deg = std::min(prod_deg, n - 1);
+                for (int b = 0; b <= cur.deg; ++b) cur.c[b] = F.reduce_acc64(buf[b]);
+                cur.trim();
+            }
+            uint16_t* dst = &xp_idx[static_cast<size_t>(i) * n];
+            for (int b = 0; b < n; ++b) {
+                dst[b] = (b <= cur.deg) ? GF729::to_exp_idx(cur.c[b]) : GF729::EXP_ZERO;
+            }
+        }
 
-        const auto& F = GF729::instance();
         auto apply_frob = [&](const Poly6_163& g) -> Poly6_163 {
-            Poly6_163 out;
-            out.deg = n - 1;
-            for (int j = 0; j < n; ++j) out.c[j] = GF729::ZERO;
+            uint64_t acc[MAX_CAP];
+            for (int j = 0; j < n; ++j) acc[j] = 0;
             for (int i = 0; i <= g.deg; ++i) {
                 uint16_t ci = g.c[i];
                 if (ci == GF729::ZERO) continue;
-                const Poly6_163& xi = xp[i];
-                for (int j = 0; j <= xi.deg; ++j) {
-                    uint16_t xij = xi.c[j];
-                    if (xij != GF729::ZERO) out.c[j] = F.add(out.c[j], GF729::mul(ci, xij));
-                }
+                const uint64_t* row = F.exp64 + ci;
+                const uint16_t* xi = &xp_idx[static_cast<size_t>(i) * n];
+                for (int j = 0; j < n; ++j) acc[j] += row[xi[j]];
             }
+            Poly6_163 out;
+            out.deg = n - 1;
+            for (int j = 0; j < n; ++j) out.c[j] = F.reduce_acc64(acc[j]);
             out.trim();
             return out;
         };
@@ -319,6 +385,11 @@ public:
     U320 n_mod;
     U320 inv81_mod_n;
     U320 inv27_mod_n;
+    Mod259Ctx mod_ctx;
+    M259 m_b_mont[3]{};
+    M259 m_b_inv81[3]{};
+    M259 m_b_inv27[3]{};
+    M259 m_inv81_mont{};
     Poly6_163 I6;
     Poly12 h1_pows[8];
     Poly12 H6_poly;        // h1(Y)^3 = Y^6 + Y^3
@@ -337,8 +408,9 @@ public:
         }
     };
 
-    mutable std::mutex cache_mtx;
-    mutable std::unordered_map<PolyKey, U320, PolyKeyHash> log_cache;
+    static constexpr size_t CACHE_SHARDS = 64;
+    mutable std::array<std::mutex, CACHE_SHARDS> cache_mtx;
+    mutable std::array<std::unordered_map<PolyKey, U320, PolyKeyHash>, CACHE_SHARDS> log_cache;
 
     mutable std::atomic<uint64_t> stat_deg2_calls{0};
     mutable std::atomic<uint64_t> stat_deg2_direct{0};
@@ -349,9 +421,15 @@ public:
     mutable std::atomic<uint64_t> stat_cache_hits{0};
 
     Char3_163Descent(const Char3_163FrobRep& rep_, const FactorBaseTable163& fb_)
-        : rep(rep_), fb(fb_), n_mod(rep_.n_mod) {
+        : rep(rep_), fb(fb_), n_mod(rep_.n_mod), mod_ctx(rep_.n_mod) {
         inv81_mod_n = U320::inv_mod_prime(U320(81), n_mod);
         inv27_mod_n = U320::inv_mod_prime(U320(27), n_mod);
+        for (int b = 0; b < 3; ++b) {
+            m_b_mont[b] = mod_ctx.to_mont(rep.b_mult[b]);
+            m_b_inv81[b] = mod_ctx.to_mont(U320::mul_mod(rep.b_mult[b], inv81_mod_n, n_mod));
+            m_b_inv27[b] = mod_ctx.to_mont(U320::mul_mod(rep.b_mult[b], inv27_mod_n, n_mod));
+        }
+        m_inv81_mont = m_b_inv81[0];
         I6 = Poly6_163::from_poly12(rep.I_poly);
         h1_pows[0] = Poly12::constant(GF3_12::ONE);
         for (int i = 1; i < 8; ++i) h1_pows[i] = Poly12::mul(h1_pows[i - 1], rep.h1_poly);
@@ -392,17 +470,59 @@ public:
         return {best, best_j};
     }
 
+    inline U320 fast_mul_mont(const U320& a, const M259& b_mont) const {
+        M259 r = mod_ctx.mul(M259{{a.w[0], a.w[1], a.w[2], a.w[3], a.w[4]}}, b_mont);
+        U320 out(0);
+        for (int i = 0; i < 5; ++i) out.w[i] = r.w[i];
+        return out;
+    }
+
+    inline U320 fast_mul(const U320& a, const U320& b) const {
+        if (a.is_zero() || b.is_zero()) return U320(0);
+        return fast_mul_mont(a, mod_ctx.to_mont(b));
+    }
+
+    inline U320 fast_log_linear(uint32_t a) const {
+        int32_t oid = rep.orbit_id[a];
+        if (oid < 0) return U320(0);
+        uint8_t bk = rep.orbit_bucket[a];
+        if (bk == 0) return fb.orbit_logs[oid];
+        return fast_mul_mont(fb.orbit_logs[oid], m_b_mont[bk]);
+    }
+
+    // Fast 3-bucket unreduced sum of linear logs scaled by scale_m[0..2] (3 Montgomery muls total!)
+    inline U320 sum_linear_roots_scaled(
+        const uint32_t* roots, int cnt, const M259 scale_m[3]) const {
+        M259 bsum[3] = {M259::zero(), M259::zero(), M259::zero()};
+        for (int i = 0; i < cnt; ++i) {
+            uint32_t a = roots[i];
+            int32_t oid = rep.orbit_id[a];
+            if (oid < 0) continue;
+            const U320& lg = fb.orbit_logs[oid];
+            M259 m{{lg.w[0], lg.w[1], lg.w[2], lg.w[3], lg.w[4]}};
+            bsum[rep.orbit_bucket[a]].add_unreduced(m);
+        }
+        M259 acc = M259::zero();
+        for (int bk = 0; bk < 3; ++bk) {
+            if (!bsum[bk].is_zero()) acc = mod_ctx.add(acc, mod_ctx.mul(bsum[bk], scale_m[bk]));
+        }
+        U320 out(0);
+        for (int i = 0; i < 5; ++i) out.w[i] = acc.w[i];
+        return out;
+    }
+
     U320 scale_frob_log(const U320& v, int shift) const {
         int r = ((shift % 3) + 3) % 3;
         if (r == 0) return v;
-        return U320::mul_mod(v, rep.b_mult[r], n_mod);
+        return fast_mul_mont(v, m_b_mont[r]);
     }
 
     bool lookup_cache(const Poly12& P, U320& out) const {
         auto [key, j] = canonical_key(P);
-        std::lock_guard<std::mutex> lk(cache_mtx);
-        auto it = log_cache.find(key);
-        if (it == log_cache.end()) return false;
+        size_t sh = PolyKeyHash{}(key) & (CACHE_SHARDS - 1);
+        std::lock_guard<std::mutex> lk(cache_mtx[sh]);
+        auto it = log_cache[sh].find(key);
+        if (it == log_cache[sh].end()) return false;
         stat_cache_hits.fetch_add(1, std::memory_order_relaxed);
         out = scale_frob_log(it->second, -j);
         return true;
@@ -411,15 +531,16 @@ public:
     void store_cache(const Poly12& P, const U320& log_P) const {
         auto [key, j] = canonical_key(P);
         U320 canon_log = scale_frob_log(log_P, j);
-        std::lock_guard<std::mutex> lk(cache_mtx);
-        auto it = log_cache.find(key);
-        if (it != log_cache.end() && it->second != canon_log) {
+        size_t sh = PolyKeyHash{}(key) & (CACHE_SHARDS - 1);
+        std::lock_guard<std::mutex> lk(cache_mtx[sh]);
+        auto it = log_cache[sh].find(key);
+        if (it != log_cache[sh].end() && it->second != canon_log) {
             std::fprintf(stderr, "[FATAL CACHE MISMATCH char3-163] deg=%d j=%d old=0x%s new=0x%s\n",
                          P.deg(), j, it->second.to_hex().c_str(), canon_log.to_hex().c_str());
             for (int k = 0; k <= P.deg(); ++k) std::fprintf(stderr, "  P.c[%d]=%u\n", k, P.c[k]);
             throw std::runtime_error("Char3_163Descent: inconsistent cached discrete log");
         }
-        log_cache[key] = canon_log;
+        log_cache[sh][key] = canon_log;
     }
 
     // ========================================================================
@@ -428,7 +549,7 @@ public:
     U320 log_deg1(const Poly12& P) const {
         CHAR3_REQUIRE(P.deg() == 1, "Char3_163Descent::log_deg1: expected degree-1 polynomial");
         Poly12 pm = P.monic();
-        return fb.log_linear(rep, GF3_12::neg(pm.c[0]));
+        return fast_log_linear(GF3_12::neg(pm.c[0]));
     }
 
     // ========================================================================
@@ -469,83 +590,80 @@ public:
             if (lhs != rhs) return false;
 
             uint32_t scale = GF3_12::div(c_minus_ab, denom);
-            U320 sum_lhs(0);
+            uint32_t roots[82];
             for (int i = 0; i < 82; ++i) {
-                uint32_t root = F.sub(GF3_12::mul(scale, rep.bluher_roots[i]), a);
-                sum_lhs = U320::add_mod(sum_lhs, fb.log_linear(rep, root), n_mod);
+                roots[i] = F.sub(GF3_12::mul(scale, rep.bluher_roots[i]), a);
             }
+            U320 lhs_scaled = sum_linear_roots_scaled(roots, 82, m_b_inv81);
             // Quotient of R(Y) / Q(Y) is a*(Y - y_cof) where y_cof = q1 - 1 - c/a
             uint32_t y_cof = F.sub(q1_m1, GF3_12::div(c, a));
             uint32_t cof_root = GF3_12::inv_frob81(y_cof);
-            U320 cof_log = fb.log_linear(rep, cof_root);
-            out_log = U320::sub_mod(U320::mul_mod(sum_lhs, inv81_mod_n, n_mod), cof_log, n_mod);
+            U320 cof_log = fast_log_linear(cof_root);
+            out_log = U320::sub_mod(lhs_scaled, cof_log, n_mod);
             return true;
         };
 
-        if (test_s(GF3_12::ZERO)) return true;
+        return solve_deg2_direct_gf81(a1, a0, b1, b0, c1, c0, rep.bluher_B, test_s);
+    }
 
-        uint32_t u0 = F.sub(b0, GF3_12::frob81(a0));
-        uint32_t u0_inv81 = GF3_12::inv_frob81(u0);
-        uint32_t P0 = F.sub(GF3_12::mul(u0, u0_inv81), F.sub(c0, GF3_12::mul(a0, b0)));
-        uint32_t P0_81 = GF3_12::frob81(P0);
-        uint32_t a1_81 = GF3_12::frob81(a1);
-        uint32_t a1b1 = GF3_12::mul(a1, b1);
-        uint32_t lin_rhs_coeff = F.sub(c1, F.add(GF3_12::mul(a1, b0), GF3_12::mul(a0, b1)));
-
-        for (uint32_t w = 0; w < GF3_12::STEP_GF81; ++w) {
-            uint32_t w81 = GF3_12::frob81(w);
-            uint32_t u1 = F.sub(GF3_12::mul(b1, w), GF3_12::mul(a1_81, w81));
-            uint32_t u1_inv81 = GF3_12::inv_frob81(u1);
-            uint32_t P2 = F.add(GF3_12::mul(u1, u1_inv81), GF3_12::mul(a1b1, GF3_12::sqr(w)));
-            uint32_t P1 = F.sub(
-                F.add(GF3_12::mul(u1, u0_inv81), GF3_12::mul(u0, u1_inv81)),
-                GF3_12::mul(lin_rhs_coeff, w));
-
-            uint32_t P2_81 = GF3_12::frob81(P2);
-            uint32_t P1_81 = GF3_12::frob81(P1);
-            uint32_t det1 = F.sub(GF3_12::mul(P2_81, P1), GF3_12::mul(P2, P1_81));
-            if (det1 != GF3_12::ZERO) {
-                uint32_t det0 = F.sub(GF3_12::mul(P2_81, P0), GF3_12::mul(P2, P0_81));
-                uint32_t lam = GF3_12::neg(GF3_12::div(det0, det1));
-                if (lam != GF3_12::ZERO && GF3_12::is_in_gf81(lam)) {
-                    if (test_s(GF3_12::mul(lam, w))) return true;
-                }
-            } else if (P2 != GF3_12::ZERO) {
-                uint32_t r1 = GF3_12::div(P1, P2);
-                uint32_t r0 = GF3_12::div(P0, P2);
-                if (GF3_12::is_in_gf81(r1) && GF3_12::is_in_gf81(r0)) {
-                    uint32_t roots[2];
-                    if (F.roots_deg2(r1, r0, roots) == 2) {
-                        for (int j = 0; j < 2; ++j) {
-                            if (roots[j] != GF3_12::ZERO && GF3_12::is_in_gf81(roots[j])) {
-                                if (test_s(GF3_12::mul(roots[j], w))) return true;
-                            }
-                        }
-                    }
-                }
-            } else if (P1 != GF3_12::ZERO) {
-                uint32_t lam = GF3_12::neg(GF3_12::div(P0, P1));
-                if (lam != GF3_12::ZERO && GF3_12::is_in_gf81(lam)) {
-                    if (test_s(GF3_12::mul(lam, w))) return true;
+    // Fast Frobenius flip helper (only accepts direct-solved deg-2 children; cycle-free!)
+    bool try_deg2_flip_direct(uint32_t p1, uint32_t p0, U320& out_log) const {
+        const auto& F = GF3_12::instance();
+        Poly12 P({p0, p1, GF3_12::ONE});
+        const PolyKey p_key = canonical_key(P).first;
+        uint32_t p1_s = GF3_12::mul(p1, SIGMA);
+        SmallPoly12 Qp;
+        Qp.deg = 4;
+        Qp.c[0] = GF3_12::TWO;
+        Qp.c[1] = p1_s;
+        Qp.c[2] = F.add(p0, p1_s);
+        Qp.c[3] = GF3_12::neg(p0);
+        Qp.c[4] = p0;
+        Qp.trim();
+        uint32_t flip_lin[5];
+        std::pair<uint32_t, uint32_t> flip_d2[2];
+        int flip_nlin = 0, flip_nd2 = 0;
+        if (!SmallPoly12::factor_deg5_2smooth(Qp.coeff_inv_frob81(), flip_lin, flip_nlin, flip_d2, flip_nd2))
+            return false;
+        for (int i = 0; i < flip_nd2; ++i) {
+            Poly12 fp({flip_d2[i].second, flip_d2[i].first, GF3_12::ONE});
+            if (canonical_key(fp).first == p_key) return false;
+        }
+        U320 acc = sum_linear_roots_scaled(flip_lin, flip_nlin, m_b_mont);
+        for (int i = 0; i < flip_nd2; ++i) {
+            U320 fl(0);
+            uint32_t dp1 = flip_d2[i].first, dp0 = flip_d2[i].second;
+            if (dp1 == GF3_12::ONE) {
+                uint32_t dq0 = GF3_12::frob81(dp0);
+                fl = (dq0 == GF3_12::ZERO)
+                         ? U320(0)
+                         : fast_mul_mont(fast_log_linear(GF3_12::div(NEG_SIGMA, dq0)), m_inv81_mont);
+            } else {
+                Poly12 fp({dp0, dp1, GF3_12::ONE});
+                if (!lookup_cache(fp, fl)) {
+                    if (!try_deg2_direct(dp1, dp0, fl)) return false;
+                    store_cache(fp, fl);
                 }
             }
+            acc = U320::add_mod(acc, fl, n_mod);
         }
-        return false;
+        out_log = fast_mul(acc, U320(81));
+        return true;
     }
 
     // ========================================================================
     // Fallback 2 (q' = 27) for h0 = sigma, h1 = Y^2 + Y:
-    //   X^3 = (-sigma) / H6(Y),  H6(Y) = Y^6 + Y^3
-    //   R7(Y) = (a^27*Y + b^27)*(c*(-sigma) + d*H6) - (a*(-sigma) + b*H6)*(c^27*Y + d^27)
+    //   Lower-Hessenberg GF(27) polynomial-GCD sweep + stack-allocated deg-5 2-smooth factorer!
     // ========================================================================
     bool try_deg2_q27(const Poly12& P, U320& out_log, int depth) const {
         const auto& F = GF3_12::instance();
         const auto& B = SubfieldBases::instance();
         uint32_t q1 = GF3_12::frob81(P.c[1]);
         uint32_t q0 = GF3_12::frob81(P.c[0]);
-        Poly12 Q({q0, q1, GF3_12::ONE});
+        SmallPoly12 Q;
+        Q.deg = 2; Q.c[0] = q0; Q.c[1] = q1; Q.c[2] = GF3_12::ONE;
 
-        Poly12 H6m = Poly12::mod(H6_poly, Q);
+        Poly12 H6m = Poly12::mod(H6_poly, Poly12({q0, q1, GF3_12::ONE}));
         uint32_t h6_0 = (H6m.deg() >= 0) ? H6m.c[0] : GF3_12::ZERO;
         uint32_t h6_1 = (H6m.deg() >= 1) ? H6m.c[1] : GF3_12::ZERO;
 
@@ -561,154 +679,177 @@ public:
             r1 = F.sub(p1, GF3_12::mul(q1, p2));
         };
 
+        // Precompute the 5 GF(27) basis matrices Mc = cols[1..7](M(1,0)) and Md[k] = cols[1..7](M(0, e27[k]))
+        auto fill_mat8x7 = [&](uint32_t c_val, uint32_t d_val, uint8_t dst[8][7]) {
+            uint32_t c27 = GF3_12::frob27(c_val);
+            uint32_t d27 = GF3_12::frob27(d_val);
+            uint32_t t1_0 = F.add(GF3_12::mul(c_val, NEG_SIGMA), GF3_12::mul(d_val, h6_0));
+            uint32_t t1_1 = GF3_12::mul(d_val, h6_1);
+            uint32_t yt1_0, yt1_1;
+            mul_Y_modQ(t1_0, t1_1, yt1_0, yt1_1);
+            uint32_t sn_u2_0 = GF3_12::mul(NEG_SIGMA, d27);
+            uint32_t sn_u2_1 = GF3_12::mul(NEG_SIGMA, c27);
+            uint32_t h6_u2_0, h6_u2_1;
+            mul_modQ(h6_0, h6_1, d27, c27, h6_u2_0, h6_u2_1);
+
+            for (int k = 0; k < 4; ++k) {
+                uint32_t ek = B.e27[k];
+                uint32_t ek27 = GF3_12::frob27(ek);
+                if (k > 0) {
+                    uint32_t ca0 = F.sub(GF3_12::mul(ek27, yt1_0), GF3_12::mul(ek, sn_u2_0));
+                    uint32_t ca1 = F.sub(GF3_12::mul(ek27, yt1_1), GF3_12::mul(ek, sn_u2_1));
+                    const auto& a0c = B.to27[ca0];
+                    const auto& a1c = B.to27[ca1];
+                    for (int j = 0; j < 4; ++j) {
+                        dst[j][k - 1] = a0c[j];
+                        dst[4 + j][k - 1] = a1c[j];
+                    }
+                }
+                uint32_t cb0 = F.sub(GF3_12::mul(ek27, t1_0), GF3_12::mul(ek, h6_u2_0));
+                uint32_t cb1 = F.sub(GF3_12::mul(ek27, t1_1), GF3_12::mul(ek, h6_u2_1));
+                const auto& b0c = B.to27[cb0];
+                const auto& b1c = B.to27[cb1];
+                for (int j = 0; j < 4; ++j) {
+                    dst[j][3 + k] = b0c[j];
+                    dst[4 + j][3 + k] = b1c[j];
+                }
+            }
+        };
+
+        uint8_t Mc[8][7], Md[4][8][7];
+        fill_mat8x7(GF3_12::ONE, GF3_12::ZERO, Mc);
+        for (int k = 0; k < 4; ++k) fill_mat8x7(GF3_12::ZERO, B.e27[k], Md[k]);
+
         auto eval_lhs27 = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t d) -> U320 {
-            U320 lhs_sum(0);
+            uint32_t roots[28];
+            int nr = 0;
             auto add_cube_term = [&](uint32_t u, uint32_t v) {
                 if (u == GF3_12::ZERO) return;
-                uint32_t root = GF3_12::neg(GF3_12::cbrt(GF3_12::div(v, u)));
-                lhs_sum = U320::add_mod(lhs_sum, fb.log_linear(rep, root), n_mod);
+                roots[nr++] = GF3_12::neg(GF3_12::cbrt(GF3_12::div(v, u)));
             };
             add_cube_term(c, d);
             for (int ai = 0; ai < 27; ++ai) {
                 uint32_t alpha = (ai == 26) ? GF3_12::ZERO : (uint32_t(ai) * GF3_12::STEP_GF27);
                 add_cube_term(F.sub(a, GF3_12::mul(alpha, c)), F.sub(b, GF3_12::mul(alpha, d)));
             }
-            return U320::mul_mod(lhs_sum, inv27_mod_n, n_mod);
+            return sum_linear_roots_scaled(roots, nr, m_b_inv27);
         };
 
         struct SavedCand {
             U320 lhs_scaled;
-            std::vector<std::pair<Poly12, int>> deg2_facs;
+            int n_deg2 = 0;
+            std::pair<uint32_t, uint32_t> deg2s[2]{};
         };
         std::vector<SavedCand> type1_cands, type2_cands;
 
         const PolyKey p_key = canonical_key(P).first;
         static std::atomic<uint64_t> q27_tid{0};
-        thread_local std::mt19937_64 rng(
-            0x1632727271234567ULL ^ (q27_tid.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL));
-        const int min_trials = (depth == 0) ? 8000 : 5000;
-        const int max_trials = (depth == 0) ? 50000 : 25000;
-        for (int trial = 0; trial < max_trials; ++trial) {
-            if (trial >= min_trials &&
-                (type1_cands.size() >= 2 || (trial >= 2 * min_trials && (!type1_cands.empty() || !type2_cands.empty())))) {
-                break;
-            }
-            uint32_t c = GF3_12::ONE;
-            uint32_t d = static_cast<uint32_t>(rng() % GF3_12::Q);
-            uint32_t c27 = GF3_12::ONE;
+        uint64_t seed = 0x1632727271234567ULL ^
+                        (q27_tid.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL);
+        const int min_trials = (depth == 0) ? 18000 : 8000;
+        const int max_batches = (depth == 0) ? 4500 : 2000;
+        int n_rank_hits = 0;
+        int n_smooth_hits = 0;
+
+        auto on_hit = [&](uint32_t d, uint32_t a, uint32_t b) -> bool {
+            uint32_t c = GF3_12::ONE, c27 = GF3_12::ONE;
             uint32_t d27 = GF3_12::frob27(d);
+            uint32_t a27 = GF3_12::frob27(a), b27 = GF3_12::frob27(b);
+            uint32_t m11 = F.sub(GF3_12::mul(a27, d), GF3_12::mul(b, c27));
+            uint32_t m01 = F.sub(GF3_12::mul(b27, d), GF3_12::mul(b, d27));
+            uint32_t m10 = GF3_12::mul(NEG_SIGMA, F.sub(GF3_12::mul(a27, c), GF3_12::mul(a, c27)));
+            uint32_t m00 = GF3_12::mul(NEG_SIGMA, F.sub(GF3_12::mul(b27, c), GF3_12::mul(a, d27)));
+            // R7(Y) = m11*Y^7 + m01*Y^6 + m11*Y^4 + m01*Y^3 + m10*Y + m00
+            SmallPoly12 R7;
+            R7.deg = 7;
+            R7.c[0] = m00; R7.c[1] = m10; R7.c[2] = GF3_12::ZERO;
+            R7.c[3] = m01; R7.c[4] = m11; R7.c[5] = GF3_12::ZERO;
+            R7.c[6] = m01; R7.c[7] = m11;
+            R7.trim();
+            if (R7.is_zero()) return false;
+            ++n_rank_hits;
+            auto [cof, rem] = SmallPoly12::divmod(R7, Q);
+            CHAR3_REQUIRE(rem.is_zero(), "try_deg2_q27 (163): Q did not divide R7");
+            SmallPoly12 cof_x = cof.coeff_inv_frob81();
 
-            // t1 = c*(-sigma) + d*H6 mod Q
-            uint32_t t1_0 = F.add(GF3_12::mul(c, NEG_SIGMA), GF3_12::mul(d, h6_0));
-            uint32_t t1_1 = GF3_12::mul(d, h6_1);
-            uint32_t yt1_0, yt1_1;
-            mul_Y_modQ(t1_0, t1_1, yt1_0, yt1_1);
+            uint32_t lin_roots[5];
+            std::pair<uint32_t, uint32_t> deg2s[2];
+            int n_lin = 0, n_deg2 = 0;
+            if (!SmallPoly12::factor_deg5_2smooth(cof_x, lin_roots, n_lin, deg2s, n_deg2)) return false;
+            ++n_smooth_hits;
 
-            // u2 = c^27*Y + d^27;  sn_u2 = (-sigma)*u2;  h6_u2 = H6*u2 mod Q
-            uint32_t sn_u2_0 = GF3_12::mul(NEG_SIGMA, d27);
-            uint32_t sn_u2_1 = GF3_12::mul(NEG_SIGMA, c27);
-            uint32_t h6_u2_0, h6_u2_1;
-            mul_modQ(h6_0, h6_1, d27, c27, h6_u2_0, h6_u2_1);
-
-            uint8_t mat[8][8];
-            for (int k = 0; k < 4; ++k) {
-                uint32_t ek = B.e27[k];
-                uint32_t ek27 = GF3_12::frob27(ek);
-                uint32_t ca0 = F.sub(GF3_12::mul(ek27, yt1_0), GF3_12::mul(ek, sn_u2_0));
-                uint32_t ca1 = F.sub(GF3_12::mul(ek27, yt1_1), GF3_12::mul(ek, sn_u2_1));
-                uint32_t cb0 = F.sub(GF3_12::mul(ek27, t1_0), GF3_12::mul(ek, h6_u2_0));
-                uint32_t cb1 = F.sub(GF3_12::mul(ek27, t1_1), GF3_12::mul(ek, h6_u2_1));
-                const auto& a0c = B.to27[ca0];
-                const auto& a1c = B.to27[ca1];
-                const auto& b0c = B.to27[cb0];
-                const auto& b1c = B.to27[cb1];
-                for (int j = 0; j < 4; ++j) {
-                    mat[j][k] = a0c[j];
-                    mat[4 + j][k] = a1c[j];
-                    mat[j][4 + k] = b0c[j];
-                    mat[4 + j][4 + k] = b1c[j];
-                }
+            for (int i = 0; i < n_deg2; ++i) {
+                Poly12 fp({deg2s[i].second, deg2s[i].first, GF3_12::ONE});
+                if (canonical_key(fp).first == p_key) return false;
             }
-            uint8_t basis[8][8];
-            int nb = Char3_97Descent::nullspace_8x8_gf27(B, mat, basis);
-            if (nb < 2) continue;
 
-            for (int bi = 0; bi < nb; ++bi) {
-                uint32_t a = B.from27(basis[bi][0], basis[bi][1], basis[bi][2], basis[bi][3]);
-                uint32_t b = B.from27(basis[bi][4], basis[bi][5], basis[bi][6], basis[bi][7]);
-                uint32_t a27 = GF3_12::frob27(a), b27 = GF3_12::frob27(b);
-                uint32_t m11 = F.sub(GF3_12::mul(a27, d), GF3_12::mul(b, c27));
-                uint32_t m01 = F.sub(GF3_12::mul(b27, d), GF3_12::mul(b, d27));
-                uint32_t m10 = GF3_12::mul(NEG_SIGMA, F.sub(GF3_12::mul(a27, c), GF3_12::mul(a, c27)));
-                uint32_t m00 = GF3_12::mul(NEG_SIGMA, F.sub(GF3_12::mul(b27, c), GF3_12::mul(a, d27)));
-                // R7(Y) = m11*Y^7 + m01*Y^6 + m11*Y^4 + m01*Y^3 + m10*Y + m00
-                Poly12 R7({m00, m10, GF3_12::ZERO, m01, m11, GF3_12::ZERO, m01, m11});
-                if (R7.is_zero()) continue;
-                auto [cof, rem] = Poly12::divmod(R7, Q);
-                CHAR3_REQUIRE(rem.is_zero(), "try_deg2_q27 (163): Q did not divide R7");
-                Poly12 cof_x = cof.coeff_frob(8);
-                auto fac = Poly12::factor_over_subfield(cof_x, 12);
-                bool two_smooth = true;
-                bool direct_ok = true;
-                U320 lin_cof_log(0), direct_deg2_log(0);
-                std::vector<std::pair<Poly12, int>> d2s;
-                for (const auto& [fp, mult] : fac) {
-                    if (fp.deg() > 2 || (fp.deg() == 2 && canonical_key(fp).first == p_key)) {
-                        two_smooth = false;
-                        break;
-                    }
-                    if (fp.deg() == 1) {
-                        U320 fl = log_deg1(fp);
-                        if (mult > 1) fl = U320::mul_mod(fl, U320(mult), n_mod);
-                        lin_cof_log = U320::add_mod(lin_cof_log, fl, n_mod);
-                    } else {
-                        d2s.push_back({fp, mult});
-                        if (direct_ok) {
-                            U320 fl;
-                            if (fp.c[1] == GF3_12::ONE) {
-                                try_log_deg2_recursive(fp, depth + 1, fl);
-                            } else if (!lookup_cache(fp, fl)) {
-                                if (!try_deg2_direct(fp.c[1], fp.c[0], fl)) {
-                                    direct_ok = false;
-                                } else {
-                                    store_cache(fp, fl);
-                                }
-                            }
-                            if (direct_ok) {
-                                if (mult > 1) fl = U320::mul_mod(fl, U320(mult), n_mod);
-                                direct_deg2_log = U320::add_mod(direct_deg2_log, fl, n_mod);
-                            }
+            bool direct_ok = true;
+            U320 direct_deg2_log(0);
+            for (int i = 0; i < n_deg2; ++i) {
+                U320 fl;
+                uint32_t dp1 = deg2s[i].first, dp0 = deg2s[i].second;
+                if (dp1 == GF3_12::ONE) {
+                    uint32_t dq0 = GF3_12::frob81(dp0);
+                    fl = (dq0 == GF3_12::ZERO)
+                             ? U320(0)
+                             : fast_mul_mont(fast_log_linear(GF3_12::div(NEG_SIGMA, dq0)), m_inv81_mont);
+                } else {
+                    Poly12 fp({dp0, dp1, GF3_12::ONE});
+                    if (!lookup_cache(fp, fl)) {
+                        if (!try_deg2_direct(dp1, dp0, fl) && !try_deg2_flip_direct(dp1, dp0, fl)) {
+                            direct_ok = false;
+                            break;
                         }
+                        store_cache(fp, fl);
                     }
                 }
-                if (!two_smooth) continue;
-                U320 lhs_val = U320::sub_mod(eval_lhs27(a, b, c, d), lin_cof_log, n_mod);
-                if (direct_ok) {
-                    out_log = U320::sub_mod(lhs_val, direct_deg2_log, n_mod);
-                    return true;
-                }
-                if (depth < 2) {
-                    if (d2s.size() == 1 && type1_cands.size() < 4) type1_cands.push_back({lhs_val, std::move(d2s)});
-                    else if (d2s.size() == 2 && type2_cands.size() < 3) type2_cands.push_back({lhs_val, std::move(d2s)});
-                }
+                direct_deg2_log = U320::add_mod(direct_deg2_log, fl, n_mod);
             }
-        }
+
+            const bool want_save = !direct_ok && depth < 2 &&
+                                   ((n_deg2 == 1 && type1_cands.size() < 4) ||
+                                    (n_deg2 == 2 && type2_cands.size() < 3));
+            if (!direct_ok && !want_save) return false;
+
+            U320 lin_cof_log = sum_linear_roots_scaled(lin_roots, n_lin, m_b_mont);
+            U320 lhs_val = U320::sub_mod(eval_lhs27(a, b, c, d), lin_cof_log, n_mod);
+            if (direct_ok) {
+                out_log = U320::sub_mod(lhs_val, direct_deg2_log, n_mod);
+                return true;
+            }
+            SavedCand cand;
+            cand.lhs_scaled = lhs_val;
+            cand.n_deg2 = n_deg2;
+            for (int i = 0; i < n_deg2; ++i) cand.deg2s[i] = deg2s[i];
+            if (n_deg2 == 1) type1_cands.push_back(cand);
+            else type2_cands.push_back(cand);
+            return false;
+        };
+
+        auto should_stop = [&](int trials_done) -> bool {
+            if (n_rank_hits >= 36 && n_smooth_hits == 0) return true;
+            return trials_done >= min_trials &&
+                   (type1_cands.size() >= 2 ||
+                    (trials_done >= 2 * min_trials && (!type1_cands.empty() || !type2_cands.empty())));
+        };
+
+        if (Q27FastSearch::run(B, Mc, Md, max_batches, seed, on_hit, should_stop)) return true;
 
         if (depth < 2) {
             for (const auto& cand : type1_cands) {
                 U320 fl;
-                if (try_log_deg2_recursive(cand.deg2_facs[0].first, depth + 1, fl)) {
-                    if (cand.deg2_facs[0].second > 1) fl = U320::mul_mod(fl, U320(cand.deg2_facs[0].second), n_mod);
+                Poly12 fp({cand.deg2s[0].second, cand.deg2s[0].first, GF3_12::ONE});
+                if (try_log_deg2_recursive(fp, depth + 1, fl)) {
                     out_log = U320::sub_mod(cand.lhs_scaled, fl, n_mod);
                     return true;
                 }
             }
             for (const auto& cand : type2_cands) {
                 U320 f0, f1;
-                if (try_log_deg2_recursive(cand.deg2_facs[0].first, depth + 1, f0) &&
-                    try_log_deg2_recursive(cand.deg2_facs[1].first, depth + 1, f1)) {
-                    if (cand.deg2_facs[0].second > 1) f0 = U320::mul_mod(f0, U320(cand.deg2_facs[0].second), n_mod);
-                    if (cand.deg2_facs[1].second > 1) f1 = U320::mul_mod(f1, U320(cand.deg2_facs[1].second), n_mod);
+                Poly12 fp0({cand.deg2s[0].second, cand.deg2s[0].first, GF3_12::ONE});
+                Poly12 fp1({cand.deg2s[1].second, cand.deg2s[1].first, GF3_12::ONE});
+                if (try_log_deg2_recursive(fp0, depth + 1, f0) &&
+                    try_log_deg2_recursive(fp1, depth + 1, f1)) {
                     out_log = U320::sub_mod(cand.lhs_scaled, U320::add_mod(f0, f1, n_mod), n_mod);
                     return true;
                 }
@@ -719,9 +860,10 @@ public:
 
     bool try_log_deg2_recursive(const Poly12& P_in, int depth, U320& out_log) const {
         Poly12 P = P_in.monic();
+        CHAR3_REQUIRE(P.deg() == 2, "try_log_deg2_recursive (163): expected degree-2 polynomial");
         uint32_t r2[2];
         if (GF3_12::instance().roots_deg2(P.c[1], P.c[0], r2) == 2) {
-            out_log = U320::add_mod(fb.log_linear(rep, r2[0]), fb.log_linear(rep, r2[1]), n_mod);
+            out_log = U320::add_mod(fast_log_linear(r2[0]), fast_log_linear(r2[1]), n_mod);
             return true;
         }
         // GKZ Remark 1 for h0 = sigma, h1 = Y^2 + Y:
@@ -733,7 +875,7 @@ public:
                 out_log = U320(0);
             } else {
                 uint32_t root = GF3_12::div(NEG_SIGMA, q0);
-                out_log = U320::mul_mod(fb.log_linear(rep, root), inv81_mod_n, n_mod);
+                out_log = fast_mul_mont(fast_log_linear(root), m_inv81_mont);
             }
             return true;
         }
@@ -750,48 +892,55 @@ public:
         // 2. Fallback 1: Frobenius flip h1(Y)^2 * P(X) == Q'(Y)
         //   Q'(Y) = p0*Y^4 + (2*p0)*Y^3 + (p0 + p1*sigma)*Y^2 + (p1*sigma)*Y + 2
         const PolyKey p_key = canonical_key(P).first;
-        std::vector<std::pair<Poly12, int>> flip_fac;
+        uint32_t flip_lin[5];
+        std::pair<uint32_t, uint32_t> flip_d2[2];
+        int flip_nlin = 0, flip_nd2 = 0;
         bool flip_is_2smooth = false;
         {
             const auto& F = GF3_12::instance();
             uint32_t p1 = P.c[1], p0 = P.c[0];
             uint32_t p1_s = GF3_12::mul(p1, SIGMA);
-            Poly12 Qp({
-                GF3_12::TWO,
-                p1_s,
-                F.add(p0, p1_s),
-                GF3_12::neg(p0),
-                p0
-            });
-            flip_fac = Poly12::factor_over_subfield(Qp.coeff_frob(8), 12);
-            flip_is_2smooth = true;
-            bool ok_dir = true;
-            U320 acc(0);
-            for (const auto& [fp, mult] : flip_fac) {
-                if (fp.deg() > 2 || (fp.deg() == 2 && canonical_key(fp).first == p_key)) {
-                    flip_is_2smooth = false;
-                    ok_dir = false;
-                    break;
-                }
-                U320 fl(0);
-                if (fp.deg() == 1) {
-                    fl = log_deg1(fp);
-                } else if (fp.c[1] == GF3_12::ONE) {
-                    try_log_deg2_recursive(fp, depth + 1, fl);
-                } else if (!lookup_cache(fp, fl)) {
-                    if (!try_deg2_direct(fp.c[1], fp.c[0], fl)) ok_dir = false;
-                    else store_cache(fp, fl);
-                }
-                if (ok_dir) {
-                    if (mult > 1) fl = U320::mul_mod(fl, U320(mult), n_mod);
-                    acc = U320::add_mod(acc, fl, n_mod);
+            SmallPoly12 Qp;
+            Qp.deg = 4;
+            Qp.c[0] = GF3_12::TWO;
+            Qp.c[1] = p1_s;
+            Qp.c[2] = F.add(p0, p1_s);
+            Qp.c[3] = GF3_12::neg(p0);
+            Qp.c[4] = p0;
+            Qp.trim();
+            if (SmallPoly12::factor_deg5_2smooth(Qp.coeff_inv_frob81(), flip_lin, flip_nlin, flip_d2, flip_nd2)) {
+                flip_is_2smooth = true;
+                for (int i = 0; i < flip_nd2; ++i) {
+                    Poly12 fp({flip_d2[i].second, flip_d2[i].first, GF3_12::ONE});
+                    if (canonical_key(fp).first == p_key) { flip_is_2smooth = false; break; }
                 }
             }
-            if (ok_dir) {
-                out_log = U320::mul_mod(acc, U320(81), n_mod);
-                stat_deg2_flip.fetch_add(1, std::memory_order_relaxed);
-                store_cache(P, out_log);
-                return true;
+            if (flip_is_2smooth) {
+                bool ok_dir = true;
+                U320 acc = sum_linear_roots_scaled(flip_lin, flip_nlin, m_b_mont);
+                for (int i = 0; i < flip_nd2; ++i) {
+                    U320 fl(0);
+                    uint32_t dp1 = flip_d2[i].first, dp0 = flip_d2[i].second;
+                    if (dp1 == GF3_12::ONE) {
+                        uint32_t dq0 = GF3_12::frob81(dp0);
+                        fl = (dq0 == GF3_12::ZERO)
+                                 ? U320(0)
+                                 : fast_mul_mont(fast_log_linear(GF3_12::div(NEG_SIGMA, dq0)), m_inv81_mont);
+                    } else {
+                        Poly12 fp({dp0, dp1, GF3_12::ONE});
+                        if (!lookup_cache(fp, fl)) {
+                            if (!try_deg2_direct(dp1, dp0, fl)) { ok_dir = false; break; }
+                            store_cache(fp, fl);
+                        }
+                    }
+                    acc = U320::add_mod(acc, fl, n_mod);
+                }
+                if (ok_dir) {
+                    out_log = fast_mul(acc, U320(81));
+                    stat_deg2_flip.fetch_add(1, std::memory_order_relaxed);
+                    store_cache(P, out_log);
+                    return true;
+                }
             }
         }
 
@@ -805,16 +954,15 @@ public:
         // 4. Fallback 3: recurse on flip's 2-smooth factors
         if (flip_is_2smooth && depth < 2) {
             bool ok = true;
-            U320 acc(0);
-            for (const auto& [fp, mult] : flip_fac) {
+            U320 acc = sum_linear_roots_scaled(flip_lin, flip_nlin, m_b_mont);
+            for (int i = 0; i < flip_nd2; ++i) {
                 U320 fl(0);
-                if (fp.deg() == 1) fl = log_deg1(fp);
-                else if (!try_log_deg2_recursive(fp, depth + 1, fl)) { ok = false; break; }
-                if (mult > 1) fl = U320::mul_mod(fl, U320(mult), n_mod);
+                Poly12 fp({flip_d2[i].second, flip_d2[i].first, GF3_12::ONE});
+                if (!try_log_deg2_recursive(fp, depth + 1, fl)) { ok = false; break; }
                 acc = U320::add_mod(acc, fl, n_mod);
             }
             if (ok) {
-                out_log = U320::mul_mod(acc, U320(81), n_mod);
+                out_log = fast_mul(acc, U320(81));
                 stat_deg2_flip.fetch_add(1, std::memory_order_relaxed);
                 store_cache(P, out_log);
                 return true;
@@ -823,21 +971,27 @@ public:
         return false;
     }
 
-    U320 log_deg2(const Poly12& P_in) const {
-        U320 res;
-        if (try_log_deg2_recursive(P_in, 0, res)) return res;
+    bool try_deg2_promote(const Poly12& P_in, int max_attempts, U320& out_log) const {
         static std::atomic<uint64_t> prom_tid{0};
         thread_local std::mt19937_64 rng_p(
             0x1639182736455667ULL ^ (prom_tid.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL));
-        for (int att = 0; att < 16; ++att) {
+        Poly12 Pm = P_in.monic();
+        for (int att = 0; att < max_attempts; ++att) {
             uint32_t r = static_cast<uint32_t>(rng_p() % GF3_12::Q);
-            Poly12 P3 = Poly12::mul(P_in.monic(), Poly12::linear(GF3_12::neg(r)));
+            Poly12 P3 = Poly12::mul(Pm, Poly12::linear(GF3_12::neg(r)));
             auto l3 = try_log_degD_over12<3>(P3, 1);
             if (!l3) continue;
-            res = U320::sub_mod(*l3, fb.log_linear(rep, r), n_mod);
-            store_cache(P_in.monic(), res);
-            return res;
+            out_log = U320::sub_mod(*l3, fast_log_linear(r), n_mod);
+            store_cache(Pm, out_log);
+            return true;
         }
+        return false;
+    }
+
+    U320 log_deg2(const Poly12& P_in) const {
+        U320 res;
+        if (try_log_deg2_recursive(P_in, 0, res)) return res;
+        if (try_deg2_promote(P_in, 16, res)) return res;
         throw std::runtime_error("Char3_163Descent::log_deg2 failed after 16 degree-3 promotion attempts");
     }
 
@@ -846,7 +1000,8 @@ public:
     //   tilde(F)(Y) = sum_{i=0..M} f_i * sigma^i * h1(Y)^(M - i)
     // ========================================================================
     template <int D>
-    std::optional<U320> try_log_degD_over12(const Poly12& P_in, int parallel_threads = 1) const {
+    std::optional<U320> try_log_degD_over12(
+        const Poly12& P_in, int parallel_threads = 1) const {
         static_assert(D == 3 || D == 4);
         constexpr int M_DEG = D - 1;
         constexpr int DIM = 3 * D;
@@ -856,8 +1011,333 @@ public:
         U320 cached;
         if (lookup_cache(P, cached)) return cached;
 
-        if constexpr (D == 3) stat_deg3_calls.fetch_add(1, std::memory_order_relaxed);
-        else stat_deg4_calls.fetch_add(1, std::memory_order_relaxed);
+        Poly12 found_F, found_G, found_cof_x;
+        if constexpr (D == 4) {
+            if (!find_deg4_relation(P, found_F, found_G, found_cof_x)) return std::nullopt;
+        } else {
+            stat_deg3_calls.fetch_add(1, std::memory_order_relaxed);
+            const auto& F = GF3_12::instance();
+            const auto& B = SubfieldBases::instance();
+
+            uint32_t q_arr[D];
+            Poly12 Q;
+            Q.c.resize(D + 1);
+            for (int i = 0; i < D; ++i) {
+                q_arr[i] = GF3_12::frob81(P.c[i]);
+                Q.c[i] = q_arr[i];
+            }
+            Q.c[D] = GF3_12::ONE;
+
+            uint32_t yi_modQ[D][D];
+            uint32_t hi_modQ[D][D];
+            Poly12 hi_polys[D];
+            for (int i = 0; i < D; ++i) {
+                for (int k = 0; k < D; ++k) yi_modQ[i][k] = GF3_12::ZERO;
+                yi_modQ[i][i] = GF3_12::ONE;
+                hi_polys[i] = Poly12::scalar_mul(h1_pows[M_DEG - i], sigma_pows[i]);
+                Poly12 hm = Poly12::mod(hi_polys[i], Q);
+                for (int k = 0; k < D; ++k) hi_modQ[i][k] = (k <= hm.deg()) ? hm.c[k] : GF3_12::ZERO;
+            }
+
+            uint32_t eb_arr[3] = {B.e81[0], B.e81[1], B.e81[2]};
+            uint32_t eb81_arr[3] = {
+                GF3_12::frob81(B.e81[0]), GF3_12::frob81(B.e81[1]), GF3_12::frob81(B.e81[2])
+            };
+
+            static std::atomic<uint64_t> degD_tid{0};
+            thread_local std::mt19937_64 rng(
+                0x163343434abcdef1ULL ^ (degD_tid.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL));
+            for (int trial = 0; trial < 2000000; ++trial) {
+                uint32_t g_param = static_cast<uint32_t>(rng() % GF3_12::Q);
+                uint32_t g_param81 = GF3_12::frob81(g_param);
+                uint32_t g_param2 = static_cast<uint32_t>(rng() % GF3_12::Q);
+                uint32_t g_param2_81 = GF3_12::frob81(g_param2);
+
+                uint32_t tG[D], G81[D] = {g_param81, g_param2_81, GF3_12::ONE};
+                for (int k = 0; k < D; ++k) {
+                    tG[k] = F.add(hi_modQ[2][k],
+                                  F.add(GF3_12::mul(g_param2, hi_modQ[1][k]), GF3_12::mul(g_param, hi_modQ[0][k])));
+                }
+
+                uint8_t mat[DIM][DIM];
+                for (int i = 0; i < D; ++i) {
+                    uint32_t yi_tG[D], hi_G81[D];
+                    Char3_97Descent::poly_mul_modQ<D>(yi_modQ[i], tG, q_arr, yi_tG);
+                    Char3_97Descent::poly_mul_modQ<D>(hi_modQ[i], G81, q_arr, hi_G81);
+                    for (int b = 0; b < 3; ++b) {
+                        int col = 3 * i + b;
+                        uint32_t eb = eb_arr[b], eb81 = eb81_arr[b];
+                        for (int k = 0; k < D; ++k) {
+                            uint32_t val = F.sub(GF3_12::mul(eb81, yi_tG[k]), GF3_12::mul(eb, hi_G81[k]));
+                            const auto& crd = B.to81[val];
+                            mat[3 * k + 0][col] = crd[0];
+                            mat[3 * k + 1][col] = crd[1];
+                            mat[3 * k + 2][col] = crd[2];
+                        }
+                    }
+                }
+
+                uint8_t basis[DIM][DIM];
+                int nb = Char3_97Descent::nullspace_gf81_fixed<DIM>(B, mat, basis);
+                if (nb < 2) continue;
+
+                Poly12 Gp({g_param, g_param2, GF3_12::ONE});
+                for (int bi = 0; bi < nb; ++bi) {
+                    std::vector<uint32_t> fc(D);
+                    for (int i = 0; i < D; ++i) {
+                        fc[i] = B.from81(basis[bi][3 * i], basis[bi][3 * i + 1], basis[bi][3 * i + 2]);
+                    }
+                    Poly12 Fp(std::move(fc));
+                    auto make_tilde = [&](const Poly12& A) {
+                        Poly12 res = Poly12::zero();
+                        for (int i = 0; i <= M_DEG && i <= A.deg(); ++i) {
+                            if (A.c[i] != GF3_12::ZERO) {
+                                res = Poly12::add(res, Poly12::scalar_mul(hi_polys[i], A.c[i]));
+                            }
+                        }
+                        return res;
+                    };
+                    Poly12 Rnum = Poly12::sub(
+                        Poly12::mul(Fp.coeff_frob(4), make_tilde(Gp)),
+                        Poly12::mul(make_tilde(Fp), Gp.coeff_frob(4)));
+                    if (Rnum.is_zero()) continue;
+
+                    auto [cof, rem] = Poly12::divmod(Rnum, Q);
+                    CHAR3_REQUIRE(rem.is_zero(), "try_log_degD_over12 (163): Q did not divide Rnum");
+
+                    SmallPoly12 cof_x = SmallPoly12::from_poly12(cof).coeff_inv_frob81();
+                    uint32_t cof_lin[3];
+                    int cof_nlin = 0;
+                    std::pair<uint32_t, uint32_t> cof_d2{};
+                    SmallPoly12 cof_d3{};
+                    bool has_cof_d2 = false, has_cof_d3 = false;
+                    SmallPoly12::factor_deg_le3(cof_x, cof_lin, cof_nlin, cof_d2, has_cof_d2, cof_d3, has_cof_d3);
+                    if (has_cof_d3) {
+                        if (nb == 2) break;
+                        continue;
+                    }
+
+                    U320 cof_sum = sum_linear_roots_scaled(cof_lin, cof_nlin, m_b_mont);
+                    if (has_cof_d2) {
+                        U320 fl(0);
+                        Poly12 fp({cof_d2.second, cof_d2.first, GF3_12::ONE});
+                        if (!try_log_deg2_recursive(fp, 0, fl)) {
+                            if (nb == 2) break;
+                            continue;
+                        }
+                        cof_sum = U320::add_mod(cof_sum, fl, n_mod);
+                    }
+
+                    uint32_t lhs_lin_roots[164];
+                    int n_lhs_lin = 0;
+                    std::vector<std::pair<uint32_t, uint32_t>> lhs_d2s;
+                    lhs_d2s.reserve(64);
+                    auto add_quad = [&](uint32_t c0, uint32_t c1, uint32_t c2) {
+                        if (c2 != GF3_12::ZERO) {
+                            uint32_t inv2 = (c2 == GF3_12::ONE) ? GF3_12::ONE : GF3_12::inv(c2);
+                            uint32_t p1 = GF3_12::mul(c1, inv2);
+                            uint32_t p0 = GF3_12::mul(c0, inv2);
+                            uint32_t r2[2];
+                            if (F.roots_deg2(p1, p0, r2) == 2) {
+                                lhs_lin_roots[n_lhs_lin++] = r2[0];
+                                lhs_lin_roots[n_lhs_lin++] = r2[1];
+                            } else {
+                                lhs_d2s.push_back({p1, p0});
+                            }
+                        } else if (c1 != GF3_12::ZERO) {
+                            lhs_lin_roots[n_lhs_lin++] = GF3_12::neg(GF3_12::div(c0, c1));
+                        }
+                    };
+                    uint32_t f0 = (Fp.deg() >= 0) ? Fp.c[0] : GF3_12::ZERO;
+                    uint32_t f1 = (Fp.deg() >= 1) ? Fp.c[1] : GF3_12::ZERO;
+                    uint32_t f2 = (Fp.deg() >= 2) ? Fp.c[2] : GF3_12::ZERO;
+                    add_quad(g_param, g_param2, GF3_12::ONE);
+                    for (int ai = 0; ai < 81; ++ai) {
+                        uint32_t alpha = (ai == 80) ? GF3_12::ZERO : (uint32_t(ai) * GF3_12::STEP_GF81);
+                        uint32_t q0c = F.sub(f0, GF3_12::mul(alpha, g_param));
+                        uint32_t q1c = F.sub(f1, GF3_12::mul(alpha, g_param2));
+                        uint32_t q2c = F.sub(f2, alpha);
+                        add_quad(q0c, q1c, q2c);
+                    }
+
+                    U320 lhs_sum = sum_linear_roots_scaled(lhs_lin_roots, n_lhs_lin, m_b_mont);
+                    bool all_good = true;
+                    if (parallel_threads > 1 && lhs_d2s.size() > 6) {
+                        int nt = std::min(std::min(parallel_threads, 256), static_cast<int>(lhs_d2s.size()));
+                        std::atomic<size_t> next_idx{0};
+                        std::atomic<bool> failed_any{false};
+                        std::mutex exc_mtx;
+                        std::exception_ptr worker_exc = nullptr;
+                        std::vector<U320> partial(nt, U320(0));
+                        std::vector<std::thread> workers;
+                        workers.reserve(nt);
+                        ThreadJoinGuard join_guard{workers, &failed_any};
+                        for (int t = 0; t < nt; ++t) {
+                            workers.emplace_back([&, t]() {
+                                try {
+                                    U320 loc(0);
+                                    while (!failed_any.load(std::memory_order_relaxed)) {
+                                        size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                                        if (idx >= lhs_d2s.size()) break;
+                                        U320 fl(0);
+                                        Poly12 fp({lhs_d2s[idx].second, lhs_d2s[idx].first, GF3_12::ONE});
+                                        if (!try_log_deg2_recursive(fp, 0, fl)) {
+                                            failed_any.store(true, std::memory_order_relaxed);
+                                            break;
+                                        }
+                                        loc = U320::add_mod(loc, fl, n_mod);
+                                    }
+                                    partial[t] = loc;
+                                } catch (...) {
+                                    failed_any.store(true, std::memory_order_relaxed);
+                                    std::lock_guard<std::mutex> lk(exc_mtx);
+                                    if (!worker_exc) worker_exc = std::current_exception();
+                                }
+                            });
+                        }
+                        join_guard.join_all();
+                        if (worker_exc) std::rethrow_exception(worker_exc);
+                        if (failed_any.load()) {
+                            if (nb == 2) break;
+                            continue;
+                        }
+                        for (const auto& pv : partial) lhs_sum = U320::add_mod(lhs_sum, pv, n_mod);
+                    } else {
+                        for (const auto& [p1, p0] : lhs_d2s) {
+                            U320 fl(0);
+                            Poly12 fp({p0, p1, GF3_12::ONE});
+                            if (!try_log_deg2_recursive(fp, 0, fl)) { all_good = false; break; }
+                            lhs_sum = U320::add_mod(lhs_sum, fl, n_mod);
+                        }
+                        if (!all_good) {
+                            if (nb == 2) break;
+                            continue;
+                        }
+                    }
+                    U320 res = U320::sub_mod(fast_mul_mont(lhs_sum, m_inv81_mont), cof_sum, n_mod);
+                    store_cache(P, res);
+                    return res;
+                }
+            }
+            return std::nullopt;
+        }
+
+        struct ChildTask {
+            Poly12 poly;
+            int mult;
+            bool is_cof;
+        };
+        std::vector<ChildTask> tasks;
+        tasks.reserve(100);
+        U320 lhs_lin_sum(0);
+        U320 cof_lin_sum(0);
+
+        auto append_deg_le3 = [&](const Poly12& poly, bool is_cof) {
+            if (poly.deg() <= 0) return;
+            SmallPoly12 sm = SmallPoly12::from_poly12(poly);
+            uint32_t lins[3];
+            int nlin = 0;
+            std::pair<uint32_t, uint32_t> d2{};
+            SmallPoly12 d3{};
+            bool has_d2 = false, has_d3 = false;
+            SmallPoly12::factor_deg_le3(sm, lins, nlin, d2, has_d2, d3, has_d3);
+            for (int i = 0; i < nlin; ++i) {
+                U320 fl = fast_log_linear(lins[i]);
+                if (is_cof) cof_lin_sum = U320::add_mod(cof_lin_sum, fl, n_mod);
+                else lhs_lin_sum = U320::add_mod(lhs_lin_sum, fl, n_mod);
+            }
+            if (has_d2) tasks.push_back({Poly12({d2.second, d2.first, GF3_12::ONE}), 1, is_cof});
+            if (has_d3) tasks.push_back({d3.to_poly12(), 1, is_cof});
+        };
+
+        append_deg_le3(found_G, false);
+        for (int ai = 0; ai < 81; ++ai) {
+            uint32_t alpha = (ai == 80) ? GF3_12::ZERO : (uint32_t(ai) * GF3_12::STEP_GF81);
+            append_deg_le3(Poly12::sub(found_F, Poly12::scalar_mul(found_G, alpha)), false);
+        }
+        for (const auto& [fp, mult] : Poly12::factor_over_subfield(found_cof_x, 12)) {
+            if (fp.deg() == 1) {
+                U320 fl = log_deg1(fp);
+                if (mult > 1) fl = U320::mul_mod(fl, U320(mult), n_mod);
+                cof_lin_sum = U320::add_mod(cof_lin_sum, fl, n_mod);
+            } else {
+                tasks.push_back({fp, mult, true});
+            }
+        }
+
+        std::stable_partition(tasks.begin(), tasks.end(), [](const ChildTask& t) { return t.poly.deg() == 3; });
+
+        auto solve_child = [&](const Poly12& fp) -> U320 {
+            if (fp.deg() == 1) return log_deg1(fp);
+            if (fp.deg() == 2) return log_deg2(fp);
+            if constexpr (D == 4) {
+                if (fp.deg() == 3) return log_degD_over12<3>(fp, 1);
+            }
+            throw std::runtime_error("Char3_163Descent::solve_child: unexpected child polynomial degree");
+        };
+
+        U320 lhs_sum = lhs_lin_sum;
+        U320 cof_sum = cof_lin_sum;
+        if (parallel_threads > 1 && tasks.size() > 4) {
+            int nt = std::min(std::min(parallel_threads, 256), static_cast<int>(tasks.size()));
+            std::atomic<size_t> next_idx{0};
+            std::atomic<bool> failed_any{false};
+            std::mutex exc_mtx;
+            std::exception_ptr worker_exc = nullptr;
+            std::vector<U320> partial_lhs(nt, U320(0));
+            std::vector<U320> partial_cof(nt, U320(0));
+            std::vector<std::thread> workers;
+            workers.reserve(nt);
+            ThreadJoinGuard join_guard{workers, &failed_any};
+            for (int t = 0; t < nt; ++t) {
+                workers.emplace_back([&, t]() {
+                    try {
+                        U320 loc_lhs(0), loc_cof(0);
+                        while (!failed_any.load(std::memory_order_relaxed)) {
+                            size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= tasks.size()) break;
+                            U320 fl = solve_child(tasks[idx].poly);
+                            if (tasks[idx].mult > 1) fl = U320::mul_mod(fl, U320(tasks[idx].mult), n_mod);
+                            if (tasks[idx].is_cof) loc_cof = U320::add_mod(loc_cof, fl, n_mod);
+                            else loc_lhs = U320::add_mod(loc_lhs, fl, n_mod);
+                        }
+                        partial_lhs[t] = loc_lhs;
+                        partial_cof[t] = loc_cof;
+                    } catch (...) {
+                        failed_any.store(true, std::memory_order_relaxed);
+                        std::lock_guard<std::mutex> lk(exc_mtx);
+                        if (!worker_exc) worker_exc = std::current_exception();
+                    }
+                });
+            }
+            join_guard.join_all();
+            if (worker_exc) std::rethrow_exception(worker_exc);
+            for (const auto& pv : partial_lhs) lhs_sum = U320::add_mod(lhs_sum, pv, n_mod);
+            for (const auto& pv : partial_cof) cof_sum = U320::add_mod(cof_sum, pv, n_mod);
+        } else {
+            for (const auto& task : tasks) {
+                U320 fl = solve_child(task.poly);
+                if (task.mult > 1) fl = U320::mul_mod(fl, U320(task.mult), n_mod);
+                if (task.is_cof) cof_sum = U320::add_mod(cof_sum, fl, n_mod);
+                else lhs_sum = U320::add_mod(lhs_sum, fl, n_mod);
+            }
+        }
+
+        U320 res = U320::sub_mod(fast_mul_mont(lhs_sum, m_inv81_mont), cof_sum, n_mod);
+        store_cache(P, res);
+        return res;
+    }
+
+    // Find a 3-smooth degree-4 relation (F, G, cof_x) for monic degree-4 P over GF(3^12)
+    bool find_deg4_relation(
+        const Poly12& P_in, Poly12& out_F, Poly12& out_G, Poly12& out_cof_x) const {
+        constexpr int D = 4;
+        constexpr int M_DEG = 3;
+        constexpr int DIM = 12;
+
+        Poly12 P = P_in.monic();
+        CHAR3_REQUIRE(P.deg() == D, "find_deg4_relation (163): expected degree-4 polynomial");
+        stat_deg4_calls.fetch_add(1, std::memory_order_relaxed);
 
         const auto& F = GF3_12::instance();
         const auto& B = SubfieldBases::instance();
@@ -871,52 +1351,31 @@ public:
         }
         Q.c[D] = GF3_12::ONE;
 
-        // Precompute Y^i mod Q and (sigma^i * h1(Y)^(M_DEG - i)) mod Q!
         uint32_t yi_modQ[D][D];
         uint32_t hi_modQ[D][D];
         Poly12 hi_polys[D];
         for (int i = 0; i < D; ++i) {
             for (int k = 0; k < D; ++k) yi_modQ[i][k] = GF3_12::ZERO;
             yi_modQ[i][i] = GF3_12::ONE;
-
             hi_polys[i] = Poly12::scalar_mul(h1_pows[M_DEG - i], sigma_pows[i]);
             Poly12 hm = Poly12::mod(hi_polys[i], Q);
             for (int k = 0; k < D; ++k) hi_modQ[i][k] = (k <= hm.deg()) ? hm.c[k] : GF3_12::ZERO;
         }
-
         uint32_t eb_arr[3] = {B.e81[0], B.e81[1], B.e81[2]};
         uint32_t eb81_arr[3] = {
             GF3_12::frob81(B.e81[0]), GF3_12::frob81(B.e81[1]), GF3_12::frob81(B.e81[2])
         };
 
-        Poly12 found_F, found_G, found_cof_x;
-        bool found = false;
-
-        static std::atomic<uint64_t> degD_tid{0};
+        static std::atomic<uint64_t> deg4_tid{0};
         thread_local std::mt19937_64 rng(
-            0x163343434abcdef1ULL ^ (degD_tid.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL));
-        for (int trial = 0; trial < 2000000 && !found; ++trial) {
+            0x163444444abcdef1ULL ^ (deg4_tid.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL));
+        for (int trial = 0; trial < 2000000; ++trial) {
             uint32_t g_param = static_cast<uint32_t>(rng() % GF3_12::Q);
             uint32_t g_param81 = GF3_12::frob81(g_param);
-            uint32_t g_param2 = GF3_12::ZERO;
-
-            uint32_t tG[D], G81[D];
-            for (int k = 0; k < D; ++k) { tG[k] = GF3_12::ZERO; G81[k] = GF3_12::ZERO; }
-            if constexpr (D == 3) {
-                g_param2 = static_cast<uint32_t>(rng() % GF3_12::Q);
-                uint32_t g_param2_81 = GF3_12::frob81(g_param2);
-                G81[0] = g_param81; G81[1] = g_param2_81; G81[2] = GF3_12::ONE;
-                for (int k = 0; k < D; ++k) {
-                    tG[k] = F.add(hi_modQ[2][k],
-                                  F.add(GF3_12::mul(g_param2, hi_modQ[1][k]), GF3_12::mul(g_param, hi_modQ[0][k])));
-                }
-            } else {
-                G81[1] = g_param81; G81[2] = GF3_12::ONE;
-                for (int k = 0; k < D; ++k) {
-                    tG[k] = F.add(hi_modQ[2][k], GF3_12::mul(g_param, hi_modQ[1][k]));
-                }
+            uint32_t tG[D], G81[D] = {GF3_12::ZERO, g_param81, GF3_12::ONE, GF3_12::ZERO};
+            for (int k = 0; k < D; ++k) {
+                tG[k] = F.add(hi_modQ[2][k], GF3_12::mul(g_param, hi_modQ[1][k]));
             }
-
             uint8_t mat[DIM][DIM];
             for (int i = 0; i < D; ++i) {
                 uint32_t yi_tG[D], hi_G81[D];
@@ -924,8 +1383,7 @@ public:
                 Char3_97Descent::poly_mul_modQ<D>(hi_modQ[i], G81, q_arr, hi_G81);
                 for (int b = 0; b < 3; ++b) {
                     int col = 3 * i + b;
-                    uint32_t eb = eb_arr[b];
-                    uint32_t eb81 = eb81_arr[b];
+                    uint32_t eb = eb_arr[b], eb81 = eb81_arr[b];
                     for (int k = 0; k < D; ++k) {
                         uint32_t val = F.sub(GF3_12::mul(eb81, yi_tG[k]), GF3_12::mul(eb, hi_G81[k]));
                         const auto& crd = B.to81[val];
@@ -935,14 +1393,11 @@ public:
                     }
                 }
             }
-
             uint8_t basis[DIM][DIM];
             int nb = Char3_97Descent::nullspace_gf81_fixed<DIM>(B, mat, basis);
             if (nb < 2) continue;
 
-            Poly12 Gp = (D == 3) ? Poly12({g_param, g_param2, GF3_12::ONE})
-                                 : Poly12({GF3_12::ZERO, g_param, GF3_12::ONE});
-
+            Poly12 Gp({GF3_12::ZERO, g_param, GF3_12::ONE});
             for (int bi = 0; bi < nb; ++bi) {
                 std::vector<uint32_t> fc(D);
                 for (int i = 0; i < D; ++i) {
@@ -964,178 +1419,19 @@ public:
                 if (Rnum.is_zero()) continue;
 
                 auto [cof, rem] = Poly12::divmod(Rnum, Q);
-                CHAR3_REQUIRE(rem.is_zero(), "try_log_degD_over12 (163): Q did not divide Rnum");
-                Poly12 cof_x = cof.coeff_frob(8);
-                auto fac = Poly12::factor_over_subfield(cof_x, 12);
-                bool ok = true;
-                for (const auto& [fp, mult] : fac) {
-                    if (fp.deg() > M_DEG) { ok = false; break; }
+                CHAR3_REQUIRE(rem.is_zero(), "find_deg4_relation (163): Q did not divide Rnum");
+                SmallPoly12 cof_x_sm = SmallPoly12::from_poly12(cof).coeff_inv_frob81();
+                if (!SmallPoly12::is_deg4_3smooth(cof_x_sm)) {
+                    if (nb == 2) break;
+                    continue;
                 }
-                if (ok) {
-                    if constexpr (D == 3) {
-                        std::vector<std::pair<Poly12, int>> lhs_facs;
-                        auto app = [&](const Poly12& poly) {
-                            if (poly.deg() <= 0) return;
-                            for (auto& fm : Poly12::factor_over_subfield(poly, 12)) lhs_facs.push_back(std::move(fm));
-                        };
-                        app(Gp);
-                        for (int ai = 0; ai < 81; ++ai) {
-                            uint32_t alpha = (ai == 80) ? GF3_12::ZERO : (uint32_t(ai) * GF3_12::STEP_GF81);
-                            app(Poly12::sub(Fp, Poly12::scalar_mul(Gp, alpha)));
-                        }
-                        bool all_good = true;
-                        U320 cof_sum(0);
-                        for (const auto& [fp, mult] : fac) {
-                            U320 fl(0);
-                            if (fp.deg() == 1) fl = log_deg1(fp);
-                            else if (!try_log_deg2_recursive(fp, 0, fl)) { all_good = false; break; }
-                            if (mult > 1) fl = U320::mul_mod(fl, U320(mult), n_mod);
-                            cof_sum = U320::add_mod(cof_sum, fl, n_mod);
-                        }
-                        if (!all_good) continue;
-
-                        U320 lhs_sum(0);
-                        if (parallel_threads > 1 && lhs_facs.size() > 8) {
-                            std::atomic<size_t> next_idx{0};
-                            std::atomic<bool> failed_any{false};
-                            std::mutex exc_mtx;
-                            std::exception_ptr worker_exc = nullptr;
-                            std::vector<U320> partial(parallel_threads, U320(0));
-                            std::vector<std::thread> workers;
-                            workers.reserve(parallel_threads);
-                            ThreadJoinGuard join_guard{workers, &failed_any};
-                            for (int t = 0; t < parallel_threads; ++t) {
-                                workers.emplace_back([&, t]() {
-                                    try {
-                                        U320 loc(0);
-                                        while (!failed_any.load(std::memory_order_relaxed)) {
-                                            size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-                                            if (idx >= lhs_facs.size()) break;
-                                            U320 fl(0);
-                                            const auto& fp = lhs_facs[idx].first;
-                                            if (fp.deg() == 1) fl = log_deg1(fp);
-                                            else if (!try_log_deg2_recursive(fp, 0, fl)) {
-                                                failed_any.store(true, std::memory_order_relaxed);
-                                                break;
-                                            }
-                                            if (lhs_facs[idx].second > 1) {
-                                                fl = U320::mul_mod(fl, U320(lhs_facs[idx].second), n_mod);
-                                            }
-                                            loc = U320::add_mod(loc, fl, n_mod);
-                                        }
-                                        partial[t] = loc;
-                                    } catch (...) {
-                                        failed_any.store(true, std::memory_order_relaxed);
-                                        std::lock_guard<std::mutex> lk(exc_mtx);
-                                        if (!worker_exc) worker_exc = std::current_exception();
-                                    }
-                                });
-                            }
-                            join_guard.join_all();
-                            if (worker_exc) std::rethrow_exception(worker_exc);
-                            if (failed_any.load()) continue;
-                            for (const auto& pv : partial) lhs_sum = U320::add_mod(lhs_sum, pv, n_mod);
-                        } else {
-                            for (const auto& [fp, mult] : lhs_facs) {
-                                U320 fl(0);
-                                if (fp.deg() == 1) fl = log_deg1(fp);
-                                else if (!try_log_deg2_recursive(fp, 0, fl)) { all_good = false; break; }
-                                if (mult > 1) fl = U320::mul_mod(fl, U320(mult), n_mod);
-                                lhs_sum = U320::add_mod(lhs_sum, fl, n_mod);
-                            }
-                            if (!all_good) continue;
-                        }
-                        U320 res = U320::sub_mod(U320::mul_mod(lhs_sum, inv81_mod_n, n_mod), cof_sum, n_mod);
-                        store_cache(P, res);
-                        return res;
-                    } else {
-                        found_F = std::move(Fp);
-                        found_G = std::move(Gp);
-                        found_cof_x = std::move(cof_x);
-                        found = true;
-                        break;
-                    }
-                }
+                out_F = std::move(Fp);
+                out_G = std::move(Gp);
+                out_cof_x = cof_x_sm.to_poly12();
+                return true;
             }
         }
-        if constexpr (D == 3) {
-            return std::nullopt;
-        }
-        if (!found) {
-            return std::nullopt;
-        }
-
-        std::vector<std::pair<Poly12, int>> lhs_factors;
-        auto append_factors = [&](const Poly12& poly, std::vector<std::pair<Poly12, int>>& dst) {
-            if (poly.deg() <= 0) return;
-            for (auto& fm : Poly12::factor_over_subfield(poly, 12)) dst.push_back(std::move(fm));
-        };
-        append_factors(found_G, lhs_factors);
-        for (int ai = 0; ai < 81; ++ai) {
-            uint32_t alpha = (ai == 80) ? GF3_12::ZERO : (uint32_t(ai) * GF3_12::STEP_GF81);
-            append_factors(Poly12::sub(found_F, Poly12::scalar_mul(found_G, alpha)), lhs_factors);
-        }
-        auto cof_factors = Poly12::factor_over_subfield(found_cof_x, 12);
-
-        auto solve_child = [&](const Poly12& fp) -> U320 {
-            if (fp.deg() == 1) return log_deg1(fp);
-            if (fp.deg() == 2) return log_deg2(fp);
-            if constexpr (D == 4) {
-                if (fp.deg() == 3) return log_degD_over12<3>(fp, 1);
-            }
-            throw std::runtime_error("Char3_163Descent::solve_child: unexpected child polynomial degree");
-        };
-
-        U320 lhs_sum(0);
-        if (parallel_threads > 1 && lhs_factors.size() > 8) {
-            std::atomic<size_t> next_idx{0};
-            std::atomic<bool> failed_any{false};
-            std::mutex exc_mtx;
-            std::exception_ptr worker_exc = nullptr;
-            std::vector<U320> partial(parallel_threads, U320(0));
-            std::vector<std::thread> workers;
-            workers.reserve(parallel_threads);
-            ThreadJoinGuard join_guard{workers, &failed_any};
-            for (int t = 0; t < parallel_threads; ++t) {
-                workers.emplace_back([&, t]() {
-                    try {
-                        U320 loc(0);
-                        while (!failed_any.load(std::memory_order_relaxed)) {
-                            size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-                            if (idx >= lhs_factors.size()) break;
-                            U320 fl = solve_child(lhs_factors[idx].first);
-                            if (lhs_factors[idx].second > 1) fl = U320::mul_mod(fl, U320(lhs_factors[idx].second), n_mod);
-                            loc = U320::add_mod(loc, fl, n_mod);
-                        }
-                        partial[t] = loc;
-                    } catch (...) {
-                        failed_any.store(true, std::memory_order_relaxed);
-                        std::lock_guard<std::mutex> lk(exc_mtx);
-                        if (!worker_exc) worker_exc = std::current_exception();
-                    }
-                });
-            }
-            join_guard.join_all();
-            if (worker_exc) std::rethrow_exception(worker_exc);
-            for (const auto& pv : partial) lhs_sum = U320::add_mod(lhs_sum, pv, n_mod);
-        } else {
-            for (const auto& [fp, mult] : lhs_factors) {
-                U320 fl = solve_child(fp);
-                if (mult > 1) fl = U320::mul_mod(fl, U320(mult), n_mod);
-                lhs_sum = U320::add_mod(lhs_sum, fl, n_mod);
-            }
-        }
-
-        U320 cof_sum(0);
-        for (const auto& [fp, mult] : cof_factors) {
-            U320 fl = solve_child(fp);
-            if (mult > 1) fl = U320::mul_mod(fl, U320(mult), n_mod);
-            cof_sum = U320::add_mod(cof_sum, fl, n_mod);
-        }
-
-        U320 res = U320::sub_mod(U320::mul_mod(lhs_sum, inv81_mod_n, n_mod), cof_sum, n_mod);
-        store_cache(P, res);
-        return res;
+        return false;
     }
 
     template <int D>
@@ -1160,7 +1456,8 @@ public:
         Poly6_163 R_real;
     };
 
-    ClassicalSplit classical_special_q_gf729(const Poly6_163& Q_in, TargetMode mode) const {
+    ClassicalSplit classical_special_q_gf729(
+        const Poly6_163& Q_in, TargetMode mode, int parallel_threads = 1) const {
         Poly6_163 Q = Q_in.monic();
         int D = Q.deg;
         CHAR3_REQUIRE(D >= 5, "classical_special_q_gf729 (163): expected degree >= 5");
@@ -1183,7 +1480,6 @@ public:
             std::swap(u1, v1);
         }
 
-        // H6_6(Y) = Y^6 + Y^3 in GF(729)[Y], precompute powers up to 23 (23*6+1 = 139 < 256)
         Poly6_163 H6_6;
         H6_6.deg = 6;
         for (int i = 0; i < 6; ++i) H6_6.c[i] = GF729::ZERO;
@@ -1240,15 +1536,9 @@ public:
                       "classical_special_q_gf729 (163): lattice basis does not vanish mod Q");
 
         const auto& F6 = GF729::instance();
-        static std::atomic<uint64_t> cq_tid{0};
-        thread_local std::mt19937_64 rng(
-            0x1636666777788889ULL ^ (cq_tid.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL));
+        const bool test_R_first = (D <= 5);
 
-        auto try_ab = [&](const Poly6_163& a_p, const Poly6_163& b_p, ClassicalSplit& out) -> bool {
-            Poly6_163 L_cof = Poly6_163::add(Poly6_163::mul(a_p, u_cof), Poly6_163::mul(b_p, v_cof));
-            if (L_cof.deg < 0) return false;
-            if (!verify_allowed(L_cof)) return false;
-
+        auto build_R_real = [&](const Poly6_163& a_p, const Poly6_163& b_p, Poly6_163& R_real) -> bool {
             Poly6_163 tw0 = Poly6_163::add(Poly6_163::mul(a_p, u0), Poly6_163::mul(b_p, v0));
             Poly6_163 tw1 = Poly6_163::add(Poly6_163::mul(a_p, u1), Poly6_163::mul(b_p, v1));
             Poly6_163 w0 = tw0.coeff_cube();
@@ -1256,7 +1546,6 @@ public:
             int d = std::max(w0.deg, w1.deg);
             if (d < 0 || d >= MAX_H6_POW) return false;
 
-            // R_w(Y) = sum_{j=0..d} (w1_j*Y + w0_j) * (-sigma)^j * H6(Y)^(d - j)
             Poly6_163 Rw = Poly6_163::zero();
             for (int j = 0; j <= d; ++j) {
                 uint16_t w0j = (j <= w0.deg) ? w0.c[j] : GF729::ZERO;
@@ -1284,34 +1573,116 @@ public:
                 }
             }
             Rw.trim();
-            Poly6_163 R_real = Rw.coeff_frob9(); // R_w^(1/81) in GF(3^6)
-            if (R_real.deg < 0) return false;
-            if (!verify_allowed(R_real)) return false;
+            R_real = Rw.coeff_frob9();
+            return R_real.deg >= 0;
+        };
 
+        auto try_ab = [&](const Poly6_163& a_p, const Poly6_163& b_p, ClassicalSplit& out) -> bool {
+            if (test_R_first) {
+                Poly6_163 R_real;
+                if (!build_R_real(a_p, b_p, R_real) || !verify_allowed(R_real)) return false;
+                Poly6_163 L_cof = Poly6_163::add(Poly6_163::mul(a_p, u_cof), Poly6_163::mul(b_p, v_cof));
+                if (L_cof.deg < 0 || !verify_allowed(L_cof)) return false;
+                out.L_cof = L_cof;
+                out.R_real = R_real;
+                return true;
+            }
+            Poly6_163 L_cof = Poly6_163::add(Poly6_163::mul(a_p, u_cof), Poly6_163::mul(b_p, v_cof));
+            if (L_cof.deg < 0 || !verify_allowed(L_cof)) return false;
+            Poly6_163 R_real;
+            if (!build_R_real(a_p, b_p, R_real) || !verify_allowed(R_real)) return false;
             out.L_cof = L_cof;
             out.R_real = R_real;
             return true;
         };
 
         ClassicalSplit split;
-        for (uint16_t b0 = 0; b0 < GF729::Q; ++b0) {
-            if (try_ab(Poly6_163::constant(GF729::ONE), Poly6_163::constant(b0), split)) return split;
+        static std::atomic<uint64_t> cq_call_id{0};
+        uint64_t base_seed = 0x1636666777788889ULL ^
+                             (cq_call_id.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL);
+
+        if (parallel_threads <= 1) {
+            for (uint16_t b0 = 0; b0 < GF729::Q; ++b0) {
+                if (try_ab(Poly6_163::constant(GF729::ONE), Poly6_163::constant(b0), split)) return split;
+            }
+            std::mt19937_64 rng(base_seed);
+            for (int tr = 0; tr < 300000; ++tr) {
+                uint16_t a0 = static_cast<uint16_t>(rng() % GF729::Q);
+                uint16_t b0 = static_cast<uint16_t>(rng() % GF729::Q);
+                Poly6_163 ap; ap.deg = 1; ap.c[0] = a0; ap.c[1] = GF729::ONE;
+                if (try_ab(ap, Poly6_163::constant(b0), split)) return split;
+            }
+            for (int tr = 0; tr < 2000000; ++tr) {
+                uint16_t a0 = static_cast<uint16_t>(rng() % GF729::Q);
+                uint16_t b0 = static_cast<uint16_t>(rng() % GF729::Q);
+                uint16_t b1 = static_cast<uint16_t>(rng() % GF729::QM1);
+                Poly6_163 ap; ap.deg = 1; ap.c[0] = a0; ap.c[1] = GF729::ONE;
+                Poly6_163 bp; bp.deg = 1; bp.c[0] = b0; bp.c[1] = b1;
+                if (try_ab(ap, bp, split)) return split;
+            }
+            throw std::runtime_error("Char3_163Descent::classical_special_q_gf729 exhausted all search trials");
         }
-        for (int tr = 0; tr < 300000; ++tr) {
-            uint16_t a0 = static_cast<uint16_t>(rng() % GF729::Q);
-            uint16_t b0 = static_cast<uint16_t>(rng() % GF729::Q);
-            Poly6_163 ap; ap.deg = 1; ap.c[0] = a0; ap.c[1] = GF729::ONE;
-            if (try_ab(ap, Poly6_163::constant(b0), split)) return split;
+
+        std::atomic<bool> found_flag{false};
+        std::atomic<uint16_t> next_b0{0};
+        std::mutex res_mtx;
+        std::exception_ptr worker_exc = nullptr;
+        int nt = std::min(parallel_threads, 256);
+        int phase1_per_t = (300000 + nt - 1) / nt;
+        int phase2_per_t = (2000000 + nt - 1) / nt;
+
+        std::vector<std::thread> workers;
+        workers.reserve(nt);
+        ThreadJoinGuard join_guard{workers, &found_flag};
+        for (int t = 0; t < nt; ++t) {
+            workers.emplace_back([&, t]() {
+                try {
+                    ClassicalSplit loc;
+                    while (!found_flag.load(std::memory_order_relaxed)) {
+                        uint16_t b0 = next_b0.fetch_add(1, std::memory_order_relaxed);
+                        if (b0 >= GF729::Q) break;
+                        if (try_ab(Poly6_163::constant(GF729::ONE), Poly6_163::constant(b0), loc)) {
+                            std::lock_guard<std::mutex> lk(res_mtx);
+                            if (!found_flag.exchange(true)) split = loc;
+                            return;
+                        }
+                    }
+                    std::mt19937_64 rng(base_seed ^ (uint64_t(t + 1) * 0xbf58476d1ce4e5b9ULL));
+                    for (int tr = 0; tr < phase1_per_t && !found_flag.load(std::memory_order_relaxed); ++tr) {
+                        uint16_t a0 = static_cast<uint16_t>(rng() % GF729::Q);
+                        uint16_t b0 = static_cast<uint16_t>(rng() % GF729::Q);
+                        Poly6_163 ap; ap.deg = 1; ap.c[0] = a0; ap.c[1] = GF729::ONE;
+                        if (try_ab(ap, Poly6_163::constant(b0), loc)) {
+                            std::lock_guard<std::mutex> lk(res_mtx);
+                            if (!found_flag.exchange(true)) split = loc;
+                            return;
+                        }
+                    }
+                    for (int tr = 0; tr < phase2_per_t && !found_flag.load(std::memory_order_relaxed); ++tr) {
+                        uint16_t a0 = static_cast<uint16_t>(rng() % GF729::Q);
+                        uint16_t b0 = static_cast<uint16_t>(rng() % GF729::Q);
+                        uint16_t b1 = static_cast<uint16_t>(rng() % GF729::QM1);
+                        Poly6_163 ap; ap.deg = 1; ap.c[0] = a0; ap.c[1] = GF729::ONE;
+                        Poly6_163 bp; bp.deg = 1; bp.c[0] = b0; bp.c[1] = b1;
+                        if (try_ab(ap, bp, loc)) {
+                            std::lock_guard<std::mutex> lk(res_mtx);
+                            if (!found_flag.exchange(true)) split = loc;
+                            return;
+                        }
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(res_mtx);
+                    if (!worker_exc) worker_exc = std::current_exception();
+                    found_flag.store(true, std::memory_order_relaxed);
+                }
+            });
         }
-        for (int tr = 0; tr < 2000000; ++tr) {
-            uint16_t a0 = static_cast<uint16_t>(rng() % GF729::Q);
-            uint16_t b0 = static_cast<uint16_t>(rng() % GF729::Q);
-            uint16_t b1 = static_cast<uint16_t>(rng() % GF729::QM1);
-            Poly6_163 ap; ap.deg = 1; ap.c[0] = a0; ap.c[1] = GF729::ONE;
-            Poly6_163 bp; bp.deg = 1; bp.c[0] = b0; bp.c[1] = b1;
-            if (try_ab(ap, bp, split)) return split;
+        join_guard.join_all();
+        if (worker_exc) std::rethrow_exception(worker_exc);
+        if (!found_flag.load()) {
+            throw std::runtime_error("Char3_163Descent::classical_special_q_gf729 exhausted all search trials");
         }
-        throw std::runtime_error("Char3_163Descent::classical_special_q_gf729 exhausted all search trials");
+        return split;
     }
 
     // ========================================================================
@@ -1326,37 +1697,37 @@ public:
             uint32_t r[2];
             int nr = GF3_12::instance().roots_deg2(P.c[1], P.c[0], r);
             CHAR3_REQUIRE(nr == 2, "log_irred_gf729 (163): deg-2 failed to split over GF(3^12)");
-            return U320::mul_mod(fb.log_linear(rep, r[0]), U320(2), n_mod);
+            U320 v = fast_log_linear(r[0]);
+            return U320::add_mod(v, v, n_mod);
         }
-        if (d == 3) return log_degD_over12<3>(P, 1);
+        if (d == 3) return log_degD_over12<3>(P, parallel_threads);
         if (d == 4) {
             auto fac = Poly12::factor_over_subfield(P, 12);
             CHAR3_REQUIRE(fac.size() == 2 && fac[0].first.deg() == 2 && fac[0].second == 1,
                           "log_irred_gf729 (163): deg-4 did not split into 2 deg-2 factors");
-            return U320::mul_mod(log_deg2(fac[0].first), U320(2), n_mod);
+            U320 v = log_deg2(fac[0].first);
+            return U320::add_mod(v, v, n_mod);
         }
         if (d == 6) {
             auto fac = Poly12::factor_over_subfield(P, 12);
             CHAR3_REQUIRE(fac.size() == 2 && fac[0].first.deg() == 3 && fac[0].second == 1,
                           "log_irred_gf729 (163): deg-6 did not split into 2 deg-3 factors");
-            return U320::mul_mod(log_degD_over12<3>(fac[0].first, parallel_threads), U320(2), n_mod);
+            U320 v = log_degD_over12<3>(fac[0].first, parallel_threads);
+            return U320::add_mod(v, v, n_mod);
         }
         if (d == 8) {
             auto fac = Poly12::factor_over_subfield(P, 12);
             CHAR3_REQUIRE(fac.size() == 2 && fac[0].first.deg() == 4 && fac[0].second == 1,
                           "log_irred_gf729 (163): deg-8 did not split into 2 deg-4 factors");
-            return U320::mul_mod(log_degD_over12<4>(fac[0].first, parallel_threads), U320(2), n_mod);
+            U320 v = log_degD_over12<4>(fac[0].first, parallel_threads);
+            return U320::add_mod(v, v, n_mod);
         }
 
-        // Classical Special-Q schedule:
-        //   d in {5, 7}   -> A4 = {1,2,3,4,6,8}
-        //   d in {9..12}  -> <= 8
-        //   d in {13..20} -> <= 12
-        TargetMode mode = (d <= 7) ? TargetMode::TO_A4
+        TargetMode mode = (d <= 7)  ? TargetMode::TO_A4
                         : (d <= 12) ? TargetMode::TO_8
                                     : TargetMode::TO_12;
         auto t0 = std::chrono::steady_clock::now();
-        ClassicalSplit sp = classical_special_q_gf729(Poly6_163::from_poly12(P), mode);
+        ClassicalSplit sp = classical_special_q_gf729(Poly6_163::from_poly12(P), mode, parallel_threads);
         if (verbose) {
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             std::printf("    [ClassQ] deg %d -> L_cof(deg %d), R_real(deg %d) in %.1f ms\n",
@@ -1369,7 +1740,7 @@ public:
             U320 acc(0);
             for (const auto& [fp, mult] : fac) {
                 U320 fl = log_irred_gf729(fp, parallel_threads, verbose);
-                if (mult > 1) fl = U320::mul_mod(fl, U320(mult), n_mod);
+                if (mult > 1) fl = fast_mul(fl, U320(mult));
                 acc = U320::add_mod(acc, fl, n_mod);
             }
             return acc;
@@ -1377,17 +1748,23 @@ public:
 
         U320 log_L = eval_poly6_log(sp.L_cof);
         U320 log_R = eval_poly6_log(sp.R_real);
-        return U320::sub_mod(U320::mul_mod(log_R, U320(27), n_mod), log_L, n_mod);
+        return U320::sub_mod(fast_mul(log_R, U320(27)), log_L, n_mod);
     }
 
     // ========================================================================
-    // Layer 1: Initial Continued-Fraction Split over GF(3^6)[X] (deg <= 81 -> 20-smooth!)
+    // Layer 1 + Batched Layer 2/3 Individual-Log Engine for char3-163
+    //   Layer 1: CF split over GF(3^6)[X] (deg <= 81 -> 20-smooth) with short
+    //            cost-scored window (~1.2s max) to avoid expensive deg 19-20 clusters!
+    //   Layer 2: Wave-parallel Classical Special-Q expansion (deg 5, 7 -> A4,
+    //            deg 9..12 -> <= 8, deg 13..20 -> <= 12)
+    //   Layer 3: Galois-deduplicated batched Phase B1 (deg 4) + Phase B2 (deg 3 + deg 2)
+    //            in a single zero-barrier dynamic work queue across all CPU cores!
     // ========================================================================
     U320 individual_log(const Poly12& z_in, int nthreads = 0, bool verbose = true) const {
         if (nthreads <= 0) {
             nthreads = static_cast<int>(std::thread::hardware_concurrency());
             if (nthreads < 1) nthreads = 1;
-            if (nthreads > 10) nthreads = 10;
+            if (nthreads > 64) nthreads = 64;
         } else if (nthreads > 256) {
             nthreads = 256;
         }
@@ -1401,27 +1778,39 @@ public:
             uint32_t g12 = GF729::to12(g6);
             if (rep.orbit_id[g12] < 0) continue;
             lin_roots.push_back(g6);
-            lin_logs.push_back(fb.log_linear(rep, g12));
+            lin_logs.push_back(fast_log_linear(g12));
         }
 
-        // 20-smooth check: divisors of {11, 12, 13, 14, 15, 16, 17, 18, 19, 20} cover ALL 1..20!
-        auto is_layer1_smooth = [&](const Poly6_163& f) -> bool {
+        // 20-smooth check + empirical tree-cost estimate (in ~ms)
+        auto score_layer1_poly = [&](const Poly6_163& f, int& out_cost) -> bool {
             static constexpr std::array<int, 10> L1_CHECK = {11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
             if (!Poly6_163::fast_smooth_test(f, L1_CHECK)) return false;
             auto fac = Poly12::factor_over_subfield(f.to_poly12(), 6);
+            static constexpr int DEG_COST[21] = {
+                0, 0, 0, 2, 1, 55, 2, 130, 40, 280, 320, 350, 400,
+                700, 800, 900, 1050, 1350, 1600, 2000, 2400
+            };
+            int cost = 0;
             for (const auto& [fp, mult] : fac) {
-                if (fp.deg() > 20) return false;
+                int df = fp.deg();
+                if (df > 20) return false;
+                cost += DEG_COST[df];
             }
+            out_cost = cost;
             return true;
         };
 
         auto t_l1 = std::chrono::steady_clock::now();
-        std::atomic<bool> found_flag{false};
+        std::atomic<bool> stop_flag{false};
+        std::atomic<int64_t> first_hit_ms{0};
         std::atomic<uint64_t> total_trials{0};
         std::mutex res_mtx;
         std::exception_ptr worker_exc = nullptr;
         Poly6_163 win_r, win_t;
         U320 win_shift_log(0);
+        int best_cost = 1 << 30;
+        constexpr int FAST_ACCEPT_COST = 3500;
+        constexpr int64_t WINDOW_MS = 1200;
 
         // I163(X) = X^163 + X^82 - sigma => X^163 = 2*X^82 + sigma (trinomial reduction!)
         const uint16_t sigma6 = GF729::from12(SIGMA);
@@ -1442,8 +1831,21 @@ public:
                 uint16_t step_neg_r = GF729::neg(lin_roots[step_idx]);
                 U320 step_log = lin_logs[step_idx];
                 const auto& F6 = GF729::instance();
+                uint64_t local_iter = 0;
 
-                while (!found_flag.load(std::memory_order_relaxed)) {
+                while (!stop_flag.load(std::memory_order_relaxed)) {
+                    if ((++local_iter & 15u) == 0) {
+                        int64_t fh = first_hit_ms.load(std::memory_order_relaxed);
+                        if (fh > 0) {
+                            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t_l1).count();
+                            if (now_ms - fh >= WINDOW_MS) {
+                                stop_flag.store(true, std::memory_order_relaxed);
+                                break;
+                            }
+                        }
+                    }
+
                     Poly6_163 nxt;
                     uint16_t top = (cur.deg == 162) ? cur.c[162] : GF729::ZERO;
                     for (int i = 0; i < 163; ++i) {
@@ -1463,7 +1865,6 @@ public:
 
                     if (cur.deg <= 0) continue;
 
-                    // XGCD rational reconstruction: t * cur == r (mod I163), deg(r), deg(t) <= 81
                     Poly6_163 r0 = I6, r1 = cur;
                     Poly6_163 t0 = Poly6_163::zero(), t1 = Poly6_163::constant(GF729::ONE);
                     while (r1.deg > 81) {
@@ -1472,38 +1873,51 @@ public:
                         r0 = r1; r1 = r2;
                         t0 = t1; t1 = t2;
                     }
-                    if (r1.deg > 0 && t1.deg >= 0 && is_layer1_smooth(r1) && is_layer1_smooth(t1)) {
+                    int cr = 0, ct = 0;
+                    if (r1.deg > 0 && t1.deg >= 0 && score_layer1_poly(r1, cr) && score_layer1_poly(t1, ct)) {
+                        int tot_cost = cr + ct;
+                        int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t_l1).count();
+                        if (now_ms <= 0) now_ms = 1;
                         std::lock_guard<std::mutex> lk(res_mtx);
-                        if (!found_flag.exchange(true)) {
+                        if (first_hit_ms.load(std::memory_order_relaxed) == 0) {
+                            first_hit_ms.store(now_ms, std::memory_order_relaxed);
+                        }
+                        if (tot_cost < best_cost) {
+                            best_cost = tot_cost;
                             win_r = r1;
                             win_t = t1;
                             win_shift_log = cur_log;
                         }
-                        break;
+                        if (best_cost <= FAST_ACCEPT_COST) {
+                            stop_flag.store(true, std::memory_order_relaxed);
+                            break;
+                        }
                     }
                 }
             } catch (...) {
                 std::lock_guard<std::mutex> lk(res_mtx);
                 if (!worker_exc) worker_exc = std::current_exception();
-                found_flag.store(true, std::memory_order_relaxed);
+                stop_flag.store(true, std::memory_order_relaxed);
             }
         };
 
         std::vector<std::thread> threads;
         threads.reserve(nthreads);
-        ThreadJoinGuard join_guard{threads, &found_flag};
+        ThreadJoinGuard join_guard{threads, &stop_flag};
         for (int t = 0; t < nthreads; ++t) threads.emplace_back(worker, t);
         join_guard.join_all();
         if (worker_exc) std::rethrow_exception(worker_exc);
+        CHAR3_REQUIRE(best_cost < (1 << 30), "Char3_163Descent::individual_log: Layer 1 failed to find split");
 
         double l1_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_l1).count();
         auto fac_r = Poly12::factor_over_subfield(win_r.to_poly12(), 6);
         auto fac_t = Poly12::factor_over_subfield(win_t.to_poly12(), 6);
 
         if (verbose) {
-            std::printf("  [Layer 1] CF split found in %.2fs (%llu trials, %d threads): deg(r)=%d, deg(t)=%d\n",
+            std::printf("  [Layer 1] CF split found in %.2fs (%llu trials, %d threads, cost=%d): deg(r)=%d, deg(t)=%d\n",
                         l1_sec, static_cast<unsigned long long>(total_trials.load()),
-                        nthreads, win_r.deg, win_t.deg);
+                        nthreads, best_cost, win_r.deg, win_t.deg);
             std::printf("    r factor degs:");
             for (const auto& [fp, m] : fac_r) std::printf(" %d(x%d)", fp.deg(), m);
             std::printf("\n    t factor degs:");
@@ -1512,28 +1926,327 @@ public:
             std::fflush(stdout);
         }
 
+        // ====================================================================
+        // Phase A: Wave-Parallel Layer 2 Tree Expansion -> Galois-deduped leaves!
+        // ====================================================================
         auto t_l23 = std::chrono::steady_clock::now();
-        auto eval_fac_list = [&](const std::vector<std::pair<Poly12, int>>& facs) -> U320 {
-            U320 acc(0);
-            for (const auto& [fp, mult] : facs) {
-                U320 fl = log_irred_gf729(fp, nthreads, verbose);
-                if (mult > 1) fl = U320::mul_mod(fl, U320(mult), n_mod);
-                acc = U320::add_mod(acc, fl, n_mod);
-            }
-            return acc;
+        U320 total_log(0);
+        std::unordered_map<PolyKey, U320, PolyKeyHash> deg2_map, deg3_map, deg4_map;
+
+        auto add_weighted_poly = [&](std::unordered_map<PolyKey, U320, PolyKeyHash>& mp,
+                                     const Poly12& P_raw, const U320& w) {
+            if (w.is_zero()) return;
+            Poly12 P = P_raw.monic();
+            auto [key, j] = canonical_key(P);
+            U320 adj_w = scale_frob_log(w, -j);
+            auto it = mp.find(key);
+            if (it == mp.end()) mp.emplace(key, adj_w);
+            else it->second = U320::add_mod(it->second, adj_w, n_mod);
         };
 
-        U320 log_r = eval_fac_list(fac_r);
-        U320 log_t = eval_fac_list(fac_t);
-        U320 log_cur = U320::sub_mod(log_r, log_t, n_mod);
-        U320 log_z = U320::sub_mod(log_cur, win_shift_log, n_mod);
+        struct CqNode {
+            Poly6_163 poly;
+            U320 weight;
+        };
+        std::vector<CqNode> cq_queue;
+
+        auto ingest_gf729_factor = [&](const Poly12& P_in, const U320& w) {
+            if (w.is_zero()) return;
+            Poly12 P = P_in.monic();
+            int d = P.deg();
+            if (d <= 0) return;
+            if (d == 1) {
+                total_log = U320::add_mod(total_log, fast_mul(w, log_deg1(P)), n_mod);
+            } else if (d == 2) {
+                uint32_t r[2];
+                int nr = GF3_12::instance().roots_deg2(P.c[1], P.c[0], r);
+                CHAR3_REQUIRE(nr == 2, "individual_log (163): deg-2 GF(729) irred failed to split");
+                U320 w2 = U320::add_mod(w, w, n_mod);
+                total_log = U320::add_mod(total_log, fast_mul(w2, fast_log_linear(r[0])), n_mod);
+            } else if (d == 3) {
+                add_weighted_poly(deg3_map, P, w);
+            } else if (d == 4) {
+                auto fac = Poly12::factor_over_subfield(P, 12);
+                CHAR3_REQUIRE(fac.size() == 2 && fac[0].first.deg() == 2 && fac[0].second == 1,
+                              "individual_log (163): deg-4 GF(729) irred did not split into 2 deg-2");
+                add_weighted_poly(deg2_map, fac[0].first, U320::add_mod(w, w, n_mod));
+            } else if (d == 6) {
+                auto fac = Poly12::factor_over_subfield(P, 12);
+                CHAR3_REQUIRE(fac.size() == 2 && fac[0].first.deg() == 3 && fac[0].second == 1,
+                              "individual_log (163): deg-6 GF(729) irred did not split into 2 deg-3");
+                add_weighted_poly(deg3_map, fac[0].first, U320::add_mod(w, w, n_mod));
+            } else if (d == 8) {
+                auto fac = Poly12::factor_over_subfield(P, 12);
+                CHAR3_REQUIRE(fac.size() == 2 && fac[0].first.deg() == 4 && fac[0].second == 1,
+                              "individual_log (163): deg-8 GF(729) irred did not split into 2 deg-4");
+                add_weighted_poly(deg4_map, fac[0].first, U320::add_mod(w, w, n_mod));
+            } else {
+                cq_queue.push_back({Poly6_163::from_poly12(P), w});
+            }
+        };
+
+        for (const auto& [fp, mult] : fac_r) ingest_gf729_factor(fp, U320(static_cast<uint64_t>(mult)));
+        for (const auto& [fp, mult] : fac_t) {
+            ingest_gf729_factor(fp, U320::sub_mod(U320(0), U320(static_cast<uint64_t>(mult)), n_mod));
+        }
+
+        auto cq_mode_for = [](int d) {
+            return (d <= 7)  ? TargetMode::TO_A4
+                 : (d <= 12) ? TargetMode::TO_8
+                             : TargetMode::TO_12;
+        };
+
+        auto ingest_split = [&](const ClassicalSplit& sp, const U320& w) {
+            U320 w_R = fast_mul(w, U320(27));
+            U320 w_L = w.is_zero() ? U320(0) : U320::sub(n_mod, w);
+            for (const auto& [fp, mult] : Poly12::factor_over_subfield(sp.L_cof.to_poly12(), 6)) {
+                U320 wm = (mult == 1) ? w_L : fast_mul(w_L, U320(static_cast<uint64_t>(mult)));
+                ingest_gf729_factor(fp, wm);
+            }
+            for (const auto& [fp, mult] : Poly12::factor_over_subfield(sp.R_real.to_poly12(), 6)) {
+                U320 wm = (mult == 1) ? w_R : fast_mul(w_R, U320(static_cast<uint64_t>(mult)));
+                ingest_gf729_factor(fp, wm);
+            }
+        };
+
+        int cq_count = 0;
+        while (!cq_queue.empty()) {
+            std::vector<CqNode> heavy, batch;
+            for (auto& node : cq_queue) {
+                if (node.poly.deg >= 11) heavy.push_back(std::move(node));
+                else batch.push_back(std::move(node));
+            }
+            cq_queue.clear();
+
+            for (const auto& node : heavy) {
+                auto sp = classical_special_q_gf729(node.poly, cq_mode_for(node.poly.deg), nthreads);
+                ++cq_count;
+                ingest_split(sp, node.weight);
+            }
+            if (!heavy.empty()) {
+                for (auto& b : batch) cq_queue.push_back(std::move(b));
+                continue;
+            }
+            if (batch.size() <= 4 || nthreads <= 1) {
+                for (const auto& node : batch) {
+                    auto sp = classical_special_q_gf729(node.poly, cq_mode_for(node.poly.deg), nthreads);
+                    ++cq_count;
+                    ingest_split(sp, node.weight);
+                }
+            } else {
+                std::sort(batch.begin(), batch.end(),
+                          [](const CqNode& a, const CqNode& b) { return a.poly.deg > b.poly.deg; });
+                std::vector<ClassicalSplit> splits(batch.size());
+                std::atomic<size_t> next_idx{0};
+                std::atomic<bool> failed_any{false};
+                std::mutex exc_mtx;
+                std::exception_ptr w_exc = nullptr;
+                int nt = std::min(nthreads, static_cast<int>(batch.size()));
+                std::vector<std::thread> ws;
+                ws.reserve(nt);
+                ThreadJoinGuard jg{ws, &failed_any};
+                for (int t = 0; t < nt; ++t) {
+                    ws.emplace_back([&]() {
+                        try {
+                            while (!failed_any.load(std::memory_order_relaxed)) {
+                                size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                                if (idx >= batch.size()) break;
+                                splits[idx] = classical_special_q_gf729(
+                                    batch[idx].poly, cq_mode_for(batch[idx].poly.deg), 1);
+                            }
+                        } catch (...) {
+                            failed_any.store(true, std::memory_order_relaxed);
+                            std::lock_guard<std::mutex> lk(exc_mtx);
+                            if (!w_exc) w_exc = std::current_exception();
+                        }
+                    });
+                }
+                jg.join_all();
+                if (w_exc) std::rethrow_exception(w_exc);
+                cq_count += static_cast<int>(batch.size());
+                for (size_t i = 0; i < batch.size(); ++i) ingest_split(splits[i], batch[i].weight);
+            }
+        }
+        double l2_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_l23).count();
+
+        // ====================================================================
+        // Phase B1: Parallel Batch Expansion of ALL unique deg-4 leaves!
+        // ====================================================================
+        std::vector<std::pair<Poly12, U320>> deg4_list;
+        deg4_list.reserve(deg4_map.size());
+        for (const auto& [key, w] : deg4_map) {
+            if (w.is_zero()) continue;
+            Poly12 P;
+            P.c.assign(key.c.begin(), key.c.begin() + 5);
+            P.trim();
+            U320 cached;
+            if (lookup_cache(P, cached)) {
+                total_log = U320::add_mod(total_log, fast_mul(w, cached), n_mod);
+            } else {
+                deg4_list.push_back({std::move(P), w});
+            }
+        }
+
+        if (!deg4_list.empty()) {
+            struct B1Out {
+                U320 lin_log{0};
+                std::vector<std::pair<Poly12, U320>> d2s;
+                std::vector<std::pair<Poly12, U320>> d3s;
+            };
+            int nt = std::min(nthreads, static_cast<int>(deg4_list.size()));
+            std::vector<B1Out> per_t(nt);
+            std::atomic<size_t> next_idx{0};
+            std::atomic<bool> failed_any{false};
+            std::mutex exc_mtx;
+            std::exception_ptr w_exc = nullptr;
+            std::vector<std::thread> ws;
+            ws.reserve(nt);
+            ThreadJoinGuard jg{ws, &failed_any};
+            for (int t = 0; t < nt; ++t) {
+                ws.emplace_back([&, t]() {
+                    try {
+                        auto& out = per_t[t];
+                        while (!failed_any.load(std::memory_order_relaxed)) {
+                            size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                            if (idx >= deg4_list.size()) break;
+                            const Poly12& P4 = deg4_list[idx].first;
+                            const U320& W = deg4_list[idx].second;
+                            Poly12 Fp, Gp, cof_x;
+                            if (!find_deg4_relation(P4, Fp, Gp, cof_x)) {
+                                throw std::runtime_error("Char3_163Descent: find_deg4_relation exhausted trials");
+                            }
+                            U320 W_lhs = fast_mul_mont(W, m_inv81_mont);
+                            U320 W_cof = U320::sub(n_mod, W);
+
+                            uint32_t lhs_lins[256];
+                            int n_lhs_lin = 0;
+                            auto process_lhs = [&](const Poly12& poly) {
+                                if (poly.deg() <= 0) return;
+                                SmallPoly12 sm = SmallPoly12::from_poly12(poly);
+                                uint32_t lins[3];
+                                int nlin = 0;
+                                std::pair<uint32_t, uint32_t> d2{};
+                                SmallPoly12 d3{};
+                                bool has_d2 = false, has_d3 = false;
+                                SmallPoly12::factor_deg_le3(sm, lins, nlin, d2, has_d2, d3, has_d3);
+                                for (int i = 0; i < nlin; ++i) lhs_lins[n_lhs_lin++] = lins[i];
+                                if (has_d2) out.d2s.push_back({Poly12({d2.second, d2.first, GF3_12::ONE}), W_lhs});
+                                if (has_d3) out.d3s.push_back({d3.to_poly12(), W_lhs});
+                            };
+                            process_lhs(Gp);
+                            for (int ai = 0; ai < 81; ++ai) {
+                                uint32_t alpha = (ai == 80) ? GF3_12::ZERO : (uint32_t(ai) * GF3_12::STEP_GF81);
+                                process_lhs(Poly12::sub(Fp, Poly12::scalar_mul(Gp, alpha)));
+                            }
+                            U320 lhs_lin_sum = sum_linear_roots_scaled(lhs_lins, n_lhs_lin, m_b_mont);
+                            out.lin_log = U320::add_mod(out.lin_log, fast_mul(W_lhs, lhs_lin_sum), n_mod);
+
+                            uint32_t cof_lins[8];
+                            int n_cof_lin = 0;
+                            for (const auto& [fp, mult] : Poly12::factor_over_subfield(cof_x, 12)) {
+                                if (fp.deg() == 1) {
+                                    uint32_t r = GF3_12::neg(fp.monic().c[0]);
+                                    for (int m = 0; m < mult; ++m) cof_lins[n_cof_lin++] = r;
+                                } else {
+                                    U320 wm = (mult == 1) ? W_cof : fast_mul(W_cof, U320(static_cast<uint64_t>(mult)));
+                                    if (fp.deg() == 2) out.d2s.push_back({fp, wm});
+                                    else out.d3s.push_back({fp, wm});
+                                }
+                            }
+                            if (n_cof_lin > 0) {
+                                U320 cof_lin_sum = sum_linear_roots_scaled(cof_lins, n_cof_lin, m_b_mont);
+                                out.lin_log = U320::add_mod(out.lin_log, fast_mul(W_cof, cof_lin_sum), n_mod);
+                            }
+                        }
+                    } catch (...) {
+                        failed_any.store(true, std::memory_order_relaxed);
+                        std::lock_guard<std::mutex> lk(exc_mtx);
+                        if (!w_exc) w_exc = std::current_exception();
+                    }
+                });
+            }
+            jg.join_all();
+            if (w_exc) std::rethrow_exception(w_exc);
+            for (const auto& out : per_t) {
+                total_log = U320::add_mod(total_log, out.lin_log, n_mod);
+                for (const auto& [fp, w] : out.d2s) add_weighted_poly(deg2_map, fp, w);
+                for (const auto& [fp, w] : out.d3s) add_weighted_poly(deg3_map, fp, w);
+            }
+        }
+
+        // ====================================================================
+        // Phase B2: Single Zero-Barrier Dynamic Queue for ALL deg-3 + deg-2 leaves!
+        // ====================================================================
+        struct LeafJob {
+            Poly12 poly;
+            U320 weight;
+            int deg;
+        };
+        std::vector<LeafJob> jobs;
+        jobs.reserve(deg3_map.size() + deg2_map.size());
+        for (const auto& [key, w] : deg3_map) {
+            if (w.is_zero()) continue;
+            Poly12 P;
+            P.c.assign(key.c.begin(), key.c.begin() + 4);
+            P.trim();
+            jobs.push_back({std::move(P), w, 3});
+        }
+        for (const auto& [key, w] : deg2_map) {
+            if (w.is_zero()) continue;
+            Poly12 P;
+            P.c.assign(key.c.begin(), key.c.begin() + 3);
+            P.trim();
+            jobs.push_back({std::move(P), w, 2});
+        }
+
+        if (!jobs.empty()) {
+            int nt = std::min(nthreads, static_cast<int>(jobs.size()));
+            if (nt <= 1) {
+                for (const auto& job : jobs) {
+                    U320 fl = (job.deg == 3) ? log_degD_over12<3>(job.poly, 1) : log_deg2(job.poly);
+                    total_log = U320::add_mod(total_log, fast_mul(job.weight, fl), n_mod);
+                }
+            } else {
+                std::atomic<size_t> next_idx{0};
+                std::atomic<bool> failed_any{false};
+                std::mutex exc_mtx;
+                std::exception_ptr w_exc = nullptr;
+                std::vector<U320> partial(nt, U320(0));
+                std::vector<std::thread> ws;
+                ws.reserve(nt);
+                ThreadJoinGuard jg{ws, &failed_any};
+                for (int t = 0; t < nt; ++t) {
+                    ws.emplace_back([&, t]() {
+                        try {
+                            U320 loc(0);
+                            while (!failed_any.load(std::memory_order_relaxed)) {
+                                size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                                if (idx >= jobs.size()) break;
+                                const auto& job = jobs[idx];
+                                U320 fl = (job.deg == 3) ? log_degD_over12<3>(job.poly, 1) : log_deg2(job.poly);
+                                loc = U320::add_mod(loc, fast_mul(job.weight, fl), n_mod);
+                            }
+                            partial[t] = loc;
+                        } catch (...) {
+                            failed_any.store(true, std::memory_order_relaxed);
+                            std::lock_guard<std::mutex> lk(exc_mtx);
+                            if (!w_exc) w_exc = std::current_exception();
+                        }
+                    });
+                }
+                jg.join_all();
+                if (w_exc) std::rethrow_exception(w_exc);
+                for (const auto& pv : partial) total_log = U320::add_mod(total_log, pv, n_mod);
+            }
+        }
+
+        U320 log_z = U320::sub_mod(total_log, win_shift_log, n_mod);
 
         if (verbose) {
             double l23_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_l23).count();
-            std::printf("  [Layer 2+3] Completed descent in %.2fs (deg4=%llu, deg3=%llu, deg2=%llu [dir=%llu, flip=%llu, q27=%llu], cache_hits=%llu)\n",
-                        l23_sec,
-                        static_cast<unsigned long long>(stat_deg4_calls.load()),
-                        static_cast<unsigned long long>(stat_deg3_calls.load()),
+            std::printf("  [Layer 2+3] Completed descent in %.2fs (L2=%.2fs/%d ClassQ, L3=%.2fs: deg4=%zu, deg3=%zu, deg2=%llu [dir=%llu, flip=%llu, q27=%llu], cache_hits=%llu)\n",
+                        l23_sec, l2_sec, cq_count, l23_sec - l2_sec,
+                        deg4_list.size(), deg3_map.size(),
                         static_cast<unsigned long long>(stat_deg2_calls.load()),
                         static_cast<unsigned long long>(stat_deg2_direct.load()),
                         static_cast<unsigned long long>(stat_deg2_flip.load()),

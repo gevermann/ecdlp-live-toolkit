@@ -5,15 +5,15 @@
 #include "pairing3.hpp"
 
 #include <array>
-#include <cassert>
+#include <cstddef>
 #include <cstdint>
-#include <random>
+#include <string_view>
 #include <vector>
 
 namespace char3 {
 
 // ============================================================================
-// Frobenius representation for char3-163 (First Blood target):
+// Frobenius representation for char3-163:
 //   Base field: GF(3^12) = GF(q^3) with q = 3^4 = 81
 //   h0(X) = sigma (root of sigma^2 = -1 in GF(9), log = 132860)
 //   h1(X) = X^2 + X = X*(X + 1) in GF(3)[X]
@@ -36,6 +36,11 @@ struct Char3_163FrobRep {
     static constexpr int M = 163;
     static constexpr uint32_t Q_SMALL = 81;
     static constexpr uint32_t SIGMA = GF3_12::QM1 / 4; // 132860: sigma^2 = -1, in GF(9)
+    // Precomputed root t_img(X) in GF(9)[X]/(I163) of T^163 + 2*T^59 + 1 = 0 (digit d = re + 3*im; verified at startup)
+    static constexpr const char* T_IMG_163_COEFFS =
+        "0340522806460037512126523756467711420178050332511212555734182720045660534226536270460367143754717674858766817408876730660547306714443376627271847400502236017102272";
+    static_assert(std::string_view(T_IMG_163_COEFFS).size() == static_cast<size_t>(M),
+                  "T_IMG_163_COEFFS length must equal M");
 
     Poly12 I_poly;
     Poly12 h0_poly; // sigma
@@ -254,277 +259,15 @@ private:
         num_orbits = static_cast<uint32_t>(orbit_rep.size());
     }
 
-    // Find a root t_img(X) in GF(9)[X]/(X^163 + X^82 - sigma) of T^163 + 2*T^59 + 1 = 0
+    // Load and algebraically verify t_img(X) in GF(9)[X]/(X^163 + X^82 - sigma) of T^163 + 2*T^59 + 1 == 0
     void compute_t_img() {
-        // Bit-sliced GF(9)[X]/(X^163 + X^82 - sigma): re + im * sigma, each in 3x64-bit bit-sliced GF(3)
-        constexpr uint64_t G3_TOP_MASK = (uint64_t(1) << 35) - 1; // 163 - 128 = 35
-        struct G3 {
-            uint64_t lo[3]{}, hi[3]{};
-            bool is_zero() const { return (lo[0]|lo[1]|lo[2]|hi[0]|hi[1]|hi[2]) == 0; }
-            bool operator==(const G3& o) const {
-                return lo[0]==o.lo[0]&&lo[1]==o.lo[1]&&lo[2]==o.lo[2]&&hi[0]==o.hi[0]&&hi[1]==o.hi[1]&&hi[2]==o.hi[2];
-            }
-            G3 neg() const { return G3{{hi[0], hi[1], hi[2]}, {lo[0], lo[1], lo[2]}}; }
-            static G3 add(const G3& a, const G3& b) {
-                G3 r;
-                for (int i = 0; i < 3; ++i) f3_word_add(a.lo[i], a.hi[i], b.lo[i], b.hi[i], r.lo[i], r.hi[i]);
-                return r;
-            }
-            static G3 sub(const G3& a, const G3& b) { return add(a, b.neg()); }
-        };
-        struct LEl {
-            G3 re, im; // re + im * sigma (sigma^2 = -1)
-            bool is_zero() const { return re.is_zero() && im.is_zero(); }
-            bool is_one() const {
-                return im.is_zero() && re.lo[0]==1 && re.lo[1]==0 && re.lo[2]==0 &&
-                       re.hi[0]==0 && re.hi[1]==0 && re.hi[2]==0;
-            }
-            static LEl zero() { return LEl{}; }
-            static LEl one() { LEl r; r.re.lo[0] = 1; return r; }
-            static LEl two() { LEl r; r.re.hi[0] = 1; return r; }
-            LEl neg() const { return LEl{re.neg(), im.neg()}; }
-            static LEl add(const LEl& a, const LEl& b) { return LEl{G3::add(a.re, b.re), G3::add(a.im, b.im)}; }
-            static LEl sub(const LEl& a, const LEl& b) { return LEl{G3::sub(a.re, b.re), G3::sub(a.im, b.im)}; }
-        };
-
-        // Multiply by X mod (X^163 + X^82 - sigma) => X^163 = 2*X^82 + sigma
-        auto shl1_mod = [](const LEl& a) -> LEl {
-            auto top_trit = [](const G3& g) -> int {
-                if ((g.lo[2] >> 34) & 1u) return 1;
-                if ((g.hi[2] >> 34) & 1u) return 2;
-                return 0;
-            };
-            auto shl1_g3 = [](const G3& g) -> G3 {
-                G3 r;
-                r.lo[2] = ((g.lo[2] << 1) | (g.lo[1] >> 63)) & G3_TOP_MASK;
-                r.lo[1] = (g.lo[1] << 1) | (g.lo[0] >> 63);
-                r.lo[0] = g.lo[0] << 1;
-                r.hi[2] = ((g.hi[2] << 1) | (g.hi[1] >> 63)) & G3_TOP_MASK;
-                r.hi[1] = (g.hi[1] << 1) | (g.hi[0] >> 63);
-                r.hi[0] = g.hi[0] << 1;
-                return r;
-            };
-            auto add_trit_at = [](G3& g, int pos, int t) {
-                if (t == 0) return;
-                int w = pos >> 6, b = pos & 63;
-                uint64_t mask = uint64_t(1) << b;
-                uint64_t b0 = (t == 1) ? mask : 0, b1 = (t == 2) ? mask : 0;
-                f3_word_add(g.lo[w], g.hi[w], b0, b1, g.lo[w], g.hi[w]);
-            };
-            int tr = top_trit(a.re);
-            int ti = top_trit(a.im);
-            LEl r{shl1_g3(a.re), shl1_g3(a.im)};
-            // (tr + ti*sigma) * (2*X^82 + sigma) = (2*tr + 2*ti*sigma)*X^82 + (-ti + tr*sigma)
-            if (tr) {
-                add_trit_at(r.re, 82, (2 * tr) % 3);
-                add_trit_at(r.im, 0, tr);
-            }
-            if (ti) {
-                add_trit_at(r.im, 82, (2 * ti) % 3);
-                add_trit_at(r.re, 0, (3 - ti) % 3);
-            }
-            return r;
-        };
-
-        auto mul_sigma = [](const LEl& a) -> LEl { return LEl{a.im.neg(), a.re}; };
-
-        auto l_mul = [&](const LEl& a, const LEl& b) -> LEl {
-            LEl res = LEl::zero();
-            LEl cur = a;
-            LEl cur_s = mul_sigma(a);
-            for (int i = 0; i < M; ++i) {
-                int w = i >> 6, bt = i & 63;
-                if ((b.re.lo[w] >> bt) & 1u) res = LEl::add(res, cur);
-                else if ((b.re.hi[w] >> bt) & 1u) res = LEl::sub(res, cur);
-                if ((b.im.lo[w] >> bt) & 1u) res = LEl::add(res, cur_s);
-                else if ((b.im.hi[w] >> bt) & 1u) res = LEl::sub(res, cur_s);
-                cur = shl1_mod(cur);
-                cur_s = mul_sigma(cur);
-            }
-            return res;
-        };
-
-        // Fast cubing in L = GF(9)[X]/(X^163 + X^82 - sigma) via spread3 + trinomial reduction!
-        // Note: (re + im*sigma)^3 = re(X^3) - im(X^3)*sigma (since sigma^3 = -sigma)!
-        auto l_cube = [&](const LEl& a) -> LEl {
-            // Simple cube via l_mul for 100% certainty (only called ~500 times during startup? No, use fast spread3!)
-            const auto& tbl = spread3_table();
-            // Spread bits of re and im into 9-word (576-bit) buffers, then reduce mod X^163 = 2*X^82 + sigma
-            uint64_t r0[9] = {}, r1[9] = {}, i0[9] = {}, i1[9] = {};
-            for (int bi = 0; bi < 21; ++bi) {
-                int w = bi >> 3, sh = (bi & 7) << 3;
-                int bp = bi * 24, dw = bp >> 6, db = bp & 63;
-                auto put = [&](uint64_t (&dst)[9], uint32_t x) {
-                    if (!x) return;
-                    uint64_t s = tbl[x];
-                    dst[dw] |= (s << db);
-                    if (db > 40) dst[dw + 1] |= (s >> (64 - db));
-                };
-                put(r0, (a.re.lo[w] >> sh) & 0xffu);
-                put(r1, (a.re.hi[w] >> sh) & 0xffu);
-                // -im(X^3) => swap lo/hi of im!
-                put(i0, (a.im.hi[w] >> sh) & 0xffu);
-                put(i1, (a.im.lo[w] >> sh) & 0xffu);
-            }
-            // Reduce bits >= 163 downward using X^k = 2*X^(k-81) + sigma*X^(k-163)
-            for (int pos = 3 * (M - 1); pos >= M; --pos) {
-                int w = pos >> 6, b = pos & 63;
-                int tr = ((r0[w] >> b) & 1u) ? 1 : (((r1[w] >> b) & 1u) ? 2 : 0);
-                int ti = ((i0[w] >> b) & 1u) ? 1 : (((i1[w] >> b) & 1u) ? 2 : 0);
-                if (!tr && !ti) continue;
-                auto add_at = [](uint64_t (&d0)[9], uint64_t (&d1)[9], int p, int t) {
-                    if (!t) return;
-                    int ww = p >> 6, bb = p & 63;
-                    uint64_t m = uint64_t(1) << bb;
-                    f3_word_add(d0[ww], d1[ww], (t == 1) ? m : 0, (t == 2) ? m : 0, d0[ww], d1[ww]);
-                };
-                if (tr) {
-                    add_at(r0, r1, pos - 81, (2 * tr) % 3);
-                    add_at(i0, i1, pos - 163, tr);
-                }
-                if (ti) {
-                    add_at(i0, i1, pos - 81, (2 * ti) % 3);
-                    add_at(r0, r1, pos - 163, (3 - ti) % 3);
-                }
-            }
-            LEl out;
-            for (int k = 0; k < 3; ++k) {
-                out.re.lo[k] = r0[k]; out.re.hi[k] = r1[k];
-                out.im.lo[k] = i0[k]; out.im.hi[k] = i1[k];
-            }
-            out.re.lo[2] &= G3_TOP_MASK; out.re.hi[2] &= G3_TOP_MASK;
-            out.im.lo[2] &= G3_TOP_MASK; out.im.hi[2] &= G3_TOP_MASK;
-            return out;
-        };
-
-        auto l_frob = [&](LEl x, int k) {
-            for (int i = 0; i < k; ++i) x = l_cube(x);
-            return x;
-        };
-
-        // Inversion in L = GF(3^326): z^(3^326 - 2) = z * (z^6)^((3^325 - 1)/2)
-        auto l_inv = [&](const LEl& z) -> LEl {
-            LEl w = l_cube(l_mul(z, z));
-            auto prod3 = [&](auto&& self, int cnt) -> LEl {
-                if (cnt == 1) return w;
-                int half = cnt >> 1;
-                LEl p = self(self, half);
-                LEl res = l_mul(p, l_frob(p, half));
-                if (cnt & 1) res = l_mul(w, l_cube(res));
-                return res;
-            };
-            return l_mul(z, prod3(prod3, 2 * M - 1));
-        };
-
-        using LPoly = std::vector<LEl>;
-        auto lp_trim = [](LPoly& p) { while (!p.empty() && p.back().is_zero()) p.pop_back(); };
-        auto lp_sub = [&](const LPoly& a, const LPoly& b) {
-            size_t n = std::max(a.size(), b.size());
-            LPoly r(n);
-            for (size_t i = 0; i < n; ++i)
-                r[i] = LEl::sub(i < a.size() ? a[i] : LEl::zero(), i < b.size() ? b[i] : LEl::zero());
-            lp_trim(r);
-            return r;
-        };
-        auto lp_divmod = [&](LPoly a, const LPoly& b) -> std::pair<LPoly, LPoly> {
-            lp_trim(a);
-            int db = static_cast<int>(b.size()) - 1;
-            if (static_cast<int>(a.size()) - 1 < db) return {{}, a};
-            LPoly q(a.size() - db);
-            LEl inv_lc = l_inv(b.back());
-            while (static_cast<int>(a.size()) - 1 >= db) {
-                int sh = static_cast<int>(a.size()) - 1 - db;
-                LEl co = l_mul(a.back(), inv_lc);
-                q[sh] = co;
-                for (int i = 0; i <= db; ++i)
-                    if (!b[i].is_zero()) a[sh + i] = LEl::sub(a[sh + i], l_mul(co, b[i]));
-                lp_trim(a);
-            }
-            lp_trim(q);
-            return {q, a};
-        };
-        auto lp_mod = [&](const LPoly& a, const LPoly& b) { return lp_divmod(a, b).second; };
-        auto lp_gcd = [&](LPoly a, LPoly b) {
-            lp_trim(a); lp_trim(b);
-            while (!b.empty()) {
-                LPoly r = lp_mod(a, b);
-                a = std::move(b); b = std::move(r);
-            }
-            if (!a.empty()) {
-                LEl inv_lc = l_inv(a.back());
-                for (auto& c : a) c = l_mul(c, inv_lc);
-            }
-            return a;
-        };
-        auto lp_cube_mod = [&](const LPoly& a, const LPoly& m) {
-            if (a.empty()) return LPoly{};
-            LPoly r(3 * (a.size() - 1) + 1);
-            for (size_t i = 0; i < a.size(); ++i)
-                if (!a[i].is_zero()) r[3 * i] = l_cube(a[i]);
-            lp_trim(r);
-            return lp_mod(r, m);
-        };
-
-        // f(T) = T^163 + 2*T^59 + 1 splits into 163 roots in GF(3^163) subset of L = GF(3^326)
-        LPoly f(M + 1);
-        f[163] = LEl::one();
-        f[59] = LEl::two();
-        f[0] = LEl::one();
-
-        // Fast characteristic-3 Trace split (ZERO lp_mul calls!):
-        // For random alpha in GF(3^163), Tr(alpha * T) = sum_{j=0}^{162} (alpha * T)^(3^j) mod f
-        // takes values in GF(3) = {0, 1, 2} on every root of f, splitting f in 3 pieces per step!
-        std::mt19937_64 rng(0x163163163abcdef0ULL);
-        auto lp_add = [&](const LPoly& a, const LPoly& b) {
-            size_t n = std::max(a.size(), b.size());
-            LPoly r(n);
-            for (size_t i = 0; i < n; ++i)
-                r[i] = LEl::add(i < a.size() ? a[i] : LEl::zero(), i < b.size() ? b[i] : LEl::zero());
-            lp_trim(r);
-            return r;
-        };
-        while (f.size() > 2) {
-            LEl beta;
-            for (int i = 0; i < M; ++i) {
-                uint64_t r1 = rng() % 3, r2 = rng() % 3;
-                int w = i >> 6, bt = i & 63;
-                if (r1 == 1) beta.re.lo[w] |= (uint64_t(1) << bt);
-                else if (r1 == 2) beta.re.hi[w] |= (uint64_t(1) << bt);
-                if (r2 == 1) beta.im.lo[w] |= (uint64_t(1) << bt);
-                else if (r2 == 2) beta.im.hi[w] |= (uint64_t(1) << bt);
-            }
-            LEl alpha = LEl::add(beta, l_frob(beta, M));
-            if (alpha.is_zero()) continue;
-
-            // Tr(alpha * T) = sum_{j=0}^{162} (alpha * T)^(3^j) mod f
-            LPoly cur = {LEl::zero(), alpha};
-            LPoly tr = cur;
-            for (int j = 1; j < M; ++j) {
-                cur = lp_cube_mod(cur, f);
-                tr = lp_add(tr, cur);
-            }
-            LPoly best;
-            for (int c = 0; c < 3; ++c) {
-                LPoly tr_c = tr;
-                if (c == 1) tr_c = lp_sub(tr_c, LPoly{LEl::one()});
-                else if (c == 2) tr_c = lp_sub(tr_c, LPoly{LEl::two()});
-                LPoly g = lp_gcd(tr_c, f);
-                if (g.size() > 1 && g.size() < f.size()) {
-                    if (best.empty() || g.size() < best.size()) best = std::move(g);
-                }
-            }
-            if (!best.empty()) f = std::move(best);
-        }
-        CHAR3_REQUIRE(f.size() == 2 && f[1].is_one(), "char3-163: compute_t_img failed");
-        LEl root = f[0].neg();
-
-        // Convert root (GF(9) poly) into Poly12
         const auto& F12 = GF3_12::instance();
         t_img.c.assign(M, GF3_12::ZERO);
         for (int i = 0; i < M; ++i) {
-            int w = i >> 6, bt = i & 63;
-            int tr = ((root.re.lo[w] >> bt) & 1u) ? 1 : (((root.re.hi[w] >> bt) & 1u) ? 2 : 0);
-            int ti = ((root.im.lo[w] >> bt) & 1u) ? 1 : (((root.im.hi[w] >> bt) & 1u) ? 2 : 0);
+            int d = T_IMG_163_COEFFS[i] - '0';
+            CHAR3_REQUIRE(d >= 0 && d <= 8, "char3-163: invalid T_IMG_163_COEFFS digit");
+            int tr = d % 3;
+            int ti = d / 3;
             uint32_t v = GF3_12::from_gf3(tr);
             if (ti == 1) v = F12.add(v, SIGMA);
             else if (ti == 2) v = F12.sub(v, SIGMA);

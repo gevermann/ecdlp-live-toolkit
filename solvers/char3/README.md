@@ -15,7 +15,7 @@ No Magma, Sage, FLINT, NTL, or external libraries required — only a standard C
    - Bitsliced $\mathbb{F}_{3^m}$ arithmetic (`m=97` and `m=163`), modified Tate pairing with $\mathbb{F}_{3^{6m}}$ final exponentiation, RFC 9380 try-and-increment curve derivation, and ECDSA-SHA256 low-$s$ signing/verification.
 2. **Frobenius Representation & Field Isomorphism (`gf3_12.hpp`, `frob_rep.hpp`, `frob_rep_163.hpp`)**
    - $\mathbb{F}_{3^{12}}$ arithmetic using Zech logarithms and an Artin–Schreier cubic solver.
-   - Maps $\mathbb{F}_{3^{6m}}^\times$ into $\mathbb{F}_{3^6}[X]/(I_m(X))$ with $q = 81$ Frobenius representation $X \cdot h_1(X^{81}) - h_0(X^{81}) \equiv 0 \pmod{I_m(X)}$ (characteristic-3 trace splitting computes the isomorphism in ~3.5 s for $m=163$).
+   - Maps $\mathbb{F}_{3^{6m}}^\times$ into $\mathbb{F}_{3^6}[X]/(I_m(X))$ with $q = 81$ Frobenius representation $X \cdot h_1(X^{81}) - h_0(X^{81}) \equiv 0 \pmod{I_m(X)}$ using deterministic embedded roots $t_{\text{img}}(X)$ algebraically verified at startup (`~9 ms` init).
    - Exploits Galois automorphism orbits of the degree-1 factor base (`44,336` orbits for `char3-97` via 12-fold symmetry; `88,680` orbits for `char3-163` via 6-fold symmetry).
 3. **Factor-Base Linear Algebra (`lin_alg.hpp`, `lin_alg_block.hpp`, `block_wiedemann.hpp`, `precompute_fb.cpp`, `precompute_fb_163.cpp`)**
    - **`char3-97`**: Sparse conjugate gradient (`Wiedemann / CG`) over the 151-bit subgroup $n$ (`44,336` unknowns).
@@ -25,9 +25,12 @@ No Magma, Sage, FLINT, NTL, or external libraries required — only a standard C
      - Subquadratic **Giorgi–Jeannerod–Villard `PM-Basis`** using 10-prime 60-bit NTT multiplication + Garner CRT reconstruction.
      - Sparse-$V$ Horner kernel evaluation.
 4. **3-Layer Individual Logarithm Descent (`descent.hpp`, `descent_163.hpp`, `solve_char3_97.cpp`, `solve_char3_163.cpp`)**
-   - **Layer 1**: Parallel continued-fraction rational reconstruction splitting degree $m$ into $\{1..8, 10, 12\}$-smooth (`char3-97`) or $\le 20$-smooth (`char3-163`) numerator/denominator polynomials over $\mathbb{F}_{3^6}$.
-   - **Layer 2**: Single-threaded Classical Special-$Q$ lattice descent (`deg 13..20 -> <=12 -> <=8 -> A4 = {1,2,3,4,6,8}`).
-   - **Layer 3**: On-the-fly $q=81$ bilinear QPA descent (`D=4 -> 3 -> 2 -> 1`, halving degrees 6 and 8 over $\mathbb{F}_{3^{12}}$ via GKZ parsimony) using $\sigma^i h_1^{M-i}$ templates, GKZ Remark 1 for $X^2 + X + p_0$, Frobenius flip, $q'=27$ fallback, and a 6/12-fold Galois orbit log cache.
+   - **Layer 1**: Parallel continued-fraction rational reconstruction over $\mathbb{F}_{3^6}[X]$ using branchless 10-bit-per-trit packed `GF729::exp64` polynomial arithmetic and a short cost-scored search window, splitting degree $m$ into $\{1..12\}$-smooth (`char3-97`) or $\le 20$-smooth (`char3-163`) numerator/denominator polynomials.
+   - **Layer 2**: Wave-parallel Classical Special-$Q$ lattice descent (`deg 13..20 -> <=12 -> <=8 -> A4 = {1,2,3,4,6,8}`) with parallel $\delta=0$ / $\delta=1$ search, degree-prioritized parallel batches, and $R_{\text{real}}$-first early rejection for $D \le 5$.
+   - **Layer 3**: Batched, Galois-deduplicated $q=81$ bilinear QPA descent (`Phase B1` parallel `deg 4` expansion + `Phase B2` zero-barrier dynamic queue for all unique `deg 3` and `deg 2` leaves across all CPU cores):
+     - $O(81)$ $\mathbb{F}_{81}^3$ algebraic eliminant solver for Direct Projective `2 -> 1` (50x faster than projective line scanning).
+     - Lower-Hessenberg degree-6 polynomial resultant/GCD root finder (`Q27FastSearch`) over $\mathbb{F}_{27}$ with early structural-trap detection.
+     - Zero-allocation stack `SmallPoly12` factorers, forward-only $\mathbb{F}_{81}$ Gaussian elimination, 3-bucket unreduced Montgomery linear-log accumulation (`Mod151Ctx` / `Mod259Ctx`), and a 64-shard Galois orbit log cache.
    - Caches $\log_{\mathrm{FB}}(e(G, G))$ (bound to the factor-base SHA-256 fingerprint) in `<fb_path>.glog` after the first run so subsequent daily challenges only need a single target descent.
 
 ---
@@ -80,7 +83,7 @@ The test suite verifies:
 
 ## Measured Benchmarks (Apple M6, 12-Core Laptop)
 
-| Curve | Orbits | Table Size | Precomputation | Cold Solve (`g` + `Q`) | Warm Solve (cached `.glog`) | Live Round `34973812` Result |
-|---|---:|---:|---:|---:|---:|---|
-| **`char3-97`** | 44,336 | 1.77 MB | ~4 min (CG) | ~4 min | **2m 14s** (`133.98s`) | Verified Proof `#3689` (`gunnar`) |
-| **`char3-163`** | 88,680 | 3.54 MB | ~30m 30s (`~11m` w/ tuned NTT cutoff) | **12m 30s** (`749.99s`) | **~6m 06s** (`365.8s`) | Server-verified receipt `#3` (`pending_validation`, `leafIndex=1`, `gunnar`) |
+| Curve | Orbits | Table Size | Precomputation | Warm Solve (cached `.glog`, 12 thr) | Live Round `34973812` Result |
+|---|---:|---:|---:|---:|---|
+| **`char3-97`** | 44,336 | 1.77 MB | ~4 min (CG) | **2.80s** live / **3.25s** self-test (was `59.94s` / `133.98s`) | Verified Proof `#3689` (`gunnar`) |
+| **`char3-163`** | 88,680 | 3.54 MB | ~30m 30s (`~11m` w/ tuned NTT cutoff) | **17.55s** live / **18.94s** self-test (was `365.8s`) | Server-verified receipt `#3` (`leafIndex=1`, `gunnar`) |
