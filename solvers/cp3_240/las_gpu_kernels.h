@@ -1,11 +1,12 @@
-// Clean-room MIT shared GPU v2 + host-emulation kernel logic for 2D Conjugation NFS sieving.
-// Every core GPU data structure, 256-band 2-level coarse->fine bucket packing, 39.0 KB single-buffer
-// SM shared-memory block sieve (Tier-1a non-atomic tiny primes + Tier-1b medium primes + Tier-2
-// bucket slices + Rolle-valley segment scan + s0_mask bitmask + u8 surv_map in-SM resieve),
-// and the 5-stage compacted GPU cofactorizer (K4a TD/PRP filter -> K4b 64-bit cofac ->
-// K4c_pm1 128-bit P-1/P+1 -> K4c_ecm curve-parallel Suyama-128 -> K4_emit) lives here as LAS_HD
-// so both CUDA (las_gpu.cu) and CPU host-emulation tests (test_gpu_emu.cpp under ASan/UBSan)
-// execute the exact same algorithmic logic bit-for-bit.
+// Clean-room MIT shared GPU v4 + host-emulation kernel logic for 2D Conjugation NFS sieving.
+// v4 Architecture:
+//   - Direct 1-level per-slice K1 -> d_fine (deletes K2 & d_coarse, 5x less bucket DRAM traffic!)
+//     with split 16B read-only DeviceBPConst + 8B DeviceBPCur (early-exit when cur.j >= j_end).
+//   - 40.0 KB single-buffer SMEM K3 (2 blocks/SM occupancy): pure-FP32 normalized segment thresholds,
+//     hoisted single-row row_bonus & Tier-1a rx, SWAR 4-byte sbuf Pass-0 scan, walk-based surv_map
+//     Tier-1b resieve, and transposed coalesced d_sends[si * n_blks + blk].
+//   - 5-stage compacted K4 cofactorizer with 3-limb inline-PTX Mont96 P-1/P+1 + zero-invmod
+//     Suyama-12 ECM96 for ALL <=96-bit cofactors (+ 128-bit fallback for 97..127-bit).
 #pragma once
 
 #include "las_common.h"
@@ -71,27 +72,59 @@ enum OverflowKind : u32 {
     OV_COUNT       = 10
 };
 
-// 64-bit CoarseHit layout (59 bits used):
+// 32-bit FineHit layout (31 bits used):
 //   bits  0..14 (15b): local_pos in [0, 32767]
 //   bits 15..30 (16b): local_id inside slice in [0, 65534]
-//   bits 31..42 (12b): slice_id in [0, 4095]
-//   bits 43..58 (16b): blk_in_stripe in [0, 65535]
-LAS_HD u64 pack_coarse_hit(u32 blk_in_stripe, u32 slice_id, u32 local_id, u32 local_pos) {
-    return ((u64)blk_in_stripe << 43) | ((u64)(slice_id & 0xfffu) << 31) |
-           ((u64)(local_id & 0xffffu) << 15) | (u64)(local_pos & GPU_BLK_MASK);
+LAS_HD u32 pack_fine_hit(u32 local_id, u32 local_pos) {
+    return ((local_id & 0xffffu) << GPU_BLK_BITS) | (local_pos & GPU_BLK_MASK);
 }
-LAS_HD u32 unpack_coarse_blk(u64 h)   { return (u32)(h >> 43); }
-LAS_HD u32 unpack_coarse_slice(u64 h) { return (u32)((h >> 31) & 0xfffu); }
-LAS_HD u32 unpack_fine_hit(u64 h)     { return (u32)(h & 0x7fffffffULL); }
-LAS_HD u32 unpack_fine_pos(u32 fh)    { return fh & GPU_BLK_MASK; }
-LAS_HD u32 unpack_fine_lid(u32 fh)    { return fh >> GPU_BLK_BITS; }
+LAS_HD u32 unpack_fine_pos(u32 fh) { return fh & GPU_BLK_MASK; }
+LAS_HD u32 unpack_fine_lid(u32 fh) { return fh >> GPU_BLK_BITS; }
+
+// Exact branchless 4-byte unsigned comparison: bit 7 of byte k is 1 iff byte k >= t0 (all t0 in 0..255)
+LAS_HD u32 swar_ge_u8x4(u32 w, u8 t0) {
+    u32 hi = w & 0x80808080u;
+    if (t0 < 128u) {
+        u32 bias = (128u - (u32)t0) * 0x01010101u;
+        return hi | (((w & 0x7f7f7f7fu) + bias) & 0x80808080u);
+    } else {
+        u32 bias = (256u - (u32)t0) * 0x01010101u;
+        return hi & (((w & 0x7f7f7f7fu) + bias) & 0x80808080u);
+    }
+}
 
 struct DevicePoly {
     int deg[2];
     i256 c[2][MAX_DEG + 1];
     double cd[2][MAX_DEG + 1];
+    float cf[2][MAX_DEG + 1]; // normalized cd[s][k] / max_k |cd[s][k]| in [-1, +1]
+    float c_log2_scale[2];    // log2(max_k |cd[s][k]|)
     double skew;
 };
+
+inline DevicePoly make_device_poly(const PolyPair &pp) {
+    DevicePoly dpp{};
+    dpp.deg[0] = pp.deg[0];
+    dpp.deg[1] = pp.deg[1];
+    dpp.skew = pp.skew;
+    for (int s = 0; s < 2; s++) {
+        double max_c = 0.0;
+        for (int k = 0; k <= MAX_DEG; k++) {
+            dpp.c[s][k] = pp.c[s][k];
+            dpp.cd[s][k] = pp.cd[s][k];
+            if (k <= pp.deg[s]) {
+                double ac = (pp.cd[s][k] < 0.0) ? -pp.cd[s][k] : pp.cd[s][k];
+                if (ac > max_c) max_c = ac;
+            }
+        }
+        if (max_c <= 0.0) max_c = 1.0;
+        dpp.c_log2_scale[s] = (float)std::log2(max_c);
+        for (int k = 0; k <= pp.deg[s]; k++) {
+            dpp.cf[s][k] = (float)(pp.cd[s][k] / max_c);
+        }
+    }
+    return dpp;
+}
 
 struct DeviceBucketFBEntry {
     u32 p;
@@ -145,18 +178,23 @@ struct DeviceSmallTDPrime {
     u8  pad[2];
 };
 
-struct DeviceBPState {
-    u32 p;
+// Split bucket-prime lattice state for 128-bit RO + 64-bit RW coalesced loads:
+//   DeviceBPConst (16 B, read-only across stripes):
+//     w0 bits 30..31 = mode (0=skip, 1=FK p>=W, 2=row-walk p<W, 3=vertical r_lat==0)
+//     mode 1: w0[29:0]=fk_a (<W<=2^17), w1=fk_b, w2=fk_c (<=W<=2^17), w3=fk_d
+//     mode 2: w0[29:0]=step (<p<W<=2^17), w1=p, w2=0, w3=0
+//     mode 3: w0=(3u<<30), w1=w2=w3=0
+//   DeviceBPCur (8 B, read/write only when cur.j < j_end; mode 0 sets j = 0xffffffffu!)
+struct alignas(16) DeviceBPConst {
+    u32 w0;
+    u32 w1;
+    u32 w2;
+    u32 w3;
+};
+
+struct alignas(8) DeviceBPCur {
     u32 x;
     u32 j;
-    u32 fk_a;
-    u32 fk_b;
-    u32 fk_c;
-    u32 fk_d;
-    u16 slice_id;
-    u16 local_id;
-    u8  mode;
-    u8  pad[3];
 };
 
 // Compact (~620 B) per-special-q sieve params (sm_horiz lives in device arrays filled by k_transform_small!)
@@ -267,21 +305,17 @@ LAS_HD int gpu_transform_small_entry(const DeviceSmallRawEntry &e, const QBasis 
     return 1;
 }
 
-// Transform ONE bucket FB entry (p, r) into DeviceBPState.
+// Transform ONE bucket FB entry (p, r) into split (DeviceBPConst, DeviceBPCur).
 // Sets out_deg = 0 (normal), 1 (horiz: c0==0,c1!=0), 2 (always: c0==0,c1==0), 3 (skip: p==sq.q).
-LAS_HD DeviceBPState gpu_transform_bucket_entry(const DeviceBucketFBEntry &e, const QBasis &qb,
-                                                u64 sq_q, int side, int sqside,
-                                                u32 W, u32 halfW, int &out_deg) {
-    DeviceBPState st;
-    st.p = e.p;
-    st.slice_id = e.slice_id;
-    st.local_id = e.local_id;
-    st.mode = 0;
-    st.x = 0; st.j = 0; st.fk_a = 0; st.fk_b = 0; st.fk_c = 0; st.fk_d = 0;
-    st.pad[0] = 0; st.pad[1] = 0; st.pad[2] = 0;
+LAS_HD void gpu_transform_bucket_entry(const DeviceBucketFBEntry &e, const QBasis &qb,
+                                       u64 sq_q, int side, int sqside,
+                                       u32 W, u32 halfW,
+                                       DeviceBPConst &out_c, DeviceBPCur &out_cur, int &out_deg) {
+    out_c = {0u, 0u, 0u, 0u};
+    out_cur = {0u, 0xffffffffu};
     out_deg = 0;
 
-    if (side == sqside && (u64)e.p == sq_q) { out_deg = 3; return st; }
+    if (side == sqside && (u64)e.p == sq_q) { out_deg = 3; return; }
 
     const u32 p = e.p;
     const u64 inv = e.fast_inv;
@@ -300,33 +334,28 @@ LAS_HD DeviceBPState gpu_transform_bucket_entry(const DeviceBucketFBEntry &e, co
     }
     if (c0 == 0) {
         out_deg = (c1 == 0) ? 2 : 1;
-        return st;
+        return;
     }
     u32 inv_c0 = invmod32_prime(c0, p);
-    if (inv_c0 == 0) { out_deg = 3; return st; }
+    if (inv_c0 == 0) { out_deg = 3; return; }
     u32 neg_c1 = c1 ? (p - c1) : 0u;
     u32 r_lat = fast_mod64((u64)neg_c1 * (u64)inv_c0, p, inv);
 
     if (r_lat == 0 && p >= W) {
-        st.mode = 3;
-        st.x = halfW;
-        st.j = 1;
+        out_c = {(3u << 30), 0u, 0u, 0u};
+        out_cur = {halfW, 1u};
     } else if (p >= W) {
         FKBasis fk = fk_reduce_2d(p, r_lat, W);
-        st.mode = 1;
-        st.fk_a = fk.a; st.fk_b = fk.b; st.fk_c = fk.c; st.fk_d = fk.d;
+        out_c = {(1u << 30) | (fk.a & 0x3fffffffu), fk.b, fk.c, fk.d};
         u32 x = halfW, j = 0;
         if (x >= fk.c) { x -= fk.c; j += fk.d; }
         else if (x < W - fk.a) { x += fk.a; j += fk.b; }
         else { x = (u32)((i32)x + (i32)fk.a - (i32)fk.c); j += fk.b + fk.d; }
-        st.x = x; st.j = j;
+        out_cur = {x, j};
     } else {
-        st.mode = 2;
-        st.fk_a = r_lat;
-        st.x = fast_mod64((u64)halfW + (u64)r_lat, p, inv);
-        st.j = 1;
+        out_c = {(2u << 30) | (r_lat & 0x3fffffffu), p, 0u, 0u};
+        out_cur = {fast_mod64((u64)halfW + (u64)r_lat, p, inv), 1u};
     }
-    return st;
 }
 
 // Compute scaled row bonus for ONE side from horizontal small primes, horizontal med/bucket primes,
@@ -357,12 +386,48 @@ LAS_HD double gpu_row_bonus_side(const DeviceSieveParams &sp, int side, u32 j,
     return hb;
 }
 
-// Compute EXACT threshold for ONE 32-point segment `seg` on ONE `side` using precomputed Rolle valleys!
+// Overflow-free pure-FP32 normalized homogeneous log2(|F(a, b)|) (zero FP64 on GeForce!)
+// Tracks Higham Horner forward error bound s = sum_k |cf[k]| |an|^k |bn|^{deg-k} so that
+// av_lo = |v| - 2e-5f * s is a strictly conservative lower bound even under --use_fast_math!
+// Returns conservative log2 lower bound >= 0 and sets out_val with sign of F(fa, fb).
+LAS_HD float eval_homog_log2_f(const float *cf, int deg, float fa, float fb,
+                               float c_log2_scale, float &out_val) {
+    float af = fabsf(fa), bf = fabsf(fb);
+    float m = (af > bf) ? af : bf;
+    if (m <= 0.0f) { out_val = 0.0f; return 0.0f; }
+    float inv_m = 1.0f / m;
+    float an = fa * inv_m;
+    float bn = fb * inv_m;
+    float aan = fabsf(an), abn = fabsf(bn);
+    float v = cf[deg];
+    float s = fabsf(v);
+    float bp = 1.0f, abp = 1.0f;
+    for (int k = deg - 1; k >= 0; k--) {
+        bp *= bn;
+        abp *= abn;
+        v = v * an + cf[k] * bp;
+        s = s * aan + fabsf(cf[k]) * abp;
+    }
+    out_val = v;
+    float av_lo = fabsf(v) - 2e-5f * s;
+    if (av_lo <= 1e-30f) return 0.0f;
+#ifdef __CUDA_ARCH__
+    float ln = (float)deg * __log2f(m) + c_log2_scale + __log2f(av_lo);
+#else
+    float ln = (float)deg * log2f(m) + c_log2_scale + log2f(av_lo);
+#endif
+    return (ln > 0.0f) ? ln : 0.0f;
+}
+
+// Compute conservative FP32 lower-bound threshold for ONE 32-point segment `seg` on ONE `side`!
+// Exact i128 endpoint coordinates + Higham Horner error bound + -0.05f margin guarantees
+// seg_thr_fp32 <= floor(min_i req_fp64) so exact FP64 gpu_check_exact_point_side never drops a survivor!
 LAS_HD u8 gpu_compute_one_segment_thr_side(const DevicePoly &pp, const DeviceSieveParams &sp, int side,
                                            u64 gpos_lo, u32 len, u32 seg,
                                            const DeviceHorizSmallPrime *sm_horiz, u32 n_sm_horiz,
                                            const u32 *horiz_bkt, u32 n_horiz_bkt,
-                                           const u32 *always_bkt, u32 n_always_bkt) {
+                                           const u32 *always_bkt, u32 n_always_bkt,
+                                           bool use_cached_hb = false, double cached_hb = 0.0) {
     u32 p0 = seg << GPU_SEG_BITS;
     if (p0 >= len) return 255;
     u32 p1 = p0 + GPU_SEG_SIZE - 1u;
@@ -371,43 +436,51 @@ LAS_HD u8 gpu_compute_one_segment_thr_side(const DevicePoly &pp, const DeviceSie
     u32 j = (u32)(gp0 >> sp.logI);
     u32 x0 = (u32)(gp0 & (sp.W - 1u));
     u32 x1 = x0 + (p1 - p0);
-    double fj = (double)(j > 0 ? j : 1u);
-    double fi0 = (double)((i32)x0 - (i32)sp.halfW);
-    double fi1 = (double)((i32)x1 - (i32)sp.halfW);
+    u32 j_eff = (j > 0 ? j : 1u);
+    i32 i0 = (i32)x0 - (i32)sp.halfW;
+    i32 i1 = (i32)x1 - (i32)sp.halfW;
+    double fj_d = (double)j_eff;
+    double fi0_d = (double)i0;
+    double fi1_d = (double)i1;
 
     const PolyValleys &pv = sp.valleys[side];
     for (u8 ri = 0; ri < pv.n_roots; ri++) {
-        double ic = fj * pv.roots[ri];
-        if (ic >= fi0 - 0.5 && ic <= fi1 + 0.5) return 0;
+        double ic = fj_d * pv.roots[ri];
+        if (ic >= fi0_d - 0.5 && ic <= fi1_d + 0.5) return 0;
     }
 
-    double a0 = fi0 * (double)sp.qb.a0 + fj * (double)sp.qb.a1;
-    double b0 = fi0 * (double)sp.qb.b0 + fj * (double)sp.qb.b1;
-    double a1 = fi1 * (double)sp.qb.a0 + fj * (double)sp.qb.a1;
-    double b1 = fi1 * (double)sp.qb.b0 + fj * (double)sp.qb.b1;
+    // Exact integer endpoint evaluation (prevents 24-bit truncation on large/unbalanced bases!)
+    float fa0 = (float)((i128)i0 * (i128)sp.qb.a0 + (i128)j_eff * (i128)sp.qb.a1);
+    float fb0 = (float)((i128)i0 * (i128)sp.qb.b0 + (i128)j_eff * (i128)sp.qb.b1);
+    float fa1 = (float)((i128)i1 * (i128)sp.qb.a0 + (i128)j_eff * (i128)sp.qb.a1);
+    float fb1 = (float)((i128)i1 * (i128)sp.qb.b0 + (i128)j_eff * (i128)sp.qb.b1);
 
-    double v0 = eval_homog_signed_d(pp.cd[side], pp.deg[side], a0, b0);
-    double v1 = eval_homog_signed_d(pp.cd[side], pp.deg[side], a1, b1);
-    if ((v0 < 0.0) != (v1 < 0.0)) return 0;
+    const float *cf = pp.cf[side];
+    const int deg = pp.deg[side];
+    const float c_l2 = pp.c_log2_scale[side];
 
-    double av0 = (v0 < 0.0) ? -v0 : v0;
-    double av1 = (v1 < 0.0) ? -v1 : v1;
-    double av = (av0 < av1) ? av0 : av1;
+    float v0 = 0.0f, v1 = 0.0f;
+    float ln0 = eval_homog_log2_f(cf, deg, fa0, fb0, c_l2, v0);
+    float ln1 = eval_homog_log2_f(cf, deg, fa1, fb1, c_l2, v1);
+    if ((v0 < 0.0f) != (v1 < 0.0f)) return 0;
+    float ln = (ln0 < ln1) ? ln0 : ln1;
 
     for (u8 ei = 0; ei < pv.n_extrema; ei++) {
-        double ic = fj * pv.extrema[ei];
-        if (ic > fi0 && ic < fi1) {
-            double ac = ic * (double)sp.qb.a0 + fj * (double)sp.qb.a1;
-            double bc = ic * (double)sp.qb.b0 + fj * (double)sp.qb.b1;
-            double vc = eval_homog_signed_d(pp.cd[side], pp.deg[side], ac, bc);
-            double avc = (vc < 0.0) ? -vc : vc;
-            if (avc < av) av = avc;
+        double ext = pv.extrema[ei];
+        double ic = fj_d * ext;
+        if (ic > fi0_d && ic < fi1_d) {
+            float fae = (float)(fj_d * (ext * (double)sp.qb.a0 + (double)sp.qb.a1));
+            float fbe = (float)(fj_d * (ext * (double)sp.qb.b0 + (double)sp.qb.b1));
+            float vc = 0.0f;
+            float lnc = eval_homog_log2_f(cf, deg, fae, fbe, c_l2, vc);
+            if (lnc < ln) ln = lnc;
         }
     }
-    double ln = (av <= 1.0) ? 0.0 : fast_log2_pos(av);
-    if (side == sp.sqside) ln -= sp.log2_sq;
-    double hb = gpu_row_bonus_side(sp, side, j, sm_horiz, n_sm_horiz, horiz_bkt, n_horiz_bkt, always_bkt, n_always_bkt);
-    int t = (int)floor((ln - sp.slack[side]) * sp.sieve_scale[side] - hb);
+    if (side == sp.sqside) ln -= (float)sp.log2_sq;
+    float hb = use_cached_hb ? (float)cached_hb
+                             : (float)gpu_row_bonus_side(sp, side, j, sm_horiz, n_sm_horiz,
+                                                         horiz_bkt, n_horiz_bkt, always_bkt, n_always_bkt);
+    int t = (int)floorf((ln - (float)sp.slack[side] - 0.05f) * (float)sp.sieve_scale[side] - hb);
     if (t < 0) t = 0;
     if (t > 245) t = 245;
     return (u8)t;
@@ -418,7 +491,8 @@ LAS_HD bool gpu_check_exact_point_side(const DevicePoly &pp, const DeviceSievePa
                                        u64 gpos_lo, u32 pos, u8 s_val,
                                        const DeviceHorizSmallPrime *sm_horiz, u32 n_sm_horiz,
                                        const u32 *horiz_bkt, u32 n_horiz_bkt,
-                                       const u32 *always_bkt, u32 n_always_bkt) {
+                                       const u32 *always_bkt, u32 n_always_bkt,
+                                       bool use_cached_hb = false, double cached_hb = 0.0) {
     u64 gp = gpos_lo + pos;
     u32 j = (u32)(gp >> sp.logI);
     if (j == 0) return false;
@@ -434,7 +508,9 @@ LAS_HD bool gpu_check_exact_point_side(const DevicePoly &pp, const DeviceSievePa
     double av = (v < 0.0) ? -v : v;
     double ln = (av <= 1.0) ? 0.0 : fast_log2_pos(av);
     if (side == sp.sqside) ln -= sp.log2_sq;
-    double hb = gpu_row_bonus_side(sp, side, j, sm_horiz, n_sm_horiz, horiz_bkt, n_horiz_bkt, always_bkt, n_always_bkt);
+    double hb = use_cached_hb ? cached_hb
+                              : gpu_row_bonus_side(sp, side, j, sm_horiz, n_sm_horiz,
+                                                   horiz_bkt, n_horiz_bkt, always_bkt, n_always_bkt);
     double req = (ln - sp.slack[side]) * sp.sieve_scale[side] - hb;
     if (req > 245.0) req = 245.0;
     return ((double)s_val >= req);

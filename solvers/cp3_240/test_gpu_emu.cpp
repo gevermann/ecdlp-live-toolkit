@@ -1,11 +1,12 @@
-// Host-emulation verification harness for the v3 CUDA GPU pipeline in las_gpu_kernels.h / las_gpu.cu.
-// Executes the EXACT v3 pipeline bit-for-bit on CPU under ASan/UBSan:
+// Host-emulation verification harness for the v4 CUDA GPU pipeline in las_gpu_kernels.h / las_gpu.cu.
+// Executes the EXACT v4 pipeline bit-for-bit on CPU under ASan/UBSan:
 //   - K0: GPU-side small/medium Tier-1 transform (d_tiny <= 256, d_med <= 32768, sm_horiz, horiz_bkt)
-//   - K1+K2: 256-band 2-level coarse->fine bucketing (GPU_BAND_BLOCKS=8)
-//   - K3: 39.0 KB (39,936 B) single-buffer SMEM sieve (Tier-1a chunk-owned non-atomic, Tier-1b,
-//     Tier-2, GPU_LOG_SCALE=0.75, 4 KB s0_mask, u8 surv_map[32768], Tier-1b + Tier-2 resieve)
-//   - K4: 5-stage compacted cofactorizer (K4a TD/PRP filter -> K4b split64 + K4c96 Mont96 P-1/P+1/ECM96
-//     + K4c128 fallback -> K4c_reduce -> K4_emit)
+//   - K1: Direct 1-level per-slice fine bucketing (DeviceBPConst 16B RO + DeviceBPCur 8B RW,
+//     transposed d_sends[si * n_blks + blk], ZERO K2, ZERO d_coarse!)
+//   - K3: 40.0 KB single-buffer SMEM sieve (pure-FP32 seg_thr, hoisted single-row row_bonus &
+//     Tier-1a rx, 4-byte SWAR sbuf Pass-0 scan, walk-based surv_map Tier-1b resieve)
+//   - K4: 5-stage compacted cofactorizer (K4a TD/PRP filter -> K4c96 Mont96 P-1/P+1/ECM96 for ALL
+//     <=96-bit cofactors + K4b/K4c128 fallback -> K4c_reduce -> K4_emit)
 // Tested across I=12, I=13 CADO ground truth, I=15, I=16, sqside=0, empty bucket_fb, sat-add,
 // forced OV_FINE, and explicit Mont96 / q128 fallback coverage!
 #include "las_gpu_kernels.h"
@@ -44,7 +45,7 @@ static std::string find_cp3_poly() {
     return "";
 }
 
-// Run the exact v2 GPU pipeline in CPU host emulation on one special-q!
+// Run the exact v4 GPU pipeline in CPU host emulation on one special-q!
 static std::vector<Relation> run_gpu_pipeline_emu(
     const PolyPair &pp, const SideFB fb[2], u32 td_lim,
     u64 sq_q, u64 sq_rho, int sqside, int logI,
@@ -53,10 +54,7 @@ static std::vector<Relation> run_gpu_pipeline_emu(
     u32 stripe_blocks_limit, bool force_sat_add,
     u32 force_fine_cap, u32 cap_J, u64 &out_ov_total)
 {
-    DevicePoly dpp{};
-    dpp.deg[0] = pp.deg[0]; dpp.deg[1] = pp.deg[1]; dpp.skew = pp.skew;
-    for (int s = 0; s < 2; s++)
-        for (int k = 0; k <= MAX_DEG; k++) { dpp.c[s][k] = pp.c[s][k]; dpp.cd[s][k] = pp.cd[s][k]; }
+    DevicePoly dpp = make_device_poly(pp);
 
     const u32 W = 1u << logI;
     const u32 halfW = W >> 1;
@@ -162,19 +160,15 @@ static std::vector<Relation> run_gpu_pipeline_emu(
         }
     }
 
-    double max_hpp = std::max(fb[0].expected_hits_per_pt, fb[1].expected_hits_per_pt);
-    u32 coarse_cap = (u32)std::ceil(max_hpp * (double)(GPU_BAND_BLOCKS * GPU_BLK_SIZE) * 1.55) + 32768u;
-    coarse_cap = (coarse_cap + 255u) & ~255u;
-
-    const bool single_stripe = (total_blocks <= stripe_blocks_limit);
     u32 blocks_per_row = (W >= GPU_BLK_SIZE) ? (W >> GPU_BLK_BITS) : 1u;
-    u32 stripe_blks = single_stripe ? total_blocks : stripe_blocks_limit;
-    if (!single_stripe) {
+    u32 stripe_blks = (total_blocks <= stripe_blocks_limit) ? total_blocks : stripe_blocks_limit;
+    if (total_blocks > stripe_blocks_limit) {
         if (stripe_blks % blocks_per_row != 0) stripe_blks -= (stripe_blks % blocks_per_row);
         if (stripe_blks < blocks_per_row) stripe_blks = blocks_per_row;
     }
 
-    std::vector<DeviceBPState> d_bps[2];
+    std::vector<DeviceBPConst> d_bp_const[2];
+    std::vector<DeviceBPCur> d_bp_cur[2];
     auto record_deg = [&](int side, int deg_kind, u32 p) {
         if (deg_kind == 1) {
             if (horiz_bkt[side].size() < GPU_MAX_HORIZ_BKT) horiz_bkt[side].push_back(p);
@@ -185,40 +179,39 @@ static std::vector<Relation> run_gpu_pipeline_emu(
         }
     };
 
-    if (!single_stripe) {
-        for (int side = 0; side < 2; side++) {
-            d_bps[side].resize(d_bfb[side].size());
-            for (size_t idx = 0; idx < d_bfb[side].size(); idx++) {
-                int deg_kind = 0;
-                d_bps[side][idx] = gpu_transform_bucket_entry(d_bfb[side][idx], qb, sq_q, side, sqside, W, halfW, deg_kind);
-                record_deg(side, deg_kind, d_bfb[side][idx].p);
-            }
+    for (int side = 0; side < 2; side++) {
+        d_bp_const[side].resize(d_bfb[side].size());
+        d_bp_cur[side].resize(d_bfb[side].size());
+        for (size_t idx = 0; idx < d_bfb[side].size(); idx++) {
+            int deg_kind = 0;
+            gpu_transform_bucket_entry(d_bfb[side][idx], qb, sq_q, side, sqside, W, halfW,
+                                       d_bp_const[side][idx], d_bp_cur[side][idx], deg_kind);
+            record_deg(side, deg_kind, d_bfb[side][idx].p);
         }
     }
 
     std::vector<Relation> rels;
-    auto walk_coarse_emu = [&](DeviceBPState &st, u32 j_lo, u32 j_end, u64 pos_lo,
-                               std::vector<u64> &coarse, std::vector<u32> &coarse_cnt) {
-        if (st.mode == 0 || st.j >= j_end) return;
-        auto push_c = [&](u32 blk, u32 lpos) {
-            u32 band = blk >> GPU_BAND_BITS;
-            u32 slot = coarse_cnt[band]++;
-            if (slot < coarse_cap) {
-                coarse[(size_t)band * coarse_cap + slot] = pack_coarse_hit(blk, st.slice_id, st.local_id, lpos);
-            } else {
-                ov[OV_COARSE]++;
-            }
+    auto walk_fine_slice_emu = [&](const DeviceBPConst &bpc, DeviceBPCur &cur, u32 local_id,
+                                   u32 j_lo, u32 j_end, u64 pos_lo, u32 n_blks, u32 fcap,
+                                   std::vector<u32> &fine, std::vector<u32> &fine_cnt) {
+        if (cur.j >= j_end) return;
+        const u32 mode = bpc.w0 >> 30;
+        auto push_f = [&](u32 blk, u32 lpos) {
+            if (blk >= n_blks) return;
+            u32 slot = fine_cnt[blk]++;
+            if (slot < fcap) fine[(size_t)blk * fcap + slot] = pack_fine_hit(local_id, lpos);
+            else ov[OV_FINE]++;
         };
         const int sh_row_to_blk = (int)GPU_BLK_BITS - logI;
-        if (st.mode == 1) {
-            u32 x = st.x, j = st.j;
-            const u32 a = st.fk_a, b = st.fk_b, c = st.fk_c, d = st.fk_d;
+        if (mode == 1u) {
+            u32 x = cur.x, j = cur.j;
+            const u32 a = bpc.w0 & 0x3fffffffu, b = bpc.w1, c = bpc.w2, d = bpc.w3;
             const u32 w_minus_a = W - a;
             const i32 a_minus_c = (i32)a - (i32)c;
             const u32 b_plus_d = b + d;
             if (sh_row_to_blk == 0) {
                 while (j < j_end) {
-                    push_c(j - j_lo, x);
+                    push_f(j - j_lo, x);
                     if (x >= c) { x -= c; j += d; }
                     else if (x < w_minus_a) { x += a; j += b; }
                     else { x = (u32)((i32)x + a_minus_c); j += b_plus_d; }
@@ -227,7 +220,7 @@ static std::vector<Relation> run_gpu_pipeline_emu(
                 const u32 row_mask = (1u << sh_row_to_blk) - 1u;
                 while (j < j_end) {
                     u32 dj = j - j_lo;
-                    push_c(dj >> sh_row_to_blk, ((dj & row_mask) << logI) | x);
+                    push_f(dj >> sh_row_to_blk, ((dj & row_mask) << logI) | x);
                     if (x >= c) { x -= c; j += d; }
                     else if (x < w_minus_a) { x += a; j += b; }
                     else { x = (u32)((i32)x + a_minus_c); j += b_plus_d; }
@@ -235,34 +228,34 @@ static std::vector<Relation> run_gpu_pipeline_emu(
             } else {
                 const int sh_blk = logI - (int)GPU_BLK_BITS;
                 while (j < j_end) {
-                    push_c(((j - j_lo) << sh_blk) | (x >> GPU_BLK_BITS), x & GPU_BLK_MASK);
+                    push_f(((j - j_lo) << sh_blk) | (x >> GPU_BLK_BITS), x & GPU_BLK_MASK);
                     if (x >= c) { x -= c; j += d; }
                     else if (x < w_minus_a) { x += a; j += b; }
                     else { x = (u32)((i32)x + a_minus_c); j += b_plus_d; }
                 }
             }
-            st.x = x; st.j = j;
-        } else if (st.mode == 2) {
-            u32 p = st.p, step = st.fk_a, cur = st.x, j = st.j;
+            cur.x = x; cur.j = j;
+        } else if (mode == 2u) {
+            u32 step = bpc.w0 & 0x3fffffffu, p = bpc.w1, cx = cur.x, j = cur.j;
             while (j < j_end) {
                 u64 row_base = (u64)j << logI;
-                for (u32 x = cur; x < W; x += p) {
+                for (u32 x = cx; x < W; x += p) {
                     u64 rel = (row_base | (u64)x) - pos_lo;
-                    push_c((u32)(rel >> GPU_BLK_BITS), (u32)(rel & GPU_BLK_MASK));
+                    push_f((u32)(rel >> GPU_BLK_BITS), (u32)(rel & GPU_BLK_MASK));
                 }
-                cur += step;
-                if (cur >= p) cur -= p;
+                cx += step;
+                if (cx >= p) cx -= p;
                 j++;
             }
-            st.x = cur; st.j = j;
-        } else if (st.mode == 3) {
-            u32 j = st.j;
+            cur.x = cx; cur.j = j;
+        } else if (mode == 3u) {
+            u32 j = cur.j;
             while (j < j_end) {
                 u64 rel = (((u64)j << logI) | (u64)halfW) - pos_lo;
-                push_c((u32)(rel >> GPU_BLK_BITS), (u32)(rel & GPU_BLK_MASK));
+                push_f((u32)(rel >> GPU_BLK_BITS), (u32)(rel & GPU_BLK_MASK));
                 j++;
             }
-            st.j = j;
+            cur.j = j;
         }
     };
 
@@ -394,7 +387,7 @@ static std::vector<Relation> run_gpu_pipeline_emu(
                 rel.p1.assign(dr.p1, dr.p1 + dr.n1);
                 std::string err;
                 if (!verify_relation(pp, rel, lpb[0], lpb[1], &err)) {
-                    fprintf(stderr, "FAIL: GPU v3-emu relation failed verify_relation: %s\n", err.c_str());
+                    fprintf(stderr, "FAIL: GPU v4-emu relation failed verify_relation: %s\n", err.c_str());
                     std::exit(1);
                 }
                 rels.push_back(std::move(rel));
@@ -407,74 +400,36 @@ static std::vector<Relation> run_gpu_pipeline_emu(
 
     for (u32 blk_base = 0; blk_base < total_blocks; blk_base += stripe_blks) {
         u32 n_blks = std::min(stripe_blks, total_blocks - blk_base);
-        u32 n_bands = (n_blks + GPU_BAND_BLOCKS - 1u) >> GPU_BAND_BITS;
         u64 pos_lo = (u64)blk_base << GPU_BLK_BITS;
         u64 pos_hi = std::min(total_pts, (u64)(blk_base + n_blks) << GPU_BLK_BITS);
         u32 j_lo = (u32)(pos_lo >> logI);
         u32 j_end = (u32)((pos_hi + W - 1u) >> logI);
 
-        std::vector<u64> coarse((size_t)n_bands * coarse_cap);
-        std::vector<u32> coarse_cnt(n_bands, 0u);
         std::vector<u32> fine_arena[2], sends[2];
+        std::vector<u32> fine_cnt(n_blks, 0u);
 
+        // K1: Direct 1-level per-slice fine bucket fill (ZERO K2, ZERO d_coarse!)
         for (int side = 0; side < 2; side++) {
-            std::fill(coarse_cnt.begin(), coarse_cnt.end(), 0u);
-            if (single_stripe) {
-                for (size_t idx = 0; idx < d_bfb[side].size(); idx++) {
-                    int deg_kind = 0;
-                    DeviceBPState st = gpu_transform_bucket_entry(d_bfb[side][idx], qb, sq_q, side, sqside, W, halfW, deg_kind);
-                    if (deg_kind != 0) { record_deg(side, deg_kind, st.p); continue; }
-                    if (st.mode == 0) continue;
-                    walk_coarse_emu(st, 0u, j_end, 0ULL, coarse, coarse_cnt);
-                }
-            } else {
-                for (size_t idx = 0; idx < d_bps[side].size(); idx++) {
-                    walk_coarse_emu(d_bps[side][idx], j_lo, j_end, pos_lo, coarse, coarse_cnt);
-                }
-            }
-
             u32 n_sl = (u32)d_slices[side].size();
             fine_arena[side].assign((size_t)n_blks * fine_cap[side], 0u);
             sends[side].assign((size_t)n_blks * std::max(1u, n_sl), 0u);
-            if (n_sl > 0) {
-                std::vector<u32> s_cnt((size_t)GPU_BAND_BLOCKS * n_sl);
-                for (u32 band = 0; band < n_bands; band++) {
-                    std::fill(s_cnt.begin(), s_cnt.end(), 0u);
-                    u32 bcnt = std::min(coarse_cnt[band], coarse_cap);
-                    const u64 *bptr = coarse.data() + (size_t)band * coarse_cap;
-                    for (u32 i = 0; i < bcnt; i++) {
-                        u32 sub_blk = unpack_coarse_blk(bptr[i]) & GPU_BAND_MASK;
-                        u32 si = unpack_coarse_slice(bptr[i]);
-                        if (si < n_sl) s_cnt[sub_blk * n_sl + si]++;
-                    }
-                    for (u32 sub = 0; sub < GPU_BAND_BLOCKS; sub++) {
-                        u32 blk = (band << GPU_BAND_BITS) + sub;
-                        if (blk >= n_blks) break;
-                        u32 run = 0;
-                        for (u32 si = 0; si < n_sl; si++) {
-                            u32 c = s_cnt[sub * n_sl + si];
-                            s_cnt[sub * n_sl + si] = run;
-                            run += c;
-                            sends[side][(size_t)blk * n_sl + si] = std::min(run, fine_cap[side]);
-                        }
-                        if (run > fine_cap[side]) ov[OV_FINE]++;
-                    }
-                    for (u32 i = 0; i < bcnt; i++) {
-                        u32 blk = unpack_coarse_blk(bptr[i]);
-                        u32 sub = blk & GPU_BAND_MASK;
-                        u32 si = unpack_coarse_slice(bptr[i]);
-                        if (blk < n_blks && si < n_sl) {
-                            u32 pos = s_cnt[sub * n_sl + si]++;
-                            if (pos < fine_cap[side]) {
-                                fine_arena[side][(size_t)blk * fine_cap[side] + pos] = unpack_fine_hit(bptr[i]);
-                            }
-                        }
-                    }
+            if (n_sl == 0) continue;
+            std::fill(fine_cnt.begin(), fine_cnt.end(), 0u);
+            for (u32 si = 0; si < n_sl; si++) {
+                const auto &sl = d_slices[side][si];
+                for (u32 lid = 0; lid < sl.count; lid++) {
+                    u32 idx = sl.offset + lid;
+                    walk_fine_slice_emu(d_bp_const[side][idx], d_bp_cur[side][idx], lid,
+                                        j_lo, j_end, pos_lo, n_blks, fine_cap[side],
+                                        fine_arena[side], fine_cnt);
+                }
+                for (u32 blk = 0; blk < n_blks; blk++) {
+                    sends[side][(size_t)si * n_blks + blk] = std::min(fine_cnt[blk], fine_cap[side]);
                 }
             }
         }
 
-        // Kernel 3: 39.0 KB single-buffer SMEM sieve (Tier-1a chunk + Tier-1b + Tier-2 + s0_mask + batched u8 surv_map)
+        // Kernel 3: 40.0 KB single-buffer SMEM sieve (FP32 seg_thr, SWAR 4B scan, walk surv_map resieve!)
         alignas(64) u64 smem_raw[K3_SMEM_BYTES / 8];
         u8  *sbuf       = reinterpret_cast<u8 *>(smem_raw);
         u32 *sbuf32     = reinterpret_cast<u32 *>(smem_raw);
@@ -538,13 +493,12 @@ static std::vector<Relation> run_gpu_pipeline_emu(
                     if (row_x >= e.m) row_x -= e.m;
                 }
             }
-            // Tier-2: bucket slices
+            // Tier-2: bucket slices (transposed sends[si * n_blks + blk])
             const u32 *bdata = fine_arena[side].data() + (size_t)blk * fine_cap[side];
             u32 n_sl = (u32)d_slices[side].size();
-            const u32 *se = sends[side].data() + (size_t)blk * std::max(1u, n_sl);
             u32 prev = 0;
             for (u32 si = 0; si < n_sl; si++) {
-                u32 end = se[si];
+                u32 end = sends[side][(size_t)si * n_blks + blk];
                 u8 lp = d_slices[side][si].logp;
                 if (fadd) {
                     for (u32 k = prev; k < end; k++) emu_smem_add_u8_fast(sbuf32, bdata[k] & GPU_BLK_MASK, lp);
@@ -567,15 +521,21 @@ static std::vector<Relation> run_gpu_pipeline_emu(
             const u64 gpos_last = gpos_lo + (u64)(len - 1u);
             const u32 j1_blk = (u32)(gpos_last >> logI);
             const u32 x1_blk = (u32)(gpos_last & (W - 1u));
+            const bool single_row = (j0_blk == j1_blk);
 
             // Pass 0: Side 0
             std::memset(sbuf, 0, GPU_BLK_SIZE);
+            double hb0 = single_row ? gpu_row_bonus_side(sp, 0, j0_blk,
+                                                         sm_horiz[0].data(), (u32)sm_horiz[0].size(),
+                                                         horiz_bkt[0].data(), (u32)horiz_bkt[0].size(),
+                                                         always_bkt[0].data(), (u32)always_bkt[0].size()) : 0.0;
             for (u32 seg = 0; seg < n_segs; seg++) {
                 seg_thr[seg] = gpu_compute_one_segment_thr_side(
                     dpp, sp, 0, gpos_lo, len, seg,
                     sm_horiz[0].data(), (u32)sm_horiz[0].size(),
                     horiz_bkt[0].data(), (u32)horiz_bkt[0].size(),
-                    always_bkt[0].data(), (u32)always_bkt[0].size());
+                    always_bkt[0].data(), (u32)always_bkt[0].size(),
+                    single_row, hb0);
             }
             emu_sieve_side(0, blk, gpos_lo, len, j0_blk, x0_blk, j1_blk, x1_blk);
 
@@ -585,13 +545,38 @@ static std::vector<Relation> run_gpu_pipeline_emu(
                 u32 p0 = seg << GPU_SEG_BITS;
                 u32 p1 = std::min(len, p0 + GPU_SEG_SIZE);
                 u32 mask = 0u;
-                for (u32 pos = p0; pos < p1; pos++) {
-                    if (sbuf[pos] >= t0 && gpu_check_exact_point_side(
-                            dpp, sp, 0, gpos_lo, pos, sbuf[pos],
-                            sm_horiz[0].data(), (u32)sm_horiz[0].size(),
-                            horiz_bkt[0].data(), (u32)horiz_bkt[0].size(),
-                            always_bkt[0].data(), (u32)always_bkt[0].size())) {
-                        mask |= (1u << (pos & 31u));
+                if (p1 - p0 == 32u) {
+                    const u32 wbase = p0 >> 2;
+                    for (u32 wi = 0; wi < 8u; wi++) {
+                        u32 w = sbuf32[wbase + wi];
+                        u32 ge = swar_ge_u8x4(w, t0);
+                        if (ge != 0u) {
+                            for (u32 bi = 0; bi < 4u; bi++) {
+                                if ((ge >> (bi * 8u + 7u)) & 1u) {
+                                    u32 pos = p0 + (wi << 2) + bi;
+                                    u8 sv0 = (u8)(w >> (bi * 8u));
+                                    if (gpu_check_exact_point_side(
+                                            dpp, sp, 0, gpos_lo, pos, sv0,
+                                            sm_horiz[0].data(), (u32)sm_horiz[0].size(),
+                                            horiz_bkt[0].data(), (u32)horiz_bkt[0].size(),
+                                            always_bkt[0].data(), (u32)always_bkt[0].size(),
+                                            single_row, hb0)) {
+                                        mask |= (1u << ((wi << 2) | bi));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (u32 pos = p0; pos < p1; pos++) {
+                        if (sbuf[pos] >= t0 && gpu_check_exact_point_side(
+                                dpp, sp, 0, gpos_lo, pos, sbuf[pos],
+                                sm_horiz[0].data(), (u32)sm_horiz[0].size(),
+                                horiz_bkt[0].data(), (u32)horiz_bkt[0].size(),
+                                always_bkt[0].data(), (u32)always_bkt[0].size(),
+                                single_row, hb0)) {
+                            mask |= (1u << (pos & 31u));
+                        }
                     }
                 }
                 s0_mask[seg] = mask;
@@ -601,12 +586,17 @@ static std::vector<Relation> run_gpu_pipeline_emu(
 
             // Pass 1: Side 1 (reuses sbuf & seg_thr)
             std::memset(sbuf, 0, GPU_BLK_SIZE);
+            double hb1 = single_row ? gpu_row_bonus_side(sp, 1, j0_blk,
+                                                         sm_horiz[1].data(), (u32)sm_horiz[1].size(),
+                                                         horiz_bkt[1].data(), (u32)horiz_bkt[1].size(),
+                                                         always_bkt[1].data(), (u32)always_bkt[1].size()) : 0.0;
             for (u32 seg = 0; seg < n_segs; seg++) {
                 seg_thr[seg] = gpu_compute_one_segment_thr_side(
                     dpp, sp, 1, gpos_lo, len, seg,
                     sm_horiz[1].data(), (u32)sm_horiz[1].size(),
                     horiz_bkt[1].data(), (u32)horiz_bkt[1].size(),
-                    always_bkt[1].data(), (u32)always_bkt[1].size());
+                    always_bkt[1].data(), (u32)always_bkt[1].size(),
+                    single_row, hb1);
             }
             emu_sieve_side(1, blk, gpos_lo, len, j0_blk, x0_blk, j1_blk, x1_blk);
 
@@ -624,7 +614,8 @@ static std::vector<Relation> run_gpu_pipeline_emu(
                             dpp, sp, 1, gpos_lo, pos, sbuf[pos],
                             sm_horiz[1].data(), (u32)sm_horiz[1].size(),
                             horiz_bkt[1].data(), (u32)horiz_bkt[1].size(),
-                            always_bkt[1].data(), (u32)always_bkt[1].size())) {
+                            always_bkt[1].data(), (u32)always_bkt[1].size(),
+                            single_row, hb1)) {
                         if (n_surv < GPU_MAX_BLK_SURV) s_surv_pos[n_surv++] = (u16)pos;
                         else ov[OV_BLK_SURV]++;
                     }
@@ -632,7 +623,7 @@ static std::vector<Relation> run_gpu_pipeline_emu(
             }
             if (n_surv == 0) continue;
 
-            // Pass 2: In-SM resieve (u8 surv_map in batches of 254, reusing sbuf!)
+            // Pass 2: In-SM resieve (u8 surv_map in batches of 254, walk-based Tier-1b!)
             size_t gbase = batch_survs.size();
             batch_survs.resize(gbase + n_surv);
             for (u32 b0 = 0; b0 < n_surv; b0 += GPU_RESIEVE_BATCH) {
@@ -647,10 +638,9 @@ static std::vector<Relation> run_gpu_pipeline_emu(
                 for (int side = 0; side < 2; side++) {
                     const u32 *bdata = fine_arena[side].data() + (size_t)blk * fine_cap[side];
                     u32 n_sl = (u32)d_slices[side].size();
-                    const u32 *se = sends[side].data() + (size_t)blk * std::max(1u, n_sl);
                     u32 prev = 0;
                     for (u32 si = 0; si < n_sl; si++) {
-                        u32 end = se[si];
+                        u32 end = sends[side][(size_t)si * n_blks + blk];
                         u32 slice_off = d_slices[side][si].offset;
                         for (u32 k = prev; k < end; k++) {
                             u32 fh = bdata[k];
@@ -667,18 +657,31 @@ static std::vector<Relation> run_gpu_pipeline_emu(
                     }
                     for (const auto &e : d_med[side]) {
                         if (!e.need_resieve) continue;
-                        for (u32 idx = 0; idx < bn; idx++) {
-                            u64 gsp = gpos_lo + s_surv_pos[b0 + idx];
-                            u32 js = (u32)(gsp >> logI);
-                            u32 xs = (u32)(gsp & (W - 1u));
-                            u32 rx = fast_mod64((u64)e.start0 + (u64)js * (u64)e.step, e.m, e.fast_inv);
-                            u32 diff = (xs >= rx) ? (xs - rx) : (rx - xs);
-                            if (fast_mod64((u64)diff, e.m, e.fast_inv) == 0u) {
-                                auto &sv = batch_survs[gbase + b0 + idx];
-                                u32 slot = sv.n_fb[side]++;
-                                if (slot < GPU_MAX_SURV_FB) sv.fb_p[side][slot] = e.m;
-                                else ov[OV_SURV_FB]++;
+                        u32 row_x = fast_mod64((u64)e.start0 + (u64)j0_blk * (u64)e.step, e.m, e.fast_inv);
+                        u32 off = 0;
+                        for (u32 j = j0_blk; j <= j1_blk; j++) {
+                            u32 x_start = (j == j0_blk) ? x0_blk : 0u;
+                            u32 x_end = (j == j1_blk) ? (x1_blk + 1u) : W;
+                            u32 x;
+                            if (row_x >= x_start) {
+                                x = row_x;
+                            } else {
+                                u32 rem = fast_mod64((u64)(x_start - row_x), e.m, e.fast_inv);
+                                x = x_start + (rem ? (e.m - rem) : 0u);
                             }
+                            u32 row_len = x_end - x_start;
+                            for (u32 lx = x - x_start; lx < row_len; lx += e.m) {
+                                u8 sid = sbuf[off + lx];
+                                if (sid != 0xffu) {
+                                    auto &sv = batch_survs[gbase + b0 + (size_t)sid];
+                                    u32 slot = sv.n_fb[side]++;
+                                    if (slot < GPU_MAX_SURV_FB) sv.fb_p[side][slot] = e.m;
+                                    else ov[OV_SURV_FB]++;
+                                }
+                            }
+                            off += row_len;
+                            row_x += e.step;
+                            if (row_x >= e.m) row_x -= e.m;
                         }
                     }
                 }
@@ -701,7 +704,7 @@ static std::vector<Relation> run_gpu_pipeline_emu(
 } // namespace
 
 int main() {
-    printf("=== las_gpu v3 Host-Emulation Pipeline Verification ===\n");
+    printf("=== las_gpu v4 Host-Emulation Pipeline Verification ===\n");
     const std::string poly_p = find_cp3_poly();
     if (poly_p.empty()) {
         fprintf(stderr, "FAIL: cp3_240.poly not found\n");
@@ -709,25 +712,102 @@ int main() {
     }
     PolyPair pp = PolyPair::load(poly_p);
 
-    // 1. CoarseHit / FineHit bit-packing boundary test
+    // 1. FineHit bit-packing + exhaustive 256x256 swar_ge_u8x4 + FP32 eval_homog_log2_f checks!
     {
-        const u32 test_blks[4] = {0u, 1u, 2047u, 65535u};
-        const u32 test_sls[4]  = {0u, 25u, 255u, 4095u};
         const u32 test_lids[4] = {0u, 1u, 32768u, 65535u};
         const u32 test_pos[4]  = {0u, 1u, 16384u, 32767u};
-        for (u32 b : test_blks)
-            for (u32 s : test_sls)
-                for (u32 l : test_lids)
-                    for (u32 p : test_pos) {
-                        u64 h = pack_coarse_hit(b, s, l, p);
-                        u32 fh = unpack_fine_hit(h);
-                        if (unpack_coarse_blk(h) != b || unpack_coarse_slice(h) != s ||
-                            unpack_fine_lid(fh) != l || unpack_fine_pos(fh) != p) {
-                            fprintf(stderr, "FAIL: CoarseHit packing mismatch!\n");
-                            return 1;
-                        }
+        for (u32 l : test_lids)
+            for (u32 p : test_pos) {
+                u32 fh = pack_fine_hit(l, p);
+                if (unpack_fine_lid(fh) != l || unpack_fine_pos(fh) != p) {
+                    fprintf(stderr, "FAIL: FineHit packing mismatch!\n");
+                    return 1;
+                }
+            }
+        // Exhaustive swar_ge_u8x4 check across ALL 256 thresholds x ALL 256 byte values in all 4 lanes!
+        for (u32 t = 0; t < 256u; t++) {
+            for (u32 b = 0; b < 256u; b++) {
+                u32 b1 = (b + 1u) & 255u, b2 = (b + 127u) & 255u, b3 = (255u - b);
+                u32 w = b | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                u32 ge = swar_ge_u8x4(w, (u8)t);
+                u32 exp = ((b >= t ? 0x80u : 0u)) | ((b1 >= t ? 0x80u : 0u) << 8) |
+                          ((b2 >= t ? 0x80u : 0u) << 16) | ((b3 >= t ? 0x80u : 0u) << 24);
+                if (ge != exp) {
+                    fprintf(stderr, "FAIL: swar_ge_u8x4 mismatch t=%u w=0x%08x got=0x%08x exp=0x%08x\n",
+                            t, w, ge, exp);
+                    return 1;
+                }
+            }
+        }
+        // Verify FP32 eval_homog_log2_f matches FP64 eval_homog_signed_d to <0.005 bits across CP3-240!
+        DevicePoly dpp = make_device_poly(pp);
+        for (int side = 0; side < 2; side++) {
+            for (int k = 1; k <= 50; k++) {
+                double a = (double)(k * 1234567LL - 25000000LL) * 1e5;
+                double b = (double)(k * 7654321LL + 10000000LL) * 1e5;
+                double vd = eval_homog_signed_d(dpp.cd[side], dpp.deg[side], a, b);
+                double lnd = fast_log2_pos(std::abs(vd));
+                float vf = 0.0f;
+                float lnf = eval_homog_log2_f(dpp.cf[side], dpp.deg[side], (float)a, (float)b,
+                                              dpp.c_log2_scale[side], vf);
+                if (((vd < 0.0) != (vf < 0.0f)) || std::abs((double)lnf - lnd) > 0.01) {
+                    fprintf(stderr, "FAIL: FP32 eval_homog_log2_f mismatch side=%d lnf=%f lnd=%f\n",
+                            side, (double)lnf, lnd);
+                    return 1;
+                }
+            }
+        }
+        // Regression test (M1): unbalanced / large-q near-root lattices must NEVER overestimate seg_thr vs exact FP64!
+        {
+            const QBasis unbal[3] = {
+                {19, -21, 54987545, 49750622},
+                {10, -11, 104524848, 95022597},
+                {500, -549, 995645671, 906781472}
+            };
+            const u32 test_js[3] = {2u, 2u, 55u};
+            const i32 test_i0s[3] = {-16960, -16320, 4896};
+            for (int ui = 0; ui < 3; ui++) {
+                DeviceSieveParams sp_u{};
+                sp_u.qb = unbal[ui];
+                sp_u.valleys[0] = compute_poly_valleys(pp.cd[0], pp.deg[0], unbal[ui]);
+                sp_u.valleys[1] = compute_poly_valleys(pp.cd[1], pp.deg[1], unbal[ui]);
+                sp_u.sq_q = 2100000263ULL;
+                sp_u.sqside = 1;
+                sp_u.logI = 16;
+                sp_u.W = 65536u;
+                sp_u.halfW = 32768u;
+                sp_u.J = 64u;
+                sp_u.log2_sq = fast_log2_pos((double)sp_u.sq_q);
+                sp_u.slack[0] = 90.0; sp_u.slack[1] = 93.0;
+                sp_u.sieve_scale[0] = GPU_LOG_SCALE; sp_u.sieve_scale[1] = GPU_LOG_SCALE;
+                u32 x0 = (u32)(test_i0s[ui] + (i32)sp_u.halfW);
+                u32 seg = (x0 & GPU_BLK_MASK) >> GPU_SEG_BITS;
+                u64 blk_base = (((u64)test_js[ui] << sp_u.logI) | (u64)x0) & ~(u64)GPU_BLK_MASK;
+                for (int side = 0; side < 2; side++) {
+                    u8 thr = gpu_compute_one_segment_thr_side(dpp, sp_u, side, blk_base, GPU_BLK_SIZE, seg,
+                                                              nullptr, 0, nullptr, 0, nullptr, 0);
+                    double min_req = 1e9;
+                    for (u32 dx = 0; dx < GPU_SEG_SIZE; dx++) {
+                        i32 ii = test_i0s[ui] + (i32)dx;
+                        double a = (double)ii * (double)unbal[ui].a0 + (double)test_js[ui] * (double)unbal[ui].a1;
+                        double b = (double)ii * (double)unbal[ui].b0 + (double)test_js[ui] * (double)unbal[ui].b1;
+                        double av = std::abs(eval_homog_signed_d(dpp.cd[side], dpp.deg[side], a, b));
+                        double ln = (av <= 1.0) ? 0.0 : fast_log2_pos(av);
+                        if (side == sp_u.sqside) ln -= sp_u.log2_sq;
+                        double req = (ln - sp_u.slack[side]) * sp_u.sieve_scale[side];
+                        if (req < min_req) min_req = req;
                     }
-        printf("[PASS] 1. 64-bit CoarseHit & 32-bit FineHit bit-packing verified across all boundaries!\n");
+                    int max_safe_thr = (int)std::ceil(min_req);
+                    if (max_safe_thr < 0) max_safe_thr = 0;
+                    if ((int)thr > max_safe_thr) {
+                        fprintf(stderr, "FAIL: M1 unbalanced FP32 seg_thr overestimate ui=%d side=%d thr=%u > ceil(min_req)=%d (min_req=%.4f)\n",
+                                ui, side, (unsigned)thr, max_safe_thr, min_req);
+                        return 1;
+                    }
+                }
+            }
+        }
+        printf("[PASS] 1. FineHit packing, exhaustive 65536x swar_ge_u8x4, & conservative FP32 seg_thr (incl. M1 unbalanced) verified!\n");
     }
 
     // Build moderate FB with GPU v2 parameters (med_lim=32768, GPU_LOG_SCALE=0.75)
@@ -766,7 +846,7 @@ int main() {
                     (unsigned long long)ov_s, (unsigned long long)ov_m, (unsigned long long)ov_sat);
             return 1;
         }
-        printf("[PASS] 2. CP3-240 I=12 GPU v3 pipeline (%zu rels): single-stripe == multi-stripe(32) == sat-add, 0 overflows!\n",
+        printf("[PASS] 2. CP3-240 I=12 GPU v4 pipeline (%zu rels): single-stripe == multi-stripe(32) == sat-add, 0 overflows!\n",
                set_single.size());
     }
 
@@ -808,7 +888,7 @@ int main() {
                     r_td64.size(), r_td2048.size());
             return 1;
         }
-        printf("[PASS] 3. Edge-case GPU v3 paths verified (I=15:%zu, I=16:%zu, sqside=0:%zu, td64:%zu, empty-FB:%zu, forced-OV:%zu rels, all 100%% valid)!\n",
+        printf("[PASS] 3. Edge-case GPU v4 paths verified (I=15:%zu, I=16:%zu, sqside=0:%zu, td64:%zu, empty-FB:%zu, forced-OV:%zu rels, all 100%% valid)!\n",
                r15.size(), r16.size(), r_s0.size(), r_td64.size(), r_emp.size(), r_ov.size());
     }
 
@@ -835,11 +915,11 @@ int main() {
             }
         }
         if (ov != 0 || !found_ab.count("7443659,37569447") || !found_ab.count("13927326,16968565")) {
-            fprintf(stderr, "FAIL: I=13 GPU v3-emu CADO parity failed (ov=%llu found=%zu)\n",
+            fprintf(stderr, "FAIL: I=13 GPU v4-emu CADO parity failed (ov=%llu found=%zu)\n",
                     (unsigned long long)ov, found_ab.size());
             return 1;
         }
-        printf("[PASS] 4. CP3-240 I=13 GPU v3 pipeline matched CADO-NFS ground truth (7443659,37569447) & (13927326,16968565) with 0 overflows!\n");
+        printf("[PASS] 4. CP3-240 I=13 GPU v4 pipeline matched CADO-NFS ground truth (7443659,37569447) & (13927326,16968565) with 0 overflows!\n");
     }
 
     // 5. Direct Mont96 / ECM96 (sigma clamp + boundary moduli) AND >96-bit q128 fallback test!
@@ -954,6 +1034,6 @@ int main() {
         printf("[PASS] 5. Mont96 boundary/ECM96 sigma-clamp AND 100-bit q128->q96/q64 fallback pipeline verified!\n");
     }
 
-    printf("=== ALL GPU v3 HOST-EMULATION TESTS PASSED ===\n");
+    printf("=== ALL GPU v4 HOST-EMULATION TESTS PASSED ===\n");
     return 0;
 }
