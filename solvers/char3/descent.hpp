@@ -1267,14 +1267,16 @@ struct Q27FastSearch {
             for (int i = 0; i <= db; ++i) g_out[i] = B.mul27[b[i]][inv_lb];
             return db;
         }
+        if (da == 0) { g_out[0] = 0; return 0; }
         while (db >= 0) {
             if (db == 0) { g_out[0] = 0; return 0; }
             if (da < db) {
                 std::swap(da, db);
                 for (int i = 0; i <= da; ++i) std::swap(a[i], b[i]);
             }
+            if (db <= 0) { g_out[0] = 0; return 0; }
             uint8_t inv_lb = B.inv27[b[db]];
-            while (da >= db) {
+            while (da >= db && da >= 0) {
                 uint8_t co = B.mul27[a[da]][inv_lb];
                 int sh = da - db;
                 a[da] = Z;
@@ -1283,6 +1285,11 @@ struct Q27FastSearch {
                 }
                 while (da >= 0 && a[da] == Z) --da;
             }
+            if (da < 0) {
+                for (int i = 0; i <= db; ++i) g_out[i] = B.mul27[b[i]][inv_lb];
+                return db;
+            }
+            if (da == 0) { g_out[0] = 0; return 0; }
             std::swap(da, db);
             for (int i = 0; i <= 6; ++i) std::swap(a[i], b[i]);
         }
