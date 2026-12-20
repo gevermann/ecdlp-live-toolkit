@@ -166,6 +166,22 @@ jobs:
       - name: mnt6-124 unit & mocked serve tests
         run: python3 tests/test_mnt6_124.py
 
+  char3:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: build and test solvers/char3 (default)
+        run: make -C solvers/char3 all test
+      - name: build and test solvers/char3 (-DNDEBUG -Werror)
+        run: |
+          make -C solvers/char3 clean
+          make -C solvers/char3 CXXFLAGS="-O3 -DNDEBUG -std=c++20 -Wall -Wextra -Werror -pthread" all test
+
   python:
     # Pinned, not ubuntu-latest: that is now Ubuntu 26.04, and
     # actions/setup-python has no prebuilt 3.9 for it ("The version '3.9'
