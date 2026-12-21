@@ -377,7 +377,8 @@ extern "C" int mnt4_metal_sieve_4d(const int64_t *B_flat,
         if (pg[i].ell > 65535u) return -1;
     }
     if (thresh_f > 0) {
-        int lim_f = std::min(n_pf, 4096);
+        // sieve4d.metal loads up to min(n_pf, 2048) ideals into ushort ell_f[8].
+        int lim_f = std::min(n_pf, 2048);
         for (int i = 0; i < lim_f; i++) {
             if (pf[i].ell > 65535u) return -1;
         }

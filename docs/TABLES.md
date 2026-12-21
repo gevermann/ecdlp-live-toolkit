@@ -110,7 +110,7 @@ Measured over 80 random targets against the 2^26 table, 8 threads on an Apple M6
 
 *(Note: `pre.c`'s current compile-time default is `SB=16` with `DPBITS=12` for `SS=68`; override with `-DSB=32` or `-DSB=64` to reproduce the sweep above.)*
 
-`SB=32` is chosen on the **tail**, not the mean: a record is one draw, so p95 and max matter more than the average.
+In that sweep, `SB=32` was chosen over `SB=64` on the **tail**, not the mean: a record is one draw, so p95 and max matter more than the average.
 Going to 2^27 entries would cost 4.1 h of build to shave ~5 ms off the search term alone, which is noise beside the
 ~164 ms drand beacon, so 2^26 is the sensible stopping point.
 

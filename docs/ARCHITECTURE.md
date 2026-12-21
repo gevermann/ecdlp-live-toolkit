@@ -69,7 +69,7 @@ In the short-time regime ($\mu t \ll 1$), median solve time scales as $p_{50} \p
 
 - **`mnt4-126` (`solvers/mnt4_126/`):** Phase-B STNFS descent (8D LLL, GMP Bernstein smoothness, 4D special-Q sieve, CUDA/Metal Stage-5A scoring).
 - **`mnt6-124` (`solvers/mnt6_124/`):** Phase-B SexTNFS descent (CUDA 6D special-Q sieve, shared `rho_cuda.cu` batch Pollard's rho, GMP verification).
-- **`ss-128` (`solvers/ss_128/`):** Supersingular $k=2$ MOV/Tate pairing reduction and NFS solver.
+- **`ss-128` (`solvers/ss_128/`):** Supersingular $k=2$ (128-bit) Tate-pairing + $T_2(\mathbb{F}_p)$ 2D Lagrange–Gauss lift solver.
 - **`char3-97` / `char3-163` (`solvers/char3/`):** Characteristic-3 QPA + Block Wiedemann / Block CG solvers (see [solvers/char3/README.md](../solvers/char3/README.md)).
 - **`bls12-184` (`solvers/bls12_184/`):** C++20 orbit-batch + 4-step 62-bit NTT solver (see [solvers/bls12_184/README.md](../solvers/bls12_184/README.md)).
 - **`cp3-240` (`solvers/cp3_240/`):** Reusable 2D Conjugation NFS CPU/CUDA v4 siever and Colab/HF runner (see [solvers/cp3_240/README.md](../solvers/cp3_240/README.md)).

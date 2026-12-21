@@ -344,7 +344,8 @@ int main(int argc, char**argv){
     while(have<target){
       uint32_t s=0; FILE*sf=fopen(sessf,"r"); if(sf){ if(fscanf(sf,"%u",&s)!=1) s=0; fclose(sf); }
       unsigned send=getenv("PRE_SEND")?(unsigned)atoi(getenv("PRE_SEND")):SMAX; if(s>=send||s>=SMAX){ fprintf(stderr,"session range done (s=%u, end=%u)\n",s,send<SMAX?send:SMAX); break; }
-      sf=fopen(sessf,"w"); if(!sf){ perror(sessf); fclose(rf); return 2; } fprintf(sf,"%u\n",s+1); fclose(sf);
+      sf=fopen(sessf,"w");
+      if(!sf || fprintf(sf,"%u\n",s+1)<0 || fclose(sf)!=0){ if(sf) fclose(sf); perror(sessf); fclose(rf); return 2; }
       init_walks(alpha_s(s),0);
       fprintf(stderr,"session %u: %u walks, %llu/%llu so far\n",s,g.NW,(unsigned long long)have,(unsigned long long)target);
       for(;have<target;){

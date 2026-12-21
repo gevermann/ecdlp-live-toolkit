@@ -96,28 +96,38 @@ class PreServer:
             try:
                 err_path = LOGS / f'{name}.err'
                 if err_path.exists():
-                    lines = err_path.read_text(errors='replace').splitlines()
-                    err_tail = ' | '.join(lines[-3:])
+                    with open(err_path, 'rb') as ef:
+                        ef.seek(0, os.SEEK_END)
+                        sz = ef.tell()
+                        ef.seek(max(0, sz - 8192))
+                        err_tail = ' | '.join(ef.read().decode('utf-8', errors='replace').splitlines()[-3:])
             except Exception:
                 pass
             print(f'{name}: solver failed to start ready={out[0]!r} timeout={t.is_alive()} {err_tail}', flush=True)
+            self.close(stdout_busy=t.is_alive())
+
+    def _spawn(self, name, cmd, **kwargs):
+        LOGS.mkdir(parents=True, exist_ok=True)
+        self.errf = open(LOGS / f'{name}.err', 'a')
+        try:
+            self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=self.errf, text=True, **kwargs)
+            self._wait_ready(name)
+        except BaseException:
             self.close()
+            raise
 
     def __init__(self, cid):
         self.p = None
         self.errf = None
+        self._lock = threading.Lock()
         if cid == 'mnt4-126':
             script = BASE.parent / 'solvers' / 'mnt4_126' / 'solve_mnt4.py'
             table = Path(os.environ['MNT4_TABLE']) if os.environ.get('MNT4_TABLE') else (SSD_TABLES / 'mnt4_126_fb_logs.bin')
             if not (script.exists() and table.exists()): return
-            LOGS.mkdir(parents=True, exist_ok=True)
             extra = os.environ['MNT4_ARGS'].split() if os.environ.get('MNT4_ARGS') else []
             self.base = 16
-            self.errf = open(LOGS / 'mnt4_126.err', 'a')
-            self.p = subprocess.Popen([sys.executable, str(script), 'serve', '--table', str(table)] + extra,
-                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=self.errf, text=True)
-            self._wait_ready('mnt4_126')
+            self._spawn('mnt4_126', [sys.executable, str(script), 'serve', '--table', str(table)] + extra)
             return
         if cid == 'mnt6-124':
             script = BASE.parent / 'solvers' / 'mnt6_124' / 'solve_mnt6.py'
@@ -129,14 +139,9 @@ class PreServer:
                 table_dir = BASE.parent / 'data' / 'tables' / 'mnt6_124'
             if not (script.exists() and (table_dir / 'vlogs.bin').exists() and (table_dir / 'col_map.bin').exists()):
                 return
-            LOGS.mkdir(parents=True, exist_ok=True)
             extra = os.environ['MNT6_ARGS'].split() if os.environ.get('MNT6_ARGS') else []
             self.base = 16
-            self.errf = open(LOGS / 'mnt6_124.err', 'a')
-            self.p = subprocess.Popen([sys.executable, str(script), 'serve', '--table-dir', str(table_dir)] + extra,
-                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=self.errf, text=True)
-            self._wait_ready('mnt6_124')
+            self._spawn('mnt6_124', [sys.executable, str(script), 'serve', '--table-dir', str(table_dir)] + extra)
             return
         bits = cid.split('-')[1]; name = f'pre{bits}' if cid.startswith('ecdlp') else f'pre_ss{bits}'; exe = BIN / name
         override = None   # bound in both branches: nice_fn below reads it
@@ -150,26 +155,32 @@ class PreServer:
             args = override.split() if override else [str(small_threads(cid))]
             env, self.base = {}, 10
         if not (exe.exists() and table.exists()): return
-        LOGS.mkdir(parents=True, exist_ok=True)
         # Yield to the tiny curves' first milliseconds. Both heavy curves, or ss-68's un-niced
         # threads would preempt the niced threads of the curve we are #1 on.
         nice_fn = _nice10 if (cid in HEAVY and not override) else None
-        self.errf = open(LOGS / f'{name}.err', 'a')
-        self.p = subprocess.Popen([str(exe), 'serve', str(table)] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=self.errf, text=True, env={**os.environ, **env},
-                                  preexec_fn=nice_fn)
-        self._wait_ready(name)
+        self._spawn(name, [str(exe), 'serve', str(table)] + args,
+                    env={**os.environ, **env}, preexec_fn=nice_fn)
     def solve(self, x, y):
         self.p.stdin.write(f'{x:x} {y:x}\n'); self.p.stdin.flush()
         return int(self.p.stdout.readline().strip(), self.base)
-    def close(self):
-        if self.p:
-            self.p.kill()
-            self.p = None
-        if self.errf:
-            try: self.errf.close()
+    def close(self, stdout_busy=False):
+        with self._lock:
+            p, self.p = self.p, None
+            errf, self.errf = self.errf, None
+        if p:
+            try: p.kill()
+            except OSError: pass
+            try: p.wait(timeout=5)
             except Exception: pass
-            self.errf = None
+            if p.stdin:
+                try: p.stdin.close()
+                except Exception: pass
+            if p.stdout and not stdout_busy:
+                try: p.stdout.close()
+                except Exception: pass
+        if errf:
+            try: errf.close()
+            except Exception: pass
 
 def utcnow(): return datetime.now(timezone.utc)
 def midnight(day): return datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
@@ -191,7 +202,9 @@ class Run:
     def log(self, msg):
         line = f'{utcnow().strftime("%H:%M:%S.%f")[:-3]}Z  {msg}'
         with self.lock:
-            print(line, flush=True); self.logf.write(line + '\n'); self.logf.flush()
+            print(line, flush=True)
+            if not self.logf.closed:
+                self.logf.write(line + '\n'); self.logf.flush()
 
     def save(self, cid, **kw):
         # own lock (not the log lock) + atomic temp->rename so a crash mid-write can't corrupt state
@@ -475,14 +488,15 @@ def main():
     servers = {}
     paused = False
     def cleanup():
+        nonlocal cleaned
+        if cleaned: return
+        cleaned = True
         for s in servers.values(): s.close()
         if paused:
             subprocess.run(['pkill', '-CONT', '-x', 'pre80'], capture_output=True)
-        try: lockf.close()
-        except Exception: pass
     def stop(*_):
-        cleanup()
-        sys.exit(1)
+        raise SystemExit(1)
+    cleaned = False
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     try:
@@ -509,8 +523,11 @@ def main():
     finally:
         cleanup()
         if 'run' in locals() and getattr(run, 'logf', None):
-            try: run.logf.close()
-            except Exception: pass
+            with run.lock:
+                try: run.logf.close()
+                except Exception: pass
+        try: lockf.close()
+        except Exception: pass
     if run.failed:
         sys.exit(1)
 

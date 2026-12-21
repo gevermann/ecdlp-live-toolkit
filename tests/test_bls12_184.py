@@ -810,6 +810,9 @@ def _run_cpp_build_and_suites(full=False):
     p3_res = run_checked(p3_args, timeout=p3_timeout, label=p3_label)
     assert "PASS" in (p3_res.stdout + p3_res.stderr), "test_phase3_dlp output missing PASS marker"
 
+    # 4b. Phase 4 bucket-sort unit tests
+    run_checked([str(SOLVER_DIR / "test_phase4_bucket")], timeout=300, label="Stage 4d2: test_phase4_bucket")
+
     # 5. ntt_bench --suite smoke --verify
     smoke_res = run_checked(
         [str(SOLVER_DIR / "ntt_bench"), "--suite", "smoke", "--verify"],

@@ -29,7 +29,7 @@ did not build on that box.
 Usage
 -----
     python3 tools/check_tables.py                      # check ./bin + ./tables
-    python3 tools/check_tables.py --root ~/ecdlp-auto
+    python3 tools/check_tables.py --root ~/ecdlp-deploy
     python3 tools/check_tables.py --timeout 120        # slow box or a 2 GB table
     python3 tools/check_tables.py --only pre36,pre52
 
@@ -53,7 +53,7 @@ derive_q = ecdlp = None   # set by load_registries()
 def load_registries(root):
     """Import derive_q and ecdlp from the repo's runner/, or from a flat deployment root.
 
-    A deployed box keeps them beside daily.py (~/ecdlp-auto/derive_q.py), not under
+    A deployed box keeps them beside daily.py (~/ecdlp-deploy/derive_q.py), not under
     runner/, so this tool has to work with either layout.
     """
     global derive_q, ecdlp
@@ -76,7 +76,7 @@ SIGNATURE = (
 )
 
 # Solvers that are not a plain `serve <table> [threads]` CPU binary: they need a GPU,
-# an external table path, or extra args. Skipped unless named with --only.
+# an external table path, or extra args. Always skipped (run '<name> selftest' directly).
 NON_CPU = {"pre80", "pre96"}
 
 
@@ -194,7 +194,8 @@ def main():
         if cid is None:
             continue
         if name in NON_CPU:
-            print(f"  {name:<10} SKIP  not a plain CPU serve binary (run '{name} selftest' directly)")
+            hint = f"{name} selftest <table>" if name == "pre80" else f"{name} selftest"
+            print(f"  {name:<10} SKIP  not a plain CPU serve binary (run '{hint}' directly)")
             continue
         table = tabdir / f"{name}.bin"
         if not exe.is_file():

@@ -193,11 +193,15 @@ static void init_sp_primes() {
     is_p[0] = is_p[1] = 0;
     for (u32 i = 2; i * i <= LIM; i++)
         if (is_p[i]) for (u32 j = i * i; j <= LIM; j += i) is_p[j] = 0;
+    std::vector<u32> sp_p;
+    std::vector<float> sp_l;
     for (u32 p = 2; p <= LIM; p++) {
         if (!is_p[p]) continue;
-        g_sp_primes.push_back(p);
-        g_sp_log2.push_back(std::log2f((float)p));
+        sp_p.push_back(p);
+        sp_l.push_back(std::log2f((float)p));
     }
+    g_sp_primes.swap(sp_p);
+    g_sp_log2.swap(sp_l);
     });
 }
 
@@ -710,6 +714,7 @@ static std::once_flag g_sieve_once;
 
 extern "C" void mnt4_sieve_init(u32 max_p) {
     std::call_once(g_sieve_once, [max_p]() {
+    std::vector<IdealSieve> sg, sf;
     std::vector<u8> is_p(max_p + 1, 1);
     is_p[0] = is_p[1] = 0;
     for (u32 i = 2; (u64)i * i <= max_p; i++)
@@ -733,8 +738,8 @@ extern "C" void mnt4_sieve_init(u32 max_p) {
             u64 rhs_g = ((u64)mod_pos32(X_PARAM, ell) * tl) % ell;
             i64 rg = sqrt_mod64(rhs_g, ell);
             if (rg > 0) {
-                g_small_g.push_back({ell, wl, (u32)rg, lg, 0});
-                g_small_g.push_back({ell, wl, (u32)(ell - (u32)rg), lg, 0});
+                sg.push_back({ell, wl, (u32)rg, lg, 0});
+                sg.push_back({ell, wl, (u32)(ell - (u32)rg), lg, 0});
             }
             // f-side: rx^4 + tl*rx^2 + tl^2 = 0 -> (rx^2)^2 + tl*(rx^2) + tl^2 = 0 -> disc = -3*tl^2
             u64 neg3 = (ell - 3 % ell) % ell;
@@ -745,13 +750,15 @@ extern "C" void mnt4_sieve_init(u32 max_p) {
                     u64 y = (((num * inv2) % ell) * tl) % ell;
                     i64 rf = sqrt_mod64(y, ell);
                     if (rf > 0) {
-                        g_small_f.push_back({ell, wl, (u32)rf, lg, 1});
-                        g_small_f.push_back({ell, wl, (u32)(ell - (u32)rf), lg, 1});
+                        sf.push_back({ell, wl, (u32)rf, lg, 1});
+                        sf.push_back({ell, wl, (u32)(ell - (u32)rf), lg, 1});
                     }
                 }
             }
         }
     }
+    g_small_g.swap(sg);
+    g_small_f.swap(sf);
     });
 }
 

@@ -19,4 +19,4 @@ make -C solvers/cp3_240 init-split     # optional GMP/OpenMP initial-splitting h
 - Keep `cp3_240.poly` unchanged for all archived HF and local shards.
 - Keep HF path bucketing (`<hf_subdir>/q{bucket_m:04d}m/`), `sieved_q_ranges.json`, both legacy and `I`-tagged `.rels.gz` filename patterns, canonical CADO relation lines, and `CP3FB02`/`CP3FB03`/`CP3FB04` binary log headers backward compatible.
 - `colab_g4_supervisor.py:BUNDLE_FILES` lists the exact files staged to Colab VMs; update it if splitting headers.
-- Keep `OV_COARSE` in `las_gpu.cu`'s stderr summary line in sync with `sieve_gpu_hf.py:_OV_COUNTS_RE`.
+- Keep all 10 overflow fields (`coarse=` ... `tasks=`) in `las_gpu.cu`'s stderr summary line in sync with `sieve_gpu_hf.py:_OV_COUNTS_RE`.

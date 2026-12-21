@@ -2,7 +2,7 @@
 """100% offline end-to-end solve tests using a real historical ecdlp.live round.
 
 No network access and no submissions. Exercises:
-  1. drand beacon randomness check + RFC 9380 Q derivation (all 8 curves, cross-checking
+  1. drand beacon randomness check + RFC 9380 Q derivation (all 12 curves, cross-checking
      derive_q.py vs submit_bn96.py and verifying against known historical round 34685812 keys)
   2. Pure-Python BSGS solve on real historical ecdlp-36 and ss-36 targets
   3. Compiled C precomputed-table build + serve (solvers/small/pre.c) on ecdlp-36 & ss-36

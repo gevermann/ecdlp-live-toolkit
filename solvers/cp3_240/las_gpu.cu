@@ -862,6 +862,13 @@ __global__ __launch_bounds__(128, 4) void k_cofac_split64(
 // Kernel 4c96_pm1: 2x-parallel 3-limb Mont96 P-1 (method 0) & Williams P+1 (method 1)!
 // Zero host sync before ECM96 waves; writes g_small directly into d_ecm_fac[t_idx]!
 // ============================================================================
+// Monotonic 0->nonzero relaxed GPU-scope load matching atomicCAS writes (avoids mixed-atomicity UB).
+__device__ __forceinline__ unsigned long long load_ecm_fac_relaxed(const unsigned long long *ptr) {
+    unsigned long long val;
+    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
 __global__ __launch_bounds__(128, 4) void k_cofac_pm1_pp1_96_wave(
     const DeviceCofacTask *__restrict__ d_tasks,
     const u32 *__restrict__ d_in_q, u32 n_in,
@@ -873,7 +880,7 @@ __global__ __launch_bounds__(128, 4) void k_cofac_pm1_pp1_96_wave(
 
     u32 t_idx = (u32)(gid % (u64)n_in);
     int method = (int)(gid / (u64)n_in);
-    if (*(volatile const unsigned long long *)&d_ecm_fac[t_idx] != 0ULL) return;
+    if (load_ecm_fac_relaxed(&d_ecm_fac[t_idx]) != 0ULL) return;
 
     const DeviceCofacTask &tk = d_tasks[d_in_q[t_idx]];
     const u128 cur = tk.rem[tk.active_side];
@@ -900,7 +907,7 @@ __global__ __launch_bounds__(128, 4) void k_cofac_ecm96_wave(
 
     u32 t_idx = (u32)(gid % (u64)n_in);
     int ci = wave_start + (int)(gid / (u64)n_in);
-    if (*(volatile const unsigned long long *)&d_ecm_fac[t_idx] != 0ULL) return;
+    if (load_ecm_fac_relaxed(&d_ecm_fac[t_idx]) != 0ULL) return;
 
     const DeviceCofacTask &tk = d_tasks[d_in_q[t_idx]];
     const int s = (int)tk.active_side;
@@ -971,7 +978,7 @@ __global__ __launch_bounds__(128, 3) void k_cofac_ecm128_wave(
 
     u32 t_idx = (u32)(gid % (u64)n_ecm);
     int ci = wave_start + (int)(gid / (u64)n_ecm);
-    if (*(volatile const unsigned long long *)&d_ecm_fac[t_idx] != 0ULL) return;
+    if (load_ecm_fac_relaxed(&d_ecm_fac[t_idx]) != 0ULL) return;
 
     const u32 task_id = d_ecm_q[t_idx];
     const DeviceCofacTask &tk = d_tasks[task_id];

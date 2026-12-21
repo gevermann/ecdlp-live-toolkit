@@ -1179,7 +1179,7 @@ static int process_files(const opts *o, int first, int mode, const w109_pt *Q, u
       fprintf(stderr, "dpserver109: %s: node %3u: %llu ok, %llu BAD%s\n", what, node,
               (unsigned long long)good[node], (unsigned long long)bad[node],
               bad[node] ? "   <-- investigate this node (GPU fault / wrong Q, seed, dpb or build)" : "");
-  free(buf); free(recs); free(ok); free(lg);
+  free(buf); free(obuf); free(recs); free(ok); free(lg);
   *tot_good = ngood; *tot_bad = nbad;
   return rc;
 }

@@ -1,6 +1,8 @@
+CC           ?= cc
 CXX          ?= c++
 NVCC         ?= nvcc
 SM           ?= 89
+UNAME_S      := $(shell uname -s)
 UNAME_M      := $(shell uname -m)
 ifneq (,$(filter arm64 aarch64,$(UNAME_M)))
 ARCH_FLAGS   ?= -mcpu=native
@@ -10,6 +12,11 @@ endif
 CXXFLAGS     ?= -O3 $(ARCH_FLAGS) -std=c++20 -pthread -Wall -Wextra -Werror
 EMU_CXXFLAGS ?= -O3 -std=c++17 -pthread -Wall -Wextra -Werror
 NVCCFLAGS    ?= -O3 -std=c++17 -arch=sm_$(SM) --use_fast_math -Xcompiler "-pthread -Wall -Wextra"
+ifeq ($(UNAME_S),Darwin)
+GMP_OMP_FLAGS ?= -Xpreprocessor -fopenmp -I/opt/homebrew/include -I/opt/homebrew/opt/libomp/include -L/opt/homebrew/lib -L/opt/homebrew/opt/libomp/lib -lomp -lgmp -lm
+else
+GMP_OMP_FLAGS ?= -fopenmp -lgmp -lm
+endif
 
 .PHONY: all clean test test-gpu-emu gpu init-split
 
@@ -25,7 +32,7 @@ test_gpu_emu: test_gpu_emu.cpp las_gpu_kernels.h las_common.h
 	$(CXX) $(EMU_CXXFLAGS) test_gpu_emu.cpp -o test_gpu_emu
 
 init_split_sieve: init_split_sieve.c
-	cc -O3 -fopenmp init_split_sieve.c -lgmp -lm -o init_split_sieve
+	$(CC) -O3 init_split_sieve.c $(GMP_OMP_FLAGS) -o init_split_sieve
 
 init-split: init_split_sieve
 

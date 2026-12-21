@@ -221,7 +221,11 @@ int main(void) {
     mpz_t c[7];
     for (int i = 0; i < 7; i++) {
         mpz_init(c[i]);
-        if (gmp_scanf("%Zd", c[i]) != 1) { fprintf(stderr, "bad coeff %d\n", i); return 2; }
+        if (gmp_scanf("%Zd", c[i]) != 1) {
+            fprintf(stderr, "bad coeff %d\n", i);
+            for (int j = 0; j <= i; j++) mpz_clear(c[j]);
+            return 2;
+        }
     }
     /* Sieve primes up to max(B1, 30000) */
     uint32_t PMAX = (B1 > 30000 ? B1 : 30000);
@@ -271,7 +275,12 @@ int main(void) {
                 val = (val * r + cm[1]) % p;
                 val = (val * r + cm[0]) % p;
                 if (val == 0) {
-                    if (nloc == cap) { cap *= 2; local = realloc(local, cap * sizeof(RootEntry)); }
+                    if (nloc == cap) {
+                        cap *= 2;
+                        RootEntry *tmp = realloc(local, cap * sizeof(RootEntry));
+                        if (!tmp) { fprintf(stderr, "out of memory\n"); abort(); }
+                        local = tmp;
+                    }
                     local[nloc++] = (RootEntry){p, r, lp};
                 }
             }
@@ -280,7 +289,9 @@ int main(void) {
         {
             if (nroots + nloc > roots_cap) {
                 while (nroots + nloc > roots_cap) roots_cap *= 2;
-                roots = realloc(roots, roots_cap * sizeof(RootEntry));
+                RootEntry *tmp = realloc(roots, roots_cap * sizeof(RootEntry));
+                if (!tmp) { fprintf(stderr, "out of memory\n"); abort(); }
+                roots = tmp;
             }
             memcpy(roots + nroots, local, nloc * sizeof(RootEntry));
             nroots += nloc;

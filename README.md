@@ -10,7 +10,7 @@ Open-source low-latency runners, `drand` GossipSub beacon ingestion, and CUDA / 
 
 ## Results on `ecdlp.live`
 
-The best live results below come from the public leaderboard (`ecdlp.live/api/leaderboard`) **as of 2026-12-12**. Rankings change daily, so open `docs/hall_of_fame_all.html` for the current standings. "Offline" numbers come from local benchmarks and self-tests on synthetic keys. They leave out beacon fetch, key derivation and network time, so they are not live solve times.
+The best live results below come from the public leaderboard (`ecdlp.live/api/leaderboard`) **as of 2026-12-12** for the original rows (later additions noted inline). Rankings change daily, so open `docs/hall_of_fame_all.html` for the current standings. "Offline" numbers come from local benchmarks and self-tests on synthetic keys. They leave out beacon fetch, key derivation and network time, so they are not live solve times.
 
 | Curve | Backend in this repo | Precomputed table | Offline benchmark / self-test | Best live result (rank as of 2026-12-12) |
 |---|---|---|---|---|
@@ -24,7 +24,6 @@ The best live results below come from the public leaderboard (`ecdlp.live/api/le
 | **`ecdlp-96`** | CUDA (`pre96.cu`) | `5.7 GiB` (`~765M` DPs) | `hosttest96` passes (field, EC, walk, 64/64 end-to-end solves) | `1,668 s` wall (all-time #6 of 13) |
 | **`bn-96`** (6-fold GLV) | CUDA (`bn96/src/rho109.cu`, `-DW109_R96`) + `dpserver109` + `submit_bn96.py` | `22.4 GiB` (`1.0B` DPs) | — | **`217.7 s`** wall (all-time #1) |
 | **`mnt4-126`** (Phase-B STNFS) | CPU C++20 + GMP Bernstein + Apple Metal GPU (`solvers/mnt4_126/`) | `84.2 MB` (`2.63M` ideals, fetched via `fetch_table.py`, growable via `enrich_table.py`) | **`400k` full `2^24` Bernstein norms/s** on M6 CPU (`2–10 s` Stage 5A for `<= 2^40`); `880k` GPU combos/s Metal scorer (`--metal`); end-to-end `d * G == Q` verified on round `34743412` | Verified offline (`d * G == Q`) |
-
 | **`mnt6-124`** (Phase-B SexTNFS) | CPU C++20 + GMP + CUDA 6D special-Q (`solvers/mnt6_124/`) | `vlogs.bin` + `col_map.bin` (~1.07 GB, fetched via `fetch_table.py`) | `tests/test_mnt6_124.py` & `solve_mnt6.py selftest` pass | Supported by `daily.py` |
 | **`char3-97` / `char3-163`** | C++20 QPA / Block Wiedemann (`solvers/char3/`) | Precomputed FB + `.glog` (`fb_char3_*.bin`) | See [solvers/char3/README.md](solvers/char3/README.md) | Solved live (see leaderboard) |
 | **`bls12-184`** | C++20 orbit-batch + 4-step 62-bit NTT (`solvers/bls12_184/`) | — | `tests/test_bls12_184.py --quick` passes | R&D / benchmark |
@@ -61,7 +60,7 @@ ecdlp-live-toolkit/
 │   ├── eccp109/             # 109-bit CUDA walker, dpserver, and 1 GiB Blocked Bloom Filter
 │   ├── mnt4_126/            # Clean-room MIT Phase-B STNFS descent solver (8D LLL + GMP Bernstein + 4D sieve)
 │   ├── mnt6_124/            # Clean-room MIT Phase-B SexTNFS descent solver (CUDA 6D special-Q + GMP)
-│   ├── ss_128/              # Supersingular k=2 (128-bit) MOV/Tate NFS solver
+│   ├── ss_128/              # Supersingular k=2 (128-bit) Tate-pairing + T_2(F_p) 2D Lagrange-Gauss lift solver
 │   ├── char3/               # Characteristic-3 (char3-97, char3-163) QPA + Block Wiedemann solvers
 │   ├── bls12_184/           # C++20 orbit-batch + 4-step 62-bit NTT solver
 │   ├── cp3_240/             # Reusable 2D Conjugation NFS CPU/CUDA siever & Colab/HF runner
@@ -70,7 +69,7 @@ ecdlp-live-toolkit/
 │   ├── test_e2e_offline.py  # 100% offline CPU end-to-end solve test (archived round 34685812 + Certicom 109-bit)
 │   ├── test_table_lineage.py# Regression test for pre.c DPBITS/lineage startup self-check
 │   ├── test_mnt6_124.py     # MNT6-124 unit & mocked serve tests
-│   ├── test_cuda_parity.py  # Stage-5A CUDA/host parity tests
+│   ├── test_cuda_parity.py  # MNT4-126 CPU/CUDA parity & fast-cancellation smoke tests
 │   ├── test_bls12_184.py    # BLS12-184 acceptance & C++20 tests
 │   ├── test_cp3_240.py      # CP3-240 algebra, relation analysis & solver tests
 │   └── test_cuda_e2e.sh     # End-to-end CUDA compile + fieldtest + selftest across GPU solvers

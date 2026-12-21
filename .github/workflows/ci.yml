@@ -197,6 +197,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: ss512-trapdoor unit tests
         run: python3 -m unittest discover -s solvers/ss512_trapdoor -v
+      - name: runner lifecycle & check_tables tests
+        run: python3 -m unittest tests/test_runner_lifecycle.py -v
 
   python:
     # Pinned, not ubuntu-latest: that is now Ubuntu 26.04, and
@@ -216,10 +218,9 @@ jobs:
         run: |
           cd runner && python -c "import daily, fastpath, derive_q, ecdlp, drand_sweep"
       # Error-class rules only: syntax, undefined names, bad f-strings.
-      # Clean today. F401 is left out: it flags two unused imports in
-      # solve_mnt4.py and test_e2e_offline.py, and solve_mnt4.py is being
-      # actively edited. ruff is pip-installed rather than run through
-      # astral-sh/ruff-action, which publishes no floating v4 tag.
+      # Clean today. F401 is left out: it flags unused imports in solve_mnt4.py,
+      # which is being actively edited. ruff is pip-installed rather than run
+      # through astral-sh/ruff-action, which publishes no floating v4 tag.
       - name: ruff (error-class rules)
         run: |
           python -m pip install --quiet ruff

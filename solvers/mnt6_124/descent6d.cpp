@@ -366,6 +366,7 @@ extern "C" int mnt6_table_load(const char *table_dir) {
         g_tbl.htab[slot] = i;
         inserted++;
     }
+    g_tbl.n_known = inserted;
     g_tbl.loaded = true;
     build_known_ell_from_table();
     g_tbl.known.clear();

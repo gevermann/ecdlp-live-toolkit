@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cerrno>
 #include <cstdint>
@@ -458,6 +459,12 @@ inline std::vector<CollisionHit> scan_bucket_collisions(
     constexpr size_t kMaxBucketBufElems = (size_t(64) << 20) / sizeof(Hash9);
     const size_t capped_buf_elems = std::min<size_t>(
         safe_buf_elems, std::max<size_t>(1, kMaxBucketBufElems / runs.size()));
+    if (capped_buf_elems < 64) {
+        std::fprintf(stderr,
+                     "[bucket_sort] warning: %zu runs lowers per-run read buffer to %zu elems "
+                     "(consider increasing merge passes)\n",
+                     runs.size(), capped_buf_elems);
+    }
     for (auto& cur : runs) {
         cur.buf.resize(std::min<size_t>(cur.remaining, capped_buf_elems));
     }
