@@ -35,6 +35,7 @@ struct Hash9 {
     uint8_t b[9];
 
     static Hash9 from_lo_hi(uint64_t lo, uint8_t hi8) noexcept {
+        static_assert(std::endian::native == std::endian::little, "Hash9 assumes little-endian");
         Hash9 h{};
         std::memcpy(h.b, &lo, 8);
         h.b[8] = hi8;
@@ -456,7 +457,7 @@ inline std::vector<CollisionHit> scan_bucket_collisions(
     // Cap total per-bucket read buffer to 64 MiB even with thousands of runs.
     constexpr size_t kMaxBucketBufElems = (size_t(64) << 20) / sizeof(Hash9);
     const size_t capped_buf_elems = std::min<size_t>(
-        safe_buf_elems, std::max<size_t>(256, kMaxBucketBufElems / runs.size()));
+        safe_buf_elems, std::max<size_t>(1, kMaxBucketBufElems / runs.size()));
     for (auto& cur : runs) {
         cur.buf.resize(std::min<size_t>(cur.remaining, capped_buf_elems));
     }

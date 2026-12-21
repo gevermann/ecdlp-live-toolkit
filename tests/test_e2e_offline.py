@@ -15,7 +15,6 @@ Run from the repository root:
   python3 tests/test_e2e_offline.py
 """
 import hashlib
-import os
 import subprocess
 import sys
 import tempfile

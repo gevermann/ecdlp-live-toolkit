@@ -48,7 +48,7 @@ static int stage_meta(const char *in_path, const char *out_path, uint32_t dpb_ol
                       char *tmp_meta, size_t tmp_sz, char *out_meta, size_t out_sz, int *has_meta) {
   *has_meta = 0;
   char in_meta[4112];
-  int n = snprintf(in_meta, sizeof(in_meta), "%s.meta", in_path);
+  int n = snprintf(in_meta, sizeof(in_meta), "%s.manifest", in_path);
   if (n < 0 || (size_t)n >= sizeof(in_meta)) { fprintf(stderr, "dp_rebase: path too long\n"); return -1; }
   FILE *fi = fopen(in_meta, "r");
   if (!fi) {
@@ -56,9 +56,9 @@ static int stage_meta(const char *in_path, const char *out_path, uint32_t dpb_ol
     perror(in_meta);
     return -1;
   }
-  n = snprintf(out_meta, out_sz, "%s.meta", out_path);
+  n = snprintf(out_meta, out_sz, "%s.manifest", out_path);
   if (n < 0 || (size_t)n >= out_sz) { fprintf(stderr, "dp_rebase: path too long\n"); fclose(fi); return -1; }
-  n = snprintf(tmp_meta, tmp_sz, "%s.meta.tmp.%ld", out_path, (long)getpid());
+  n = snprintf(tmp_meta, tmp_sz, "%s.manifest.tmp.%ld", out_path, (long)getpid());
   if (n < 0 || (size_t)n >= tmp_sz) { fprintf(stderr, "dp_rebase: path too long\n"); fclose(fi); return -1; }
   FILE *fo = fopen(tmp_meta, "w");
   if (!fo) { perror(tmp_meta); fclose(fi); return -1; }
@@ -132,7 +132,8 @@ static int rebase_file(const char *in_path, const char *out_path, uint32_t dpb_o
     return -1;
   }
 
-  const uint64_t mask_new = dp_mask(dpb_new);
+  const uint32_t delta = dpb_new - dpb_old;
+  const uint64_t mask_delta = dp_mask(delta);
   const size_t cap_recs = (1 << 22) / rsz;
   uint64_t n_in = 0, n_kept = 0;
   size_t wpos = 0;
@@ -144,8 +145,10 @@ static int rebase_file(const char *in_path, const char *out_path, uint32_t dpb_o
     for (size_t i = 0; i < got; i++) {
       uint64_t key = 0;
       memcpy(&key, rbuf + i * rsz, 8);
-      if ((key & mask_new) == 0ULL) {
+      if ((key & mask_delta) == 0ULL) {
+        uint64_t key_new = key >> delta;
         memcpy(wbuf + wpos * rsz, rbuf + i * rsz, rsz);
+        memcpy(wbuf + wpos * rsz, &key_new, 8);
         wpos++;
         n_kept++;
         if (wpos == cap_recs) {
@@ -199,31 +202,46 @@ static int rebase_file(const char *in_path, const char *out_path, uint32_t dpb_o
 static int selftest(void) {
   const char *fin = "/tmp/dp_rebase_test_in.dp";
   const char *fout = "/tmp/dp_rebase_test_out.dp";
-  const char *fmeta = "/tmp/dp_rebase_test_in.dp.meta";
-  const char *fmeta_out = "/tmp/dp_rebase_test_out.dp.meta";
+  const char *fmeta = "/tmp/dp_rebase_test_in.dp.manifest";
+  const char *fmeta_out = "/tmp/dp_rebase_test_out.dp.manifest";
   FILE *fp = fopen(fin, "wb");
   if (!fp) { perror(fin); return 1; }
   uint8_t rec[32];
   uint64_t expected_kept = 0;
   for (uint64_t i = 0; i < 64; i++) {
     memset(rec, (int)(i & 0xFF), sizeof(rec));
-    uint64_t key = i << 22; /* all satisfy dpb=22; half satisfy dpb=23; quarter satisfy dpb=24 */
+    /* w109_key stores (xm >> dpb_old), so low 2 bits decide dpb=22 -> 24 survivability. */
+    uint64_t key = i;
     memcpy(rec, &key, 8);
-    if ((key & dp_mask(24)) == 0) expected_kept++;
+    if ((key & dp_mask(2)) == 0) expected_kept++;
     if (fwrite(rec, 1, 32, fp) != 32) { fclose(fp); return 1; }
   }
   fclose(fp);
   FILE *fm = fopen(fmeta, "w");
   if (!fm) return 1;
-  fprintf(fm, "table=1\nseed=0x1234\ndpb=22\ndigest=deadbeef\n");
+  fprintf(fm, "table_mode=1\nseed=0x1234\ndpb=22\nstep_digest=deadbeef\n");
   fclose(fm);
 
   uint64_t n_in = 0, n_kept = 0;
   int rc = rebase_file(fin, fout, 22, 24, &n_in, &n_kept);
+  int bad_key = 0;
+  if (rc == 0) {
+    FILE *fo = fopen(fout, "rb");
+    if (!fo) bad_key = 1;
+    else {
+      for (uint64_t idx = 0; idx < n_kept; idx++) {
+        uint64_t kout = 0;
+        if (fread(rec, 1, 32, fo) != 32) { bad_key = 1; break; }
+        memcpy(&kout, rec, 8);
+        if (kout != idx) { bad_key = 1; break; }
+      }
+      fclose(fo);
+    }
+  }
   unlink(fin); unlink(fmeta); unlink(fout); unlink(fmeta_out);
-  if (rc != 0 || n_in != 64 || n_kept != expected_kept) {
-    fprintf(stderr, "dp_rebase selftest FAIL: rc=%d n_in=%llu n_kept=%llu expected=%llu\n",
-            rc, (unsigned long long)n_in, (unsigned long long)n_kept, (unsigned long long)expected_kept);
+  if (rc != 0 || bad_key || n_in != 64 || n_kept != expected_kept) {
+    fprintf(stderr, "dp_rebase selftest FAIL: rc=%d bad_key=%d n_in=%llu n_kept=%llu expected=%llu\n",
+            rc, bad_key, (unsigned long long)n_in, (unsigned long long)n_kept, (unsigned long long)expected_kept);
     return 1;
   }
   printf("[PASS] dp_rebase selftest: 64 -> %llu records (dpb 22 -> 24)\n", (unsigned long long)n_kept);

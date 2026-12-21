@@ -193,8 +193,8 @@ def main():
         exe, cid = bindir / name, curve_of(name)
         if cid is None:
             continue
-        if name in NON_CPU and not only:
-            print(f"  {name:<10} SKIP  not a plain CPU serve binary (use --only {name})")
+        if name in NON_CPU:
+            print(f"  {name:<10} SKIP  not a plain CPU serve binary (run '{name} selftest' directly)")
             continue
         table = tabdir / f"{name}.bin"
         if not exe.is_file():

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Early excess & LPB-window progress estimator for CP3-240 autom3.2g shards.
 
+DEPRECATED: Superseded by analyze_rels.py (which handles both legacy and I-tagged
+shard names, Taken: lines, and non-Galois shards cleanly). Kept for historical reference.
+
 Samples canonical autom3.2g .rels.gz shards (each represents 3 emitted relations),
 measures per-(lpb0, lpb1) retention rates (e.g. 29/30, 30/31, 31/32), and estimates
 both raw emitted relations and proximity to purge closure at each LPB window.

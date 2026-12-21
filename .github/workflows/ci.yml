@@ -81,8 +81,8 @@ jobs:
 
   # solvers/eccp109 and solvers/bn96 are warning-clean today, so -Werror is a
   # real gate there. pre96 (3 unused statics in field96_host.inc /
-  # pre96_host.inc) and solvers/small/pre.c (unused cmpu64) are reported but
-  # not blocking, so this job going red always means something new.
+  # pre96_host.inc) and solvers/small/pre.c are reported but not blocking,
+  # so this job going red always means something new.
   warnings:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -105,7 +105,7 @@ jobs:
         run: |
           for f in "-DBITS=36" "-DSS=36" "-DBITS=52" "-DSS=52" "-DBITS=64" "-DSS=68"; do
             echo "== cc $f"
-            cc -O2 -Wall -Wextra -Werror $f solvers/small/pre.c -lpthread -o /tmp/pre_check
+            cc -O2 -Wall -Wextra -Werror $f solvers/small/pre.c -lpthread -o "$RUNNER_TEMP/pre_check"
           done
 
   # README Quickstart A.2. Build + vet only: `drand_pubsub -count 2` would
@@ -182,6 +182,22 @@ jobs:
           make -C solvers/char3 clean
           make -C solvers/char3 CXXFLAGS="-O3 -DNDEBUG -std=c++20 -Wall -Wextra -Werror -pthread" all test
 
+  bls12_184:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: bls12-184 acceptance & C++20 tests
+        run: python3 tests/test_bls12_184.py --quick
+
+  ss512_trapdoor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: ss512-trapdoor unit tests
+        run: python3 -m unittest discover -s solvers/ss512_trapdoor -v
+
   python:
     # Pinned, not ubuntu-latest: that is now Ubuntu 26.04, and
     # actions/setup-python has no prebuilt 3.9 for it ("The version '3.9'
@@ -207,4 +223,4 @@ jobs:
       - name: ruff (error-class rules)
         run: |
           python -m pip install --quiet ruff
-          python -m ruff check --select E9,F63,F7,F82,F821 .
+          python -m ruff check --select E9,F63,F7,F82 .

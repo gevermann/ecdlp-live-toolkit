@@ -43,7 +43,7 @@ if [[ -z "$POLY" || -z "$Q0" || -z "$Q1" || -z "$OUT_PREFIX" ]]; then
     exit 1
 fi
 if [[ ! -x "$LAS_GPU" || ! -x "$LAS_CPU" ]]; then
-    echo "Error: build both las_gpu and las_cpu first (make -C solvers/cp3_240 all)" >&2
+    echo "Error: build both las_gpu and las_cpu first (make -C solvers/cp3_240 all gpu)" >&2
     exit 1
 fi
 

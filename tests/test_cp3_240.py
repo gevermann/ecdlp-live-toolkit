@@ -68,7 +68,7 @@ def test_load_cado_logs_reconstructlog_text_format(tmp_path):
     assert tbl["added_column"] == 12345
     assert tbl["bad_ideals"] == [67890]
 
-    # Binary CP3FB02 round-trip preserves r_val == -1 ("rat"), added_column, and bad_ideals
+    # Binary CP3FB03 round-trip preserves r_val == -1 ("rat"), added_column, and bad_ideals
     bin_path = tmp_path / "cp3_240.bin"
     s3.save_binary_logs(tbl, bin_path)
     tbl2 = s3.load_cado_logs(bin_path)

@@ -88,6 +88,7 @@ static size_t g_pg_cap = 0;
 static size_t g_pf_cap = 0;
 static size_t g_s4d_out_cap = 0;
 static std::mutex g_s4d_mtx;
+static std::mutex g_score_mtx;
 static uint32_t g_n_primes = 0;
 static uint32_t g_n_combos = 0;
 static bool g_metal_tried = false;
@@ -265,6 +266,7 @@ extern "C" int mnt4_metal_available() {
 extern "C" int mnt4_metal_score(const int64_t *in_vecs, int n_vecs, float max_rem,
                                 int max_out, int64_t *out_vecs) {
     if (!g_metal_ok || n_vecs <= 0 || max_out <= 0) return 0;
+    std::lock_guard<std::mutex> lock(g_score_mtx);
     @autoreleasepool {
         size_t need_in = (size_t)n_vecs * 9 * sizeof(int64_t);
         if (need_in > g_in_cap) {
@@ -314,6 +316,7 @@ extern "C" int mnt4_metal_score(const int64_t *in_vecs, int n_vecs, float max_re
 extern "C" int mnt4_metal_enum_score(const int64_t *bases_in, int n_bases, float max_nb,
                                      float max_rem, int max_out, int64_t *out_vecs) {
     if (!g_metal_ok || !g_pso_enum || n_bases <= 0 || max_out <= 0) return 0;
+    std::lock_guard<std::mutex> lock(g_score_mtx);
     @autoreleasepool {
         size_t need_b = (size_t)n_bases * 49 * sizeof(int64_t);
         if (need_b > g_bases_cap) {
@@ -370,6 +373,15 @@ extern "C" int mnt4_metal_sieve_4d(const int64_t *B_flat,
     if (!g_metal_ok || !g_pso_sieve4d || max_out <= 0) return -1;
     int L0 = 2 * H0;
     if (L0 <= 0 || L0 > 1024 || n_pg <= 0 || n_pg > 4096 || H2 <= 0 || H3 <= 0) return -1;
+    for (int i = 0; i < n_pg; i++) {
+        if (pg[i].ell > 65535u) return -1;
+    }
+    if (thresh_f > 0) {
+        int lim_f = std::min(n_pf, 4096);
+        for (int i = 0; i < lim_f; i++) {
+            if (pf[i].ell > 65535u) return -1;
+        }
+    }
     std::lock_guard<std::mutex> lock(g_s4d_mtx);
     @autoreleasepool {
         size_t need_pg = (size_t)n_pg * sizeof(ProjIdealGPUHost);

@@ -98,7 +98,13 @@ func resolveDNSAddrs(ctx context.Context, hosts []string) []peer.AddrInfo {
 	var out []peer.AddrInfo
 	seen := map[peer.ID]bool{}
 	for _, h := range hosts {
-		txts, err := net.DefaultResolver.LookupTXT(ctx, "_dnsaddr."+h)
+		h = strings.TrimSpace(h)
+		if h == "" {
+			continue
+		}
+		dctx, dcancel := context.WithTimeout(ctx, 5*time.Second)
+		txts, err := net.DefaultResolver.LookupTXT(dctx, "_dnsaddr."+h)
+		dcancel()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[pubsub] TXT _dnsaddr.%s err: %v\n", h, err)
 			continue
@@ -244,6 +250,13 @@ func main() {
 			continue
 		}
 		seenRound[rnd] = true
+		if len(seenRound) > 256 {
+			for k := range seenRound {
+				if k+128 < rnd {
+					delete(seenRound, k)
+				}
+			}
+		}
 		hsum := sha256.Sum256(sig)
 		t0 := quicknetGenesis + int64(rnd-1)*quicknetPeriod
 		offMs := float64(rx.UnixNano()-t0*1e9) / 1e6

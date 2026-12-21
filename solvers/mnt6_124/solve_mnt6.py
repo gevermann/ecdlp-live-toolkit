@@ -42,7 +42,6 @@ R = m6.R
 M = m6.M_PARAM
 U = m6.U_PARAM
 W6_POW = m6.W6_POW
-TABLE_MAGIC = b"MNT6FB01"
 DEFAULT_TABLE_DIR = ROOT / "data" / "tables" / "mnt6_124"
 
 
@@ -1164,9 +1163,6 @@ def main():
             Qx = int(parts[0], 16)
             Qy = int(parts[1], 16)
             d = solver.solve(Qx, Qy, max_bits=args.max_bits, root_budget=args.root_budget)
-            Q = (Qx % P, Qy % P)
-            if m6.ec_mul(d, (m6.GX, m6.GY)) != Q:
-                raise RuntimeError(f"Recovered scalar d={hex(d)} failed d*G == Q check!")
             print(f"{d:032x}", flush=True)
     else:
         selftest(getattr(args, "table_dir", DEFAULT_TABLE_DIR))

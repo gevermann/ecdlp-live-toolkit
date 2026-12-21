@@ -1,8 +1,8 @@
 # Self-contained C++20 BLS12-184 orbit-batch solver & 4-step 62-bit NTT benchmark
-UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
 CXX ?= c++
 
-ifeq ($(UNAME_S),Darwin)
+ifneq ($(filter arm64 aarch64,$(UNAME_M)),)
   ARCHFLAGS ?= -mcpu=native
 else
   ARCHFLAGS ?= -march=native

@@ -227,6 +227,7 @@ int main(void) {
     uint32_t PMAX = (B1 > 30000 ? B1 : 30000);
     uint8_t *is_comp = calloc(PMAX + 1, 1);
     uint32_t *primes = malloc((PMAX / 4 + 1024) * sizeof(uint32_t));
+    if (!is_comp || !primes) { fprintf(stderr, "out of memory\n"); return 2; }
     size_t nprimes = 0;
     for (uint32_t i = 2; i <= PMAX; i++) {
         if (!is_comp[i]) {
@@ -242,10 +243,12 @@ int main(void) {
     while (n_sieve_p < nprimes && primes[n_sieve_p] <= B1) n_sieve_p++;
     size_t roots_cap = (n_sieve_p * 6 + 1024);
     RootEntry *roots = malloc(roots_cap * sizeof(RootEntry));
+    if (!roots) { fprintf(stderr, "out of memory\n"); free(primes); return 2; }
     size_t nroots = 0;
     #pragma omp parallel
     {
         RootEntry *local = malloc(65536 * sizeof(RootEntry));
+        if (!local) { fprintf(stderr, "out of memory\n"); abort(); }
         size_t nloc = 0, cap = 65536;
         #pragma omp for schedule(dynamic, 32)
         for (size_t idx = 0; idx < n_sieve_p; idx++) {
@@ -294,6 +297,7 @@ int main(void) {
     #pragma omp parallel
     {
         uint16_t *acc = malloc(span * sizeof(uint16_t));
+        if (!acc) { fprintf(stderr, "out of memory\n"); abort(); }
         uint16_t lmax = 0;
         uint64_t lsurv = 0;
         mpz_t val;

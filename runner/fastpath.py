@@ -236,28 +236,31 @@ class Beacon:
         warm_path = "/api/health" if path_override == "/api/overview" else ("/%s/info" % derive_q.CHAIN)
         w = Warm(host)
         try:
-            w.open(); w.call("GET", warm_path)                       # warm ~T-20s
-        except Exception as e:
-            self.trace.append((host, role, "connect-fail", repr(e)[:50]))
-        # re-warm ~2s before the drop (keep-alive ping, no teardown) so early park offsets have headroom
-        if self.ev.wait(max(0.0, self.t0 - 2.0 - time.time())): return
-        if self.t0 - time.time() > 0.3: self._rewarm(w, host, warm_path)
-        nxt = self.t0 + first
-        while not self.ev.is_set():
-            if self.ev.wait(max(0.0, nxt - time.time())): return
-            ts = time.time()
             try:
-                st, data, hd = w.call("GET", req_path)
+                w.open(); w.call("GET", warm_path)                       # warm ~T-20s
             except Exception as e:
-                self.trace.append((host, role, round((ts - self.t0) * 1e3), "err", repr(e)[:40]))
-                nxt = time.time() + 0.02; continue
-            te = time.time()
-            ok = (st == 200) and self._accept(host, role, data, hd, te)
-            self.trace.append((host, role, round((ts - self.t0) * 1e3), round((te - self.t0) * 1e3),
-                               st, ok, hd.get("cf-cache-status") if hd else None))
-            if ok: return
-            # 404/425 = round not out yet (or a CDN-cached miss): poll again on the same socket
-            nxt = max(te + 0.004, ts + period, self.t0 + poll_from)
+                self.trace.append((host, role, "connect-fail", repr(e)[:50]))
+            # re-warm ~2s before the drop (keep-alive ping, no teardown) so early park offsets have headroom
+            if self.ev.wait(max(0.0, self.t0 - 2.0 - time.time())): return
+            if self.t0 - time.time() > 0.3: self._rewarm(w, host, warm_path)
+            nxt = self.t0 + first
+            while not self.ev.is_set():
+                if self.ev.wait(max(0.0, nxt - time.time())): return
+                ts = time.time()
+                try:
+                    st, data, hd = w.call("GET", req_path)
+                except Exception as e:
+                    self.trace.append((host, role, round((ts - self.t0) * 1e3), "err", repr(e)[:40]))
+                    nxt = time.time() + 0.02; continue
+                te = time.time()
+                ok = (st == 200) and self._accept(host, role, data, hd, te)
+                self.trace.append((host, role, round((ts - self.t0) * 1e3), round((te - self.t0) * 1e3),
+                                   st, ok, hd.get("cf-cache-status") if hd else None))
+                if ok: return
+                # 404/425 = round not out yet (or a CDN-cached miss): poll again on the same socket
+                nxt = max(te + 0.004, ts + period, self.t0 + poll_from)
+        finally:
+            w.close()
         return
 
     def _run_pubsub(self, bin_path):

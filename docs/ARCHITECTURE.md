@@ -11,7 +11,7 @@ On `ecdlp.live` (`v4.15.1+`), wall-clock `solveMs` is stamped on POST body arriv
 1. **Hedged Multi-Source `drand` Acquisition (`fastpath.Beacon`):**
    - Races two independent paths in parallel and accepts the first valid beacon for the target round:
      1. **libp2p GossipSub (`tools/drand_pubsub`):** Connects to `drand` `quicknet` relays with raised mesh degree (`D=14, Dlo=8, Dhi=20`), cryptographically verifies the BLS12-381 `bls-unchained-g1-rfc9380` signature via `gnark-crypto`, and emits JSON over stdout.
-     2. **Hedged HTTP/TLS Relays:** Pre-opens persistent TLS sockets (`Warm`) at `T-20s`, re-warms at `T-2s` without teardown, parks early GETs on `api2.drand.sh` (`+20/70/120 ms`), and fires 5 ms-staggered polls across `drand.cloudflare.com`, `api.drand.sh`, and `api3.drand.sh`. These responses are trusted via TLS and only sanity-checked (`randomness == sha256(signature)`); they are **not** BLS-verified. A forged beacon could only make the runner solve the wrong key, since the server derives the real one.
+     2. **Hedged HTTP/TLS Relays:** Pre-opens persistent TLS sockets (`Warm`) at `T-20s`, re-warms at `T-2s` without teardown, parks early GETs on `api2.drand.sh` (`-80/-30/+20 ms`), and fires 5 ms-staggered polls across `drand.cloudflare.com`, `api.drand.sh`, `api3.drand.sh`, and `ecdlp.live` (`/api/overview`). These responses are trusted via TLS and only sanity-checked (`randomness == sha256(signature)`); they are **not** BLS-verified. A forged beacon could only make the runner solve the wrong key, since the server derives the real one.
 2. **Coalesced TLS POST (`_FastHTTPS`):**
    - Sets `TCP_NODELAY=1` and coalesces HTTP headers + JSON body into a single `send()` buffer to avoid Nagle + 40 ms Linux delayed ACK on split header/body POSTs.
 3. **Pre-Computed ECDSA Signing (`Prep`):**
@@ -62,3 +62,15 @@ In the short-time regime ($\mu t \ll 1$), median solve time scales as $p_{50} \p
 - **`bn-96` (`solvers/bn96/`):** Exploits the 6-fold GLV + negation equivalence class ($a=0$, $3 \mid (p-1)$, $3 \mid (n-1)$) with 3-limb PTX CIOS Montgomery arithmetic (`-DW109_R96`), deferred `(A0, A1)` scalar accumulation, GPU start-point init, and `--wait-target` pre-loaded RAM table (`dpserver109`).
 - **`eccp-109` (`solvers/eccp109/`):** Radix-$2^{29}$ 4-limb CIOS Montgomery CUDA walker (`-DW109_R116`, with inline PTX scalar mod-$n$ and CTZ-BGCD inversion, `~10.0 Gs/s` / RTX 5090) paired with a **1 GiB 256-bit Blocked Bloom Filter** (`dpfilter109.h`, `mkfilter109.c`):
   - For a `21.8 Psteps` (`649M` DP) table, `mkfilter109` packs all keys into a 1 GiB filter (`1024 MiB`, 32-byte blocks) with a measured `0.33%` false-positive rate, checked directly on the worker host (`--filter table_21p.bf`). It emits `FILTER_HIT` lines on stdout for external DP shippers while still recording local `.dp` files, so only ~0.3% of non-matching DPs need to be shipped. (Like any Bloom filter it has no false negatives, so no real table hit is dropped.)
+
+---
+
+## 4. Pairing, Characteristic-3, and NFS Solvers
+
+- **`mnt4-126` (`solvers/mnt4_126/`):** Phase-B STNFS descent (8D LLL, GMP Bernstein smoothness, 4D special-Q sieve, CUDA/Metal Stage-5A scoring).
+- **`mnt6-124` (`solvers/mnt6_124/`):** Phase-B SexTNFS descent (CUDA 6D special-Q sieve, shared `rho_cuda.cu` batch Pollard's rho, GMP verification).
+- **`ss-128` (`solvers/ss_128/`):** Supersingular $k=2$ MOV/Tate pairing reduction and NFS solver.
+- **`char3-97` / `char3-163` (`solvers/char3/`):** Characteristic-3 QPA + Block Wiedemann / Block CG solvers (see [solvers/char3/README.md](../solvers/char3/README.md)).
+- **`bls12-184` (`solvers/bls12_184/`):** C++20 orbit-batch + 4-step 62-bit NTT solver (see [solvers/bls12_184/README.md](../solvers/bls12_184/README.md)).
+- **`cp3-240` (`solvers/cp3_240/`):** Reusable 2D Conjugation NFS CPU/CUDA v4 siever and Colab/HF runner (see [solvers/cp3_240/README.md](../solvers/cp3_240/README.md)).
+- **`ss512_trapdoor` (`solvers/ss512_trapdoor/`):** Structural & hidden-SNFS trapdoor scanner covering `ss-512-trapdoor` and Vault curve `robinson-1` (`ss-512-j0`).

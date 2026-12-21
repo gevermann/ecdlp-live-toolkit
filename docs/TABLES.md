@@ -105,8 +105,10 @@ Measured over 80 random targets against the 2^26 table, 8 threads on an Apple M6
 
 | `SB` | mean | median | p90 | p95 | max |
 |---|---|---|---|---|---|
-| 32 (now the default) | **43 ms** | 39 ms | 79 ms | 98 ms | 117 ms |
+| 32 | **43 ms** | 39 ms | 79 ms | 98 ms | 117 ms |
 | 64 | 46 ms | 37 ms | 87 ms | 114 ms | 134 ms |
+
+*(Note: `pre.c`'s current compile-time default is `SB=16` with `DPBITS=12` for `SS=68`; override with `-DSB=32` or `-DSB=64` to reproduce the sweep above.)*
 
 `SB=32` is chosen on the **tail**, not the mean: a record is one draw, so p95 and max matter more than the average.
 Going to 2^27 entries would cost 4.1 h of build to shave ~5 ms off the search term alone, which is noise beside the
@@ -157,7 +159,7 @@ So treat a solver binary and its table as one versioned artifact. Never rebuild 
 without the other, and after deploying or rebuilding either, run:
 
 ```bash
-python3 tools/check_tables.py --root ~/ecdlp-auto
+python3 tools/check_tables.py --root ~/ecdlp-deploy
 ```
 
 That solves a real archived target against the table the box will actually use, under a
@@ -199,28 +201,23 @@ nvcc -O3 -std=c++17 -arch=sm_120 -I solvers/pre80 solvers/pre80/pre80.cu -o runn
 ./runner/bin/pre80 fieldtest 0   # must print: 0 mismatches -> ok
 ```
 
-### Fast Multi-GPU Build with CUDA MPS
-Each session covers `262,144` walkers × `1,024` trails ≈ `267M` DPs (`~2.0 GiB` table + `~3.2 GB` sidecar). 1 session now uses `512` blocks (`T=65536, W=4`, the default), which already covers all 170 SMs at ~3 blocks/SM and reaches `~27.9 Gs/s` per GPU on its own — so CUDA MPS and concurrent sessions per GPU are **no longer needed to saturate** an RTX 5090. Give each GPU its own session and add sessions only to use more GPUs:
+### Fast Multi-GPU Build
+Each session covers `262,144` walkers × `1,024` trails ≈ `267M` DPs (`~2.0 GiB` table + `~3.2 GB` sidecar). One session uses `512` blocks (`T=65536, W=4`, the default), which already covers all 170 SMs at ~3 blocks/SM and reaches `~27.9 Gs/s` per GPU on its own — so CUDA MPS and concurrent sessions per GPU are **no longer needed** to saturate an RTX 5090. Run one session per GPU (for 12 sessions on 6 GPUs, run two sequential waves of 6 sessions):
 
 ```bash
-# Enable CUDA MPS for concurrent multi-session execution per GPU
-nvidia-cuda-mps-control -d
-
-# Example: 12 sessions (~3.21B DPs = 25.65 GB table + 38.47 GB sidecar) across 6 GPUs (2/GPU)
+# Example: 12 sessions (~3.21B DPs = 25.65 GB table + 38.47 GB sidecar) across 6 GPUs (wave 0: s0..s5, wave 1: s6..s11)
 # Write .raw files to a dedicated directory on /dev/shm (needs ~77 GB RAM) or fast NVMe
 mkdir -p /dev/shm/pre80_shards
-for s in 0 1 2 3 4 5 6 7 8 9 10 11; do
-  dev=$((s / 2))
-  nohup ./runner/bin/pre80 build /dev/shm/pre80_shards/s${s}.raw $s 1 $dev </dev/null >build${s}.log 2>&1 &
+for s in 0 1 2 3 4 5; do
+  nohup ./runner/bin/pre80 build /dev/shm/pre80_shards/s${s}.raw $s 1 $s </dev/null >build${s}.log 2>&1 &
 done
+# After wave 0 finishes, run s=6..11 on dev=$((s - 6)).
 ```
 Every build process automatically spot-checks both `x` and the GPU-tracked scalar `a` against host CPU `replay()` on the first 16 DPs and every 16.7Mth DP, aborting immediately on any mismatch.
 
 ### Finalize & Self-Test
 Once all 12 sessions exit with status `0`:
 ```bash
-echo quit | nvidia-cuda-mps-control || true
-
 # Produces both pre80_24gb.bin (25.65 GB) and pre80_24gb.bin.sidecar (38.47 GB).
 # Only remove the raw shards AFTER both finalize AND selftest succeed!
 ./runner/bin/pre80 finalize /dev/shm/pre80_shards/s{0..11}.raw runner/tables/pre80_24gb.bin && \
@@ -251,3 +248,12 @@ Expected `selftest` output on 8× RTX 5090 with the sidecar present: **`mean ~67
      ./solvers/eccp109/mkfilter109 verify --filter table_21p.bf --dir dp_dir
      ```
   4. Pass `--filter table_21p.bf` to `rho109 walk` during online solving to emit `FILTER_HIT` lines on stdout for external DP shippers alongside local `.dp` output.
+
+---
+
+## 4. Pairing, Characteristic-3, and NFS Tables
+
+- **`mnt4-126`:** Run `python3 solvers/mnt4_126/fetch_table.py` (downloads & SHA-256-verifies `mnt4_126_fb_logs.bin` from `raullenchai/open-research`; optionally grow with `enrich_table.py` into `.extra.bin`).
+- **`mnt6-124`:** Run `python3 solvers/mnt6_124/fetch_table.py` (downloads & SHA-256-verifies `vlogs.bin`, `col_map.bin`, and `verify_rels.bin` into `data/tables/mnt6_124/`).
+- **`char3-97` / `char3-163`:** Built locally via `precompute_fb` / `precompute_fb_163` into `fb_char3_*.bin` + `.glog` (see [solvers/char3/README.md](../solvers/char3/README.md)).
+- **`cp3-240`:** Canonical `autom3.2g` relation shards (`raw_canonical_i16/sq1/q0000m/` + `sieved_q_ranges.json`, see [solvers/cp3_240/README.md](../solvers/cp3_240/README.md)).

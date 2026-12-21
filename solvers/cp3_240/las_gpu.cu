@@ -807,15 +807,19 @@ __global__ __launch_bounds__(128, 4) void k_cofac_td_filter(
     if (rc == 1) {
         u32 s = atomicAdd(d_done_cnt, 1u);
         if (s < max_tasks) d_done_q[s] = tid_slot;
+        else atomicAdd(&d_ov[OV_TASKS], 1u);
     } else if (rc == 2) {
         u32 s = atomicAdd(&d_qcnt[0], 1u);
         if (s < max_tasks) d_q64[s] = tid_slot;
+        else atomicAdd(&d_ov[OV_TASKS], 1u);
     } else if (rc == 3) {
         u32 s = atomicAdd(&d_qcnt[1], 1u);
         if (s < max_tasks) d_q96[s] = tid_slot;
+        else atomicAdd(&d_ov[OV_TASKS], 1u);
     } else if (rc == 4) {
         u32 s = atomicAdd(&d_qcnt[2], 1u);
         if (s < max_tasks) d_q128[s] = tid_slot;
+        else atomicAdd(&d_ov[OV_TASKS], 1u);
     }
 }
 
@@ -869,7 +873,7 @@ __global__ __launch_bounds__(128, 4) void k_cofac_pm1_pp1_96_wave(
 
     u32 t_idx = (u32)(gid % (u64)n_in);
     int method = (int)(gid / (u64)n_in);
-    if (atomicCAS(&d_ecm_fac[t_idx], 0ULL, 0ULL) != 0ULL) return;
+    if (*(volatile const unsigned long long *)&d_ecm_fac[t_idx] != 0ULL) return;
 
     const DeviceCofacTask &tk = d_tasks[d_in_q[t_idx]];
     const u128 cur = tk.rem[tk.active_side];
@@ -896,7 +900,7 @@ __global__ __launch_bounds__(128, 4) void k_cofac_ecm96_wave(
 
     u32 t_idx = (u32)(gid % (u64)n_in);
     int ci = wave_start + (int)(gid / (u64)n_in);
-    if (atomicCAS(&d_ecm_fac[t_idx], 0ULL, 0ULL) != 0ULL) return;
+    if (*(volatile const unsigned long long *)&d_ecm_fac[t_idx] != 0ULL) return;
 
     const DeviceCofacTask &tk = d_tasks[d_in_q[t_idx]];
     const int s = (int)tk.active_side;
@@ -967,7 +971,7 @@ __global__ __launch_bounds__(128, 3) void k_cofac_ecm128_wave(
 
     u32 t_idx = (u32)(gid % (u64)n_ecm);
     int ci = wave_start + (int)(gid / (u64)n_ecm);
-    if (atomicCAS(&d_ecm_fac[t_idx], 0ULL, 0ULL) != 0ULL) return;
+    if (*(volatile const unsigned long long *)&d_ecm_fac[t_idx] != 0ULL) return;
 
     const u32 task_id = d_ecm_q[t_idx];
     const DeviceCofacTask &tk = d_tasks[task_id];

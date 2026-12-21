@@ -1,8 +1,0 @@
-# Barreto-Naehrig k=12 (ecdlp.live bn-96): u = 0x57e4b3, y^2 = x^3 + 3 over F_p, prime order n, h = 1
-name=bn96
-p=800edc33324abaad30caa07b
-a=0
-b=3
-n=800edc33324a059dbcf2a185
-gx=1
-gy=2

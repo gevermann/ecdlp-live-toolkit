@@ -648,7 +648,7 @@ struct ParallelCGSolver {
 struct FactorBaseTable {
     static_assert(std::endian::native == std::endian::little,
                   "FactorBaseTable binary format assumes little-endian host");
-    static constexpr uint32_t MAGIC = 0x43334642u; // "C3FB"
+    static constexpr uint32_t MAGIC = 0x43334642u; // LE bytes "BF3C" ("C3FB" big-endian)
     static constexpr uint32_t VERSION = 1;
 
     uint32_t num_orbits = 0;

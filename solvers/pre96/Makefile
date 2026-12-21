@@ -22,7 +22,7 @@ inccheck: field96_host.inc pre96_host.inc
 	c++ -std=c++17 -I . -fsyntax-only "$$tmp" && echo "inccheck: ok (valid C++17)"; \
 	rc=$$?; rm -f "$$tmp"; exit $$rc
 
-cuda: pre96.cu pre96_field.cuh field96_host.inc pre96_host.inc
+cuda: pre96.cu pre96_field.cuh pre96_field32.cuh field96_host.inc pre96_host.inc
 	nvcc -O3 -std=c++17 -arch=sm_$(SM) -I . pre96.cu -o pre96 -lpthread
 
 clean:

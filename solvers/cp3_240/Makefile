@@ -11,7 +11,7 @@ CXXFLAGS     ?= -O3 $(ARCH_FLAGS) -std=c++20 -pthread -Wall -Wextra -Werror
 EMU_CXXFLAGS ?= -O3 -std=c++17 -pthread -Wall -Wextra -Werror
 NVCCFLAGS    ?= -O3 -std=c++17 -arch=sm_$(SM) --use_fast_math -Xcompiler "-pthread -Wall -Wextra"
 
-.PHONY: all clean test test-gpu-emu gpu
+.PHONY: all clean test test-gpu-emu gpu init-split
 
 all: las_cpu
 
@@ -24,6 +24,11 @@ las_gpu: las_gpu.cu las_gpu_kernels.h las_common.h
 test_gpu_emu: test_gpu_emu.cpp las_gpu_kernels.h las_common.h
 	$(CXX) $(EMU_CXXFLAGS) test_gpu_emu.cpp -o test_gpu_emu
 
+init_split_sieve: init_split_sieve.c
+	cc -O3 -fopenmp init_split_sieve.c -lgmp -lm -o init_split_sieve
+
+init-split: init_split_sieve
+
 gpu: las_gpu
 
 test: las_cpu test_gpu_emu
@@ -35,4 +40,4 @@ test-gpu-emu: test_gpu_emu
 	./test_gpu_emu
 
 clean:
-	rm -f las_cpu las_gpu test_gpu_emu
+	rm -f las_cpu las_gpu test_gpu_emu init_split_sieve
