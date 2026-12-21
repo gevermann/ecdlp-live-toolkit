@@ -422,7 +422,7 @@ class ColabCLI:
             "    url=info.url,\n"
             "    endpoint=match.endpoint,\n"
             "    token_expires_at=info.expires_at(),\n"
-            "    variant=match.variant.value if hasattr(match.variant, 'value') else str(match.variant),\n"
+            "    variant=match.variant.name if hasattr(match.variant, 'name') else str(match.variant),\n"
             "    accelerator=match.accelerator.value if hasattr(match.accelerator, 'value') else str(match.accelerator),\n"
             "    machine_shape=match.machine_shape.name if hasattr(match.machine_shape, 'name') else str(match.machine_shape),\n"
             ")\n"
