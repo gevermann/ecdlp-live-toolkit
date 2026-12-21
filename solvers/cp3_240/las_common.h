@@ -1599,9 +1599,18 @@ LAS_HD u64 ecm_suyama_curve_96(const Mont96 &M, u64 sigma, u32 B1, u32 B2) {
     XZ<u96> Q15 = xadd(M, Q13, Q2, Q11);
     XZ<u96> Q30 = xdbl(M, Q15, a24);
 
-    // Pre-absorb Q7.z * Q11.z * Q13.z into acc so any baby step hitting inf mod p is guaranteed caught!
-    u96 acc = M.mul(M.mul(Q7.z, Q11.z), Q13.z);
-    if (acc.is_zero()) {
+    // Shared-denominator baby-step rescaling adapted from kyleaskine/cuda-sieve
+    // (CC0 1.0, bench/cofac.cuh mz_ecm_stage2_pass):
+    //   bx_k = Q_k.x * prod_{j != k} Q_j.z,   bz = prod_j Q_j.z.
+    // Hoisting gx = G_cur.x * bz cuts each selected baby step from 2 muls to 1 mul,
+    // drops live baby-step state from 8 to 5 u96 registers, and pre-absorbs all 4 Q_k.z
+    // into acc with zero inversions.
+    u96 z1_7   = M.mul(Q1.z,  Q7.z);
+    u96 z11_13 = M.mul(Q11.z, Q13.z);
+    u96 bz     = M.mul(z1_7,  z11_13);
+    if (bz.is_zero()) {
+        g = gcd128(M.from(Q1.z).to_u128(), n128);
+        if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); }
         g = gcd128(M.from(Q7.z).to_u128(), n128);
         if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); }
         g = gcd128(M.from(Q11.z).to_u128(), n128);
@@ -1610,6 +1619,11 @@ LAS_HD u64 ecm_suyama_curve_96(const Mont96 &M, u64 sigma, u32 B1, u32 B2) {
         if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); }
         return 0ULL;
     }
+    u96 bx1  = M.mul(Q1.x,  M.mul(Q7.z,  z11_13));
+    u96 bx7  = M.mul(Q7.x,  M.mul(Q1.z,  z11_13));
+    u96 bx11 = M.mul(Q11.x, M.mul(Q13.z, z1_7));
+    u96 bx13 = M.mul(Q13.x, M.mul(Q11.z, z1_7));
+    u96 acc  = bz;
 
     u32 m_min = (B1 + 17u) / 30u;
     if (m_min < 2u) m_min = 2u;
@@ -1621,19 +1635,22 @@ LAS_HD u64 ecm_suyama_curve_96(const Mont96 &M, u64 sigma, u32 B1, u32 B2) {
 
         for (u32 m = m_min; m <= m_max; m++) {
             u8 mask = sym_mask_d30(m);
-            u96 prev_acc = acc;
-            if (mask & 1u) acc = M.mul(acc, M.sub(M.mul(G_cur.x, Q1.z),  M.mul(G_cur.z, Q1.x)));
-            if (mask & 2u) acc = M.mul(acc, M.sub(M.mul(G_cur.x, Q7.z),  M.mul(G_cur.z, Q7.x)));
-            if (mask & 4u) acc = M.mul(acc, M.sub(M.mul(G_cur.x, Q11.z), M.mul(G_cur.z, Q11.x)));
-            if (mask & 8u) acc = M.mul(acc, M.sub(M.mul(G_cur.x, Q13.z), M.mul(G_cur.z, Q13.x)));
-            if (acc.is_zero()) {
-                g = gcd128(M.from(prev_acc).to_u128(), n128);
-                if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); }
-                if (mask & 1u) { g = gcd128(M.from(M.sub(M.mul(G_cur.x, Q1.z),  M.mul(G_cur.z, Q1.x))).to_u128(), n128);  if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); } }
-                if (mask & 2u) { g = gcd128(M.from(M.sub(M.mul(G_cur.x, Q7.z),  M.mul(G_cur.z, Q7.x))).to_u128(), n128);  if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); } }
-                if (mask & 4u) { g = gcd128(M.from(M.sub(M.mul(G_cur.x, Q11.z), M.mul(G_cur.z, Q11.x))).to_u128(), n128); if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); } }
-                if (mask & 8u) { g = gcd128(M.from(M.sub(M.mul(G_cur.x, Q13.z), M.mul(G_cur.z, Q13.x))).to_u128(), n128); if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); } }
-                return 0ULL;
+            if (mask) {
+                u96 prev_acc = acc;
+                u96 gx = M.mul(G_cur.x, bz);
+                if (mask & 1u) acc = M.mul(acc, M.sub(gx, M.mul(G_cur.z, bx1)));
+                if (mask & 2u) acc = M.mul(acc, M.sub(gx, M.mul(G_cur.z, bx7)));
+                if (mask & 4u) acc = M.mul(acc, M.sub(gx, M.mul(G_cur.z, bx11)));
+                if (mask & 8u) acc = M.mul(acc, M.sub(gx, M.mul(G_cur.z, bx13)));
+                if (acc.is_zero()) {
+                    g = gcd128(M.from(prev_acc).to_u128(), n128);
+                    if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); }
+                    if (mask & 1u) { g = gcd128(M.from(M.sub(gx, M.mul(G_cur.z, bx1))).to_u128(),  n128); if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); } }
+                    if (mask & 2u) { g = gcd128(M.from(M.sub(gx, M.mul(G_cur.z, bx7))).to_u128(),  n128); if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); } }
+                    if (mask & 4u) { g = gcd128(M.from(M.sub(gx, M.mul(G_cur.z, bx11))).to_u128(), n128); if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); } }
+                    if (mask & 8u) { g = gcd128(M.from(M.sub(gx, M.mul(G_cur.z, bx13))).to_u128(), n128); if (g > 1 && g < n128) { u128 q = n128 / g; return (u64)((g <= q) ? g : q); } }
+                    return 0ULL;
+                }
             }
             XZ<u96> G_next = xadd(M, G_cur, Q30, G_prev);
             G_prev = G_cur;
