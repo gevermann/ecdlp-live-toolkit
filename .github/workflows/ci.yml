@@ -108,8 +108,8 @@ jobs:
             cc -O2 -Wall -Wextra -Werror $f solvers/small/pre.c -lpthread -o "$RUNNER_TEMP/pre_check"
           done
 
-  # README Quickstart A.2. Build + vet only: `drand_pubsub -count 2` would
-  # dial the live League of Entropy network, which has no place in CI.
+  # README Quickstart A.2. Build + vet + unit tests only: `drand_pubsub -count 2`
+  # would dial the live League of Entropy network, which has no place in CI.
   go-client:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -123,6 +123,7 @@ jobs:
         run: |
           go build -o "$RUNNER_TEMP/drand_pubsub" .
           go vet ./...
+          go test -v ./...
 
   # The Metal/Objective-C++ code only ever gets compiled on a Mac, by hand.
   # mnt4-126 is under active development, so this is the job most likely to

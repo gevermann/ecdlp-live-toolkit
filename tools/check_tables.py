@@ -76,7 +76,7 @@ SIGNATURE = (
 )
 
 # Solvers that are not a plain `serve <table> [threads]` CPU binary: they need a GPU,
-# an external table path, or extra args. Always skipped (run '<name> selftest' directly).
+# an external table path, or extra args. Always skipped (run 'pre80 selftest <table>' or 'pre96 selftest').
 NON_CPU = {"pre80", "pre96"}
 
 

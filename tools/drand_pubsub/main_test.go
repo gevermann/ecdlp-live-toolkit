@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math"
 	"reflect"
 	"testing"
 )
@@ -50,6 +51,20 @@ func TestRoundWindowSmallAndOutOfOrder(t *testing.T) {
 	// Within 128 window, round 75 is still accepted once.
 	if !rw.accept(75) || rw.accept(75) {
 		t.Fatalf("expected round 75 accepted exactly once")
+	}
+}
+
+func TestRoundWindowMaxUint64(t *testing.T) {
+	rw := newRoundWindow()
+	maxR := uint64(math.MaxUint64)
+	if !rw.accept(maxR) {
+		t.Fatalf("expected MaxUint64 accepted")
+	}
+	if !rw.accept(maxR - 128) {
+		t.Fatalf("expected MaxUint64-128 accepted")
+	}
+	if rw.accept(maxR - 129) {
+		t.Fatalf("expected MaxUint64-129 rejected")
 	}
 }
 

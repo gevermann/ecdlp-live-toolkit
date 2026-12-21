@@ -24,11 +24,15 @@ class _HangingProc:
         self.stdout = self
         self.killed = False
         self.waited = False
+        self.stdout_closed = False
         self._ev = unblock_ev
 
     def readline(self):
         self._ev.wait(timeout=2.0)
         return ""
+
+    def close(self):
+        self.stdout_closed = True
 
     def kill(self):
         self.killed = True
@@ -62,6 +66,7 @@ class TestRunnerLifecycle(unittest.TestCase):
             self.assertIsNone(srv.errf)
             self.assertTrue(proc.killed)
             self.assertTrue(proc.waited)
+            self.assertFalse(proc.stdout_closed)
             self.assertTrue(errf.closed)
             msg = " ".join(str(a) for call in mp.call_args_list for a in call.args)
             self.assertIn("line-a | line-b | line-c", msg)

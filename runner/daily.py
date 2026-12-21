@@ -90,7 +90,11 @@ class PreServer:
             except Exception: out[0] = ''
         t = threading.Thread(target=_rd, daemon=True)
         t.start()
-        t.join(timeout)
+        try:
+            t.join(timeout)
+        except BaseException:
+            self.close(stdout_busy=t.is_alive())
+            raise
         if out[0] != 'ready':
             err_tail = ''
             try:
@@ -506,7 +510,8 @@ def main():
         now = utcnow(); nxt = midnight((now + timedelta(days=1)).date())
         waiting = not a.now and not a.date and nxt - now < timedelta(minutes=80)
         refresh_table80(curves, (nxt.timestamp() - time.time()) if waiting else 1e9)
-        servers = {c: PreServer(c) for c in curves}
+        for c in curves:
+            servers[c] = PreServer(c)
         print('table solvers ready: ' + ', '.join(c for c, s in servers.items() if s.p), flush=True)
         if a.date: day = datetime.strptime(a.date, '%Y-%m-%d').date()
         elif waiting: day = nxt.date()
