@@ -54,6 +54,8 @@ solvers/cp3_240/test_gpu_emu
 solvers/cp3_240/init_split_sieve
 solvers/bwc_gfr/test_bwc_gfr
 solvers/bwc_gfr/bwc_gfr
+solvers/bn128/test_gcs_dupset
+solvers/bn128/ntt62_gpu
 solvers/pre80/pre80
 .build_flags
 .env
