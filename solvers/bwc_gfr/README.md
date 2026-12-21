@@ -1,0 +1,40 @@
+# `bwc_gfr` — Clean-Room MIT $\mathrm{GF}(r)$ GPU Block Wiedemann Prototype
+
+Standalone, zero-dependency C++20 host / C++17 CUDA prototype for **prime-field $\mathrm{GF}(r)$** sparse linear algebra ($r < 2^{128}$ odd prime), targeting pairing-friendly and NFS DLP curves (`cp3-240`, `mnt6-124`, `mnt4-126`, and future targets).
+
+## Why This Exists
+
+Public 2026 GPU linear-algebra implementations for NFS/QS (`doublegate/cado-nfs-modern`, `CUDA-MPQS`, `msieve_nfsathome`) accelerate **$\mathrm{GF}(2)$** factoring matrices. Discrete-logarithm targets on `ecdlp.live` require **$\mathrm{GF}(r)$** (`splitwidth=1`) over a ~118–126-bit prime subgroup order $r$ with sparse signed integer entries (predominantly $\pm 1$).
+
+## Architecture
+
+- **`gfr_field.hpp`** — Portable `__host__ __device__` overflow-proof 2-limb CIOS Montgomery arithmetic for any odd prime $r < 2^{128}$ (including primes with bit 127 set), with unit-weight `±1` / `±2` fast paths skipping Montgomery multiplication.
+- **`bwc_csr.hpp`** — SoA CSR format matching CADO-NFS signed-weight DLP conventions (`load_sparse_text` / `save_sparse_text`), `transpose()`, `PartitionedCsr` (dense vs. sparse row split), exact binary-search `merge_path_search`, and a power-law NFS-like singular matrix generator.
+- **`bwc_gfr_cpu.hpp`** — Host reference SpMV (naive, merge-path partitioned, batched multi-column AoS `W`), dot product, exact Berlekamp–Massey over $\mathrm{GF}(r)$, and end-to-end Wiedemann nullspace recovery (`M * x == 0`, `x != 0`).
+- **`bwc_gfr.cu`** — Device-resident CUDA implementation:
+  - Keeps both $M$ and $M^\top$ CSR, Krylov vectors, sequence buffer, and dot-product state resident in VRAM (zero per-iteration PCIe round-trips; `cmd_bench` runs the full device-resident loop).
+  - Density-split dispatch: 1 CTA per ultra-dense row (`k_spmv_dense_rows`, warp-shuffle + shared-memory tree reduction) and merge-path balanced sparse kernel (`k_spmv_sparse_mergepath` + parallel deterministic `k_fixup_carries` over monotonic 2-slot carry arrays, zero 128-bit atomics).
+  - Coalesced multi-column AoS kernel (`k_spmv_batch_sparse`) ready for batched `splitwidth=1` block sweeps (current `wiedemann_solve_gfr` driver is scalar `W=1`).
+  - Two-stage parallel dot product (`k_dot_partial` + `k_dot_finalize`) writing `d_seq[seq_idx]` and issuing a system-scope release store (`st.release.sys.global.u32`) to the host-polled `done_flag`.
+
+## Build & Test
+
+```bash
+make -C solvers/bwc_gfr test            # CPU host unit tests & benchmark (zero deps)
+make -C solvers/bwc_gfr gpu SM=120      # CUDA binary (SM=89 Ada, SM=120 Blackwell)
+./solvers/bwc_gfr/bwc_gfr selftest      # End-to-end GPU SpMV parity & Wiedemann solve
+./solvers/bwc_gfr/bwc_gfr bench 65536 32 200
+```
+
+## License Audit & Clean-Room Acknowledgments
+
+Before writing this solver we inspected the licenses of the public GPU NFS/QS repositories reviewed on 2026-12-21:
+
+| Reference | License | How Used |
+|---|---|---|
+| [`kyleaskine/cuda-sieve`](https://github.com/kyleaskine/cuda-sieve) | CC0 1.0 *(except 4 CADO-derived LGPL-2.1+ files listed in its `THIRD_PARTY_NOTICES.md`: `bench/plattice.cuh`, `bench/prp.cuh`, `oracle/cado-after-sieve-survdump.patch`, `oracle/las-threads-work-data.cpp.orig`, none touched)* | Source-audited for CC0 `slab.h` (region-relative auto-$j$-slabbing) and `cofac.cuh` (`mz_ecm_stage2_pass` shared-denominator baby-step trick, `-4.46%` on RTX 4090 algebraic queue) for future `las_gpu.cu` tuning. |
+| [`gchilders/msieve_nfsathome`](https://github.com/gchilders/msieve_nfsathome) | Public Domain (Msieve 1.54 base) | Merge-path nonzero partitioning idea for skewed CSR rows. |
+| [`doublegate/cado-nfs-modern`](https://github.com/doublegate/cado-nfs-modern) | LGPL-2.1-or-later | **Ideas only (no code copied):** full VRAM vector residency, simultaneous $M + M^\top$ CSR layout, and coalesced dense-row reduction. |
+| `CUDA-MPQS` (`arXiv:2610.07126`, Januszewski & Heinrichs) | LGPL-3.0-only (+ GPLv3 §7 CUDA exception) | **Ideas only (no code copied):** density-split SpMV/SpMM dispatch and zero-sync host-polled device status flag. |
+
+All code in `solvers/bwc_gfr/` is original, clean-room MIT.
