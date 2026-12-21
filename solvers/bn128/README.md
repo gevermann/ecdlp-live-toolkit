@@ -1,0 +1,130 @@
+# `bn128` — Orbit-Batch Storage-Wall Breaker (`GCS-DupSet`) & GPU 62-Bit NTT
+
+Clean-room MIT building blocks for attacking `bn-128` (`ecdlp.live`) via `G_T` orbit-batching:
+
+1. **`gcs_dupset.hpp` — Shannon-optimal 2-pass duplicate finder (`GCS-DupSet`).** Drops the index field completely in Pass 1 and Golomb-Rice delta-encodes sorted bucket-relative truncated hashes (preserving `gap == 0` for duplicates). Pass 2 streams outputs once more and checks an `O(K)`-RAM `DupSet` with zero false negatives.
+2. **`ntt62_gpu.cu` — In-place CUDA 62-bit Harvey-lazy-Montgomery multi-axis NTT.** Zero scratch buffer, 100% coalesced `TILE=16` (`128 B` cache line) global accesses, BSGS shared-memory twiddle tables (1 multiply per element), fused `inv_n_mont` exit scaling (eliminates the separate scaling DRAM pass), and minimal-pass axis splitting (`k=24..27` in 3 passes, `k=28..30` in 4 passes). Uses the first 5 primes `q_i = k_i * 2^40 + 1 < 2^62` from [`solvers/bls12_184/ntt62.hpp`](../bls12_184/ntt62.hpp) (`prod ~= 2^310.0 > 2^297 >= d * (p-1)^2`).
+
+> **Scope note:** This directory contains verified standalone building blocks (`GCS-DupSet` and `ntt62_gpu`), not yet a full end-to-end `bn-128` DLP solver (which still requires wiring `bn-128` `torus12` leaf generation, 5-prime CRT reconstruction, streaming disk-backed GCS compaction, and Frobenius-quotiented BSGS recovery).
+
+---
+
+## Build & Test
+
+Host (`GCS-DupSet`, zero external deps):
+```bash
+make -C solvers/bn128 clean test
+```
+
+GPU (`ntt62_gpu`, CUDA 12/13, set `SM=89` for L4/4090, `SM=90` for H100, `SM=120` for 5090):
+```bash
+make -C solvers/bn128 gpu SM=89
+./solvers/bn128/ntt62_gpu verify
+./solvers/bn128/ntt62_gpu bench
+```
+
+---
+
+## 1. Exact `bn-128` Constants & `r - 1` Factorization
+
+- `p = 0x800035859fb80c906d94fd828a58b687` (128-bit)
+- `r = 0x800035859fb80c8fb88fe477193955c1` (128-bit, `p / r = 1.0000000000`)
+- `u = 1474441105` (`0x57e22f91`), `k = 12`, `E: y^2 = x^3 + 3`, `v_2(p - 1) = 1`
+- `6u = 8,846,646,630 = 2 * 3 * 5 * 23 * 12,821,227`
+- Complete factorization of `r - 1`:
+  ```text
+  r - 1 = 2^6 * 3 * 5 * 23 * 37 * 59 * 3469 * 12821227 * 79364361421896080119
+  ```
+- Divisors `12 | d | (r - 1)` exist all the way up to `2^60.9`, including `d = 6,717,297,249,840` (`2^42.61`, nearest suitable divisor ~21% above `r^(1/3) = 2^42.33`). All divisors `d <= 2^43` still fit in **5 CRT primes** (`prod ~= 2^310.0 > 2^297 >= d * (p-1)^2`), down from 7 for `bls12-184`.
+
+---
+
+## 2. Empirical `L = 1` Orbit-Batch False-Positive Check
+
+`bn-128` has `log p / log r = 1.0000 < 4/3`, so `L = 1` Frobenius traces `T(a) = sum_{h in H} g^(a*h) in F_p` are heuristic rather than covered by the `log p / log r > 4/3` theorem. Full exhaustive coset enumerations on toy BN curves (`p / r ~ 1.000`) show `T(a)` behaves identically to uniform random `F_p`:
+
+| Curve | `p` (bits) | `r` | `p/r` | `|H|` | Cosets | Distinct `T` | Observed FP pairs | Uniform random | Ratio | Max mult |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `u = -2` | 373 (9b) | 349 | 1.0688 | 12 | 29 | 27/29 (93.1%) | 2 | 1.1 | 1.84x | 2 |
+| `u = 6` | 55,333 (16b) | 55,117 | 1.0039 | 12 | 4,593 | 4,431/4,593 (96.5%) | 169 | 190.6 | 0.89x | 4 |
+| `u = 6` | 55,333 (16b) | 55,117 | 1.0039 | 36 | 1,531 | 1,505/1,531 (98.3%) | 26 | 21.2 | 1.23x | 2 |
+| `u = 20` | 6,057,721 (23b) | 6,055,321 | 1.0004 | 12 | 504,610 | 484,200/504,610 (96.0%) | 20,977 | 21,017.0 | 1.00x | 4 |
+
+At 128-bit, this remains a heuristic check (easy to guard by checking `L = 2` if any unexpected collision cluster ever appears in Pass 2).
+
+---
+
+## 3. Verified `GCS-DupSet` Compression vs Shannon Bound
+
+Local `test_gcs_dupset` results (compiled `-O3 -std=c++20 -Wall -Wextra -Werror`, also verified under ASan+UBSan):
+
+| Test | `M` | `K` | `eff_bits` | `bucket_bits` | Measured | Shannon bound | Gap | vs 16 B/entry | Planted recall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2-way & 3-way | `2^20` | 4,096 | 27b | 10b | **8.55 b/e** | 8.44 b/e | **+0.11 b** | **15.0x** | 100% |
+| `bn-128`-ratio | `2^22` | 16,384 | 29b | 12b | **8.55 b/e** | 8.44 b/e | **+0.11 b** | **15.0x** | 100% |
+
+**Production streaming note:** To keep peak NVMe scratch near `1.0x` final compressed size during Pass 1 (never writing raw `12-16 B/entry` records to disk), compress each RAM-sized shard directly into sorted `GCS` runs and k-way merge compressed runs straight into the final bucket files. For `K = 2^31`, the Pass-2 `DupSet` stores `16 GiB` of keys (`~24–32 GiB` in a compact open-addressed table, or `~64–96 GiB` in `std::unordered_set<uint64_t>` as used in the reference header).
+
+### Storage-Wall Reduction Across `bn-128` Divisors (`M0 = sqrt(pi/2 * r / d)`, `K = 2^31`)
+
+| `d` | `log2(d)` | 1-prime RAM | `M0` | Raw 12 B/e | `GCS-DupSet` (+0.15 b) | Reduction |
+|---:|---:|---:|---:|---:|---:|---:|
+| `8,360,401,008` | 32.96 | 67 GB | 178.8T | 2,146 TB | **385.5 TB** | 5.6x |
+| `33,441,604,032` | 34.96 | 268 GB | 89.4T | 1,073 TB | **181.6 TB** | 5.9x |
+| `70,773,173,040` | 36.04 | 566 GB | 61.5T | 737 TB | **121.3 TB** | 6.1x |
+| `141,546,346,080` | 37.04 | 1.13 TB | 43.5T | 521 TB | **83.0 TB** | 6.3x |
+| `283,092,692,160` | 38.04 | 2.26 TB | 30.7T | 369 TB | **56.8 TB** | 6.5x |
+| `1,067,444,075,112` | 39.96 | 8.54 TB | 15.8T | 190 TB | **27.2 TB** | 7.0x |
+| `6,717,297,249,840` | 42.61 | 53.7 TB | 6.3T | 76 TB | **10.3 TB** | 7.3x |
+
+Applying a **`t`-bit distinguished-output filter** (`M' = 2^(t/2) * M0` work, `S' = M0 / 2^(t/2)` kept) shrinks `d = 2^34.96` (`t = 4b`) to **39.8 TB** (`4x` compute) and `d = 2^36.04` (`t = 4b`) to **26.5 TB** (`4x` compute), eliminating dedicated PB-scale storage clusters altogether.
+
+---
+
+## 4. Measured GPU 62-Bit NTT Benchmark (`NVIDIA L4`, `SM 8.9`, CUDA 13.0)
+
+Compiled warning-free with `nvcc -O3 -std=c++17 -arch=sm_89 -Xcompiler "-Wall -Wextra" -Xptxas=-v` (`0` spills, `40` regs max for `k_axis_ntt_strided_fast`, `34` regs for `k_axis_ntt_row`). All 10 `verify` checks passed (`k = 8, 12, 16, 20, 24, 26` on `p0`, exercising `num_hi >= 65536` on `k_axis_ntt_row` and `9x9x8` on `k=26`; `blockIdx.z` in `k_axis_ntt_strided_fast` is exercised at `k = 30` in `bench`; plus `p1..p4` round-trip & cyclic convolution at `k = 16`).
+
+- **Measured `cudaMemcpy` D2D roofline (512 MiB):** **`231.4 GB/s`** (card theoretical peak ~300 GB/s).
+- **Reference DDR5 CPU baseline (`EPYC 9354`, 64 vCPU, `$5.07/hr`):** `k = 34` fwd `12.831 s` (`1.339e9 elem/s`); `k = 35` opt fwd `31.669 s` (`1.085e9 elem/s`).
+
+| `k` (`log2 N`) | Array | Axes | Fwd | Inv (fused scale) | Rate (`elem/s`) | Effective DRAM BW | % of D2D Roofline | Butterfly |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| 24 | 0.12 GiB | `8x8x8` | 4.05 ms | 4.09 ms | `4.142e9` | 198.8 GB/s | 85.9% | 49.7 G/s |
+| 26 | 0.50 GiB | `9x9x8` | 21.68 ms | 20.98 ms | `3.096e9` | 148.6 GB/s | 64.2% | 40.2 G/s |
+| 27 | 1.00 GiB | `9x9x9` | 43.49 ms | 42.37 ms | `3.086e9` | 148.1 GB/s | 64.0% | 41.7 G/s |
+| **28** | **2.00 GiB** | **`7x7x7x7`** | **78.66 ms** | **76.65 ms** | **`3.413e9`** | **218.4 GB/s** | **94.4%** | **47.8 G/s** |
+| 29 | 4.00 GiB | `8x7x7x7` | 163.59 ms | 170.66 ms | `3.282e9` | 210.0 GB/s | 90.8% | 47.6 G/s |
+| 30 | 8.00 GiB | `8x8x7x7` | 356.47 ms | 360.83 ms | `3.012e9` | 192.8 GB/s | 83.3% | 45.2 G/s |
+
+- Fusing `inv_n_mont` into the final inverse axis cut `k = 30` inverse time from **`419.02 ms -> 360.83 ms` (`-13.9%`)** and `k = 28` from **`107.28 ms -> 76.65 ms` (`-28.6%`)**. *(Prior run before tail-lane zero-init hit `226.1 GB/s` / `97.7%` of D2D roofline on `k = 28`.)*
+- At `k = 28..30`, a single `300 GB/s` `L4` runs **`2.25x–2.55x` faster** than an entire 64-vCPU `EPYC 9354` DDR5 box at `k = 34` (and `2.78x–3.15x` faster than `k = 35`).
+- Note on occupancy: `7x7x7x7` (`20 KB` SMEM) hit **`94.4%`** of `cudaMemcpy` D2D roofline, whereas `9x9x9` (`70 KB` SMEM, 1 CTA/SM on `L4`) dropped to `64.0%`.
+
+---
+
+## 5. Honest End-to-End `bn-128` Cost Model (Measured vs Projected)
+
+Model assumptions:
+- **Streaming:** `7.44` `d`-NTT-equivs per prime per block (calibrated to `bls12-184` `11.1 min/block` on `EPYC 9354`, 5 CRT primes instead of 7).
+- **One-time setup:** `(3.5 * log2(d) + 8) * d` NTT-equivs per prime (subproduct tree for `N, D` + Newton inversion).
+- **Overhead:** `1.25x` (CRT, hashing, Pass-1/2 GCS I/O).
+- **Storage rental reference:** `$10/TB-week` short-term burst NVMe.
+- **Projected `8x H100 SXM` (`*`):** `$20/hr`, conservative `1.0e11 elem/s` (`640 GB` HBM3, `26.8 TB/s` aggregate with ~50% NVLink/all-to-all penalty; **`1.5x` swap penalty applied consistently for `d >= 2^35`** when holding `N, D, I` in host DDR5). **Not yet measured on `8x H100` hardware.** Note also `EPYC 9354` column uses the `k = 34` rate (`1.339e9 elem/s`) uniformly; `k = 35` is `1.085e9 elem/s` and larger `d` may slow further.
+
+| `d` | `t` | Work `M'` | Kept `S'` | `GCS-DupSet` | NVMe/wk | `EPYC 9354` (meas. `k=34` rate) | `8x H100 SXM`* (proj.) | Total* (`8x H100` + NVMe) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `2^34.96` | 0b | 89.4T | 89.4T | 181.6 TB | $1,816 | $4,401 | $232 (11.6 h) | **$2,048** |
+| `2^34.96` | 2b | 178.8T | 44.7T | 85.2 TB | $852 | $8,773 | $463 (23.2 h) | **$1,315** |
+| `2^34.96` | 4b | 357.6T | 22.3T | **39.8 TB** | $398 | $17,518 | $925 (46.3 h) | **$1,323** |
+| `2^36.04` | 2b | 122.9T | 30.7T | 56.8 TB | $568 | $6,074 | $481 (24.1 h) | **$1,049** |
+| `2^36.04` | 4b | 245.9T | 15.4T | **26.5 TB** | $265 | $12,085 | $957 (47.9 h) | **$1,222** |
+| `2^38.04` | 2b | 61.5T | 15.4T | **26.5 TB** | $265 | $3,268 | $259 (12.9 h) | **$524** |
+
+*(Note: even at `d = 2^34.96`, `268 GB`/prime × 3 arrays `N, D, I` = `804 GB > 640 GB` HBM3, so swap overhead applies there too unless streamed differently; with `1.5x` on `d = 2^34.96, t = 4b`, compute is `~$1,388`.)*
+
+**Caveats:**
+1. Multi-GPU NVLink transpose (`k = 33..36`) and host-DDR5 prime-swapping (`d >= 2^35`) are **projected**, not yet benchmarked.
+2. `d = 2^38.04` (`2.26 TB`/prime) exceeds single-node HBM3 (`640 GB`) and needs a multi-node fabric or large host DDR5.
+3. On an `8x H100 SXM` node with `30–60 TB` local NVMe included, `d = 2^36.04` (`t = 4b`, `26.5 TB`) or `d = 2^34.96` (`t = 4b`, `39.8 TB`) fits on **a single rented node** (`~$957–$1,388` compute with `1.5x` swap penalty).
+4. `GCS-DupSet` also applies directly to `bls12-184` (cutting `571 TB` raw / `321 TB` `Hash9` down to **`~69.5 TB`** at `K = 2^31` using the same `ceil(eff_bits) + 0.15 b` formula).
