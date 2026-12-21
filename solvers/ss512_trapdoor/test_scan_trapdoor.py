@@ -113,6 +113,31 @@ class TestTrapdoorScanner(unittest.TestCase):
         self.assertEqual(facs, {2: 2, 5: 1, 31: 1, 71: 1})
         self.assertEqual(rem, 263)
 
+    def test_williams_pp1_finds_smooth_pp1_factor(self):
+        # p + 1 is 100-smooth while p - 1 is not; also require a P^2-4 NQR seed in (3, 5, 7, 11).
+        primes = st.sieve_primes(1000)
+        small = [r for r in primes if r <= 100]
+        base = 2 * 3 * 7 * 11 * 13 * 17 * 19 * 23 * 29
+        cand = None
+        for k in (1, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59):
+            for e in range(1, 30):
+                t = (1 << e) * k * base - 1
+                if not st.is_prime(t):
+                    continue
+                if st.factor_small(t - 1, small)[1] <= 1000:
+                    continue
+                if any(pow(P * P - 4, (t - 1) >> 1, t) == t - 1 for P in (3, 5, 7, 11)):
+                    cand = t
+                    break
+            if cand is not None:
+                break
+        self.assertIsNotNone(cand)
+        q = (1 << 63) + 1
+        while not st.is_prime(q) or st.factor_small(q + 1, small)[1] < 1000:
+            q += 2
+        g = st.williams_pp1(cand * q, primes, b1=300)
+        self.assertEqual(g, cand)
+
 
 if __name__ == "__main__":
     unittest.main()

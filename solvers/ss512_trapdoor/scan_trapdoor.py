@@ -311,7 +311,7 @@ def pollard_pm1_stage1(n: int, primes, b1: int = 200000):
 def williams_pp1(n: int, primes, b1: int = 50000):
     def lucas_v(k: int, p_val: int, mod: int) -> int:
         v0, v1 = 2, p_val % mod
-        for bit in bin(k)[3:]:
+        for bit in bin(k)[2:]:
             if bit == "0":
                 v1 = (v0 * v1 - p_val) % mod
                 v0 = (v0 * v0 - 2) % mod
