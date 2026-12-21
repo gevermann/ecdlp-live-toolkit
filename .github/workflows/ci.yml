@@ -191,6 +191,14 @@ jobs:
       - name: bls12-184 acceptance & C++20 tests
         run: python3 tests/test_bls12_184.py --quick
 
+  bn128:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: bn-128 GCS-DupSet & Gate 1 host E2E tests
+        run: make -C solvers/bn128 clean test
+
   ss512_trapdoor:
     runs-on: ubuntu-latest
     timeout-minutes: 10

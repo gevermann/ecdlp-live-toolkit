@@ -5,23 +5,32 @@ Clean-room MIT building blocks for attacking `bn-128` (`ecdlp.live`) via `G_T` o
 1. **`gcs_dupset.hpp` — Shannon-optimal 2-pass duplicate finder (`GCS-DupSet`).** Drops the index field completely in Pass 1 and Golomb-Rice delta-encodes sorted bucket-relative truncated hashes (preserving `gap == 0` for duplicates). Pass 2 streams outputs once more and checks an `O(K)`-RAM `DupSet` with zero false negatives.
 2. **`ntt62_gpu.cu` — In-place CUDA 62-bit Harvey-lazy-Montgomery multi-axis NTT.** Zero scratch buffer, 100% coalesced `TILE=16` (`128 B` cache line) global accesses, BSGS shared-memory twiddle tables (1 multiply per element), fused `inv_n_mont` exit scaling (eliminates the separate scaling DRAM pass), and minimal-pass axis splitting (`k=24..27` in 3 passes, `k=28..30` in 4 passes). Uses the first 5 primes `q_i = k_i * 2^40 + 1 < 2^62` from [`solvers/bls12_184/ntt62.hpp`](../bls12_184/ntt62.hpp) (`prod ~= 2^310.0 > 2^297 >= d * (p-1)^2`).
 
-> **Scope note:** This directory contains verified standalone building blocks (`GCS-DupSet` and `ntt62_gpu`), not yet a full end-to-end `bn-128` DLP solver (which still requires wiring `bn-128` `torus12` leaf generation, 5-prime CRT reconstruction, streaming disk-backed GCS compaction, and Frobenius-quotiented BSGS recovery).
+> **Status:** End-to-end Gate 1 (`bn-128` planted-`x` `G_T` DLP solves on both host and GPU with 5-prime Garner CRT-NTT, `torus12_orbit_leaf`, `StreamingGcsDupSet`, and `FrobBSGSTable`) and Gate 2 (`k = 20..24` 5-prime CRT + D2H + GCS overhead probe on `NVIDIA L4`) are **wired and passing**. Multi-GPU NVLink transpose (`k = 33..36`) and parallel/GPU-accelerated GCS shard encoding remain follow-up work before running Gate 3 on `8x H100/H200`.
 
 ---
 
 ## Build & Test
 
-Host (`GCS-DupSet`, zero external deps):
+Host (`GCS-DupSet` + Gate 1 end-to-end `bn-128` solver, zero external deps):
 ```bash
 make -C solvers/bn128 clean test
 ```
 
-GPU (`ntt62_gpu`, CUDA 12/13, set `SM=89` for L4/4090, `SM=90` for H100, `SM=120` for 5090):
+GPU (`ntt62_gpu` + Gate 1/2 `orbit_gpu_test`, CUDA 12/13, set `SM=89` for L4/4090, `SM=90` for H100, `SM=120` for 5090):
 ```bash
-make -C solvers/bn128 gpu SM=89
+make -C solvers/bn128 gpu gpu_e2e SM=89
 ./solvers/bn128/ntt62_gpu verify
 ./solvers/bn128/ntt62_gpu bench
+./solvers/bn128/orbit_gpu_test
 ```
+
+### Files
+- `bn128_field.hpp`: Native 2-limb (128-bit) Montgomery `Fp`/`Fr`, `F_{p^12}` tower (`i^2+1`, `v^3-(5+i)`, `w^2-v`), Frobenius, `G_T` generator (exact base-`p` hard part), and `torus12_orbit_leaf`.
+- `frob_bsgs128.hpp`: `O(sqrt(d/12))` Frobenius-quotiented BSGS collision recovery.
+- `gcs_dupset.hpp` / `gcs_external.hpp`: In-memory reference and disk-backed streaming `GCS-DupSet` with compact open-addressed `CompactDupSet` and k-way compressed shard merge.
+- `orbit_bn128.hpp`: End-to-end 2-pass `GCS-DupSet` orbit-batch solver (`build_orbit_tree`, Newton inversion, rational expansion) with pluggable `PolyMulFn`.
+- `ntt62_gpu.cuh` / `ntt62_gpu.cu`: Reusable CUDA 62-bit Harvey-lazy-Montgomery multi-axis NTT + 5-prime Garner CRT reconstruction (`k_crt5_to_fp128`).
+- `test_gcs_dupset.cpp`, `test_bn128_e2e.cpp`, `orbit_gpu_test.cu`: Host and GPU test/benchmark suites.
 
 ---
 
@@ -128,3 +137,27 @@ Model assumptions:
 2. `d = 2^38.04` (`2.26 TB`/prime) exceeds single-node HBM3 (`640 GB`) and needs a multi-node fabric or large host DDR5.
 3. On an `8x H100 SXM` node with `30–60 TB` local NVMe included, `d = 2^36.04` (`t = 4b`, `26.5 TB`) or `d = 2^34.96` (`t = 4b`, `39.8 TB`) fits on **a single rented node** (`~$957–$1,388` compute with `1.5x` swap penalty).
 4. `GCS-DupSet` also applies directly to `bls12-184` (cutting `571 TB` raw / `321 TB` `Hash9` down to **`~69.5 TB`** at `K = 2^31` using the same `ceil(eff_bits) + 0.15 b` formula).
+
+---
+
+## 6. Gate 1 & Gate 2 End-to-End Verification Results
+
+### Gate 1 — Host (`test_bn128_e2e`, `-Wall -Wextra -Werror` + ASan/UBSan)
+- `fp128` / `fr128` / `F_{p^12}` / `fp12_frobenius_1(g) == g^p` / `g^r == 1` / `g * conj(g) == 1`: **PASS**
+- `torus12_orbit_leaf` vs direct `F_{p^12}` Frobenius trace (`16/16` terms, all 11 higher coords `== 0`): **PASS**
+- `StreamingGcsDupSet` (`M = 2^18`, 8 shards): compacted **`7.55 b/e` vs `7.44` Shannon (`+0.11 b/e`)**, exact `dup_keys = 1,931`, `peak_disk = 0.33 MiB`, `dupset_ram = 64 KiB` (raw per-shard `10.55 b/e` = `+log2(8)` prior to bucket-prefix partitioning): **PASS**
+- Real `bn-128` planted-`x` E2E `G_T` DLP solves at `d = 60` and `d = 120` (`M_A = M_B = 48`): **exact `x` recovered (`cands = 1, fps = 0`)**: **PASS**
+
+### Gate 1/2 — GPU (`orbit_gpu_test`, Colab `NVIDIA L4`, `sm_89`, CUDA 13.0)
+Compiled in `9.9 s` (`-std=c++17`) with **zero warnings, zero spills** (`k_crt5_to_fp128`: `36` regs, `1216 B` cmem).
+- `CRT5-NTT poly_mul` (`len = 64, 512`) vs schoolbook `F_p`: **bit-exact PASS**
+- Real GPU `bn-128` planted-`x` E2E `G_T` DLP solves (`d = 60, 120`, `M_A = M_B = 48`): **exact `x` recovered PASS**
+- **Measured 5-prime CRT-NTT + D2H + GCS overhead** (GPU-only pack+CRT is `1.17x–1.23x`; adding D2H brings `k = 24` to `1.52x` before GCS):
+
+| `k` | Outputs | 5-prime NTT | Pack | Garner CRT5 | GPU overhead (`(ntt+pack+crt)/ntt`) | D2H | Single-thread GCS | Compressed (`dups`) |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 20 | 524,288 | 2.31 ms | 0.28 ms | 0.15 ms | **1.18x** | 1.87 ms | 80.97 ms | `8.55 b/e` (sh `8.44`, `2,022`) |
+| 22 | 2,097,152 | 13.94 ms | 2.48 ms | 0.69 ms | **1.23x** | 7.21 ms | 338.54 ms | `8.55 b/e` (sh `8.44`, `8,240`) |
+| 24 | 8,388,608 | 80.91 ms | 10.87 ms | 2.83 ms | **1.17x** | 28.52 ms | 1,421.98 ms | `8.55 b/e` (sh `8.44`, `32,163`) |
+
+- **Gate 2 engineering finding:** GPU 5-prime Garner CRT is only **`3.5%`** of NTT time (`1.17x–1.23x` GPU-only overhead), **but** the unoptimized single-threaded host `StreamingGcsDupSet` (`std::sort` + bit-by-bit `BitWriter` at `~5.9M elem/s`) is **`17.6x` slower** than the `L4` GPU NTT at `k = 24`. Production Gate 3 must parallelize shard hash/sort/Golomb-Rice encoding across CPU threads — or better yet, run hash + DP + `cub::DeviceRadixSort` + warp Golomb-Rice directly on GPU to eliminate `D2H` too.
