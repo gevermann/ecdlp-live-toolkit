@@ -213,14 +213,24 @@ class TestValidationAndStderr(unittest.TestCase):
         assert st is not None
         self.assertEqual(st["rels"], 452.0)
 
-        # Exact las_gpu.cu:1992 overflow line MUST fail
+        # Exact las_gpu.cu:1992 hard overflow (fine=3) MUST fail
         ov_err = (
-            "# WARNING: GPU buffer overflows detected (safe min_p fallback applied): coarse=0 fine=3 blk_surv=0\n"
+            "# WARNING: GPU buffer overflows detected (safe min_p fallback applied): coarse=0 fine=3 blk_surv=0 batch_surv=0 surv_fb=0 rel_out=0 horiz=0 always=0 sm_horiz=0 tasks=0\n"
             "# Done GPU: 10 rels from 5 sqs (2.00 rel/sq, 100.0M pts, surv=50) in 1.00s wall\n"
         )
         st2, err2 = worker.parse_las_stderr(ov_err)
         self.assertIsNone(st2)
         self.assertIsNotNone(err2)
+
+        # Benign soft overflow (blk_surv=255 / surv_fb=10, all hard buffers=0) MUST pass
+        soft_ov_err = (
+            "# WARNING: GPU buffer overflows detected (safe min_p fallback applied): coarse=0 fine=0 blk_surv=255 batch_surv=0 surv_fb=10 rel_out=0 horiz=0 always=0 sm_horiz=0 tasks=0\n"
+            "# Done GPU: 85207 rels from 3930 sqs (21.68 rel/sq, 4827507.2M pts, surv=1259005769) in 469.48s wall\n"
+        )
+        st2b, err2b = worker.parse_las_stderr(soft_ov_err)
+        self.assertIsNone(err2b)
+        assert st2b is not None
+        self.assertEqual(st2b["rels"], 85207.0)
 
         # Missing # Done MUST fail (H2 fix)
         st3, err3 = worker.parse_las_stderr("# las_gpu v4 (RTX PRO 6000): poly=cp3_240.poly\n")

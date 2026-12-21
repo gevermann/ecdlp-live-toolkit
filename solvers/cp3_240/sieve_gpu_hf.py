@@ -67,6 +67,15 @@ _DONE_CPU_RE = re.compile(
     r"# Done:\s+(\d+)\s+rels\s+from\s+(\d+)\s+sqs\s+\([^,]+,\s+([0-9.]+)M\s+pts,\s+surv=(\d+)\)\s+in\s+([0-9.]+)s\s+wall"
 )
 _OVERFLOW_WORD_RE = re.compile(r"\bOVERFLOWS?\b", re.IGNORECASE)
+_OV_COUNTS_RE = re.compile(
+    r"coarse=(\d+)\s+fine=(\d+)\s+blk_surv=(\d+)\s+batch_surv=(\d+)\s+"
+    r"surv_fb=(\d+)\s+rel_out=(\d+)\s+horiz=(\d+)\s+always=(\d+)\s+"
+    r"sm_horiz=(\d+)\s+tasks=(\d+)"
+)
+# Only these buffer overflows can lose a significant number of relations or corrupt
+# completeness. blk_surv (single 32KB block >1024 survivors; e.g. 0.00002% at q=21M)
+# and surv_fb (safe min_p trial-division fallback in K4a) are benign soft warnings.
+_HARD_OV_KEYS = ("coarse", "fine", "batch_surv", "rel_out", "horiz", "always", "sm_horiz", "tasks")
 
 _PRINT_LOCK = threading.Lock()
 
@@ -278,10 +287,11 @@ class ChunkStats:
 
 
 def parse_las_stderr(stderr_text: str) -> Tuple[Optional[Dict[str, float]], Optional[str]]:
-    """Inspect las_gpu / las_cpu stderr for fatal/overflow errors and require `# Done`.
+    """Inspect las_gpu / las_cpu stderr for fatal/hard-overflow errors and require `# Done`.
 
     Returns (stats_dict_or_none, error_message_or_none).
     """
+    soft_ov_warn: Optional[str] = None
     for line in stderr_text.splitlines():
         s = line.strip()
         if not s:
@@ -292,7 +302,28 @@ def parse_las_stderr(stderr_text: str) -> Tuple[Optional[Dict[str, float]], Opti
         # so paths containing the word "overflow" cannot false-positive.
         if s.startswith("# las_gpu") or s.startswith("# las_cpu:"):
             continue
-        if "GPU buffer overflows detected" in s or _OVERFLOW_WORD_RE.search(s):
+        if "GPU buffer overflows detected" in s:
+            m_ov = _OV_COUNTS_RE.search(s)
+            if not m_ov:
+                return None, f"Unparseable overflow warning in las stderr: {s}"
+            counts = {
+                "coarse": int(m_ov.group(1)),
+                "fine": int(m_ov.group(2)),
+                "blk_surv": int(m_ov.group(3)),
+                "batch_surv": int(m_ov.group(4)),
+                "surv_fb": int(m_ov.group(5)),
+                "rel_out": int(m_ov.group(6)),
+                "horiz": int(m_ov.group(7)),
+                "always": int(m_ov.group(8)),
+                "sm_horiz": int(m_ov.group(9)),
+                "tasks": int(m_ov.group(10)),
+            }
+            hard_hits = {k: counts[k] for k in _HARD_OV_KEYS if counts[k] > 0}
+            if hard_hits:
+                return None, f"Hard GPU buffer overflow {hard_hits}: {s}"
+            soft_ov_warn = s
+            continue
+        if _OVERFLOW_WORD_RE.search(s):
             return None, f"Overflow reported in las stderr: {s}"
 
     stats: Optional[Dict[str, float]] = None
@@ -307,6 +338,8 @@ def parse_las_stderr(stderr_text: str) -> Tuple[Optional[Dict[str, float]], Opti
             break
     if stats is None:
         return None, "Missing `# Done` summary line in las stderr (possible truncated run)"
+    if soft_ov_warn:
+        log(f"[INFO] Benign soft GPU overflow (accepted valid shard): {soft_ov_warn}")
     return stats, None
 
 
