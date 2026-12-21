@@ -56,8 +56,10 @@ solvers/bwc_gfr/test_bwc_gfr
 solvers/bwc_gfr/bwc_gfr
 solvers/bn128/test_gcs_dupset
 solvers/bn128/test_bn128_e2e
+solvers/bn128/test_bn128_scale
 solvers/bn128/ntt62_gpu
 solvers/bn128/orbit_gpu_test
+solvers/bn128/multi_gpu_ntt
 solvers/pre80/pre80
 .build_flags
 .env

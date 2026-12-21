@@ -1,0 +1,466 @@
+// Clean-room MIT Multi-GPU NVLink 4-step 62-bit NTT (1 ALL-TO-ALL per NTT!)
+//
+// Zero external NCCL dependency: uses direct P2P `cudaMemcpyPeerAsync` over
+// NVLink (with `cudaDeviceEnablePeerAccess`) for the SINGLE all-to-all
+// transpose per forward/inverse NTT!
+//
+// Exact 1-all-to-all distributed factorization N = P * M (P in {1, 2, 4, 8}):
+//   Input layout: GPU p (p in [0, P)) holds row x[p * M + n1] for n1 in [0, M).
+//   Wait: represent linear index as n = n1 * P + p  (column-cyclic across P GPUs!):
+//     X[k0 * M + k1] = sum_{p=0}^{P-1} ( sum_{n1=0}^{M-1} x[n1*P + p] * W_M^{n1*k1} )
+//                        * W_N^{p * k1} * W_P^{p * k0}
+//   - Forward NTT (output stays in transposed layout for pointwise mul!):
+//       1. Local length-M NttPlan::forward_ntt on d_a[p]  (produces bitrev k1)
+//       2. Local twiddle W_N^{p * bitrev(k1, logM)} on d_a[p]
+//       3. **1x** all-to-all P2P transpose d_a -> d_t  (chunk C = M/P)
+//       4. Local radix-P DIF butterfly along p on d_t[d] (in registers, 1 pass!)
+//   - Pointwise multiply directly on d_t[d] (0 comm!)
+//   - Inverse NTT (exact reverse, returns natural row-per-GPU layout!):
+//       1. Local radix-P DIT butterfly along p on d_t[d]
+//       2. **1x** all-to-all P2P transpose d_t -> d_a
+//       3. Local inv-twiddle W_N^{-p * bitrev(k1, logM)} on d_a[p]
+//       4. Local length-M NttPlan::inverse_ntt (with fused 1/M scale!) on d_a[p]
+//       5. Scale by 1/P (fused into step 3 inv-twiddle pass — ZERO extra pass!)
+//
+// Modes:
+//   ./multi_gpu_ntt verify-dist       (simulates P=2,4,8 on GPU 0 -> proves math on 1x L4!)
+//   ./multi_gpu_ntt verify [P]        (verifies round-trip across P real GPUs)
+//   ./multi_gpu_ntt bench [P] [logN]  (benchmarks real multi-GPU NVLink NTT at k=28..35!)
+#include "ntt62_gpu.cuh"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <vector>
+
+using namespace bn128_gpu;
+
+// Apply inter-GPU twiddle W_N^{p * bitrev(k1, logM)} (and optional scale_mont, e.g. 1/P on inverse).
+// Fast BSGS twiddle is overkill here — one kernel pass is strictly DRAM-bandwidth-bound at 64b!
+__global__ void k_dist_twiddle_bitrev(uint64_t* __restrict__ a, uint64_t M, int logM,
+                                      uint64_t w_base_p, uint64_t scale_mont, Prime62 prime) {
+    const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= M) return;
+    uint64_t v = a[i];
+    if (w_base_p != prime.one_mont) {
+        const uint32_t k1_hi = __brev(static_cast<uint32_t>(i >> 32));
+        const uint32_t k1_lo = __brev(static_cast<uint32_t>(i & 0xffffffffULL));
+        const uint64_t rev64 = (static_cast<uint64_t>(k1_lo) << 32) | k1_hi;
+        const uint64_t br = rev64 >> (64 - logM);
+        const uint64_t tw = mont_pow(w_base_p, br, prime);
+        v = mont_mul_lazy(v, tw, prime);
+    }
+    if (scale_mont != 0ULL) {
+        v = reduce1q(mont_mul_lazy(v, scale_mont, prime), prime);
+    }
+    a[i] = v;
+}
+
+// Length-P DIF (forward) or DIT (inverse) butterfly directly in registers across P strided sub-rows
+// `buf[p * C + col]` for `p = 0..P-1`, `col = 0..C-1` (1 single read + 1 single write pass!).
+__global__ void k_radixP_only(uint64_t* __restrict__ buf, uint64_t C, uint32_t P,
+                              Prime62 prime, uint64_t w_P_mont, bool forward) {
+    const uint64_t col = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col >= C) return;
+
+    uint64_t v[8];
+    for (uint32_t p = 0; p < P; ++p) v[p] = buf[static_cast<uint64_t>(p) * C + col];
+
+    if (forward) {
+        for (uint32_t m = P; m >= 2u; m >>= 1) {
+            const uint32_t mh = m >> 1;
+            const uint64_t step = mont_pow(w_P_mont, P / m, prime);
+            for (uint32_t blk = 0; blk < P; blk += m) {
+                uint64_t w = prime.one_mont;
+                for (uint32_t j = 0; j < mh; ++j) {
+                    const uint64_t u = v[blk + j];
+                    const uint64_t t = v[blk + j + mh];
+                    v[blk + j] = mont_add_lazy(u, t, prime);
+                    v[blk + j + mh] = mont_mul_lazy(mont_sub_lazy(u, t, prime), w, prime);
+                    w = mont_mul(w, step, prime);
+                }
+            }
+        }
+    } else {
+        for (uint32_t m = 2u; m <= P; m <<= 1) {
+            const uint32_t mh = m >> 1;
+            const uint64_t step = mont_pow(w_P_mont, P / m, prime);
+            for (uint32_t blk = 0; blk < P; blk += m) {
+                uint64_t w = prime.one_mont;
+                for (uint32_t j = 0; j < mh; ++j) {
+                    const uint64_t u = v[blk + j];
+                    const uint64_t t = mont_mul_lazy(v[blk + j + mh], w, prime);
+                    v[blk + j] = mont_add_lazy(u, t, prime);
+                    v[blk + j + mh] = mont_sub_lazy(u, t, prime);
+                    w = mont_mul(w, step, prime);
+                }
+            }
+        }
+    }
+    for (uint32_t p = 0; p < P; ++p) buf[static_cast<uint64_t>(p) * C + col] = v[p];
+}
+
+// Single-GPU simulation proving exact 1-all-to-all distributed math for P = 2, 4, 8!
+static int cmd_verify_dist() {
+    std::mt19937_64 rng(0xB128D157ULL);
+    const Prime62 prime = PRIMES[0];
+    for (int logP : {1, 2, 3}) {
+        const uint32_t P = 1u << logP;
+        const int logN = 14;
+        const int logM = logN - logP;
+        const uint64_t N = 1ULL << logN;
+        const uint64_t M = 1ULL << logM;
+        const uint64_t C = M / P;
+
+        std::vector<uint64_t> h_x(N), h_x_mont(N), h_b(N, 0ULL), h_b_mont(N, 0ULL);
+        for (uint64_t i = 0; i < N; ++i) {
+            h_x[i] = rng() % prime.q;
+            if (i < 32) h_b[i] = rng() % prime.q;
+        }
+        // Pack into column-cyclic layout: lane p holds x[n1 * P + p]
+        for (uint64_t n1 = 0; n1 < M; ++n1) {
+            for (uint32_t p = 0; p < P; ++p) {
+                h_x_mont[static_cast<uint64_t>(p) * M + n1] = to_mont(h_x[n1 * P + p], prime);
+                h_b_mont[static_cast<uint64_t>(p) * M + n1] = to_mont(h_b[n1 * P + p], prime);
+            }
+        }
+
+        const uint64_t w_P_fwd = mont_pow(prime.omega_2_40_mont, 1ULL << (40 - logP), prime);
+        const uint64_t w_P_inv = mont_pow(w_P_fwd, prime.q - 2ULL, prime);
+        const uint64_t w_N_fwd = mont_pow(prime.omega_2_40_mont, 1ULL << (40 - logN), prime);
+        const uint64_t w_N_inv = mont_pow(w_N_fwd, prime.q - 2ULL, prime);
+        const uint64_t inv_P_mont = mont_pow(to_mont(P, prime), prime.q - 2ULL, prime);
+        const uint32_t gridM = static_cast<uint32_t>((M + 255ULL) / 256ULL);
+        const uint32_t gridC = static_cast<uint32_t>((C + 255ULL) / 256ULL);
+
+        NttPlan planM;
+        planM.init(logM, prime);
+
+        auto dist_fwd = [&](const std::vector<uint64_t>& in, std::vector<uint64_t>& out_transposed) {
+            uint64_t *d_a = nullptr, *d_t = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_a, N * sizeof(uint64_t)));
+            CUDA_CHECK(cudaMalloc(&d_t, N * sizeof(uint64_t)));
+            CUDA_CHECK(cudaMemcpy(d_a, in.data(), N * sizeof(uint64_t), cudaMemcpyHostToDevice));
+            for (uint32_t p = 0; p < P; ++p) {
+                planM.forward_ntt(d_a + static_cast<uint64_t>(p) * M);
+                const uint64_t wp = mont_pow(w_N_fwd, p, prime);
+                k_dist_twiddle_bitrev<<<gridM, 256u>>>(d_a + static_cast<uint64_t>(p) * M, M, logM, wp, 0ULL, prime);
+            }
+            // SINGLE all-to-all transpose!
+            for (uint32_t p = 0; p < P; ++p) {
+                for (uint32_t d = 0; d < P; ++d) {
+                    CUDA_CHECK(cudaMemcpy(d_t + static_cast<uint64_t>(d) * M + static_cast<uint64_t>(p) * C,
+                                          d_a + static_cast<uint64_t>(p) * M + static_cast<uint64_t>(d) * C,
+                                          C * sizeof(uint64_t), cudaMemcpyDeviceToDevice));
+                }
+            }
+            for (uint32_t d = 0; d < P; ++d) {
+                k_radixP_only<<<gridC, 256u>>>(d_t + static_cast<uint64_t>(d) * M, C, P, prime, w_P_fwd, true);
+            }
+            CUDA_CHECK(cudaMemcpy(out_transposed.data(), d_t, N * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+            cudaFree(d_t);
+            cudaFree(d_a);
+        };
+
+        auto dist_inv = [&](const std::vector<uint64_t>& in_transposed, std::vector<uint64_t>& out) {
+            uint64_t *d_a = nullptr, *d_t = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_a, N * sizeof(uint64_t)));
+            CUDA_CHECK(cudaMalloc(&d_t, N * sizeof(uint64_t)));
+            CUDA_CHECK(cudaMemcpy(d_t, in_transposed.data(), N * sizeof(uint64_t), cudaMemcpyHostToDevice));
+            for (uint32_t d = 0; d < P; ++d) {
+                k_radixP_only<<<gridC, 256u>>>(d_t + static_cast<uint64_t>(d) * M, C, P, prime, w_P_inv, false);
+            }
+            // SINGLE all-to-all transpose!
+            for (uint32_t d = 0; d < P; ++d) {
+                for (uint32_t p = 0; p < P; ++p) {
+                    CUDA_CHECK(cudaMemcpy(d_a + static_cast<uint64_t>(p) * M + static_cast<uint64_t>(d) * C,
+                                          d_t + static_cast<uint64_t>(d) * M + static_cast<uint64_t>(p) * C,
+                                          C * sizeof(uint64_t), cudaMemcpyDeviceToDevice));
+                }
+            }
+            for (uint32_t p = 0; p < P; ++p) {
+                const uint64_t wp = mont_pow(w_N_inv, p, prime);
+                k_dist_twiddle_bitrev<<<gridM, 256u>>>(d_a + static_cast<uint64_t>(p) * M, M, logM, wp, inv_P_mont, prime);
+                planM.inverse_ntt(d_a + static_cast<uint64_t>(p) * M);
+            }
+            CUDA_CHECK(cudaMemcpy(out.data(), d_a, N * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+            cudaFree(d_t);
+            cudaFree(d_a);
+        };
+
+        std::vector<uint64_t> fx(N), fb(N), fc(N), h_got(N);
+        dist_fwd(h_x_mont, fx);
+        dist_inv(fx, h_got);
+        for (uint64_t n1 = 0; n1 < M; ++n1) {
+            for (uint32_t p = 0; p < P; ++p) {
+                if (from_mont(h_got[static_cast<uint64_t>(p) * M + n1], prime) != h_x[n1 * P + p]) {
+                    fprintf(stderr, "FAIL: verify-dist round-trip P=%u n=%llu\n",
+                            P, static_cast<unsigned long long>(n1 * P + p));
+                    return 1;
+                }
+            }
+        }
+        dist_fwd(h_b_mont, fb);
+        for (uint64_t i = 0; i < N; ++i) fx[i] = mont_mul(fx[i], fb[i], prime);
+        dist_inv(fx, fc);
+        for (int t = 0; t < 16; ++t) {
+            uint64_t idx = rng() % N;
+            uint64_t n1 = idx / P;
+            uint32_t p = static_cast<uint32_t>(idx % P);
+            uint64_t ref = 0;
+            for (uint64_t j = 0; j < 32; ++j) {
+                uint64_t ai = h_x[(idx + N - j) & (N - 1ULL)];
+                ref += static_cast<uint64_t>((static_cast<unsigned __int128>(ai) * h_b[j]) % prime.q);
+                if (ref >= prime.q) ref -= prime.q;
+            }
+            if (from_mont(fc[static_cast<uint64_t>(p) * M + n1], prime) != ref) {
+                fprintf(stderr, "FAIL: verify-dist convolution P=%u idx=%llu\n",
+                        P, static_cast<unsigned long long>(idx));
+                return 1;
+            }
+        }
+        planM.destroy();
+        printf("PASS: multi_gpu_ntt 1-A2A verify-dist P=%u (N=%llu, M=%llu, round-trip + conv exact)\n",
+               P, static_cast<unsigned long long>(N), static_cast<unsigned long long>(M));
+    }
+    return 0;
+}
+
+static void enable_p2p_all(int P) {
+    for (int i = 0; i < P; ++i) {
+        CUDA_CHECK(cudaSetDevice(i));
+        for (int j = 0; j < P; ++j) {
+            if (i == j) continue;
+            int can = 0;
+            CUDA_CHECK(cudaDeviceCanAccessPeer(&can, i, j));
+            if (can) {
+                cudaError_t e = cudaDeviceEnablePeerAccess(j, 0);
+                if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) CUDA_CHECK(e);
+                cudaGetLastError();
+            }
+        }
+    }
+}
+
+static int run_real_multi_gpu(int P, int logN, bool do_verify) {
+    if (P != 1 && P != 2 && P != 4 && P != 8) {
+        fprintf(stderr, "P must be in {1, 2, 4, 8}\n");
+        return 1;
+    }
+    int logP = 0;
+    while ((1 << logP) < P) ++logP;
+    const int logM = logN - logP;
+    const uint64_t N = 1ULL << logN;
+    const uint64_t M = 1ULL << logM;
+    const uint64_t C = M / static_cast<uint64_t>(P);
+    const Prime62 prime = PRIMES[0];
+
+    if (P > 1) enable_p2p_all(P);
+
+    std::vector<uint64_t*> d_a(P, nullptr), d_t(P, nullptr);
+    std::vector<cudaStream_t> streams(P);
+    std::vector<NttPlan> plans(P);
+    for (int p = 0; p < P; ++p) {
+        CUDA_CHECK(cudaSetDevice(p));
+        CUDA_CHECK(cudaMalloc(&d_a[p], M * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&d_t[p], M * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMemset(d_a[p], 0, M * sizeof(uint64_t)));
+        CUDA_CHECK(cudaStreamCreate(&streams[p]));
+        plans[p].init(logM, prime);
+    }
+
+    const uint64_t w_P_fwd = mont_pow(prime.omega_2_40_mont, 1ULL << (40 - logP), prime);
+    const uint64_t w_P_inv = mont_pow(w_P_fwd, prime.q - 2ULL, prime);
+    const uint64_t w_N_fwd = mont_pow(prime.omega_2_40_mont, 1ULL << (40 - logN), prime);
+    const uint64_t w_N_inv = mont_pow(w_N_fwd, prime.q - 2ULL, prime);
+    const uint64_t inv_P_mont = mont_pow(to_mont(P, prime), prime.q - 2ULL, prime);
+    const uint32_t gridM = static_cast<uint32_t>((M + 255ULL) / 256ULL);
+    const uint32_t gridC = static_cast<uint32_t>((C + 255ULL) / 256ULL);
+
+    auto sync_all = [&]() {
+        for (int p = 0; p < P; ++p) {
+            CUDA_CHECK(cudaSetDevice(p));
+            CUDA_CHECK(cudaStreamSynchronize(streams[p]));
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+    };
+
+    auto all_to_all = [&](const std::vector<uint64_t*>& src, std::vector<uint64_t*>& dst) {
+        for (int s = 0; s < P; ++s) {
+            CUDA_CHECK(cudaSetDevice(s));
+            for (int d = 0; d < P; ++d) {
+                if (s == d) {
+                    CUDA_CHECK(cudaMemcpyAsync(dst[d] + static_cast<uint64_t>(s) * C,
+                                               src[s] + static_cast<uint64_t>(d) * C,
+                                               C * sizeof(uint64_t), cudaMemcpyDeviceToDevice, streams[s]));
+                } else {
+                    CUDA_CHECK(cudaMemcpyPeerAsync(dst[d] + static_cast<uint64_t>(s) * C, d,
+                                                   src[s] + static_cast<uint64_t>(d) * C, s,
+                                                   C * sizeof(uint64_t), streams[s]));
+                }
+            }
+        }
+        sync_all();
+    };
+
+    if (do_verify) {
+        std::mt19937_64 rng(0xB128CAFEULL);
+        std::vector<uint64_t> h_orig(N);
+        for (int p = 0; p < P; ++p) {
+            std::vector<uint64_t> h_m(M);
+            for (uint64_t i = 0; i < M; ++i) {
+                uint64_t x = rng() % prime.q;
+                h_orig[static_cast<uint64_t>(p) * M + i] = x;
+                h_m[i] = to_mont(x, prime);
+            }
+            CUDA_CHECK(cudaSetDevice(p));
+            CUDA_CHECK(cudaMemcpy(d_a[p], h_m.data(), M * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        }
+        // Forward (1-A2A)
+        for (int p = 0; p < P; ++p) {
+            CUDA_CHECK(cudaSetDevice(p));
+            plans[p].forward_ntt(d_a[p]);
+            if (P > 1) {
+                const uint64_t wp = mont_pow(w_N_fwd, p, prime);
+                k_dist_twiddle_bitrev<<<gridM, 256u>>>(d_a[p], M, logM, wp, 0ULL, prime);
+            }
+        }
+        sync_all();
+        if (P > 1) {
+            all_to_all(d_a, d_t);
+            for (int d = 0; d < P; ++d) {
+                CUDA_CHECK(cudaSetDevice(d));
+                k_radixP_only<<<gridC, 256u>>>(d_t[d], C, P, prime, w_P_fwd, true);
+            }
+            sync_all();
+            // Inverse (1-A2A)
+            for (int d = 0; d < P; ++d) {
+                CUDA_CHECK(cudaSetDevice(d));
+                k_radixP_only<<<gridC, 256u>>>(d_t[d], C, P, prime, w_P_inv, false);
+            }
+            sync_all();
+            all_to_all(d_t, d_a);
+            for (int p = 0; p < P; ++p) {
+                CUDA_CHECK(cudaSetDevice(p));
+                const uint64_t wp = mont_pow(w_N_inv, p, prime);
+                k_dist_twiddle_bitrev<<<gridM, 256u>>>(d_a[p], M, logM, wp, inv_P_mont, prime);
+            }
+            sync_all();
+        }
+        for (int p = 0; p < P; ++p) {
+            CUDA_CHECK(cudaSetDevice(p));
+            plans[p].inverse_ntt(d_a[p]);
+        }
+        sync_all();
+        for (int p = 0; p < P; ++p) {
+            std::vector<uint64_t> h_m(M);
+            CUDA_CHECK(cudaSetDevice(p));
+            CUDA_CHECK(cudaMemcpy(h_m.data(), d_a[p], M * sizeof(uint64_t), cudaMemcpyDeviceToHost));
+            for (uint64_t i = 0; i < M; ++i) {
+                if (from_mont(h_m[i], prime) != h_orig[static_cast<uint64_t>(p) * M + i]) {
+                    fprintf(stderr, "FAIL: real %d-GPU round-trip k=%d gpu=%d idx=%llu\n",
+                            P, logN, p, static_cast<unsigned long long>(i));
+                    return 1;
+                }
+            }
+        }
+        printf("PASS: real %d-GPU 1-A2A round-trip k=%d (%.2f GiB total)\n",
+               P, logN, (static_cast<double>(N) * 8.0) / (1024.0 * 1024.0 * 1024.0));
+    } else {
+        auto wall_ms = [](auto&& fn) -> double {
+            auto t0 = std::chrono::steady_clock::now();
+            fn();
+            auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        };
+
+        // Warmup
+        for (int p = 0; p < P; ++p) { CUDA_CHECK(cudaSetDevice(p)); plans[p].forward_ntt(d_a[p]); }
+        sync_all();
+        if (P > 1) all_to_all(d_a, d_t);
+
+        const int ITERS = 3;
+        double loc_ms = 0, tw_ms = 0, comm_ms = 0, rad_ms = 0;
+        for (int it = 0; it < ITERS; ++it) {
+            loc_ms += wall_ms([&]() {
+                for (int p = 0; p < P; ++p) { CUDA_CHECK(cudaSetDevice(p)); plans[p].forward_ntt(d_a[p]); }
+                sync_all();
+            });
+            if (P > 1) {
+                tw_ms += wall_ms([&]() {
+                    for (int p = 0; p < P; ++p) {
+                        CUDA_CHECK(cudaSetDevice(p));
+                        const uint64_t wp = mont_pow(w_N_fwd, p, prime);
+                        k_dist_twiddle_bitrev<<<gridM, 256u>>>(d_a[p], M, logM, wp, 0ULL, prime);
+                    }
+                    sync_all();
+                });
+                comm_ms += wall_ms([&]() { all_to_all(d_a, d_t); });
+                rad_ms += wall_ms([&]() {
+                    for (int d = 0; d < P; ++d) {
+                        CUDA_CHECK(cudaSetDevice(d));
+                        k_radixP_only<<<gridC, 256u>>>(d_t[d], C, P, prime, w_P_fwd, true);
+                    }
+                    sync_all();
+                });
+            }
+        }
+        loc_ms /= ITERS; tw_ms /= ITERS; comm_ms /= ITERS; rad_ms /= ITERS;
+        const double tot_ms = loc_ms + tw_ms + comm_ms + rad_ms;
+        const double elem_s = static_cast<double>(N) / (tot_ms * 1e-3);
+        const double p2p_gb = (P > 1) ? (((P - 1.0) / P) * M * 8.0 / 1e9) : 0.0;
+        const double link_gbs = (comm_ms > 0.0) ? (p2p_gb / (comm_ms * 1e-3)) : 0.0;
+        printf("BENCH %d-GPU k=%2d (%6.2f GiB): local=%6.2fms tw=%5.2fms comm=%6.2fms radP=%5.2fms tot=%6.2fms | rate=%.3e e/s | p2p=%5.1f GB/s/gpu\n",
+               P, logN, (static_cast<double>(N) * 8.0) / (1024.0 * 1024.0 * 1024.0),
+               loc_ms, tw_ms, comm_ms, rad_ms, tot_ms, elem_s, link_gbs);
+    }
+
+    for (int p = 0; p < P; ++p) {
+        CUDA_CHECK(cudaSetDevice(p));
+        plans[p].destroy();
+        cudaStreamDestroy(streams[p]);
+        cudaFree(d_t[p]);
+        cudaFree(d_a[p]);
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "verify-dist") == 0) {
+        return cmd_verify_dist();
+    }
+    int n_dev = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&n_dev));
+    if (argc < 2 || std::strcmp(argv[1], "verify") == 0) {
+        int P = (argc >= 3) ? std::stoi(argv[2]) : std::min(8, n_dev);
+        int p2 = 1;
+        while (p2 * 2 <= P) p2 *= 2;
+        return run_real_multi_gpu(p2, 20, true);
+    }
+    if (std::strcmp(argv[1], "bench") == 0) {
+        int P = (argc >= 3) ? std::stoi(argv[2]) : std::min(8, n_dev);
+        int p2 = 1;
+        while (p2 * 2 <= P) p2 *= 2;
+        if (argc >= 4) return run_real_multi_gpu(p2, std::stoi(argv[3]), false);
+        for (int k : {28, 30, 32, 33, 34, 35}) {
+            size_t free_b = 0, total_b = 0;
+            CUDA_CHECK(cudaSetDevice(0));
+            CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            const uint64_t need_per_gpu = ((1ULL << k) / p2) * 8ULL * 2ULL + (1ULL << 27);
+            if (need_per_gpu > free_b) {
+                printf("SKIP k=%d (needs %.1f GiB/gpu for a+t, free %.1f GiB)\n",
+                       k, need_per_gpu / (1024.0 * 1024.0 * 1024.0),
+                       free_b / (1024.0 * 1024.0 * 1024.0));
+                continue;
+            }
+            run_real_multi_gpu(p2, k, false);
+        }
+        return 0;
+    }
+    fprintf(stderr, "Usage: %s [verify-dist | verify [P] | bench [P] [logN]]\n", argv[0]);
+    return 1;
+}
