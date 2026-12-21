@@ -29,6 +29,7 @@ gpu: las_gpu
 test: las_cpu test_gpu_emu
 	./las_cpu --self-test
 	./test_gpu_emu
+	python3 -W error::ResourceWarning test_colab_g4_runner.py
 
 test-gpu-emu: test_gpu_emu
 	./test_gpu_emu
