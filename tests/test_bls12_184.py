@@ -26,15 +26,12 @@ import platform
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
 SOLVER_DIR = ROOT / "solvers" / "bls12_184"
-LOCAL_PAIRING_JSON = Path(
-    "/Users/gevermann/.gemini/antigravity-cli/brain/49ce4439-cfc1-416d-9a1a-7292be321e46/scratch/pairing_curves.json"
-)
+LOCAL_PAIRING_JSON = os.environ.get("PAIRING_CURVES_JSON")
 
 # Verified bls12-184 parameters (pairing_curves.json & BLS12 seed u)
 U_SEED = 0x73310B6C
@@ -608,8 +605,8 @@ def test_pairing_curves_json_and_params():
     # 1. Cross-check local pairing_curves.json if present & readable
     raw_json = None
     try:
-        if LOCAL_PAIRING_JSON.exists():
-            raw_json = LOCAL_PAIRING_JSON.read_text(encoding="utf-8")
+        if LOCAL_PAIRING_JSON and Path(LOCAL_PAIRING_JSON).exists():
+            raw_json = Path(LOCAL_PAIRING_JSON).read_text(encoding="utf-8")
     except OSError:
         raw_json = None
 
@@ -812,6 +809,9 @@ def _run_cpp_build_and_suites(full=False):
         p3_label = "Stage 4d: test_phase3_dlp --quick"
     p3_res = run_checked(p3_args, timeout=p3_timeout, label=p3_label)
     assert "PASS" in (p3_res.stdout + p3_res.stderr), "test_phase3_dlp output missing PASS marker"
+
+    # 4b. Phase 4 bucket-sort unit tests
+    run_checked([str(SOLVER_DIR / "test_phase4_bucket")], timeout=300, label="Stage 4d2: test_phase4_bucket")
 
     # 5. ntt_bench --suite smoke --verify
     smoke_res = run_checked(

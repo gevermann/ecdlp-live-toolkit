@@ -11,8 +11,8 @@ old table becomes unreadable.
 refuses to start if they do not match. Built with `-DSELFCHECK=0` -- and in the solvers
 that have no such check -- the old behaviour remains, and it is the reason this test
 exists: serve loads the table, prints `ready`, and then hunts forever for distinguished
-points its walk cannot produce. No error, no exit, no timeout, and runner/daily.py's
-PreServer waits on `readline()` with no timeout of its own, so the curve is quietly lost.
+points its walk cannot produce. No error, no exit, no timeout (runner/daily.py's
+PreServer waits up to 180 s in _wait_ready() before killing it).
 
 `pre build`'s `replay check 8/8` cannot catch this: it replays entries of a table the
 same binary just built, which is new code checked against itself.

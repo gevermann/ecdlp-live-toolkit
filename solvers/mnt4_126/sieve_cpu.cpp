@@ -81,10 +81,10 @@ static inline Fp4 fp4_mul(Fp4 a, Fp4 b, Fp2 xtau) {
 
 // Exact 8D Minkowski embedding of L_f = Q(w, x) in R^8 (4 complex conjugate pairs)
 static double g_emb[8][8];
-static bool g_emb_ready = false;
+static std::once_flag g_emb_once;
 
 static void init_minkowski_emb() {
-    if (g_emb_ready) return;
+    std::call_once(g_emb_once, []() {
     double s29 = std::sqrt(29.0);
     double ws[2] = {0.5 * (1.0 + s29), 0.5 * (1.0 - s29)};
     double s3_2 = 0.5 * std::sqrt(3.0);
@@ -111,7 +111,7 @@ static void init_minkowski_emb() {
             row += 2;
         }
     }
-    g_emb_ready = true;
+    });
 }
 
 // Fast 8D LLL on 128-bit integer basis using exact Minkowski embedding of L_f
@@ -184,18 +184,25 @@ static void lll_8d(i128 B[8][8]) {
 static std::vector<u32> g_sp_primes;
 static std::vector<float> g_sp_log2;
 
+static std::once_flag g_sp_once;
+
 static void init_sp_primes() {
-    if (!g_sp_primes.empty()) return;
+    std::call_once(g_sp_once, []() {
     const u32 LIM = 4096;
     std::vector<u8> is_p(LIM + 1, 1);
     is_p[0] = is_p[1] = 0;
     for (u32 i = 2; i * i <= LIM; i++)
         if (is_p[i]) for (u32 j = i * i; j <= LIM; j += i) is_p[j] = 0;
+    std::vector<u32> sp_p;
+    std::vector<float> sp_l;
     for (u32 p = 2; p <= LIM; p++) {
         if (!is_p[p]) continue;
-        g_sp_primes.push_back(p);
-        g_sp_log2.push_back(std::log2f((float)p));
+        sp_p.push_back(p);
+        sp_l.push_back(std::log2f((float)p));
     }
+    g_sp_primes.swap(sp_p);
+    g_sp_log2.swap(sp_l);
+    });
 }
 
 static inline float score_nf_deg3(const i64 v[8], float &out_norm_bits) {
@@ -703,8 +710,11 @@ static inline u32 mod_pos32(i64 a, u32 m) {
 
 static std::vector<IdealSieve> g_small_g, g_small_f;
 
+static std::once_flag g_sieve_once;
+
 extern "C" void mnt4_sieve_init(u32 max_p) {
-    if (!g_small_g.empty()) return;
+    std::call_once(g_sieve_once, [max_p]() {
+    std::vector<IdealSieve> sg, sf;
     std::vector<u8> is_p(max_p + 1, 1);
     is_p[0] = is_p[1] = 0;
     for (u32 i = 2; (u64)i * i <= max_p; i++)
@@ -728,8 +738,8 @@ extern "C" void mnt4_sieve_init(u32 max_p) {
             u64 rhs_g = ((u64)mod_pos32(X_PARAM, ell) * tl) % ell;
             i64 rg = sqrt_mod64(rhs_g, ell);
             if (rg > 0) {
-                g_small_g.push_back({ell, wl, (u32)rg, lg, 0});
-                g_small_g.push_back({ell, wl, (u32)(ell - (u32)rg), lg, 0});
+                sg.push_back({ell, wl, (u32)rg, lg, 0});
+                sg.push_back({ell, wl, (u32)(ell - (u32)rg), lg, 0});
             }
             // f-side: rx^4 + tl*rx^2 + tl^2 = 0 -> (rx^2)^2 + tl*(rx^2) + tl^2 = 0 -> disc = -3*tl^2
             u64 neg3 = (ell - 3 % ell) % ell;
@@ -740,13 +750,16 @@ extern "C" void mnt4_sieve_init(u32 max_p) {
                     u64 y = (((num * inv2) % ell) * tl) % ell;
                     i64 rf = sqrt_mod64(y, ell);
                     if (rf > 0) {
-                        g_small_f.push_back({ell, wl, (u32)rf, lg, 1});
-                        g_small_f.push_back({ell, wl, (u32)(ell - (u32)rf), lg, 1});
+                        sf.push_back({ell, wl, (u32)rf, lg, 1});
+                        sf.push_back({ell, wl, (u32)(ell - (u32)rf), lg, 1});
                     }
                 }
             }
         }
     }
+    g_small_g.swap(sg);
+    g_small_f.swap(sf);
+    });
 }
 
 struct ProjIdeal { u32 ell, s1, s2, s3, lg; };
@@ -949,21 +962,34 @@ extern "C" int mnt4_sieve_4d(const i64 *B_flat, int H0, int H1, int H2, int H3,
     std::vector<Cand> all;
     for (auto &v : per_thr) all.insert(all.end(), v.begin(), v.end());
     std::sort(all.begin(), all.end(), [](const Cand &a, const Cand &b) {
+        if (a.ng_d != b.ng_d) return a.ng_d < b.ng_d;
+        if (a.nf_d != b.nf_d) return a.nf_d < b.nf_d;
+        return a.score > b.score;
+    });
+    std::vector<Cand> uniq;
+    uniq.reserve(all.size());
+    for (size_t i = 0; i < all.size(); i++) {
+        if (!uniq.empty()) {
+            const auto &p = uniq.back();
+            if (std::fabs(all[i].ng_d - p.ng_d) <= 1e-6 * (all[i].ng_d + 1.0) &&
+                std::fabs(all[i].nf_d - p.nf_d) <= 1e-6 * (all[i].nf_d + 1.0)) {
+                if (all[i].score > p.score) uniq.back() = all[i];
+                continue;
+            }
+        }
+        uniq.push_back(all[i]);
+    }
+    std::sort(uniq.begin(), uniq.end(), [](const Cand &a, const Cand &b) {
         if (a.score != b.score) return a.score > b.score;
         if (a.ng_d != b.ng_d) return a.ng_d < b.ng_d;
         return a.nf_d < b.nf_d;
     });
     int n = 0;
-    for (size_t i = 0; i < all.size() && n < max_out; i++) {
-        if (n > 0) {
-            const auto &p = all[i - 1];
-            if (std::fabs(all[i].ng_d - p.ng_d) <= 1e-6 * (all[i].ng_d + 1.0) &&
-                std::fabs(all[i].nf_d - p.nf_d) <= 1e-6 * (all[i].nf_d + 1.0)) continue;
-        }
-        out_coords[n * 4 + 0] = all[i].c0;
-        out_coords[n * 4 + 1] = all[i].c1;
-        out_coords[n * 4 + 2] = all[i].d0;
-        out_coords[n * 4 + 3] = all[i].d1;
+    for (size_t i = 0; i < uniq.size() && n < max_out; i++) {
+        out_coords[n * 4 + 0] = uniq[i].c0;
+        out_coords[n * 4 + 1] = uniq[i].c1;
+        out_coords[n * 4 + 2] = uniq[i].d0;
+        out_coords[n * 4 + 3] = uniq[i].d1;
         n++;
     }
     return n;
@@ -1900,10 +1926,10 @@ extern "C" int mnt4_filter_5a(const u64 *cofs_u256, int nc, u64 max_p, u32 rho_s
 
 #ifdef USE_GMP
 static mpz_t g_pb_262k;
-static bool g_pb_ready = false;
+static std::once_flag g_pb_once;
 
 static void init_pb_gmp() {
-    if (g_pb_ready) return;
+    std::call_once(g_pb_once, []() {
     const u32 LIM = 8388608;
     std::vector<u8> is_p(LIM + 1, 1);
     is_p[0] = is_p[1] = 0;
@@ -1943,7 +1969,7 @@ static void init_pb_gmp() {
     mpz_init_set(g_pb_262k, (*lvl[0]));
     mpz_clear((*lvl[0]));
     delete[] lvl[0];
-    g_pb_ready = true;
+    });
 }
 
 extern "C" void mnt4_warmup() {

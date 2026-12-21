@@ -221,12 +221,22 @@ int main(void) {
     mpz_t c[7];
     for (int i = 0; i < 7; i++) {
         mpz_init(c[i]);
-        if (gmp_scanf("%Zd", c[i]) != 1) { fprintf(stderr, "bad coeff %d\n", i); return 2; }
+        if (gmp_scanf("%Zd", c[i]) != 1) {
+            fprintf(stderr, "bad coeff %d\n", i);
+            for (int j = 0; j <= i; j++) mpz_clear(c[j]);
+            return 2;
+        }
     }
     /* Sieve primes up to max(B1, 30000) */
     uint32_t PMAX = (B1 > 30000 ? B1 : 30000);
     uint8_t *is_comp = calloc(PMAX + 1, 1);
     uint32_t *primes = malloc((PMAX / 4 + 1024) * sizeof(uint32_t));
+    if (!is_comp || !primes) {
+        fprintf(stderr, "out of memory\n");
+        free(is_comp); free(primes);
+        for (int j = 0; j < 7; j++) mpz_clear(c[j]);
+        return 2;
+    }
     size_t nprimes = 0;
     for (uint32_t i = 2; i <= PMAX; i++) {
         if (!is_comp[i]) {
@@ -242,10 +252,17 @@ int main(void) {
     while (n_sieve_p < nprimes && primes[n_sieve_p] <= B1) n_sieve_p++;
     size_t roots_cap = (n_sieve_p * 6 + 1024);
     RootEntry *roots = malloc(roots_cap * sizeof(RootEntry));
+    if (!roots) {
+        fprintf(stderr, "out of memory\n");
+        free(primes);
+        for (int j = 0; j < 7; j++) mpz_clear(c[j]);
+        return 2;
+    }
     size_t nroots = 0;
     #pragma omp parallel
     {
         RootEntry *local = malloc(65536 * sizeof(RootEntry));
+        if (!local) { fprintf(stderr, "out of memory\n"); abort(); }
         size_t nloc = 0, cap = 65536;
         #pragma omp for schedule(dynamic, 32)
         for (size_t idx = 0; idx < n_sieve_p; idx++) {
@@ -268,7 +285,12 @@ int main(void) {
                 val = (val * r + cm[1]) % p;
                 val = (val * r + cm[0]) % p;
                 if (val == 0) {
-                    if (nloc == cap) { cap *= 2; local = realloc(local, cap * sizeof(RootEntry)); }
+                    if (nloc == cap) {
+                        cap *= 2;
+                        RootEntry *tmp = realloc(local, cap * sizeof(RootEntry));
+                        if (!tmp) { fprintf(stderr, "out of memory\n"); abort(); }
+                        local = tmp;
+                    }
                     local[nloc++] = (RootEntry){p, r, lp};
                 }
             }
@@ -277,7 +299,9 @@ int main(void) {
         {
             if (nroots + nloc > roots_cap) {
                 while (nroots + nloc > roots_cap) roots_cap *= 2;
-                roots = realloc(roots, roots_cap * sizeof(RootEntry));
+                RootEntry *tmp = realloc(roots, roots_cap * sizeof(RootEntry));
+                if (!tmp) { fprintf(stderr, "out of memory\n"); abort(); }
+                roots = tmp;
             }
             memcpy(roots + nroots, local, nloc * sizeof(RootEntry));
             nroots += nloc;
@@ -294,6 +318,7 @@ int main(void) {
     #pragma omp parallel
     {
         uint16_t *acc = malloc(span * sizeof(uint16_t));
+        if (!acc) { fprintf(stderr, "out of memory\n"); abort(); }
         uint16_t lmax = 0;
         uint64_t lsurv = 0;
         mpz_t val;

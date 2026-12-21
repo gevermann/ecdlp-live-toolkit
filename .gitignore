@@ -43,7 +43,22 @@ solvers/char3/precompute_fb
 solvers/char3/precompute_fb_163
 solvers/char3/solve_char3_97
 solvers/char3/solve_char3_163
+solvers/bls12_184/test_phase1
+solvers/bls12_184/test_phase2
+solvers/bls12_184/test_phase3_dlp
+solvers/bls12_184/test_phase4_bucket
+solvers/bls12_184/ntt_bench
+solvers/cp3_240/las_cpu
+solvers/cp3_240/las_gpu
+solvers/cp3_240/test_gpu_emu
+solvers/cp3_240/init_split_sieve
+solvers/pre80/pre80
 .build_flags
+.env
+.env.*
+.hf_token
+*.pem
+*.key
 
 # Local unified workspace directories (never committed)
 private/

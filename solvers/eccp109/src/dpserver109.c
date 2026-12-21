@@ -1104,6 +1104,7 @@ static int process_files(const opts *o, int first, int mode, const w109_pt *Q, u
   enum { CHUNK = 1 << 16 };
   static u64 good[W109_NODEMAX], bad[W109_NODEMAX];
   uint8_t *buf = (uint8_t *)malloc((size_t)CHUNK * W109_DPREC_SIZE);
+  uint8_t *obuf = out ? (uint8_t *)malloc((size_t)CHUNK * W109_TBLENT_SIZE) : NULL;
   struct dprec *recs = (struct dprec *)malloc((size_t)CHUNK * sizeof(struct dprec));
   uint8_t *ok = (uint8_t *)malloc((size_t)CHUNK);
   u128 *lg = (u128 *)malloc((size_t)CHUNK * sizeof(u128));
@@ -1113,9 +1114,9 @@ static int process_files(const opts *o, int first, int mode, const w109_pt *Q, u
   unsigned node;
   memset(good, 0, sizeof(good));
   memset(bad, 0, sizeof(bad));
-  if (!buf || !recs || !ok || !lg) {
+  if (!buf || (out && !obuf) || !recs || !ok || !lg) {
     fprintf(stderr, "dpserver109: out of memory\n");
-    free(buf); free(recs); free(ok); free(lg);
+    free(buf); free(obuf); free(recs); free(ok); free(lg);
     return -1;
   }
   for (fi = first; fi < o->npos && rc == 0; fi++) {
@@ -1142,6 +1143,7 @@ static int process_files(const opts *o, int first, int mode, const w109_pt *Q, u
       job.mode = mode; job.is16 = is16; job.recs = recs; job.n = nrec; job.Q = Q; job.seed = o->seed; job.dpb = o->dpb;
       job.d = d; job.ok = ok; job.lg = lg;
       run_vjob(&job, o->threads);
+      size_t nout = 0;
       for (k = 0; k < nrec; k++) {
         node = W109_ID_NODE(recs[k].id);
         if (!ok[k]) {
@@ -1154,11 +1156,13 @@ static int process_files(const opts *o, int first, int mode, const w109_pt *Q, u
         }
         good[node]++; ngood++;
         if (out) {
-          uint8_t eb[W109_TBLENT_SIZE];
           struct tblent t = w109_tblent_make(recs[k].key, lg[k]);
-          w109_tblent_encode(&t, eb);
-          if (fwrite(eb, 1, sizeof(eb), out) != sizeof(eb)) { perror("dpserver109: write"); rc = -1; break; }
+          w109_tblent_encode(&t, obuf + nout * W109_TBLENT_SIZE);
+          nout++;
         }
+      }
+      if (out && nout > 0) {
+        if (fwrite(obuf, W109_TBLENT_SIZE, nout, out) != nout) { perror("dpserver109: write"); rc = -1; break; }
       }
       idx += nrec;
       if (now_s() - tl >= 10.0) {
@@ -1175,7 +1179,7 @@ static int process_files(const opts *o, int first, int mode, const w109_pt *Q, u
       fprintf(stderr, "dpserver109: %s: node %3u: %llu ok, %llu BAD%s\n", what, node,
               (unsigned long long)good[node], (unsigned long long)bad[node],
               bad[node] ? "   <-- investigate this node (GPU fault / wrong Q, seed, dpb or build)" : "");
-  free(buf); free(recs); free(ok); free(lg);
+  free(buf); free(obuf); free(recs); free(ok); free(lg);
   *tot_good = ngood; *tot_bad = nbad;
   return rc;
 }

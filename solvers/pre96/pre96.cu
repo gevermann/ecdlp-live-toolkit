@@ -8,6 +8,7 @@
 //   pre96 mkq <table>                            print a synthetic "Qx Qy d" that exercises a table hit
 //   pre96 serve <table> [T] [W] [dev]            load table, print "ready", solve "Qx Qy" lines -> d (hex)
 // Short-cycle detection (fruitless 4-cycles etc.): see CYC_PERIOD/CYC_LAG. A trail that never trips it is unchanged.
+#include <cerrno>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -344,7 +345,18 @@ int main(int argc, char**argv){
     while(have<target){
       uint32_t s=0; FILE*sf=fopen(sessf,"r"); if(sf){ if(fscanf(sf,"%u",&s)!=1) s=0; fclose(sf); }
       unsigned send=getenv("PRE_SEND")?(unsigned)atoi(getenv("PRE_SEND")):SMAX; if(s>=send||s>=SMAX){ fprintf(stderr,"session range done (s=%u, end=%u)\n",s,send<SMAX?send:SMAX); break; }
-      sf=fopen(sessf,"w"); fprintf(sf,"%u\n",s+1); fclose(sf);
+      sf=fopen(sessf,"w");
+      if(!sf){ perror(sessf); fclose(rf); return 2; }
+      {
+        int werr = (fprintf(sf,"%u\n",s+1)<0);
+        int saved = errno;
+        int cerr = (fclose(sf)!=0);
+        if(werr || cerr){
+          if(!werr) saved = errno;
+          errno = saved;
+          perror(sessf); fclose(rf); return 2;
+        }
+      }
       init_walks(alpha_s(s),0);
       fprintf(stderr,"session %u: %u walks, %llu/%llu so far\n",s,g.NW,(unsigned long long)have,(unsigned long long)target);
       for(;have<target;){

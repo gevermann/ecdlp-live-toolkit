@@ -743,7 +743,7 @@ def find_initial_split(h, gamma, lib, max_p_bits=45, nprocs=None, use_metal=True
             )
             if n_gpu < 0:
                 break
-            total_evals += n_bases * 128
+            total_evals += n_bases * (116 if use_cuda_5a else 36)
             total_gpu += n_gpu
             hit = lib.mnt4_bernstein_check(gpu_buf, n_gpu, ctypes.c_uint64(max_p), nprocs)
             if hit >= 0:
@@ -973,12 +973,6 @@ def load_sieve_lib(use_metal=True):
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int64),
         ]
         lib.mnt4_gen_bases.restype = ctypes.c_int
-    if hasattr(lib, "mnt4_gen_mus"):
-        lib.mnt4_gen_mus.argtypes = [
-            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int64),
-        ]
-        lib.mnt4_gen_mus.restype = ctypes.c_int
     if hasattr(lib, "mnt4_bernstein_check"):
         lib.mnt4_bernstein_check.argtypes = [
             ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_uint64, ctypes.c_int,
@@ -1038,12 +1032,6 @@ def load_sieve_lib(use_metal=True):
             ctypes.c_int, ctypes.POINTER(ctypes.c_int64),
         ]
         lib.mnt4_cuda_enum_score.restype = ctypes.c_int
-        if hasattr(lib, "mnt4_cuda_lll_enum_score"):
-            lib.mnt4_cuda_lll_enum_score.argtypes = [
-                ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.c_float, ctypes.c_float,
-                ctypes.c_int, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int),
-            ]
-            lib.mnt4_cuda_lll_enum_score.restype = ctypes.c_int
         if lib.mnt4_cuda_5a_available() == 1:
             print("[mnt4-126] CUDA Stage-5A & batch-rho active", file=sys.stderr, flush=True)
     lib.mnt4_sieve_init(16384)
@@ -1121,7 +1109,6 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
     side, q, wq, rq = rk
     if nthreads is None:
         nthreads = _effective_cpus()
-    has_cuda = hasattr(lib, "mnt4_cuda_sieve4d_available") and lib.mnt4_cuda_sieve4d_available() == 1
     # Progressively widen sieve box with side-aware thresholds: (H0, H1, H2, H3, tg, tf, max_out, mult)
     if side == 1:
         if q < (1 << 30):
@@ -1179,7 +1166,6 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
     max_try = (10, 4, 2, 2, 1, 1)[depth]
     seen_sets = set()
     basis_cache = {}
-    all_cands = []
     tried_keys = set()
 
     def _finish(c0, c1, d0, d1, g_id, f_id, missing):

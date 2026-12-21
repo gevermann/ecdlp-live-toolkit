@@ -1061,6 +1061,7 @@ inline void odd_dit_pass(
 inline void ntt_fwd(
     uint64_t* a, size_t n, const PrimeContext& ctx,
     unsigned threads = 0, bool mont_io = false) {
+    // By linearity over F_q, the exact same transform preserves either canonical or Montgomery form.
     (void)mont_io;
     const size_t k = detail::log2_pow2(n);
     if (k <= 12) {

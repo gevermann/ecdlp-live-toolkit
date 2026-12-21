@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Unit tests for solvers/ss512_trapdoor/scan_trapdoor.py."""
 import math
+import pathlib
 import random
+import sys
 import unittest
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import scan_trapdoor as st
 
 
@@ -20,18 +23,10 @@ class TestTrapdoorScanner(unittest.TestCase):
                 self.assertTrue(st.verify_derive_q(c))
 
     def test_planted_cyclotomic_trapdoor_detected(self):
-        # Build p | Phi_12(u) = u^4 - u^2 + 1 with cofactor k > 1000 (far past naive max_k=32).
+        # Search for a prime p | Phi_12(u) = u^4 - u^2 + 1 with cofactor k > 1000 (far past naive max_k=32).
         phi12 = st.cyclotomic_poly(12)
         self.assertEqual(phi12, [1, 0, -1, 0, 1])
-        u = (1 << 100) + 1234567
-        val = st.eval_hom_z(phi12, u, 1)
-        # Strip small factors to get a large prime factor p with a huge cofactor k = val // p.
         primes = st.sieve_primes(10000)
-        rem = val
-        for q in primes:
-            while rem % q == 0:
-                rem //= q
-        # Search small offsets until rem is prime and cofactor is > 100 bits (use a known prime factor).
         found = None
         for du in range(5000):
             cand_u = (1 << 110) + du

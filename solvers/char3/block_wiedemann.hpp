@@ -769,8 +769,9 @@ struct SquareMatrix163 {
         rhs_col.reserve(size_t(N) * 3);
         std::vector<uint32_t> col_deg(N, 0);
 
+        std::vector<uint32_t> lb[3], rb[3];
         for (uint32_t r = 0; r < N; ++r) {
-            std::vector<uint32_t> lb[3], rb[3];
+            for (int b = 0; b < 3; ++b) { lb[b].clear(); rb[b].clear(); }
             parse_row(r, lb, rb);
             for (int b = 0; b < 3; ++b) {
                 std::sort(lb[b].begin(), lb[b].end());
@@ -788,7 +789,7 @@ struct SquareMatrix163 {
         ex_rhs_ptr.assign(3 * n_extra + 1, 0);
         ex_lhs_col.clear(); ex_rhs_col.clear();
         for (uint32_t e = 0; e < n_extra; ++e) {
-            std::vector<uint32_t> lb[3], rb[3];
+            for (int b = 0; b < 3; ++b) { lb[b].clear(); rb[b].clear(); }
             parse_row(N + e, lb, rb);
             for (int b = 0; b < 3; ++b) {
                 std::sort(lb[b].begin(), lb[b].end());

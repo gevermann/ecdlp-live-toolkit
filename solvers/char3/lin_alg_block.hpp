@@ -844,7 +844,7 @@ struct BlockCGSolver {
 struct FactorBaseTable163 {
     static_assert(std::endian::native == std::endian::little,
                   "FactorBaseTable163 binary format assumes little-endian host");
-    static constexpr uint32_t MAGIC = 0x43333633u; // "C363"
+    static constexpr uint32_t MAGIC = 0x43333633u; // LE bytes "363C" ("C363" big-endian)
     static constexpr uint32_t VERSION = 1;
 
     uint32_t num_orbits = 0;

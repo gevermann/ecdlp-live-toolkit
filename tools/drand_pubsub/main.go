@@ -94,11 +94,55 @@ func decodeBeaconPacket(b []byte) (round uint64, sig []byte, err error) {
 	return round, sig, nil
 }
 
+type roundWindow struct {
+	seen     map[uint64]bool
+	maxRound uint64
+}
+
+func newRoundWindow() *roundWindow {
+	return &roundWindow{seen: map[uint64]bool{}}
+}
+
+func (rw *roundWindow) accept(rnd uint64) bool {
+	if rw.maxRound > 128 && rnd < rw.maxRound-128 {
+		return false
+	}
+	if rw.seen[rnd] {
+		return false
+	}
+	rw.seen[rnd] = true
+	if rnd > rw.maxRound {
+		rw.maxRound = rnd
+	}
+	if len(rw.seen) > 256 && rw.maxRound > 128 {
+		cutoff := rw.maxRound - 128
+		for k := range rw.seen {
+			if k < cutoff {
+				delete(rw.seen, k)
+			}
+		}
+	}
+	return true
+}
+
+func filterNonEmpty(hosts []string) []string {
+	var out []string
+	for _, h := range hosts {
+		h = strings.TrimSpace(h)
+		if h != "" {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
 func resolveDNSAddrs(ctx context.Context, hosts []string) []peer.AddrInfo {
 	var out []peer.AddrInfo
 	seen := map[peer.ID]bool{}
-	for _, h := range hosts {
-		txts, err := net.DefaultResolver.LookupTXT(ctx, "_dnsaddr."+h)
+	for _, h := range filterNonEmpty(hosts) {
+		dctx, dcancel := context.WithTimeout(ctx, 5*time.Second)
+		txts, err := net.DefaultResolver.LookupTXT(dctx, "_dnsaddr."+h)
+		dcancel()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[pubsub] TXT _dnsaddr.%s err: %v\n", h, err)
 			continue
@@ -223,7 +267,7 @@ func main() {
 	}()
 
 	emitted := 0
-	seenRound := map[uint64]bool{}
+	rw := newRoundWindow()
 	for {
 		msg, err := sub.Next(ctx)
 		if err != nil {
@@ -232,10 +276,16 @@ func main() {
 		}
 		rx := time.Now()
 		rnd, sig, err := decodeBeaconPacket(msg.Data)
-		if err != nil || seenRound[rnd] {
+		if err != nil {
 			continue
 		}
 		if *targetRound > 0 && rnd != *targetRound {
+			continue
+		}
+		if rw.maxRound > 128 && rnd < rw.maxRound-128 {
+			continue
+		}
+		if rw.seen[rnd] {
 			continue
 		}
 		if !verifyQuicknetSig(rnd, sig, &pkAff, &negG2Gen) {
@@ -243,7 +293,9 @@ func main() {
 				rnd, msg.ReceivedFrom.ShortString())
 			continue
 		}
-		seenRound[rnd] = true
+		if !rw.accept(rnd) {
+			continue
+		}
 		hsum := sha256.Sum256(sig)
 		t0 := quicknetGenesis + int64(rnd-1)*quicknetPeriod
 		offMs := float64(rx.UnixNano()-t0*1e9) / 1e6

@@ -4,13 +4,13 @@
 
 Open-source low-latency runners, `drand` GossipSub beacon ingestion, and CUDA / Metal / CPU Bernstein–Lange precomputed Pollard's rho solvers for the educational daily challenges on [ecdlp.live](https://ecdlp.live).
 
-> **Educational & Benchmark Scope:** Every solver in this repository targets small/toy prime-field and pairing curves (`36`–`109` bits) from the public `ecdlp.live` daily benchmark using standard, textbook Pollard's rho and Bernstein–Lange precomputation. It does not implement novel cryptanalysis or target real-world production curves.
+> **Educational & Benchmark Scope:** Every solver in this repository targets public `ecdlp.live` benchmark curves (`36`–`512`-bit fields across prime-field, supersingular, characteristic-3, and pairing-friendly ladders) using textbook Pollard's rho, Bernstein–Lange precomputation, index calculus / QPA, and NFS/exTNFS. It does not target real-world production curves.
 
 ---
 
 ## Results on `ecdlp.live`
 
-The best live results below come from the public leaderboard (`ecdlp.live/api/leaderboard`) **as of 2026-12-12**. Rankings change daily, so open `docs/hall_of_fame_all.html` for the current standings. "Offline" numbers come from local benchmarks and self-tests on synthetic keys. They leave out beacon fetch, key derivation and network time, so they are not live solve times.
+The best live results below come from the public leaderboard (`ecdlp.live/api/leaderboard`) **as of 2026-12-12** for the original rows (later additions noted inline). Rankings change daily, so open `docs/hall_of_fame_all.html` for the current standings. "Offline" numbers come from local benchmarks and self-tests on synthetic keys. They leave out beacon fetch, key derivation and network time, so they are not live solve times.
 
 | Curve | Backend in this repo | Precomputed table | Offline benchmark / self-test | Best live result (rank as of 2026-12-12) |
 |---|---|---|---|---|
@@ -20,12 +20,16 @@ The best live results below come from the public leaderboard (`ecdlp.live/api/le
 | **`ss-52`** | CPU (`pre.c`) | `512 MB` | `8–9 ms` solve | `238 ms` wall (daily #1 on its day) |
 | **`ss-68`** | CPU (`pre.c` + `field68.inc`, Montgomery `R=2^128`) | `2.0 GB` (`268M` DPs, `DPBITS=12`) | `98.7 ms` mean / `80.2 ms` median (4 vCPU, 150 targets, 95% CI `87.9-110.7`) | *first attempt 2026-12-13; curve went live that day* |
 | **`ecdlp-64`** | 64-core CPU (`pre.c`); CUDA port `pre64.cu` | `2.0 GiB` (`268M` DPs) | `11–40 ms` (64-core CPU); `~35 Gsteps/s` (`pre64.cu`, 1× RTX 5090) | `431 ms` wall / `11 ms` compute, CPU (daily #1 on its day) |
-| **`ecdlp-80`** | CUDA `sm_120` (`pre80.cu`) + 12-byte sidecar | `25.7 GB` (`3.21B` DPs) + `38.5 GB` sidecar | `30.4 Gsteps/s` per RTX 5090; `148 ms` mean `selftest` on 8× 5090 | `701 ms` wall / `230 ms` compute (daily #1 and first solve that day; all-time #3) |
+| **`ecdlp-80`** | CUDA `sm_120` (`pre80.cu`) + 12-byte sidecar | `25.7 GB` (`3.21B` DPs) + `38.5 GB` sidecar | `30.4 Gsteps/s` per RTX 5090; **`67.5 ms` mean `selftest`** on 8× 5090 (sidecar present; earlier kernel without sidecar was `148 ms`) | `701 ms` wall / `230 ms` compute (daily #1 and first solve that day; all-time #3) |
 | **`ecdlp-96`** | CUDA (`pre96.cu`) | `5.7 GiB` (`~765M` DPs) | `hosttest96` passes (field, EC, walk, 64/64 end-to-end solves) | `1,668 s` wall (all-time #6 of 13) |
 | **`bn-96`** (6-fold GLV) | CUDA (`bn96/src/rho109.cu`, `-DW109_R96`) + `dpserver109` + `submit_bn96.py` | `22.4 GiB` (`1.0B` DPs) | — | **`217.7 s`** wall (all-time #1) |
 | **`mnt4-126`** (Phase-B STNFS) | CPU C++20 + GMP Bernstein + Apple Metal GPU (`solvers/mnt4_126/`) | `84.2 MB` (`2.63M` ideals, fetched via `fetch_table.py`, growable via `enrich_table.py`) | **`400k` full `2^24` Bernstein norms/s** on M6 CPU (`2–10 s` Stage 5A for `<= 2^40`); `880k` GPU combos/s Metal scorer (`--metal`); end-to-end `d * G == Q` verified on round `34743412` | Verified offline (`d * G == Q`) |
+| **`mnt6-124`** (Phase-B SexTNFS) | CPU C++20 + GMP + CUDA 6D special-Q (`solvers/mnt6_124/`) | `vlogs.bin` + `col_map.bin` (~1.07 GB, fetched via `fetch_table.py`) | `tests/test_mnt6_124.py` & `solve_mnt6.py selftest` pass | Supported by `daily.py` |
+| **`char3-97` / `char3-163`** | C++20 QPA / Block Wiedemann (`solvers/char3/`) | Precomputed FB + `.glog` (`fb_char3_*.bin`) | See [solvers/char3/README.md](solvers/char3/README.md) | Solved live (see leaderboard) |
+| **`bls12-184`** | C++20 orbit-batch + 4-step 62-bit NTT (`solvers/bls12_184/`) | — | `tests/test_bls12_184.py --quick` passes | R&D / benchmark |
+| **`cp3-240`** (2D Conjugation NFS) | C++20/CUDA v4 siever + Colab/HF runner (`solvers/cp3_240/`) | HF canonical `autom3.2g` shards | `make -C solvers/cp3_240 test` passes | Solved by `zkgbo` (2026-12-21); siever reusable |
 
-`daily.py` drives the five small curves and `ecdlp-80`. The `bn-96` run used `submit_bn96.py armed-run`. For `ecdlp-96`, this repo has the solver and table tools, but not the multi-GPU orchestration script used for the live run.
+`daily.py` drives the six small curves (`ecdlp-36/52/64`, `ss-36/52/68`), `ecdlp-80`, `mnt4-126`, and `mnt6-124`. The `bn-96` run used `submit_bn96.py armed-run`. For `ecdlp-96`, this repo has the solver and table tools, but not the multi-GPU orchestration script used for the live run.
 
 ### `eccp-109`: tested, not solved by this code
 
@@ -46,6 +50,7 @@ ecdlp-live-toolkit/
 │   ├── ecdlp.py             # Reference pure-Python elliptic curve + BSGS
 │   └── drand_sweep.py       # Relay latency measurement & calibration tool
 ├── tools/
+│   ├── check_tables.py      # Offline binary/table lineage gate against archived round 34685812
 │   └── drand_pubsub/        # Go libp2p GossipSub subscriber with full BLS12-381 verification
 ├── solvers/
 │   ├── small/               # pre.c (CPU 36/52/64 + ss36/52/68) & pre64.cu (CUDA RTX 5090)
@@ -53,10 +58,21 @@ ecdlp-live-toolkit/
 │   ├── pre96/               # pre96.cu + hosttest96.c (ecdlp-96)
 │   ├── bn96/                # 6-fold GLV CUDA walker, dpserver, and midnight submitter (fork of eccp109/)
 │   ├── eccp109/             # 109-bit CUDA walker, dpserver, and 1 GiB Blocked Bloom Filter
-│   └── mnt4_126/            # Clean-room MIT Phase-B STNFS descent solver (8D LLL + GMP Bernstein + 4D sieve)
+│   ├── mnt4_126/            # Clean-room MIT Phase-B STNFS descent solver (8D LLL + GMP Bernstein + 4D sieve)
+│   ├── mnt6_124/            # Clean-room MIT Phase-B SexTNFS descent solver (CUDA 6D special-Q + GMP)
+│   ├── ss_128/              # Supersingular k=2 (128-bit) Tate-pairing + T_2(F_p) 2D Lagrange-Gauss lift solver
+│   ├── char3/               # Characteristic-3 (char3-97, char3-163) QPA + Block Wiedemann solvers
+│   ├── bls12_184/           # C++20 orbit-batch + 4-step 62-bit NTT solver
+│   ├── cp3_240/             # Reusable 2D Conjugation NFS CPU/CUDA siever & Colab/HF runner
+│   └── ss512_trapdoor/      # Structure & hidden-SNFS trapdoor scanner (ss-512-trapdoor, robinson-1)
 ├── tests/
 │   ├── test_e2e_offline.py  # 100% offline CPU end-to-end solve test (archived round 34685812 + Certicom 109-bit)
-│   └── test_cuda_e2e.sh     # End-to-end CUDA compile + fieldtest + selftest across all 5 GPU solvers
+│   ├── test_table_lineage.py# Regression test for pre.c DPBITS/lineage startup self-check
+│   ├── test_mnt6_124.py     # MNT6-124 unit & mocked serve tests
+│   ├── test_cuda_parity.py  # MNT4-126 CPU/CUDA parity & fast-cancellation smoke tests
+│   ├── test_bls12_184.py    # BLS12-184 acceptance & C++20 tests
+│   ├── test_cp3_240.py      # CP3-240 algebra, relation analysis & solver tests
+│   └── test_cuda_e2e.sh     # End-to-end CUDA compile + fieldtest + selftest across GPU solvers
 └── docs/
     ├── ARCHITECTURE.md      # Networking, CUDA sm_120 microarchitecture & queueing analysis
     ├── TABLES.md            # How to generate, merge, verify, and serve all precomputed tables
@@ -71,7 +87,7 @@ Every command below runs directly from the repository root (Python 3.9+ stdlib +
 
 ```bash
 # 1. 100% offline end-to-end solve test (~23 s, zero network, zero submissions):
-#    verifies RFC 9380 Q derivation (8 curves), BSGS, pre.c build+serve (ecdlp-36/ss-36),
+#    verifies RFC 9380 Q derivation (12 curves), BSGS, pre.c build+serve (ecdlp-36/ss-36),
 #    distributed rho109cpu + dpserver109, a real 109-bit Certicom ECCp-109 planted-table solve,
 #    mkfilter109 Bloom filter build/verify, and offline ECDSA signing/verification.
 python3 tests/test_e2e_offline.py
@@ -86,7 +102,7 @@ You can also open [docs/hall_of_fame_all.html](docs/hall_of_fame_all.html) direc
 
 ## Quickstart
 
-### A. Laptop / CPU-Only Setup (`ecdlp-36 / 52 / 64`, `ss-36 / 52`, Host Tests)
+### A. Laptop / CPU-Only Setup (`ecdlp-36 / 52 / 64`, `ss-36 / 52 / 68`, Host Tests)
 
 **1. Build the small/medium CPU table solvers:**
 ```bash
@@ -98,7 +114,7 @@ cc -O3 -DSS=52   solvers/small/pre.c -lpthread -o runner/bin/pre_ss52
 cc -O3 -DBITS=64 solvers/small/pre.c -lpthread -o runner/bin/pre64
 cc -O3 -DSS=68   solvers/small/pre.c -lpthread -o runner/bin/pre_ss68
 ```
-*(Download prebuilt tables from **[huggingface.co/datasets/gevermann/ecdlp-live-tables](https://huggingface.co/datasets/gevermann/ecdlp-live-tables)** or build them from scratch per [docs/TABLES.md](docs/TABLES.md). Note: `ecdlp-36` and `ss-36` also have a built-in pure-Python BSGS fallback if no table is present.)*
+*(Download prebuilt tables from **[huggingface.co/datasets/gevermann/ecdlp-live-tables](https://huggingface.co/datasets/gevermann/ecdlp-live-tables)** or build them from scratch per [docs/TABLES.md](docs/TABLES.md). **Note:** `pre_ecdlp36.bin`, `pre_ecdlp52.bin`, `pre_ss36.bin`, and `pre_ss52.bin` on HF predate the current `pre.c` walk and must be built locally — see the warning in [docs/TABLES.md](docs/TABLES.md). `ecdlp-36` and `ss-36` also have a built-in pure-Python BSGS fallback if no table is present.)*
 
 **2. Optional: Build the BLS12-381 verified `drand` GossipSub client** (requires Go 1.21+ with `GOTOOLCHAIN=auto`, or Go matching `tools/drand_pubsub/go.mod`):
 ```bash

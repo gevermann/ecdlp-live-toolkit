@@ -1325,7 +1325,8 @@ def selftest(poly_path=None):
     l0_true = (l_rep_true * m0) % R
     l1_true = (l_rep_true * m1) % R
     # Normalize so rep is min(orb)
-    _, inv_min = om.canon(0, 101, r0)
+    canon_key, _ = om.canon(0, 101, r0)
+    assert canon_key[2] == min(r for r, _ in orb_test)
     b1 = (z_true - 3 * l0_true) % R
     b2 = (z_true - 5 * l1_true) % R
     assert om.add(0, 101, r0, 3, b1) is None

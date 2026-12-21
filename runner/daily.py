@@ -83,19 +83,55 @@ def _nice10():
 
 class PreServer:
     """Precomputed-table solver process: loads its table up front, then solves 'Qx Qy' lines from stdin."""
+    def _wait_ready(self, name, timeout=180.0):
+        out = [None]
+        def _rd():
+            try: out[0] = self.p.stdout.readline().strip()
+            except Exception: out[0] = ''
+        t = threading.Thread(target=_rd, daemon=True)
+        t.start()
+        try:
+            t.join(timeout)
+        except BaseException:
+            self.close(stdout_busy=t.is_alive())
+            raise
+        if out[0] != 'ready':
+            err_tail = ''
+            try:
+                err_path = LOGS / f'{name}.err'
+                if err_path.exists():
+                    with open(err_path, 'rb') as ef:
+                        ef.seek(0, os.SEEK_END)
+                        sz = ef.tell()
+                        ef.seek(max(0, sz - 8192))
+                        err_tail = ' | '.join(ef.read().decode('utf-8', errors='replace').splitlines()[-3:])
+            except Exception:
+                pass
+            print(f'{name}: solver failed to start ready={out[0]!r} timeout={t.is_alive()} {err_tail}', flush=True)
+            self.close(stdout_busy=t.is_alive())
+
+    def _spawn(self, name, cmd, **kwargs):
+        LOGS.mkdir(parents=True, exist_ok=True)
+        self.errf = open(LOGS / f'{name}.err', 'a')
+        try:
+            self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=self.errf, text=True, **kwargs)
+            self._wait_ready(name)
+        except BaseException:
+            self.close()
+            raise
+
     def __init__(self, cid):
         self.p = None
+        self.errf = None
+        self._lock = threading.Lock()
         if cid == 'mnt4-126':
             script = BASE.parent / 'solvers' / 'mnt4_126' / 'solve_mnt4.py'
             table = Path(os.environ['MNT4_TABLE']) if os.environ.get('MNT4_TABLE') else (SSD_TABLES / 'mnt4_126_fb_logs.bin')
             if not (script.exists() and table.exists()): return
-            LOGS.mkdir(parents=True, exist_ok=True)
             extra = os.environ['MNT4_ARGS'].split() if os.environ.get('MNT4_ARGS') else []
             self.base = 16
-            self.p = subprocess.Popen([sys.executable, str(script), 'serve', '--table', str(table)] + extra,
-                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=open(LOGS / 'mnt4_126.err', 'a'), text=True)
-            if self.p.stdout.readline().strip() != 'ready': self.p.kill(); self.p = None
+            self._spawn('mnt4_126', [sys.executable, str(script), 'serve', '--table', str(table)] + extra)
             return
         if cid == 'mnt6-124':
             script = BASE.parent / 'solvers' / 'mnt6_124' / 'solve_mnt6.py'
@@ -107,13 +143,9 @@ class PreServer:
                 table_dir = BASE.parent / 'data' / 'tables' / 'mnt6_124'
             if not (script.exists() and (table_dir / 'vlogs.bin').exists() and (table_dir / 'col_map.bin').exists()):
                 return
-            LOGS.mkdir(parents=True, exist_ok=True)
             extra = os.environ['MNT6_ARGS'].split() if os.environ.get('MNT6_ARGS') else []
             self.base = 16
-            self.p = subprocess.Popen([sys.executable, str(script), 'serve', '--table-dir', str(table_dir)] + extra,
-                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=open(LOGS / 'mnt6_124.err', 'a'), text=True)
-            if self.p.stdout.readline().strip() != 'ready': self.p.kill(); self.p = None
+            self._spawn('mnt6_124', [sys.executable, str(script), 'serve', '--table-dir', str(table_dir)] + extra)
             return
         bits = cid.split('-')[1]; name = f'pre{bits}' if cid.startswith('ecdlp') else f'pre_ss{bits}'; exe = BIN / name
         override = None   # bound in both branches: nice_fn below reads it
@@ -127,19 +159,32 @@ class PreServer:
             args = override.split() if override else [str(small_threads(cid))]
             env, self.base = {}, 10
         if not (exe.exists() and table.exists()): return
-        LOGS.mkdir(parents=True, exist_ok=True)
         # Yield to the tiny curves' first milliseconds. Both heavy curves, or ss-68's un-niced
         # threads would preempt the niced threads of the curve we are #1 on.
         nice_fn = _nice10 if (cid in HEAVY and not override) else None
-        self.p = subprocess.Popen([str(exe), 'serve', str(table)] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=open(LOGS / f'{name}.err', 'a'), text=True, env={**os.environ, **env},
-                                  preexec_fn=nice_fn)
-        if self.p.stdout.readline().strip() != 'ready': self.p.kill(); self.p = None
+        self._spawn(name, [str(exe), 'serve', str(table)] + args,
+                    env={**os.environ, **env}, preexec_fn=nice_fn)
     def solve(self, x, y):
         self.p.stdin.write(f'{x:x} {y:x}\n'); self.p.stdin.flush()
         return int(self.p.stdout.readline().strip(), self.base)
-    def close(self):
-        if self.p: self.p.kill()
+    def close(self, stdout_busy=False):
+        with self._lock:
+            p, self.p = self.p, None
+            errf, self.errf = self.errf, None
+        if p:
+            try: p.kill()
+            except OSError: pass
+            try: p.wait(timeout=5)
+            except Exception: pass
+            if p.stdin:
+                try: p.stdin.close()
+                except Exception: pass
+            if p.stdout and not stdout_busy:
+                try: p.stdout.close()
+                except Exception: pass
+        if errf:
+            try: errf.close()
+            except Exception: pass
 
 def utcnow(): return datetime.now(timezone.utc)
 def midnight(day): return datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
@@ -161,7 +206,9 @@ class Run:
     def log(self, msg):
         line = f'{utcnow().strftime("%H:%M:%S.%f")[:-3]}Z  {msg}'
         with self.lock:
-            print(line, flush=True); self.logf.write(line + '\n'); self.logf.flush()
+            print(line, flush=True)
+            if not self.logf.closed:
+                self.logf.write(line + '\n'); self.logf.flush()
 
     def save(self, cid, **kw):
         # own lock (not the log lock) + atomic temp->rename so a crash mid-write can't corrupt state
@@ -300,9 +347,6 @@ class Run:
         self.log(f'{cid}: solved in {ms / 1000:.3f}s ({how}, +{time.time()-self.t0:.3f}s)')
         self.submit(cid, C, Q, comp, d, ms, prep=prep)
 
-    def solve80(self, deadline):
-        return self.solve_gpu('ecdlp-80', deadline)
-
     def solve_gpu(self, cid, deadline):
         prep = self.prep.get(cid); C = prep.C if prep else Curve(cid)
         x, y, comp = self.wait_q(cid, deadline); Q = (x, y)
@@ -344,12 +388,9 @@ class Run:
         smalls = [c for c in SMALL if c in todo]
         for cid in smalls:
             th = threading.Thread(target=self.guard, args=(self.solve_small, cid, deadline)); th.start(); threads.append(th)
-        if 'ecdlp-80' in todo:
-            th = threading.Thread(target=self.guard, args=(self.solve80, deadline)); th.start(); threads.append(th)
-        if 'mnt4-126' in todo:
-            th = threading.Thread(target=self.guard, args=(self.solve_gpu, 'mnt4-126', deadline)); th.start(); threads.append(th)
-        if 'mnt6-124' in todo:
-            th = threading.Thread(target=self.guard, args=(self.solve_gpu, 'mnt6-124', deadline)); th.start(); threads.append(th)
+        for cid in ('ecdlp-80', 'mnt4-126', 'mnt6-124'):
+            if cid in todo:
+                th = threading.Thread(target=self.guard, args=(self.solve_gpu, cid, deadline)); th.start(); threads.append(th)
         # keep-alive ping at ~T-3s, in PARALLEL per connection with a short deadline, so no submit
         # conn is cold at the drop AND a stalled ping can never collide with the submit.
         if self.t0 - time.time() > 0:
@@ -451,12 +492,15 @@ def main():
     servers = {}
     paused = False
     def cleanup():
+        nonlocal cleaned
+        if cleaned: return
+        cleaned = True
         for s in servers.values(): s.close()
         if paused:
             subprocess.run(['pkill', '-CONT', '-x', 'pre80'], capture_output=True)
     def stop(*_):
-        cleanup()
-        sys.exit(1)
+        raise SystemExit(1)
+    cleaned = False
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     try:
@@ -466,7 +510,8 @@ def main():
         now = utcnow(); nxt = midnight((now + timedelta(days=1)).date())
         waiting = not a.now and not a.date and nxt - now < timedelta(minutes=80)
         refresh_table80(curves, (nxt.timestamp() - time.time()) if waiting else 1e9)
-        servers = {c: PreServer(c) for c in curves}
+        for c in curves:
+            servers[c] = PreServer(c)
         print('table solvers ready: ' + ', '.join(c for c, s in servers.items() if s.p), flush=True)
         if a.date: day = datetime.strptime(a.date, '%Y-%m-%d').date()
         elif waiting: day = nxt.date()
@@ -482,6 +527,12 @@ def main():
         run.go()
     finally:
         cleanup()
+        if 'run' in locals() and getattr(run, 'logf', None):
+            with run.lock:
+                try: run.logf.close()
+                except Exception: pass
+        try: lockf.close()
+        except Exception: pass
     if run.failed:
         sys.exit(1)
 

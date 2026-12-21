@@ -312,7 +312,7 @@ static inline bool tbl_lookup_canon(u8 side, u32 p, u32 rep_ra, u32 rep_rz, u64 
 }
 
 extern "C" int mnt6_table_load(const char *table_dir) {
-    if (g_tbl.loaded) return 0;
+    if (g_tbl.loaded) return (int)g_tbl.n_known;
     std::string dir(table_dir);
     std::string vpath = dir + "/vlogs.bin";
     std::string cpath = dir + "/col_map.bin";
@@ -366,8 +366,11 @@ extern "C" int mnt6_table_load(const char *table_dir) {
         g_tbl.htab[slot] = i;
         inserted++;
     }
+    g_tbl.n_known = inserted;
     g_tbl.loaded = true;
     build_known_ell_from_table();
+    g_tbl.known.clear();
+    g_tbl.known.shrink_to_fit();
     return (int)inserted;
 }
 

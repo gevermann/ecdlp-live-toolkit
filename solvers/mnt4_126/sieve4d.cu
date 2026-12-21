@@ -354,7 +354,7 @@ extern "C" int mnt4_cuda_sieve_4d(
         if (pg[i].ell > 65535u) return -1;
     }
     if (thresh_f > 0) {
-        int lim_f = std::min(n_pf, 2048);
+        int lim_f = std::min(n_pf, 4096);
         for (int i = 0; i < lim_f; i++) {
             if (pf[i].ell > 65535u) return -1;
         }
