@@ -9,6 +9,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace bwc_gfr;
@@ -73,6 +74,7 @@ static void test_field_arithmetic() {
         for (const auto& ev : edges) {
             U128 em = f.to_mont(ev);
             CHECK(f.pow(em, U128::zero()).eq(f.one), "x^0 == 1");
+            CHECK(f.pow(em, U128::one()).eq(em), "x^1 == x");
             if (!em.is_zero()) {
                 CHECK(f.pow(em, pm1).eq(f.one), "Fermat x^(p-1) == 1");
                 CHECK(f.mul(em, f.inv_mod(em)).eq(f.one), "edge inv_mod");
@@ -82,6 +84,9 @@ static void test_field_arithmetic() {
             CHECK(f.mac_i32(em, INT32_MAX, f.one).eq(f.add(em, f.from_i64_mont(INT32_MAX))),
                   "mac_i32 INT32_MAX");
         }
+        // High-word pow paths (exp.hi == 1, 2^128-1, base == 0)
+        CHECK(f.pow(U128::zero(), {0ULL, 1ULL}).is_zero(), "0^(2^64) == 0");
+        CHECK(f.pow(f.one, {UINT64_MAX, UINT64_MAX}).eq(f.one), "1^(2^128-1) == 1");
 
         // Distributivity, inverse, and signed mac_i32
         for (int t = 0; t < 200; ++t) {
@@ -249,10 +254,12 @@ static void test_spmv_and_partitioning() {
         simulate_parallel_gpu_spmv(f, p1, rx.data(), y1.data(), 2);
         CHECK(y1[0].eq(y1_ref[0]), "single-row matrix");
 
-        // avg_nnz_per_row == 0 guard
+        // avg_nnz_per_row == 0 and n == 0 guards
         std::vector<U128> pk0;
         CsrMatrix zmat = make_nfs_like_singular_matrix(f, 8, 0, 0, 7ULL, pk0);
         CHECK(zmat.nnz() == 0, "avg_nnz=0 produces empty matrix without div-by-zero");
+        CsrMatrix n0mat = make_nfs_like_singular_matrix(f, 0, 4, 2, 7ULL, pk0);
+        CHECK(n0mat.nrows == 0 && n0mat.ncols == 0 && n0mat.nnz() == 0, "n=0 safe");
     }
 
     // 4. Transpose identity + Batched AoS W=4 parity
@@ -285,7 +292,10 @@ static void test_spmv_and_partitioning() {
     }
 
     // 5. Sparse text round-trip + comments/CRLF/defaults + malformed input rejections
-    const std::string tmp = (std::filesystem::temp_directory_path() / "bwc_gfr_rt.txt").string();
+    const std::string tmp =
+        (std::filesystem::temp_directory_path() /
+         ("bwc_gfr_rt_" + std::to_string(getpid()) + ".txt"))
+            .string();
     m.save_sparse_text(tmp);
     CsrMatrix loaded = CsrMatrix::load_sparse_text(tmp);
     CHECK(loaded.nrows == m.nrows && loaded.ncols == m.ncols && loaded.nnz() == m.nnz(),
@@ -320,6 +330,10 @@ static void test_spmv_and_partitioning() {
         bad4 << "1 2\n1 0abc:1\n";
         bad4.close();
         CHECK(throws_exception([&] { CsrMatrix::load_sparse_text(tmp); }), "garbage suffix throws");
+        CHECK(throws_exception([] { CsrMatrix::parse_u32_strict(" 5", "x"); }), "leading space u32");
+        CHECK(throws_exception([] { CsrMatrix::parse_u32_strict("+5", "x"); }), "leading + u32");
+        CHECK(throws_exception([] { CsrMatrix::parse_i32_strict(" -1"); }), "leading space i32");
+        CHECK(throws_exception([] { CsrMatrix::parse_i32_strict("+1"); }), "leading + i32");
     }
     std::filesystem::remove(tmp);
 
@@ -380,6 +394,17 @@ static void test_wiedemann_e2e() {
         bool ok_id = wiedemann_solve_gfr(
             f, id, [&](const U128* ix, U128* oy) { spmv_naive(f, id, ix, oy); }, sol, 1ULL, 2);
         CHECK(!ok_id, "invertible identity matrix returns false");
+
+        // Zero matrix (trivial kernel)
+        CsrMatrix z = CsrMatrix::from_rows(6, 6, {{}, {}, {}, {}, {}, {}});
+        bool ok_z = wiedemann_solve_gfr(
+            f, z, [&](const U128* ix, U128* oy) { spmv_naive(f, z, ix, oy); }, sol, 3ULL, 2);
+        CHECK(ok_z, "zero matrix returns a nonzero kernel vector");
+        if (ok_z) {
+            bool nz = false;
+            for (const auto& v : sol) if (!v.is_zero()) nz = true;
+            CHECK(nz, "zero matrix solution nonzero");
+        }
 
         // Nilpotent Jordan block: M^2 == 0, M != 0 (forces d >= 2 stripping)
         std::vector<std::vector<CsrEntry>> nil_rows(6);

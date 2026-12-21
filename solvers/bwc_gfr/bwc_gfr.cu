@@ -224,7 +224,7 @@ __global__ void k_spmv_batch_sparse(
 
     U128 acc = U128::zero();
     for (uint32_t q = row_ptr[r]; q < row_ptr[r + 1]; ++q) {
-        acc = field.mac_i32(acc, vals[q], x[static_cast<size_t>(cols[q]) * W + w]);
+        acc = field.mac_i32(acc, vals[q], x[static_cast<uint64_t>(cols[q]) * W + w]);
     }
     y[idx] = acc;
 }
@@ -414,6 +414,7 @@ struct GpuBwcContext {
             k_fixup_carries<<<fix_grid, BLOCK_SIZE, 0, stream>>>(
                 field, M.d_sparse_row_ids, d_carry_srow, d_carry_val, M.num_sparse, nslots, out_y);
         }
+        CUDA_CHECK(cudaGetLastError());
     }
 
     void launch_dot_to_seq(const U128* a, const U128* b, uint32_t n, uint32_t seq_idx,
@@ -422,6 +423,7 @@ struct GpuBwcContext {
         k_dot_partial<<<blocks, BLOCK_SIZE, 0, stream>>>(field, a, b, n, d_dot_part);
         k_dot_finalize<<<1, BLOCK_SIZE, 0, stream>>>(
             field, d_dot_part, blocks, d_seq, seq_idx, d_done_flag, done_val);
+        CUDA_CHECK(cudaGetLastError());
     }
 
     void destroy() {
@@ -443,7 +445,9 @@ static int cmd_selftest() {
     const U128 r = U128::from_hex("0x2F785D58139BA7A7DA292704123D69"); // cp3-240 118-bit r
     const MontCtx128 field = MontCtx128::make(r);
     std::vector<U128> planted;
-    CsrMatrix m = make_nfs_like_singular_matrix(field, 192, 12, 4, 0x1337ULL, planted);
+    // n=512, avg_nnz=16 ensures multi-block k_dot_partial (blocks>=2) and multi-block
+    // k_spmv_sparse_mergepath (grid>=2) are both exercised against CPU reference.
+    CsrMatrix m = make_nfs_like_singular_matrix(field, 512, 16, 4, 0x1337ULL, planted);
 
     GpuBwcContext ctx;
     ctx.init(field, m, 32);
@@ -511,28 +515,83 @@ static int cmd_selftest() {
         }
     }
 
-    // 3. End-to-end Wiedemann nullspace solve via GPU SpMV callback
-    std::vector<U128> x_sol;
-    auto gpu_apply = [&](const U128* in_x, U128* out_y) {
-        CUDA_CHECK(cudaMemcpyAsync(ctx.d_x, in_x, m.nrows * sizeof(U128),
-                                   cudaMemcpyHostToDevice, ctx.stream));
-        ctx.launch_spmv(ctx.mat, ctx.d_x, ctx.d_y);
-        CUDA_CHECK(cudaMemcpyAsync(out_y, ctx.d_y, m.nrows * sizeof(U128),
+    // 3. Verify batched AoS kernel (W=4) parity against CPU reference
+    {
+        constexpr uint32_t W = 4u;
+        std::vector<U128> hX(static_cast<size_t>(m.ncols) * W), hY_ref(static_cast<size_t>(m.nrows) * W),
+            hY_gpu(static_cast<size_t>(m.nrows) * W);
+        for (size_t i = 0; i < hX.size(); ++i) {
+            hX[i] = field.to_mont({rng(), rng() & ((1ULL << 50) - 1ULL)});
+        }
+        spmv_batch_aos(field, m, hX.data(), hY_ref.data(), W);
+        uint32_t *d_rp = nullptr, *d_cols = nullptr;
+        int32_t* d_vals = nullptr;
+        U128 *d_bx = nullptr, *d_by = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_rp, m.row_ptr.size() * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_cols, m.cols.size() * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_vals, m.vals.size() * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_bx, hX.size() * sizeof(U128)));
+        CUDA_CHECK(cudaMalloc(&d_by, hY_gpu.size() * sizeof(U128)));
+        CUDA_CHECK(cudaMemcpy(d_rp, m.row_ptr.data(), m.row_ptr.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_cols, m.cols.data(), m.cols.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_vals, m.vals.data(), m.vals.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bx, hX.data(), hX.size() * sizeof(U128), cudaMemcpyHostToDevice));
+        const uint64_t total = static_cast<uint64_t>(m.nrows) * W;
+        const uint32_t grid = static_cast<uint32_t>((total + BLOCK_SIZE - 1ULL) / BLOCK_SIZE);
+        k_spmv_batch_sparse<<<grid, BLOCK_SIZE, 0, ctx.stream>>>(
+            field, d_rp, d_cols, d_vals, m.nrows, W, d_bx, d_by);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpyAsync(hY_gpu.data(), d_by, hY_gpu.size() * sizeof(U128),
                                    cudaMemcpyDeviceToHost, ctx.stream));
         CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+        cudaFree(d_by); cudaFree(d_bx); cudaFree(d_vals); cudaFree(d_cols); cudaFree(d_rp);
+        for (size_t i = 0; i < hY_gpu.size(); ++i) {
+            if (!hY_gpu[i].eq(hY_ref[i])) {
+                fprintf(stderr, "FAIL: GPU k_spmv_batch_sparse mismatch at %zu\n", i);
+                ctx.destroy();
+                return 1;
+            }
+        }
+    }
+
+    // 4. End-to-end Wiedemann nullspace solve via GPU SpMV callback (compact n=96 for speed)
+    std::vector<U128> planted_s, x_sol;
+    CsrMatrix ms = make_nfs_like_singular_matrix(field, 96, 8, 3, 0xCAFEULL, planted_s);
+    GpuBwcContext ctx_s;
+    ctx_s.init(field, ms, 24);
+    auto gpu_apply = [&](const U128* in_x, U128* out_y) {
+        CUDA_CHECK(cudaMemcpyAsync(ctx_s.d_x, in_x, ms.nrows * sizeof(U128),
+                                   cudaMemcpyHostToDevice, ctx_s.stream));
+        ctx_s.launch_spmv(ctx_s.mat, ctx_s.d_x, ctx_s.d_y);
+        CUDA_CHECK(cudaMemcpyAsync(out_y, ctx_s.d_y, ms.nrows * sizeof(U128),
+                                   cudaMemcpyDeviceToHost, ctx_s.stream));
+        CUDA_CHECK(cudaStreamSynchronize(ctx_s.stream));
     };
-    bool ok = wiedemann_solve_gfr(field, m, gpu_apply, x_sol, 0xBEEFULL);
+    bool ok = wiedemann_solve_gfr(field, ms, gpu_apply, x_sol, 0xBEEFULL);
+    ctx_s.destroy();
     ctx.destroy();
     if (!ok) {
         fprintf(stderr, "FAIL: GPU Wiedemann solve failed\n");
         return 1;
     }
-    printf("PASS: bwc_gfr CUDA selftest (n=%u, nnz=%llu, cp3-240 r)\n",
-           m.nrows, static_cast<unsigned long long>(m.nnz()));
+    std::vector<U128> res_cpu(ms.nrows);
+    spmv_naive(field, ms, x_sol.data(), res_cpu.data());
+    for (uint32_t i = 0; i < ms.nrows; ++i) {
+        if (!res_cpu[i].is_zero()) {
+            fprintf(stderr, "FAIL: GPU Wiedemann residual nonzero at row %u\n", i);
+            return 1;
+        }
+    }
+    printf("PASS: bwc_gfr CUDA selftest (n=%u, nnz=%llu, batch W=4, Wiedemann n=%u, cp3-240 r)\n",
+           m.nrows, static_cast<unsigned long long>(m.nnz()), ms.nrows);
     return 0;
 }
 
 static int cmd_bench(uint32_t n, uint32_t k, uint32_t iters) {
+    if (n == 0u || n >= (1u << 31) || iters == 0u) {
+        fprintf(stderr, "FAIL: bench requires 1 <= n < 2^31 and iters >= 1\n");
+        return 1;
+    }
     const U128 r = U128::from_hex("0x2F785D58139BA7A7DA292704123D69");
     const MontCtx128 field = MontCtx128::make(r);
     std::vector<U128> x;
@@ -544,16 +603,29 @@ static int cmd_bench(uint32_t n, uint32_t k, uint32_t iters) {
     CUDA_CHECK(cudaMemcpy(ctx.d_u, x.data(), n * sizeof(U128), cudaMemcpyHostToDevice));
     *ctx.h_done_flag = 0u;
 
+    const uint64_t seq_len = 2ULL * static_cast<uint64_t>(n);
     auto t0 = std::chrono::steady_clock::now();
     for (uint32_t it = 0; it < iters; ++it) {
         ctx.launch_spmv(ctx.mat, ctx.d_x, ctx.d_y);
-        ctx.launch_dot_to_seq(ctx.d_u, ctx.d_y, n, it % (2u * n), it + 1u);
+        ctx.launch_dot_to_seq(ctx.d_u, ctx.d_y, n, static_cast<uint32_t>(it % seq_len), it + 1u);
         std::swap(ctx.d_x, ctx.d_y);
     }
-    // Zero-sync poll on system-scope release flag
-    while (__atomic_load_n(ctx.h_done_flag, __ATOMIC_ACQUIRE) < iters) {}
+    // Zero-sync poll on system-scope release flag, with periodic stream error check
+    // so an async device fault cannot hang the host forever.
+    uint32_t spins = 0u;
+    while (__atomic_load_n(ctx.h_done_flag, __ATOMIC_ACQUIRE) < iters) {
+        if ((++spins & 1023u) == 0u) {
+            cudaError_t q = cudaStreamQuery(ctx.stream);
+            if (q != cudaSuccess && q != cudaErrorNotReady) {
+                fprintf(stderr, "CUDA async error while polling done_flag: %s\n",
+                        cudaGetErrorString(q));
+                ctx.destroy();
+                return 1;
+            }
+        }
+    }
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    double gnz = (static_cast<double>(m.nnz()) * iters) / sec / 1e9;
+    double gnz = (sec > 0.0) ? ((static_cast<double>(m.nnz()) * iters) / sec / 1e9) : 0.0;
     printf("BENCH: n=%u nnz=%llu dense=%u sparse=%u iters=%u time=%.4fs rate=%.3f Gnz/s\n",
            n, static_cast<unsigned long long>(m.nnz()), ctx.mat.num_dense, ctx.mat.num_sparse,
            iters, sec, gnz);
@@ -568,10 +640,15 @@ int main(int argc, char** argv) {
         return cmd_selftest();
     }
     if (std::strcmp(argv[1], "bench") == 0) {
-        uint32_t n = (argc > 2) ? static_cast<uint32_t>(std::stoul(argv[2])) : 65536u;
-        uint32_t k = (argc > 3) ? static_cast<uint32_t>(std::stoul(argv[3])) : 32u;
-        uint32_t iters = (argc > 4) ? static_cast<uint32_t>(std::stoul(argv[4])) : 200u;
-        return cmd_bench(n, k, iters);
+        try {
+            uint32_t n = (argc > 2) ? CsrMatrix::parse_u32_strict(argv[2], "n") : 65536u;
+            uint32_t k = (argc > 3) ? CsrMatrix::parse_u32_strict(argv[3], "k") : 32u;
+            uint32_t iters = (argc > 4) ? CsrMatrix::parse_u32_strict(argv[4], "iters") : 200u;
+            return cmd_bench(n, k, iters);
+        } catch (const std::exception& e) {
+            fprintf(stderr, "Invalid bench argument: %s\n", e.what());
+            return 1;
+        }
     }
     fprintf(stderr, "Usage: %s [selftest | bench [n] [k] [iters]]\n", argv[0]);
     return 1;

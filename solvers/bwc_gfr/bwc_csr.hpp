@@ -16,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace bwc_gfr {
@@ -87,8 +88,13 @@ struct CsrMatrix {
     }
 
     static uint32_t parse_u32_strict(const std::string& tok, const char* what) {
-        if (tok.empty() || tok[0] == '-' || tok[0] == '+') {
+        if (tok.empty()) {
             throw std::runtime_error(std::string("load_sparse_text: invalid ") + what);
+        }
+        for (char c : tok) {
+            if (c < '0' || c > '9') {
+                throw std::runtime_error(std::string("load_sparse_text: invalid ") + what);
+            }
         }
         size_t pos = 0;
         unsigned long long v = std::stoull(tok, &pos, 10);
@@ -100,6 +106,13 @@ struct CsrMatrix {
 
     static int32_t parse_i32_strict(const std::string& tok) {
         if (tok.empty()) throw std::runtime_error("load_sparse_text: empty weight");
+        size_t start = (tok[0] == '-') ? 1u : 0u;
+        if (start == tok.size()) throw std::runtime_error("load_sparse_text: invalid weight");
+        for (size_t i = start; i < tok.size(); ++i) {
+            if (tok[i] < '0' || tok[i] > '9') {
+                throw std::runtime_error("load_sparse_text: invalid weight");
+            }
+        }
         size_t pos = 0;
         long long v = std::stoll(tok, &pos, 10);
         if (pos != tok.size() || v < INT32_MIN || v > INT32_MAX) {
@@ -152,7 +165,7 @@ struct CsrMatrix {
             if (!(iss >> t_k)) throw std::runtime_error("load_sparse_text: bad row count");
             uint32_t k = parse_u32_strict(t_k, "row degree");
             std::vector<CsrEntry> row;
-            row.reserve(std::min<uint32_t>(k, ncols));
+            row.reserve(std::min<uint32_t>(std::min<uint32_t>(k, ncols), 1024u));
             for (uint32_t j = 0; j < k; ++j) {
                 std::string tok;
                 if (!(iss >> tok)) throw std::runtime_error("load_sparse_text: truncated row");
@@ -278,6 +291,8 @@ inline CsrMatrix make_nfs_like_singular_matrix(const MontCtx128& field, uint32_t
                                                uint32_t avg_nnz_per_row, uint32_t num_dense_rows,
                                                uint64_t seed, std::vector<U128>& out_kernel) {
     std::mt19937_64 rng(seed);
+    out_kernel.clear();
+    if (n == 0u) return CsrMatrix::from_rows(0, 0, {});
     out_kernel.resize(n);
 
     // Plant an exact small-integer null vector k_int in {-2, -1, 1, 2} so signed
@@ -299,10 +314,10 @@ inline CsrMatrix make_nfs_like_singular_matrix(const MontCtx128& field, uint32_t
         // Leave occasional empty rows to exercise merge-path edge cases
         if (r > num_dense_rows && (rng() % 50ULL) == 0ULL) continue;
 
-        uint32_t k = (r < num_dense_rows)
-                         ? std::min(n, std::max(avg_nnz_per_row * 6u, n / 2u))
-                         : std::max(2u, static_cast<uint32_t>(1u + (rng() % (2u * avg_nnz_per_row))));
-        k = std::min(k, n);
+        uint64_t k64 = (r < num_dense_rows)
+                           ? std::min<uint64_t>(n, std::max<uint64_t>(static_cast<uint64_t>(avg_nnz_per_row) * 6ULL, n / 2u))
+                           : std::max<uint64_t>(2ULL, 1ULL + (rng() % (2ULL * static_cast<uint64_t>(avg_nnz_per_row))));
+        uint32_t k = static_cast<uint32_t>(std::min<uint64_t>(k64, n));
 
         // O(k) distinct column sampling via epoch-stamped array
         if (++epoch == 0u) {
@@ -311,7 +326,7 @@ inline CsrMatrix make_nfs_like_singular_matrix(const MontCtx128& field, uint32_t
         }
         std::vector<uint32_t> picked;
         picked.reserve(k);
-        if (k * 2u >= n) {
+        if (static_cast<uint64_t>(k) * 2ULL >= n) {
             // Dense pick: Fisher-Yates style rejection free in O(n)
             for (uint32_t c = 0; c < n; ++c) picked.push_back(c);
             for (uint32_t i = 0; i < k; ++i) {

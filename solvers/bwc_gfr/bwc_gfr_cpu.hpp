@@ -204,8 +204,10 @@ inline bool wiedemann_solve_gfr(
         cur = v;
         for (size_t k = 0; k < seq.size(); ++k) {
             seq[k] = dot_gfr(f, u.data(), cur.data(), n);
-            apply_m(cur.data(), nxt.data());
-            cur.swap(nxt);
+            if (k + 1 < seq.size()) {
+                apply_m(cur.data(), nxt.data());
+                cur.swap(nxt);
+            }
         }
 
         // 2. Minimal polynomial C(z) = 1 + c_1 z + ... + c_L z^L

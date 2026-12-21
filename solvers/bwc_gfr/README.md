@@ -1,6 +1,6 @@
 # `bwc_gfr` — Clean-Room MIT $\mathrm{GF}(r)$ GPU Block Wiedemann Prototype
 
-Standalone, zero-dependency C++20 / CUDA prototype for **prime-field $\mathrm{GF}(r)$** sparse linear algebra ($r < 2^{128}$ odd prime), targeting pairing-friendly and NFS DLP curves (`cp3-240`, `mnt6-124`, `mnt4-126`, and future targets).
+Standalone, zero-dependency C++20 host / C++17 CUDA prototype for **prime-field $\mathrm{GF}(r)$** sparse linear algebra ($r < 2^{128}$ odd prime), targeting pairing-friendly and NFS DLP curves (`cp3-240`, `mnt6-124`, `mnt4-126`, and future targets).
 
 ## Why This Exists
 
