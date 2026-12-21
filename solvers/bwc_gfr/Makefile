@@ -1,0 +1,29 @@
+CXX       ?= c++
+NVCC      ?= nvcc
+SM        ?= 89
+UNAME_M   := $(shell uname -m)
+ifneq (,$(filter arm64 aarch64,$(UNAME_M)))
+ARCH_FLAGS ?= -mcpu=native
+else
+ARCH_FLAGS ?= -march=native
+endif
+CXXFLAGS  ?= -O3 $(ARCH_FLAGS) -std=c++20 -Wall -Wextra -Werror
+NVCCFLAGS ?= -O3 -std=c++17 -arch=sm_$(SM) -Xcompiler "-Wall -Wextra"
+
+.PHONY: all test gpu clean
+
+all: test_bwc_gfr
+
+test_bwc_gfr: test_bwc_gfr.cpp bwc_gfr_cpu.hpp bwc_csr.hpp gfr_field.hpp
+	$(CXX) $(CXXFLAGS) test_bwc_gfr.cpp -o test_bwc_gfr
+
+bwc_gfr: bwc_gfr.cu bwc_gfr_cpu.hpp bwc_csr.hpp gfr_field.hpp
+	$(NVCC) $(NVCCFLAGS) bwc_gfr.cu -o bwc_gfr
+
+gpu: bwc_gfr
+
+test: test_bwc_gfr
+	./test_bwc_gfr
+
+clean:
+	rm -f test_bwc_gfr bwc_gfr

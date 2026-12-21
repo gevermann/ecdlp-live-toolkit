@@ -52,6 +52,8 @@ solvers/cp3_240/las_cpu
 solvers/cp3_240/las_gpu
 solvers/cp3_240/test_gpu_emu
 solvers/cp3_240/init_split_sieve
+solvers/bwc_gfr/test_bwc_gfr
+solvers/bwc_gfr/bwc_gfr
 solvers/pre80/pre80
 .build_flags
 .env
