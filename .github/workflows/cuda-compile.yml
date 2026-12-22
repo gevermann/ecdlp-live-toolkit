@@ -103,7 +103,7 @@ jobs:
           make -C solvers/bn128 gpu gpu_e2e multi_gpu solinas SM=${{ matrix.sm }}
           make -C solvers/bn128_cc gpu SM=${{ matrix.sm }}
 
-      - name: '[9/11] solvers/mnt6_159/sieve6d_sq_159.cu (SM=${{ matrix.sm }})'
+      - name: '[9/11] solvers/mnt6_159 (sieve6d_sq_159 + sieve6d_bucket_159, SM=${{ matrix.sm }})'
         run: make -C solvers/mnt6_159 gpu SM=${{ matrix.sm }}
 
       - name: '[10/11] solvers/bwc_gfr/bwc_phi6_192.cu (SM=${{ matrix.sm }})'
