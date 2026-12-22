@@ -470,7 +470,7 @@ inline void stream_phase1_prime(
             while (true) {
                 const uint64_t j_start = next_j.fetch_add(64ULL);
                 if (j_start >= n2) break;
-                const uint64_t j_end = std::min(n2, j_start + 64ULL);
+                const uint64_t j_end = std::min<uint64_t>(n2, j_start + 64ULL);
 
                 // Compute starting wi = omega^src for j_start.
                 uint64_t src0 = row_base_dst + j_start;
