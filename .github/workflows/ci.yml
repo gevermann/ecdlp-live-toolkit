@@ -210,6 +210,10 @@ jobs:
         run: python3 -m unittest discover -s solvers/ss512_trapdoor -v
       - name: runner lifecycle & check_tables tests
         run: python3 -m unittest tests/test_runner_lifecycle.py -v
+      - name: mnt6-159 algebra & ss-384 LLL polyselect checks
+        run: |
+          python3 solvers/mnt6_159/mnt6_159_algebra.py
+          python3 solvers/ss384/polyselect_ss384.py
 
   python:
     # Pinned, not ubuntu-latest: that is now Ubuntu 26.04, and
