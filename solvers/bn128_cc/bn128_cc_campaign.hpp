@@ -144,6 +144,9 @@ inline std::vector<U128> evaluate_tile_mt_disk(
     const uint32_t d_ord = prime_plans[0].d_ord;
     std::vector<std::vector<uint64_t>> res_q(t);
     std::atomic<bool> io_ok{true};
+    std::atomic<bool> abort_flag{false};
+    std::mutex err_mu;
+    std::exception_ptr first_err;
 
     auto worker = [&](size_t s) {
         prime_plans[s].eval_tile_mod_q(va.per_prime[s], vb.per_prime[s], res_q[s]);
@@ -163,15 +166,22 @@ inline std::vector<U128> evaluate_tile_mt_disk(
         std::atomic<size_t> next_s{0};
         for (uint32_t th = 0; th < active; ++th) {
             pool.emplace_back([&]() {
-                while (true) {
-                    const size_t s = next_s.fetch_add(1);
-                    if (s >= t) break;
-                    worker(s);
+                try {
+                    while (!abort_flag.load(std::memory_order_relaxed)) {
+                        const size_t s = next_s.fetch_add(1);
+                        if (s >= t) break;
+                        worker(s);
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!first_err) first_err = std::current_exception();
+                    abort_flag.store(true, std::memory_order_relaxed);
                 }
             });
         }
         for (auto& tr : pool) tr.join();
     }
+    if (first_err) std::rethrow_exception(first_err);
     if (!io_ok.load()) throw std::runtime_error("Option-A packed prime scratch I/O failed");
 
     std::vector<U128> out(d_ord);
@@ -241,7 +251,23 @@ inline SolveCCResult run_campaign_disk_e2e(
     st.m0 = m0;
     uint32_t start_m = 0;
     if (opt.resume && load_campaign_state(state_path, st)) {
+        if (st.mode != opt.mode || st.preset != opt.preset || st.m0 != m0) {
+            throw std::runtime_error("run_campaign_disk_e2e: checkpoint mismatch (mode/preset/m0)");
+        }
+        if (st.solved) {
+            SolveCCResult sres{};
+            sres.found = true;
+            sres.tiles_evaluated = st.tiles_done;
+            (void)parse_u128_hex(st.secret_a_hex, sres.secret_a);
+            if (!opt.quiet) {
+                printf("  [resume] Already solved: a=%s\n", st.secret_a_hex.c_str());
+            }
+            return sres;
+        }
         start_m = st.tiles_done;
+        if (start_m > st.tile_files.size()) {
+            throw std::runtime_error("run_campaign_disk_e2e: checkpoint tile_files truncated");
+        }
         if (!opt.quiet) {
             printf("  [resume] Loaded %s: mode=%s m0=%u tiles_done=%u\n",
                    state_path.c_str(), st.mode.c_str(), st.m0, start_m);
@@ -260,6 +286,9 @@ inline SolveCCResult run_campaign_disk_e2e(
     for (uint32_t m = 0; m < start_m; ++m) {
         const uint32_t u = (m + 1u) / 2u;
         const uint32_t v = m / 2u;
+        if (u >= alphas.size() || v >= betas.size()) {
+            throw std::runtime_error("run_campaign_disk_e2e: checkpoint exceeds vertex count");
+        }
         history.push_back(TileSpec{u, v, alphas[u], betas[v]});
         const std::string& path = st.tile_files[m];
         if (use_gcs) {
@@ -283,7 +312,8 @@ inline SolveCCResult run_campaign_disk_e2e(
 
     SolveCCResult res{};
     res.tiles_evaluated = start_m;
-    const uint32_t limit_tiles = static_cast<uint32_t>(std::min(alphas.size(), betas.size()) * 2u - 1u);
+    const size_t min_ab = std::min(alphas.size(), betas.size());
+    const uint32_t limit_tiles = (min_ab == 0) ? 0u : static_cast<uint32_t>(min_ab * 2u - 1u);
     const uint32_t end_m = opt.max_tiles == 0 ? limit_tiles : std::min(limit_tiles, start_m + opt.max_tiles);
 
     for (uint32_t m = start_m; m < end_m; ++m) {
@@ -309,7 +339,9 @@ inline SolveCCResult run_campaign_disk_e2e(
                         st.solved = true;
                         st.tiles_done = m + 1u;
                         st.secret_a_hex = u128_to_hex(a_cand);
-                        save_campaign_state(state_path, st);
+                        if (!save_campaign_state(state_path, st)) {
+                            throw std::runtime_error("run_campaign_disk_e2e: failed to save checkpoint");
+                        }
                         return res;
                     }
                 }
@@ -343,7 +375,9 @@ inline SolveCCResult run_campaign_disk_e2e(
                                     st.solved = true;
                                     st.tiles_done = m + 1u;
                                     st.secret_a_hex = u128_to_hex(br.secret_a);
-                                    save_campaign_state(state_path, st);
+                                    if (!save_campaign_state(state_path, st)) {
+                                        throw std::runtime_error("run_campaign_disk_e2e: failed to save checkpoint");
+                                    }
                                     return res;
                                 }
                                 ++res.false_positives;
@@ -379,7 +413,9 @@ inline SolveCCResult run_campaign_disk_e2e(
                             st.solved = true;
                             st.tiles_done = m + 1u;
                             st.secret_a_hex = u128_to_hex(br.secret_a);
-                            save_campaign_state(state_path, st);
+                            if (!save_campaign_state(state_path, st)) {
+                                throw std::runtime_error("run_campaign_disk_e2e: failed to save checkpoint");
+                            }
                             return res;
                         }
                         ++res.false_positives;
@@ -404,7 +440,9 @@ inline SolveCCResult run_campaign_disk_e2e(
 
         history.push_back(ts);
         st.tiles_done = m + 1u;
-        save_campaign_state(state_path, st);
+        if (!save_campaign_state(state_path, st)) {
+            throw std::runtime_error("run_campaign_disk_e2e: failed to save checkpoint");
+        }
         if (!opt.quiet) {
             printf("  [tile %u] u=%u v=%u persisted (%s) -> checkpoint saved\n",
                    m, u, v, st.tile_files.back().c_str());
@@ -415,7 +453,33 @@ inline SolveCCResult run_campaign_disk_e2e(
 
 inline int cmd_run(const CampaignOptions& opt_in) {
     CampaignOptions opt = opt_in;
+    if (opt.preset != "full" && opt.preset != "test" && opt.preset != "test-stream") {
+        fprintf(stderr, "ERROR: unknown --preset '%s' (expected: full | test | test-stream)\n", opt.preset.c_str());
+        return 1;
+    }
+    if (opt.mode != "opta-gcs87" && opt.mode != "opta-fz10" &&
+        opt.mode != "2vtx-gcs87" && opt.mode != "2vtx-fz10") {
+        fprintf(stderr, "ERROR: unknown --mode '%s' (expected: opta-gcs87 | opta-fz10 | 2vtx-gcs87 | 2vtx-fz10)\n", opt.mode.c_str());
+        return 1;
+    }
+    if ((opt.preset == "full" || opt.preset == "test-stream") && opt.mode != "opta-gcs87") {
+        fprintf(stderr, "ERROR: --preset %s currently supports only --mode opta-gcs87 (got '%s')\n",
+                opt.preset.c_str(), opt.mode.c_str());
+        return 1;
+    }
     if (opt.m0 == 0) opt.m0 = default_m0_for_mode(opt.mode);
+    if (opt.m0 < 1u) {
+        fprintf(stderr, "ERROR: --m0 must be >= 1\n");
+        return 1;
+    }
+    if (opt.num_shards != 0 && (opt.num_shards < 1u || opt.num_shards > (1u << 23))) {
+        fprintf(stderr, "ERROR: --shards must be in [1, %u]\n", 1u << 23);
+        return 1;
+    }
+    if (opt.comb_bits != 0 && (opt.comb_bits < 1 || opt.comb_bits > 28)) {
+        fprintf(stderr, "ERROR: --comb-bits must be in [1, 28]\n");
+        return 1;
+    }
     const uint32_t nthreads = opt.threads == 0 ? std::max(1u, std::thread::hardware_concurrency()) : opt.threads;
     const double req_tb = mode_peak_tb(opt, opt.m0);
     const uint64_t free_bytes = query_free_bytes(opt.work_dir);
@@ -440,6 +504,7 @@ inline int cmd_run(const CampaignOptions& opt_in) {
             printf("  [warn] Free disk (%.2f TB) < required peak (%.1f TB).\n", free_tb, req_tb);
             printf("         Recommended: Azure Standard_L160iaos_v5 (138.2 TB, M0=9)\n");
             printf("                      or AWS i7ie.48xlarge (120.0 TB, M0=6).\n");
+            return 2;
         } else if (opt.preset == "full" && free_bytes == 0) {
             printf("  [info] Work dir does not exist yet; create/mount RAID-0 XFS before launch.\n");
         } else {
@@ -486,7 +551,7 @@ inline int cmd_run(const CampaignOptions& opt_in) {
         const Mod128 modr = Mod128::make(BN128_R);
         Fp12 g = bn128_gt_generator(ctx, modr, 1ULL);
         Fp12 z = ctx.pow12(g, U128{0x123456789abcdefULL, 42ULL});
-        if (!opt.target_file.empty() && !load_fp12_target_file(opt.target_file, ctx, g, z)) {
+        if (!opt.target_file.empty() && !load_fp12_target_file(opt.target_file, ctx, modr, g, z)) {
             fprintf(stderr, "FAIL: invalid --target-file %s\n", opt.target_file.c_str());
             return 1;
         }
@@ -526,7 +591,7 @@ inline int cmd_run(const CampaignOptions& opt_in) {
         fprintf(stderr, "ERROR: --preset full requires --target-file <path-with-24-hex-Fp12-limbs>\n");
         return 1;
     }
-    if (!load_fp12_target_file(opt.target_file, ctx, g, z)) {
+    if (!load_fp12_target_file(opt.target_file, ctx, modr, g, z)) {
         fprintf(stderr, "ERROR: failed to parse --target-file %s\n", opt.target_file.c_str());
         return 1;
     }

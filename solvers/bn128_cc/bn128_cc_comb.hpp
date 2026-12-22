@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 namespace bn128_cc {
@@ -28,6 +29,9 @@ struct SignedComb128 {
     std::vector<Fp12> table; // [num_wins * win_size], all in Mont128 form
 
     void build(const Fp12Ctx& ctx, const Mod128& modr, const Fp12& base, int b_bits = 12) {
+        if (b_bits < 1 || b_bits > 28) {
+            throw std::invalid_argument("SignedComb128::build requires 1 <= b_bits <= 28");
+        }
         win_bits = b_bits;
         win_size = 1ULL << b_bits;
         // Centered signed exponent fits in bit_len - 1 bits (since |e| <= (r-1)/2 < 2^127).

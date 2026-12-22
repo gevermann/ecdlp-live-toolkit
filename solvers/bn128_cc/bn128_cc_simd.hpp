@@ -124,10 +124,11 @@ inline __m512i cond_sub_x8(__m512i x, __m512i bound) noexcept {
 #endif
 
 // Vectorized contiguous DIF butterfly block: updates a[0..len-1] and a[len..2*len-1]
-// using w[0..len-1], ws52[0..len-1]. Handles arbitrary len >= 1 (AVX-512 8-lane + tail).
+// using w[0..len-1], ws_backend[0..len-1] (precomputed via shoup_precomp_backend()).
+// Handles arbitrary len >= 1 (AVX-512 8-lane + tail).
 inline void dif_block_50(
     uint64_t* u_ptr, uint64_t* v_ptr,
-    const uint64_t* w_ptr, const uint64_t* ws52_ptr,
+    const uint64_t* w_ptr, const uint64_t* ws_backend_ptr,
     size_t len, uint64_t q, uint64_t q2) noexcept
 {
     size_t j = 0;
@@ -139,7 +140,7 @@ inline void dif_block_50(
         __m512i u = cond_sub_x8(_mm512_loadu_si512(u_ptr + j), vq2);
         __m512i v = cond_sub_x8(_mm512_loadu_si512(v_ptr + j), vq2);
         const __m512i w = _mm512_loadu_si512(w_ptr + j);
-        const __m512i ws = _mm512_loadu_si512(ws52_ptr + j);
+        const __m512i ws = _mm512_loadu_si512(ws_backend_ptr + j);
         const __m512i s = _mm512_add_epi64(u, v);
         const __m512i d = _mm512_sub_epi64(_mm512_add_epi64(u, vq2), v);
         _mm512_storeu_si512(u_ptr + j, s);
@@ -147,14 +148,15 @@ inline void dif_block_50(
     }
 #endif
     for (; j < len; ++j) {
-        dif_butterfly_ifma52_scalar(u_ptr[j], v_ptr[j], w_ptr[j], ws52_ptr[j], q, q2);
+        dif_butterfly_ifma52_scalar(u_ptr[j], v_ptr[j], w_ptr[j], ws_backend_ptr[j], q, q2);
     }
 }
 
 // Vectorized contiguous DIT butterfly block: updates u[0..len-1] and v[0..len-1].
+// ws_backend_ptr must be precomputed via shoup_precomp_backend().
 inline void dit_block_50(
     uint64_t* u_ptr, uint64_t* v_ptr,
-    const uint64_t* w_ptr, const uint64_t* ws52_ptr,
+    const uint64_t* w_ptr, const uint64_t* ws_backend_ptr,
     size_t len, uint64_t q, uint64_t q2) noexcept
 {
     size_t j = 0;
@@ -166,14 +168,14 @@ inline void dit_block_50(
         __m512i u = cond_sub_x8(_mm512_loadu_si512(u_ptr + j), vq2);
         __m512i v = _mm512_loadu_si512(v_ptr + j);
         const __m512i w = _mm512_loadu_si512(w_ptr + j);
-        const __m512i ws = _mm512_loadu_si512(ws52_ptr + j);
+        const __m512i ws = _mm512_loadu_si512(ws_backend_ptr + j);
         const __m512i t = ifma52_shoup_mul_lazy_x8(v, w, ws, vq, vm52);
         _mm512_storeu_si512(u_ptr + j, _mm512_add_epi64(u, t));
         _mm512_storeu_si512(v_ptr + j, _mm512_sub_epi64(_mm512_add_epi64(u, vq2), t));
     }
 #endif
     for (; j < len; ++j) {
-        dit_butterfly_ifma52_scalar(u_ptr[j], v_ptr[j], w_ptr[j], ws52_ptr[j], q, q2);
+        dit_butterfly_ifma52_scalar(u_ptr[j], v_ptr[j], w_ptr[j], ws_backend_ptr[j], q, q2);
     }
 }
 
@@ -197,15 +199,15 @@ inline void pointwise_mul_50(
 }
 
 // Vectorized constant modular scaling: a[i] = (a[i] * c) mod q, outputs in [0, q).
-// Uses AVX-512 IFMA52 Shoup multiply when available!
+// c_ws must be precomputed via shoup_precomp_backend(c, q).
 inline void scale_mod_50(
-    uint64_t* a, size_t n, uint64_t c, uint64_t c_ws52, uint64_t q) noexcept
+    uint64_t* a, size_t n, uint64_t c, uint64_t c_ws, uint64_t q) noexcept
 {
     size_t i = 0;
 #if BN128_CC_HAS_AVX512_IFMA
     const __m512i vq = _mm512_set1_epi64(static_cast<long long>(q));
     const __m512i vc = _mm512_set1_epi64(static_cast<long long>(c));
-    const __m512i vcs = _mm512_set1_epi64(static_cast<long long>(c_ws52));
+    const __m512i vcs = _mm512_set1_epi64(static_cast<long long>(c_ws));
     const __m512i vm52 = _mm512_set1_epi64(static_cast<long long>((1ULL << 52) - 1ULL));
     for (; i + 8 <= n; i += 8) {
         __m512i x = _mm512_loadu_si512(a + i);
@@ -216,9 +218,9 @@ inline void scale_mod_50(
 #endif
     for (; i < n; ++i) {
 #if BN128_CC_HAS_AVX512_IFMA
-        uint64_t r = ifma52_shoup_mul_lazy_scalar(a[i], c, c_ws52, q);
+        uint64_t r = ifma52_shoup_mul_lazy_scalar(a[i], c, c_ws, q);
 #else
-        uint64_t r = shoup_mul_lazy_fast64(a[i], c, c_ws52, q);
+        uint64_t r = shoup_mul_lazy_fast64(a[i], c, c_ws, q);
 #endif
         if (r >= q) r -= q;
         a[i] = r;
@@ -250,14 +252,15 @@ inline void reduce_4q_to_q_50(uint64_t* a, size_t n, uint64_t q) noexcept {
 // Vectorized 8-parallel batch butterfly for inner stages (8 independent arrays of length N).
 // Useful for evaluating 8 rows/primes simultaneously on AVX-512 IFMA52 (e.g., Outer planA(370)
 // and Middle planB(23) across 8 independent fibers with 100% SIMD utilization).
+// ws_backend must be precomputed via shoup_precomp_backend(w, q).
 inline void dif_butterfly_batch8_50(
-    uint64_t u[8], uint64_t v[8], uint64_t w, uint64_t ws52, uint64_t q, uint64_t q2) noexcept
+    uint64_t u[8], uint64_t v[8], uint64_t w, uint64_t ws_backend, uint64_t q, uint64_t q2) noexcept
 {
 #if BN128_CC_HAS_AVX512_IFMA
     const __m512i vq = _mm512_set1_epi64(static_cast<long long>(q));
     const __m512i vq2 = _mm512_set1_epi64(static_cast<long long>(q2));
     const __m512i vw = _mm512_set1_epi64(static_cast<long long>(w));
-    const __m512i vws = _mm512_set1_epi64(static_cast<long long>(ws52));
+    const __m512i vws = _mm512_set1_epi64(static_cast<long long>(ws_backend));
     const __m512i vm52 = _mm512_set1_epi64(static_cast<long long>((1ULL << 52) - 1ULL));
     __m512i vu = cond_sub_x8(_mm512_loadu_si512(u), vq2);
     __m512i vv = cond_sub_x8(_mm512_loadu_si512(v), vq2);
@@ -266,7 +269,7 @@ inline void dif_butterfly_batch8_50(
     _mm512_storeu_si512(u, s);
     _mm512_storeu_si512(v, ifma52_shoup_mul_lazy_x8(d, vw, vws, vq, vm52));
 #else
-    for (int k = 0; k < 8; ++k) dif_butterfly_ifma52_scalar(u[k], v[k], w, ws52, q, q2);
+    for (int k = 0; k < 8; ++k) dif_butterfly_ifma52_scalar(u[k], v[k], w, ws_backend, q, q2);
 #endif
 }
 

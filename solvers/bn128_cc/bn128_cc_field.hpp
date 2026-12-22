@@ -95,7 +95,7 @@ inline uint64_t shoup_precomp64(uint64_t w, uint64_t q) noexcept {
 }
 
 // Fast 2-limb CIOS Montgomery arithmetic for odd prime m < 2^128 (bn-128 p, r are 128-bit!).
-// NOTE: bn-128 p = 0x8000... < 2^127.001, so p + p < 2^128! We handle carry bit explicitly
+// NOTE: bn-128 p = 0x8000... > 2^127, so p + p > 2^128; we handle carry bit explicitly
 // in add/sub and CIOS reduction so this works for ANY odd prime < 2^128.
 struct Mod128 {
     U128 m{};
@@ -453,10 +453,10 @@ struct Fp12Ctx {
         return res;
     }
 
-    // Project f in F_{p^12}* into the exact prime-order-r cyclotomic subgroup mu_r
-    // via final exponentiation easy part (p^6 - 1)(p^2 + 1) followed by exact hard part
-    // (p^4 - p^2 + 1) / r (for BN curves, cofactor of mu_r in Phi_12(p)).
-    inline Fp12 proj_to_gt(const Fp12& f, const Mod128& modr, U128 p_val) const {
+    // Final exponentiation easy part: f^{(p^6 - 1)(p^2 + 1)}.
+    // NOTE: Does NOT apply the BN hard part (p^4 - p^2 + 1)/r; use bn128_gt_generator()
+    // or multiply by the hard part to land inside the prime-order-r subgroup mu_r.
+    inline Fp12 final_exp_easy_part(const Fp12& f, const Mod128& modr, U128 p_val) const {
         (void)modr;
         // Easy part: f^{(p^6 - 1)(p^2 + 1)}
         Fp12 f_p6 = f;

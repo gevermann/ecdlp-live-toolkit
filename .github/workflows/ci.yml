@@ -210,10 +210,18 @@ jobs:
         run: python3 -m unittest discover -s solvers/ss512_trapdoor -v
       - name: runner lifecycle & check_tables tests
         run: python3 -m unittest tests/test_runner_lifecycle.py -v
-      - name: mnt6-159 algebra & ss-384 LLL polyselect checks
+
+  mnt6_159_and_ss384:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: mnt6-159 algebra & norm sampler
+        run: python3 solvers/mnt6_159/mnt6_159_algebra.py all
+      - name: ss-384 LLL polyselect & committed .poly drift check
         run: |
-          python3 solvers/mnt6_159/mnt6_159_algebra.py
-          python3 solvers/ss384/polyselect_ss384.py
+          python3 solvers/ss384/polyselect_ss384.py --export-cado /tmp/ss384_check.poly
+          diff -u solvers/ss384/ss384_stdjl43.poly /tmp/ss384_check.poly
 
   python:
     # Pinned, not ubuntu-latest: that is now Ubuntu 26.04, and

@@ -27,13 +27,16 @@
 #include "bn128_cc_simd.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -116,6 +119,8 @@ static_assert(sizeof(GCS87ShardHeader) == 64, "GCS87ShardHeader size mismatch");
 inline uint32_t h87_shard(const Hash87& h, uint32_t num_shards) noexcept {
     // Top bits of Hash87 give uniform contiguous partitioning across shards!
     // Map upper 23 bits (h.hi) across [0, num_shards).
+    if (num_shards <= 1u) return 0u;
+    if (num_shards > (1u << 23)) num_shards = (1u << 23);
     return static_cast<uint32_t>((static_cast<uint64_t>(h.hi) * num_shards) >> 23);
 }
 
@@ -146,6 +151,9 @@ inline double write_gcs87_shard(
     uint32_t tile_idx, uint32_t shard_idx, uint32_t num_shards,
     std::vector<Hash87>& entries)
 {
+    if (num_shards < 1u || num_shards > (1u << 23)) {
+        throw std::invalid_argument("write_gcs87_shard: num_shards out of range [1, 2^23]");
+    }
     std::sort(entries.begin(), entries.end());
     const uint64_t n = entries.size();
     // Choose optimal Golomb-Rice parameter for gaps across range [0, 2^87 / num_shards).
@@ -158,6 +166,7 @@ inline double write_gcs87_shard(
     }
 
     SafeBitWriter bw;
+    bw.reserve_bytes(static_cast<size_t>(n * 7ULL + 64ULL));
     uint64_t first_lo = 0;
     uint32_t first_hi = 0;
     if (!entries.empty()) {
@@ -168,7 +177,9 @@ inline double write_gcs87_shard(
             const unsigned __int128 cur = (static_cast<unsigned __int128>(entries[i].hi) << 64) | entries[i].lo;
             const unsigned __int128 gap = cur - prev;
             prev = cur;
-            const uint64_t q = static_cast<uint64_t>(gap >> rice_p);
+            const unsigned __int128 q128 = gap >> rice_p;
+            if (q128 > (1ULL << 20)) throw std::runtime_error("write_gcs87_shard: unary quotient overflow");
+            const uint64_t q = static_cast<uint64_t>(q128);
             const unsigned __int128 rem = gap & ((static_cast<unsigned __int128>(1) << rice_p) - 1);
             for (uint64_t k = 0; k < q; ++k) bw.write_bit(1);
             bw.write_bit(0);
@@ -185,7 +196,9 @@ inline double write_gcs87_shard(
     hdr.first_hi = first_hi;
     hdr.entry_count = n;
     hdr.payload_bytes = payload.size();
-    hdr.checksum = fnv1a_64(payload.data(), payload.size());
+    hdr.checksum = 0;
+    const uint64_t hdr_hash = fnv1a_64(reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr));
+    hdr.checksum = fnv1a_64(payload.data(), payload.size(), hdr_hash);
 
     DirectStripeFile f;
     if (!f.open_file(path, true, false)) throw std::runtime_error("write_gcs87_shard open failed: " + path);
@@ -199,20 +212,35 @@ inline double write_gcs87_shard(
     return n == 0 ? 0.0 : (static_cast<double>(payload.size()) * 8.0 / static_cast<double>(n));
 }
 
-inline std::vector<Hash87> read_gcs87_shard(const std::string& path) {
+inline std::vector<Hash87> read_gcs87_shard(
+    const std::string& path,
+    bool check_meta = false,
+    uint32_t expected_tile = 0,
+    uint32_t expected_shard = 0,
+    uint32_t expected_num_shards = 0) {
     DirectStripeFile f;
     if (!f.open_file(path, false, false)) throw std::runtime_error("read_gcs87_shard open failed: " + path);
     GCS87ShardHeader hdr{};
     if (!f.read_all(0, reinterpret_cast<uint8_t*>(&hdr), sizeof(hdr)) ||
-        hdr.magic != 0x3738534452485331ULL) {
+        hdr.magic != 0x3738534452485331ULL ||
+        hdr.num_shards < 1u || hdr.num_shards > (1u << 23) ||
+        hdr.rice_p > 87u) {
         throw std::runtime_error("read_gcs87_shard invalid hdr: " + path);
+    }
+    if (check_meta && (hdr.tile_idx != expected_tile || hdr.shard_idx != expected_shard ||
+                       hdr.num_shards != expected_num_shards)) {
+        throw std::runtime_error("read_gcs87_shard header metadata mismatch: " + path);
     }
     std::vector<uint8_t> payload(hdr.payload_bytes);
     if (hdr.payload_bytes > 0 && !f.read_all(sizeof(hdr), payload.data(), payload.size())) {
         throw std::runtime_error("read_gcs87_shard read failed");
     }
     f.close();
-    if (fnv1a_64(payload.data(), payload.size()) != hdr.checksum) {
+    const uint64_t saved_chk = hdr.checksum;
+    hdr.checksum = 0;
+    const uint64_t hdr_hash = fnv1a_64(reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr));
+    hdr.checksum = saved_chk;
+    if (fnv1a_64(payload.data(), payload.size(), hdr_hash) != saved_chk) {
         throw std::runtime_error("read_gcs87_shard checksum mismatch: " + path);
     }
     std::vector<Hash87> out;
@@ -229,10 +257,10 @@ inline std::vector<Hash87> read_gcs87_shard(const std::string& path) {
     return out;
 }
 
-// Helper: check if raw 10-byte staging is exact (when num_shards is pow2 >= 256,
+// Helper: check if raw 10-byte staging is exact (when num_shards is pow2 in [256, 2^23],
 // the top 8+ bits of Hash87 are implied by the shard index, leaving <= 79 <= 80 bits!).
 inline bool can_use_10b_stage(uint32_t num_shards) noexcept {
-    return num_shards >= 256u && ((num_shards & (num_shards - 1u)) == 0u);
+    return num_shards >= 256u && num_shards <= (1u << 23) && ((num_shards & (num_shards - 1u)) == 0u);
 }
 
 struct RawHash10 {
@@ -246,7 +274,10 @@ inline RawHash10 pack_h87_10(const Hash87& h) noexcept {
     r.b[9] = static_cast<uint8_t>((h.hi >> 8) & 0xffu);
     return r;
 }
-inline Hash87 unpack_h87_10(const RawHash10& r, uint32_t shard_idx, uint32_t num_shards) noexcept {
+inline Hash87 unpack_h87_10(const RawHash10& r, uint32_t shard_idx, uint32_t num_shards) {
+    if (!can_use_10b_stage(num_shards) || shard_idx >= num_shards) {
+        throw std::invalid_argument("unpack_h87_10: invalid shard_idx/num_shards");
+    }
     Hash87 h{};
     std::memcpy(&h.lo, r.b, 8);
     const uint32_t lo16 = static_cast<uint32_t>(r.b[8]) | (static_cast<uint32_t>(r.b[9]) << 8);
@@ -256,6 +287,35 @@ inline Hash87 unpack_h87_10(const RawHash10& r, uint32_t shard_idx, uint32_t num
     const uint32_t top7 = shard_idx >> (sh_bits - 7u);
     h.hi = (top7 << 16) | lo16;
     return h;
+}
+
+// Helper: append bytes to a staging shard without holding 4,096 FDs open simultaneously.
+inline void create_empty_stage_file(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) throw std::runtime_error("create_empty_stage_file failed: " + path);
+    ::close(fd);
+}
+
+inline void append_stage_file(const std::string& path, const uint8_t* data, size_t bytes) {
+    if (bytes == 0) return;
+    const int fd = ::open(path.c_str(), O_WRONLY | O_APPEND);
+    if (fd < 0) throw std::runtime_error("append_stage_file open failed: " + path);
+    size_t done = 0;
+    while (done < bytes) {
+        const ssize_t w = ::write(fd, data + done, bytes - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            throw std::runtime_error("append_stage_file write failed: " + path);
+        }
+        if (w == 0) {
+            ::close(fd);
+            throw std::runtime_error("append_stage_file short write: " + path);
+        }
+        done += static_cast<size_t>(w);
+    }
+    ::close(fd);
+    global_io_stats().write_bytes.fetch_add(bytes, std::memory_order_relaxed);
 }
 
 // ============================================================================
@@ -320,7 +380,10 @@ inline void stream_dft_n1_matrix(
     const uint64_t n2 = plan.n2;
     const uint64_t q = plan.q;
     const Packed50MatrixSpec spec = Packed50MatrixSpec::make(n1, n2);
-    const uint64_t blk_cols = std::max<uint64_t>(8ULL, std::min<uint64_t>(cfg.stripe_cols, n2) & ~7ULL);
+    const uint64_t max_slab_bytes = 32ULL << 30;
+    const uint64_t per_col = std::max<uint64_t>(1ULL, 12ULL * n1 * sizeof(uint64_t));
+    const uint64_t cap_cols = std::max<uint64_t>(8ULL, (max_slab_bytes / per_col) & ~7ULL);
+    const uint64_t blk_cols = std::max<uint64_t>(8ULL, std::min({cfg.stripe_cols, cap_cols, n2}) & ~7ULL);
     const uint64_t step_cols = blk_cols == 0 ? n2 : blk_cols;
 
     // Precompute row twist factors once.
@@ -369,16 +432,25 @@ inline void stream_dft_n1_matrix(
         // Parallelize zero-heap DFT_{n1} over jj in [0, cur_cols).
         const uint32_t nt = std::max(1u, std::min<uint32_t>(cfg.nthreads, static_cast<uint32_t>(cur_cols)));
         std::atomic<uint64_t> next_j{0};
+        std::atomic<bool> abort_flag{false};
+        std::mutex err_mu;
+        std::exception_ptr first_err;
         auto worker = [&]() {
-            GenericDFTPlan::Workspace ws;
-            ws.init_for(plan.dft_n1);
-            std::vector<uint64_t> col_in(n1), col_out(n1);
-            while (true) {
-                const uint64_t jj = next_j.fetch_add(1ULL);
-                if (jj >= cur_cols) break;
-                for (uint64_t i = 0; i < n1; ++i) col_in[i] = slab[static_cast<size_t>(i * cur_cols + jj)];
-                plan.dft_n1.apply_ws(col_in.data(), col_out.data(), inverse, ws);
-                for (uint64_t i = 0; i < n1; ++i) slab[static_cast<size_t>(i * cur_cols + jj)] = col_out[i];
+            try {
+                GenericDFTPlan::Workspace ws;
+                ws.init_for(plan.dft_n1);
+                std::vector<uint64_t> col_in(n1), col_out(n1);
+                while (!abort_flag.load(std::memory_order_relaxed)) {
+                    const uint64_t jj = next_j.fetch_add(1ULL);
+                    if (jj >= cur_cols) break;
+                    for (uint64_t i = 0; i < n1; ++i) col_in[i] = slab[static_cast<size_t>(i * cur_cols + jj)];
+                    plan.dft_n1.apply_ws(col_in.data(), col_out.data(), inverse, ws);
+                    for (uint64_t i = 0; i < n1; ++i) slab[static_cast<size_t>(i * cur_cols + jj)] = col_out[i];
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!first_err) first_err = std::current_exception();
+                abort_flag.store(true, std::memory_order_relaxed);
             }
         };
         if (nt <= 1u) {
@@ -389,6 +461,7 @@ inline void stream_dft_n1_matrix(
             for (uint32_t t = 0; t < nt; ++t) pool.emplace_back(worker);
             for (auto& tr : pool) tr.join();
         }
+        if (first_err) std::rethrow_exception(first_err);
 
         // Pack and write stripe back.
         for (uint64_t i = 0; i < n1; ++i) {
@@ -462,56 +535,65 @@ inline void stream_phase1_prime(
         // Compute starting omega^src for this row so worker chunks stay parallel & exact.
         const uint64_t row_base_dst = ri * n2;
         std::atomic<uint64_t> next_j{0};
+        std::atomic<bool> abort_flag{false};
+        std::mutex err_mu;
+        std::exception_ptr first_err;
         auto worker = [&]() {
-            GenericDFTPlan::Workspace ws12;
-            ws12.init_for(plan.dft12);
-            uint64_t tmp12[12], out12[12];
-            U128 coords[12];
-            while (true) {
-                const uint64_t j_start = next_j.fetch_add(64ULL);
-                if (j_start >= n2) break;
-                const uint64_t j_end = std::min<uint64_t>(n2, j_start + 64ULL);
+            try {
+                GenericDFTPlan::Workspace ws12;
+                ws12.init_for(plan.dft12);
+                uint64_t tmp12[12], out12[12];
+                U128 coords[12];
+                while (!abort_flag.load(std::memory_order_relaxed)) {
+                    const uint64_t j_start = next_j.fetch_add(64ULL);
+                    if (j_start >= n2) break;
+                    const uint64_t j_end = std::min<uint64_t>(n2, j_start + 64ULL);
 
-                // Compute starting wi = omega^src for j_start.
-                uint64_t src0 = row_base_dst + j_start;
-                if (is_row) src0 = (src0 == 0ULL) ? 0ULL : (n_orb - src0);
-                U128 wi = modr.pow_std(omega, U128{src0, 0});
+                    // Compute starting wi = omega^src for j_start.
+                    uint64_t src0 = row_base_dst + j_start;
+                    if (is_row) src0 = (src0 == 0ULL) ? 0ULL : (n_orb - src0);
+                    U128 wi = modr.pow_std(omega, U128{src0, 0});
 
-                for (uint64_t rj = j_start; rj < j_end; ++rj) {
-                    const uint64_t dst_idx = row_base_dst + rj;
-                    const bool is_zero_dst = (dst_idx == 0ULL);
-                    // Handle dst == 0 edge case for row A (src = 0 instead of n_orb - 0).
-                    U128 wi_eff = (is_row && is_zero_dst) ? U128{1, 0} : wi;
-                    const U128 exp = modr.mul_by_mont(wi_eff, coeff_m);
-                    const Fp12 el = comb.eval(ctx, modr, exp);
-                    if (is_row) ctx.to_normal12(el, coords, /*keep_mont=*/true);
-                    else        ctx.to_dual12(el, coords, /*keep_mont=*/true);
+                    for (uint64_t rj = j_start; rj < j_end; ++rj) {
+                        const uint64_t dst_idx = row_base_dst + rj;
+                        const bool is_zero_dst = (dst_idx == 0ULL);
+                        // Handle dst == 0 edge case for row A (src = 0 instead of n_orb - 0).
+                        U128 wi_eff = (is_row && is_zero_dst) ? U128{1, 0} : wi;
+                        const U128 exp = modr.mul_by_mont(wi_eff, coeff_m);
+                        const Fp12 el = comb.eval(ctx, modr, exp);
+                        if (is_row) ctx.to_normal12(el, coords, /*keep_mont=*/true);
+                        else        ctx.to_dual12(el, coords, /*keep_mont=*/true);
 
-                    for (uint32_t u = 0; u < 12u; ++u) {
-                        tmp12[u] = ctx.fp.centered_mod_q(coords[u], q, plan.two64_mod_q);
-                    }
-                    if (is_row) {
-                        plan.dft12.apply_ws(tmp12, out12, false, ws12);
-                        for (uint32_t w = 0; w < 12u; ++w) {
-                            uint64_t v = out12[w];
-                            if (!is_zero_dst) v = mulmod64(v, gamma_w[w], q);
-                            row_vals[w][static_cast<size_t>(rj)] = mulmod64(v, eta_pow[w], q);
+                        for (uint32_t u = 0; u < 12u; ++u) {
+                            tmp12[u] = ctx.fp.centered_mod_q(coords[u], q, plan.two64_mod_q);
                         }
-                    } else {
-                        plan.dft12.apply_ws(tmp12, out12, true, ws12);
-                        for (uint32_t w = 0; w < 12u; ++w) {
-                            const uint64_t unscaled = mulmod64(out12[w], 12ULL, q);
-                            row_vals[w][static_cast<size_t>(rj)] = mulmod64(unscaled, eta_pow[w], q);
+                        if (is_row) {
+                            plan.dft12.apply_ws(tmp12, out12, false, ws12);
+                            for (uint32_t w = 0; w < 12u; ++w) {
+                                uint64_t v = out12[w];
+                                if (!is_zero_dst) v = mulmod64(v, gamma_w[w], q);
+                                row_vals[w][static_cast<size_t>(rj)] = mulmod64(v, eta_pow[w], q);
+                            }
+                        } else {
+                            plan.dft12.apply_ws(tmp12, out12, true, ws12);
+                            for (uint32_t w = 0; w < 12u; ++w) {
+                                const uint64_t unscaled = mulmod64(out12[w], 12ULL, q);
+                                row_vals[w][static_cast<size_t>(rj)] = mulmod64(unscaled, eta_pow[w], q);
+                            }
                         }
-                    }
-                    // Step wi sequentially along row!
-                    if (is_row) {
-                        if (is_zero_dst) wi = modr.pow_std(omega, U128{n_orb - 1ULL, 0});
-                        else             wi = modr.mul_by_mont(wi, inv_omega_m);
-                    } else {
-                        wi = modr.mul_by_mont(wi, omega_m);
+                        // Step wi sequentially along row!
+                        if (is_row) {
+                            if (is_zero_dst) wi = modr.pow_std(omega, U128{n_orb - 1ULL, 0});
+                            else             wi = modr.mul_by_mont(wi, inv_omega_m);
+                        } else {
+                            wi = modr.mul_by_mont(wi, omega_m);
+                        }
                     }
                 }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!first_err) first_err = std::current_exception();
+                abort_flag.store(true, std::memory_order_relaxed);
             }
         };
         if (nt <= 1u) {
@@ -522,6 +604,7 @@ inline void stream_phase1_prime(
             for (uint32_t t = 0; t < nt; ++t) pool.emplace_back(worker);
             for (auto& tr : pool) tr.join();
         }
+        if (first_err) std::rethrow_exception(first_err);
 
         // Write packed row sequentially to all 12 channel files.
         for (uint32_t w = 0; w < 12u; ++w) {
@@ -577,40 +660,49 @@ inline void stream_phase3_channel(
     const uint32_t nt = std::max(1u, std::min({cfg.nthreads, max_nt_ram, static_cast<uint32_t>(n1)}));
 
     std::atomic<uint64_t> next_m{0};
+    std::atomic<bool> abort_flag{false};
     std::mutex io_mu;
+    std::mutex err_mu;
+    std::exception_ptr first_err;
     auto worker = [&]() {
-        std::vector<uint64_t> pa(P), pb(P);
-        std::vector<uint8_t> raw_a(spec.row_bytes), raw_b(spec.row_bytes);
-        while (true) {
-            const uint64_t m = next_m.fetch_add(1ULL);
-            if (m >= n1) break;
-            {
-                std::lock_guard<std::mutex> lk(io_mu);
-                if (!fa.read_all(m * spec.row_bytes, raw_a.data(), spec.row_bytes) ||
-                    !fb.read_all(m * spec.row_bytes, raw_b.data(), spec.row_bytes)) {
-                    throw std::runtime_error("phase3 read row failed");
+        try {
+            std::vector<uint64_t> pa(P), pb(P);
+            std::vector<uint8_t> raw_a(spec.row_bytes), raw_b(spec.row_bytes);
+            while (!abort_flag.load(std::memory_order_relaxed)) {
+                const uint64_t m = next_m.fetch_add(1ULL);
+                if (m >= n1) break;
+                {
+                    std::lock_guard<std::mutex> lk(io_mu);
+                    if (!fa.read_all(m * spec.row_bytes, raw_a.data(), spec.row_bytes) ||
+                        !fb.read_all(m * spec.row_bytes, raw_b.data(), spec.row_bytes)) {
+                        throw std::runtime_error("phase3 read row failed");
+                    }
+                }
+                std::fill(pa.begin(), pa.end(), 0ULL);
+                std::fill(pb.begin(), pb.end(), 0ULL);
+                unpack_row_50(raw_a.data(), n2, pa.data());
+                unpack_row_50(raw_b.data(), n2, pb.data());
+                plan.ntt_P.convolve_inplace(pa.data(), pb.data());
+                const uint64_t rm = roots[m];
+                for (uint64_t j = 0; j < n2; ++j) {
+                    uint64_t v = pa[j];
+                    if (j + n2 < P && pa[j + n2] != 0ULL) {
+                        v = add_mod_q(v, mulmod64(pa[j + n2], rm, q), q);
+                    }
+                    pa[j] = v;
+                }
+                pack_row_50(pa.data(), n2, raw_b.data());
+                {
+                    std::lock_guard<std::mutex> lk(io_mu);
+                    if (!fb.write_all(m * spec.row_bytes, raw_b.data(), spec.row_bytes)) {
+                        throw std::runtime_error("phase3 write row failed");
+                    }
                 }
             }
-            std::fill(pa.begin(), pa.end(), 0ULL);
-            std::fill(pb.begin(), pb.end(), 0ULL);
-            unpack_row_50(raw_a.data(), n2, pa.data());
-            unpack_row_50(raw_b.data(), n2, pb.data());
-            plan.ntt_P.convolve_inplace(pa.data(), pb.data());
-            const uint64_t rm = roots[m];
-            for (uint64_t j = 0; j < n2; ++j) {
-                uint64_t v = pa[j];
-                if (j + n2 < P && pa[j + n2] != 0ULL) {
-                    v = add_mod_q(v, mulmod64(pa[j + n2], rm, q), q);
-                }
-                pa[j] = v;
-            }
-            pack_row_50(pa.data(), n2, raw_b.data());
-            {
-                std::lock_guard<std::mutex> lk(io_mu);
-                if (!fb.write_all(m * spec.row_bytes, raw_b.data(), spec.row_bytes)) {
-                    throw std::runtime_error("phase3 write row failed");
-                }
-            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (!first_err) first_err = std::current_exception();
+            abort_flag.store(true, std::memory_order_relaxed);
         }
     };
     if (nt <= 1u) {
@@ -623,6 +715,7 @@ inline void stream_phase3_channel(
     }
     fa.close();
     fb.close();
+    if (first_err) std::rethrow_exception(first_err);
 
     // Inverse DFT_{n1} + untwist by eta_w^{-i} in place on B_hat -> Schan[s][w]!
     stream_dft_n1_matrix(plan, path_b_hat, path_b_hat, /*inverse=*/true, 0ULL, inv_eta_w, cfg);
@@ -740,18 +833,19 @@ inline Phase4Result stream_phase4_crt_and_gcs87(
     uint32_t prev_tiles_count,
     const std::string& scratch_dir,
     const std::string& tile_dir,
-    const StreamConfig& cfg)
+    const StreamConfig& cfg,
+    uint64_t kappa = 1ULL)
 {
     Phase4Result out{};
     const size_t t = crt.q.size();
     const uint64_t n_orb = n1 * n2;
+    const uint64_t kappa_n_orb = (kappa * n_orb) % d_ord;
     const Packed50MatrixSpec spec = Packed50MatrixSpec::make(n1, n2);
     const U128 sentinel = zero_sentinel_fp(ctx.fp, d_ord);
 
-    // Open staging shard files (11 B/rec raw).
+    // Create empty staging shard files (11 B/rec raw) without holding num_shards FDs open.
     const std::string stage_dir = scratch_dir + "/stage";
     ensure_dir(stage_dir);
-    std::vector<DirectStripeFile> stage_f(cfg.num_shards);
     std::vector<std::vector<RawHash87>> stage_buf(cfg.num_shards);
     std::vector<std::string> stage_paths(cfg.num_shards);
     std::vector<uint64_t> stage_off(cfg.num_shards, 0);
@@ -759,17 +853,29 @@ inline Phase4Result stream_phase4_crt_and_gcs87(
         char fname[64];
         std::snprintf(fname, sizeof(fname), "/sh_%04u.raw", sh);
         stage_paths[sh] = stage_dir + fname;
-        if (!stage_f[sh].open_file(stage_paths[sh], true, false)) {
-            throw std::runtime_error("phase4 stage open failed");
-        }
+        create_empty_stage_file(stage_paths[sh]);
         stage_buf[sh].reserve(4096);
     }
+    struct CleanupGuard {
+        const std::vector<std::string>& stage_paths;
+        const std::string& scratch_dir;
+        size_t t;
+        bool keep_tmp;
+        bool active = true;
+        ~CleanupGuard() {
+            if (!active) return;
+            for (const auto& p : stage_paths) ::unlink(p.c_str());
+            if (!keep_tmp) {
+                for (uint32_t r0 = 0; r0 < 12u; ++r0) {
+                    for (size_t s = 0; s < t; ++s) ::unlink(stream_out_path(scratch_dir, s, r0).c_str());
+                }
+            }
+        }
+    } cleanup{stage_paths, scratch_dir, t, cfg.keep_tmp, true};
     auto flush_shard = [&](uint32_t sh) {
         if (stage_buf[sh].empty()) return;
         const size_t bytes = stage_buf[sh].size() * sizeof(RawHash87);
-        if (!stage_f[sh].write_all(stage_off[sh], reinterpret_cast<const uint8_t*>(stage_buf[sh].data()), bytes)) {
-            throw std::runtime_error("phase4 stage write failed");
-        }
+        append_stage_file(stage_paths[sh], reinterpret_cast<const uint8_t*>(stage_buf[sh].data()), bytes);
         stage_off[sh] += bytes;
         stage_buf[sh].clear();
     };
@@ -799,16 +905,18 @@ inline Phase4Result stream_phase4_crt_and_gcs87(
                 const U128 val = crt.reconstruct(col);
                 // Zero-entry sentinel check (O(1) instant solve!)
                 if (val == sentinel) {
-                    const uint64_t phi_idx = (j0_base + j + static_cast<uint64_t>(r0) * n_orb) % d_ord;
+                    const uint64_t phi_idx = (j0_base + j + (static_cast<uint64_t>(r0) * kappa_n_orb) % d_ord) % d_ord;
                     const U128 den = modr.mul_std(beta, modr.pow_std(omega, U128{phi_idx, 0}));
                     if (!den.is_zero()) {
                         const U128 a_cand = modr.mul_std(modr.neg(alpha), modr.inv_std(den));
                         if (ctx.pow12(g_base, a_cand) == z_target) {
                             out.hit_zero_sentinel = true;
                             out.secret_a = a_cand;
-                            for (size_t s = 0; s < t; ++s) fO[s].close();
+                            for (size_t s = 0; s < t; ++s) {
+                                fO[s].close();
+                                if (!cfg.keep_tmp) ::unlink(stream_out_path(scratch_dir, s, r0).c_str());
+                            }
                             for (uint32_t sh = 0; sh < cfg.num_shards; ++sh) {
-                                stage_f[sh].close();
                                 ::unlink(stage_paths[sh].c_str());
                             }
                             return out;
@@ -828,7 +936,6 @@ inline Phase4Result stream_phase4_crt_and_gcs87(
     }
     for (uint32_t sh = 0; sh < cfg.num_shards; ++sh) {
         flush_shard(sh);
-        stage_f[sh].close();
     }
 
     // Create tile subdir and process ONE shard at a time:
@@ -859,10 +966,17 @@ inline Phase4Result stream_phase4_crt_and_gcs87(
         total_bits += bpe * static_cast<double>(n);
         total_entries += n;
 
+        // Check within-tile duplicate hashes (self-correlation) once per distinct hash.
+        for (size_t k = 1; k < entries.size(); ++k) {
+            if (entries[k] == entries[k - 1] && (k == 1 || !(entries[k] == entries[k - 2]))) {
+                out.hits.push_back(StreamHit{tile_idx, entries[k]});
+            }
+        }
         // Two-pointer sorted merge-join against every prior frozen tile's shard `sh`.
         if (!entries.empty()) {
             for (uint32_t prev = 0; prev < prev_tiles_count; ++prev) {
-                const std::vector<Hash87> prior = read_gcs87_shard(gcs_shard_path(tile_dir, prev, sh));
+                const std::vector<Hash87> prior = read_gcs87_shard(
+                    gcs_shard_path(tile_dir, prev, sh), true, prev, sh, cfg.num_shards);
                 size_t ia = 0, ib = 0;
                 while (ia < entries.size() && ib < prior.size()) {
                     if (entries[ia] == prior[ib]) {
@@ -877,6 +991,7 @@ inline Phase4Result stream_phase4_crt_and_gcs87(
             }
         }
     }
+    cleanup.active = false;
     out.avg_bits_per_entry = total_entries == 0 ? 0.0 : (total_bits / static_cast<double>(total_entries));
     return out;
 }
@@ -928,7 +1043,8 @@ inline std::vector<uint64_t> stream_find_indices_for_hash(
                 for (size_t s = 0; s < t; ++s) col[s] = rows[s][j];
                 const U128 val = crt.reconstruct(col);
                 if (hash_fp128_87(val) == target_h) {
-                    const uint64_t phi_idx = (j0_base + j + static_cast<uint64_t>(r0) * n_orb) % d_ord;
+                    const uint64_t kappa_n_orb = (plans[0].kappa * n_orb) % d_ord;
+                    const uint64_t phi_idx = (j0_base + j + (static_cast<uint64_t>(r0) * kappa_n_orb) % d_ord) % d_ord;
                     found_js.push_back(phi_idx);
                 }
             }
@@ -949,7 +1065,8 @@ inline void stream_eval_fused_tile_all_primes(
 inline Phase4Result stream_phase4_fused_idft_crt_gcs87(
     const Fp12Ctx&, const Mod128&, const std::vector<PrimeCorrPlan>&,
     const ExplicitCRT128&, const Fp12&, const Fp12&, U128, U128, U128,
-    uint32_t, uint32_t, const std::string&, const std::string&, const StreamConfig&);
+    uint32_t, uint32_t, const std::string&, const std::string&, const StreamConfig&,
+    bool persist_tile = true);
 inline std::vector<uint64_t> stream_find_indices_for_hash_fused(
     const Fp12Ctx&, const Mod128&, const SignedComb128&, const SignedComb128&,
     const std::vector<PrimeCorrPlan>&, const ExplicitCRT128&, U128, U128, U128,
@@ -974,9 +1091,35 @@ inline SolveCCResult run_streaming_campaign(
     const std::string tile_dir = cfg.work_dir + "/tiles_gcs87";
     const std::string scratch_dir = cfg.work_dir + "/scratch";
     const std::string state_path = cfg.work_dir + "/campaign_state.json";
+    if (m0 < 1u) throw std::invalid_argument("run_streaming_campaign: m0 must be >= 1");
     ensure_dir(cfg.work_dir);
     ensure_dir(tile_dir);
     ensure_dir(scratch_dir);
+
+    auto u128_hex = [](U128 x) -> std::string {
+        char buf[40];
+        if (x.hi != 0) std::snprintf(buf, sizeof(buf), "0x%llx%016llx",
+                                     static_cast<unsigned long long>(x.hi),
+                                     static_cast<unsigned long long>(x.lo));
+        else           std::snprintf(buf, sizeof(buf), "0x%llx",
+                                     static_cast<unsigned long long>(x.lo));
+        return std::string(buf);
+    };
+    auto parse_hex_opt = [](const std::string& s, U128& out) -> bool {
+        std::string h = s;
+        if (h.size() >= 2 && h[0] == '0' && (h[1] == 'x' || h[1] == 'X')) h = h.substr(2);
+        if (h.empty() || h.size() > 32) return false;
+        unsigned __int128 v = 0;
+        for (char c : h) {
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= static_cast<unsigned __int128>(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= static_cast<unsigned __int128>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= static_cast<unsigned __int128>(c - 'A' + 10);
+            else return false;
+        }
+        out = U128{static_cast<uint64_t>(v), static_cast<uint64_t>(v >> 64)};
+        return true;
+    };
 
     const uint64_t d_ord = preset.d_ord();
     const U128 omega = find_bn128_omega(modr, d_ord);
@@ -1010,26 +1153,69 @@ inline SolveCCResult run_streaming_campaign(
             u = (m + 1u) / 2u;
             v = m / 2u;
         } else {
-            // Freeze-and-Stream: fresh vertex u_stream against frozen v in [0, m0)
+            // Freeze-and-Stream: fresh independent (u, v) against frozen tiles [0, m0)
             u = m0 + (m - m0);
-            v = (m - m0) % m0;
+            v = m0 + (m - m0);
         }
     };
+
+    auto compute_target_hash = [&]() -> std::string {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix_u128 = [&](const U128& v) {
+            const U128 s = ctx.fp.from_mont(v);
+            h = fnv1a_64(reinterpret_cast<const uint8_t*>(&s.lo), sizeof(s.lo), h);
+            h = fnv1a_64(reinterpret_cast<const uint8_t*>(&s.hi), sizeof(s.hi), h);
+        };
+        for (int k = 0; k < 6; ++k) { mix_u128(g_base.c[k].c0); mix_u128(g_base.c[k].c1); }
+        for (int k = 0; k < 6; ++k) { mix_u128(z_target.c[k].c0); mix_u128(z_target.c[k].c1); }
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+        return std::string(buf);
+    };
+    const std::string target_hash = compute_target_hash();
 
     CampaignState st{};
     st.mode = "stream-opta-gcs87";
     st.preset = preset.name;
     st.m0 = m0;
+    st.num_shards = cfg.num_shards;
+    st.target_hash = target_hash;
     uint32_t start_m = 0;
     if (resume && load_campaign_state(state_path, st)) {
+        if (st.mode != "stream-opta-gcs87" || st.preset != preset.name || st.m0 != m0) {
+            throw std::runtime_error("run_streaming_campaign: checkpoint mismatch (mode/preset/m0)");
+        }
+        if (st.num_shards != cfg.num_shards) {
+            throw std::runtime_error("run_streaming_campaign: checkpoint mismatch (num_shards)");
+        }
+        if (st.target_hash != target_hash) {
+            throw std::runtime_error("run_streaming_campaign: checkpoint mismatch (target_hash)");
+        }
+        st.num_shards = cfg.num_shards;
+        st.target_hash = target_hash;
+        if (st.solved) {
+            SolveCCResult sres{};
+            sres.found = true;
+            sres.tiles_evaluated = st.tiles_done;
+            (void)parse_hex_opt(st.secret_a_hex, sres.secret_a);
+            if (!cfg.quiet) printf("  [stream-resume] Already solved: a=%s\n", st.secret_a_hex.c_str());
+            return sres;
+        }
         start_m = st.tiles_done;
+        if (st.tile_files.size() < std::min<uint32_t>(start_m, m0)) {
+            throw std::runtime_error("run_streaming_campaign: checkpoint tile_files truncated");
+        }
         if (!cfg.quiet) printf("  [stream-resume] Resuming at tile %u (M0=%u)\n", start_m, m0);
     }
 
     SolveCCResult res{};
     res.tiles_evaluated = start_m;
-    const uint32_t end_m = (max_tiles == 0) ? 256u : (start_m + max_tiles);
     const uint32_t frozen_cap = m0;
+    const uint32_t end_m = (max_tiles == 0)
+        ? std::numeric_limits<uint32_t>::max()
+        : (start_m > std::numeric_limits<uint32_t>::max() - max_tiles
+               ? std::numeric_limits<uint32_t>::max()
+               : start_m + max_tiles);
 
     for (uint32_t m = start_m; m < end_m; ++m) {
         uint32_t u = 0, v = 0;
@@ -1037,13 +1223,14 @@ inline SolveCCResult run_streaming_campaign(
         const U128 al = derive_coeff(0xA11CE001ULL, u);
         const U128 be = derive_coeff(0xB0B00002ULL, v);
         const uint32_t compare_count = std::min<uint32_t>(m, frozen_cap);
+        const bool persist_tile = (m < frozen_cap);
 
         const auto t0 = std::chrono::steady_clock::now();
         global_io_stats().reset();
         stream_eval_fused_tile_all_primes(ctx, modr, combG, combZ, plans, omega, al, be, scratch_dir, cfg);
         const Phase4Result p4 = stream_phase4_fused_idft_crt_gcs87(
             ctx, modr, plans, crt, g_base, z_target, omega,
-            al, be, m, compare_count, scratch_dir, tile_dir, cfg);
+            al, be, m, compare_count, scratch_dir, tile_dir, cfg, persist_tile);
         const double io_mb = static_cast<double>(global_io_stats().total_bytes()) / 1e6;
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         ++res.tiles_evaluated;
@@ -1055,7 +1242,10 @@ inline SolveCCResult run_streaming_campaign(
             res.hit_zero_sentinel = true;
             st.solved = true;
             st.tiles_done = m + 1u;
-            save_campaign_state(state_path, st);
+            st.secret_a_hex = u128_hex(p4.secret_a);
+            if (!save_campaign_state(state_path, st)) {
+                throw std::runtime_error("run_streaming_campaign: failed to save checkpoint");
+            }
             return res;
         }
 
@@ -1066,8 +1256,10 @@ inline SolveCCResult run_streaming_campaign(
             const U128 be1 = derive_coeff(0xB0B00002ULL, v1);
             const auto j1s = stream_find_indices_for_hash_fused(
                 ctx, modr, combG, combZ, plans, crt, omega, al1, be1, hit.hash, scratch_dir, cfg);
-            const auto j2s = stream_find_indices_for_hash_fused(
-                ctx, modr, combG, combZ, plans, crt, omega, al, be, hit.hash, scratch_dir, cfg);
+            const auto j2s = (hit.hit_tile == m)
+                ? j1s
+                : stream_find_indices_for_hash_fused(
+                      ctx, modr, combG, combZ, plans, crt, omega, al, be, hit.hash, scratch_dir, cfg);
             for (uint64_t j1 : j1s) {
                 for (uint64_t j2 : j2s) {
                     if (hit.hit_tile == m && j1 == j2) continue;
@@ -1080,7 +1272,10 @@ inline SolveCCResult run_streaming_campaign(
                         res.secret_a = br.secret_a;
                         st.solved = true;
                         st.tiles_done = m + 1u;
-                        save_campaign_state(state_path, st);
+                        st.secret_a_hex = u128_hex(br.secret_a);
+                        if (!save_campaign_state(state_path, st)) {
+                            throw std::runtime_error("run_streaming_campaign: failed to save checkpoint");
+                        }
                         return res;
                     }
                     ++res.false_positives;
@@ -1088,20 +1283,17 @@ inline SolveCCResult run_streaming_campaign(
             }
         }
 
-        // Freeze-and-Stream eviction: keep ONLY the first M0 tiles on disk so NVMe stays strictly flat!
-        if (m >= frozen_cap) {
-            for (uint32_t sh = 0; sh < cfg.num_shards; ++sh) {
-                ::unlink(gcs_shard_path(tile_dir, m, sh).c_str());
-            }
-            ::rmdir(gcs_tile_subdir(tile_dir, m).c_str());
-        } else {
+        if (persist_tile) {
             st.tile_files.push_back(gcs_tile_subdir(tile_dir, m));
         }
         st.tiles_done = m + 1u;
-        save_campaign_state(state_path, st);
+        if (!save_campaign_state(state_path, st)) {
+            throw std::runtime_error("run_streaming_campaign: failed to save checkpoint");
+        }
         if (!cfg.quiet) {
-            printf("  [stream tile %u] u=%u v=%u %.2fs (io=%.1f MB, gcs=%.2f b/e, hits=%zu) -> checkpoint saved\n",
-                   m, u, v, sec, io_mb, p4.avg_bits_per_entry, p4.hits.size());
+            printf("  [stream tile %u] u=%u v=%u %.2fs (io=%.1f MB, gcs=%.2f b/e, hits=%zu, %s) -> checkpoint saved\n",
+                   m, u, v, sec, io_mb, p4.avg_bits_per_entry, p4.hits.size(),
+                   persist_tile ? "frozen" : "streamed");
         }
     }
     return res;
@@ -1167,7 +1359,10 @@ inline void stream_phase12_fused_prime(
     const U128 omega_n2_m = modr.to_mont(omega_n2);
     const U128 inv_omega_n2_m = modr.to_mont(modr.inv_std(omega_n2));
 
-    const uint64_t blk_cols = std::max<uint64_t>(8ULL, std::min<uint64_t>(cfg.stripe_cols, n2) & ~7ULL);
+    const uint64_t max_slab_bytes = 32ULL << 30;
+    const uint64_t per_col = std::max<uint64_t>(1ULL, 12ULL * n1 * sizeof(uint64_t));
+    const uint64_t cap_cols = std::max<uint64_t>(8ULL, (max_slab_bytes / per_col) & ~7ULL);
+    const uint64_t blk_cols = std::max<uint64_t>(8ULL, std::min({cfg.stripe_cols, cap_cols, n2}) & ~7ULL);
     const uint64_t step_cols = blk_cols == 0 ? n2 : blk_cols;
     const uint32_t nt = std::max(1u, cfg.nthreads);
 
@@ -1186,54 +1381,63 @@ inline void stream_phase12_fused_prime(
 
         // 1. Fill all n1 rows x cur_cols columns + DFT12 + gamma_w + eta_w^ri + forward DFT_{n1} IN RAM!
         std::atomic<uint64_t> next_jj{0};
+        std::atomic<bool> abort_flag{false};
+        std::mutex err_mu;
+        std::exception_ptr first_err;
         auto worker = [&]() {
-            GenericDFTPlan::Workspace ws12, ws_n1;
-            ws12.init_for(plan.dft12);
-            ws_n1.init_for(plan.dft_n1);
-            uint64_t tmp12[12], out12[12];
-            U128 coords[12];
-            std::vector<uint64_t> col_in(n1), col_out(n1);
-            while (true) {
-                const uint64_t jj = next_jj.fetch_add(1ULL);
-                if (jj >= cur_cols) break;
-                const uint64_t rj = j0 + jj;
+            try {
+                GenericDFTPlan::Workspace ws12, ws_n1;
+                ws12.init_for(plan.dft12);
+                ws_n1.init_for(plan.dft_n1);
+                uint64_t tmp12[12], out12[12];
+                U128 coords[12];
+                std::vector<uint64_t> col_in(n1), col_out(n1);
+                while (!abort_flag.load(std::memory_order_relaxed)) {
+                    const uint64_t jj = next_jj.fetch_add(1ULL);
+                    if (jj >= cur_cols) break;
+                    const uint64_t rj = j0 + jj;
 
-                // Step wi along ri = 0..n1-1 by omega^{+-n2}!
-                U128 wi = modr.pow_std(omega, U128{is_row ? ((rj == 0ULL) ? 0ULL : (n_orb - rj)) : rj, 0});
-                for (uint64_t ri = 0; ri < n1; ++ri) {
-                    const uint64_t dst_idx = ri * n2 + rj;
-                    const bool is_zero_dst = (dst_idx == 0ULL);
-                    const U128 wi_eff = (is_row && is_zero_dst) ? U128{1, 0} : wi;
-                    const Fp12 el = comb.eval(ctx, modr, modr.mul_by_mont(wi_eff, coeff_m));
-                    if (is_row) ctx.to_normal12(el, coords, /*keep_mont=*/true);
-                    else        ctx.to_dual12(el, coords, /*keep_mont=*/true);
-                    for (uint32_t u = 0; u < 12u; ++u) {
-                        tmp12[u] = ctx.fp.centered_mod_q(coords[u], q, plan.two64_mod_q);
+                    // Step wi along ri = 0..n1-1 by omega^{+-n2}!
+                    U128 wi = modr.pow_std(omega, U128{is_row ? ((rj == 0ULL) ? 0ULL : (n_orb - rj)) : rj, 0});
+                    for (uint64_t ri = 0; ri < n1; ++ri) {
+                        const uint64_t dst_idx = ri * n2 + rj;
+                        const bool is_zero_dst = (dst_idx == 0ULL);
+                        const U128 wi_eff = (is_row && is_zero_dst) ? U128{1, 0} : wi;
+                        const Fp12 el = comb.eval(ctx, modr, modr.mul_by_mont(wi_eff, coeff_m));
+                        if (is_row) ctx.to_normal12(el, coords, /*keep_mont=*/true);
+                        else        ctx.to_dual12(el, coords, /*keep_mont=*/true);
+                        for (uint32_t u = 0; u < 12u; ++u) {
+                            tmp12[u] = ctx.fp.centered_mod_q(coords[u], q, plan.two64_mod_q);
+                        }
+                        if (is_row) {
+                            plan.dft12.apply_ws(tmp12, out12, false, ws12);
+                            for (uint32_t w = 0; w < 12u; ++w) {
+                                uint64_t v = out12[w];
+                                if (!is_zero_dst) v = mulmod64(v, gamma_w[w], q);
+                                slab[w][static_cast<size_t>(ri * cur_cols + jj)] = mulmod64(v, eta_pow[w][ri], q);
+                            }
+                            if (is_zero_dst) wi = modr.pow_std(omega, U128{n_orb - n2, 0});
+                            else             wi = modr.mul_by_mont(wi, inv_omega_n2_m);
+                        } else {
+                            plan.dft12.apply_ws(tmp12, out12, true, ws12);
+                            for (uint32_t w = 0; w < 12u; ++w) {
+                                const uint64_t unscaled = mulmod64(out12[w], 12ULL, q);
+                                slab[w][static_cast<size_t>(ri * cur_cols + jj)] = mulmod64(unscaled, eta_pow[w][ri], q);
+                            }
+                            wi = modr.mul_by_mont(wi, omega_n2_m);
+                        }
                     }
-                    if (is_row) {
-                        plan.dft12.apply_ws(tmp12, out12, false, ws12);
-                        for (uint32_t w = 0; w < 12u; ++w) {
-                            uint64_t v = out12[w];
-                            if (!is_zero_dst) v = mulmod64(v, gamma_w[w], q);
-                            slab[w][static_cast<size_t>(ri * cur_cols + jj)] = mulmod64(v, eta_pow[w][ri], q);
-                        }
-                        if (is_zero_dst) wi = modr.pow_std(omega, U128{n_orb - n2, 0});
-                        else             wi = modr.mul_by_mont(wi, inv_omega_n2_m);
-                    } else {
-                        plan.dft12.apply_ws(tmp12, out12, true, ws12);
-                        for (uint32_t w = 0; w < 12u; ++w) {
-                            const uint64_t unscaled = mulmod64(out12[w], 12ULL, q);
-                            slab[w][static_cast<size_t>(ri * cur_cols + jj)] = mulmod64(unscaled, eta_pow[w][ri], q);
-                        }
-                        wi = modr.mul_by_mont(wi, omega_n2_m);
+                    // Fused forward DFT_{n1} right in L2/RAM for every channel w!
+                    for (uint32_t w = 0; w < 12u; ++w) {
+                        for (uint64_t ri = 0; ri < n1; ++ri) col_in[ri] = slab[w][static_cast<size_t>(ri * cur_cols + jj)];
+                        plan.dft_n1.apply_ws(col_in.data(), col_out.data(), /*inv=*/false, ws_n1);
+                        for (uint64_t m = 0; m < n1; ++m) slab[w][static_cast<size_t>(m * cur_cols + jj)] = col_out[m];
                     }
                 }
-                // Fused forward DFT_{n1} right in L2/RAM for every channel w!
-                for (uint32_t w = 0; w < 12u; ++w) {
-                    for (uint64_t ri = 0; ri < n1; ++ri) col_in[ri] = slab[w][static_cast<size_t>(ri * cur_cols + jj)];
-                    plan.dft_n1.apply_ws(col_in.data(), col_out.data(), /*inv=*/false, ws_n1);
-                    for (uint64_t m = 0; m < n1; ++m) slab[w][static_cast<size_t>(m * cur_cols + jj)] = col_out[m];
-                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!first_err) first_err = std::current_exception();
+                abort_flag.store(true, std::memory_order_relaxed);
             }
         };
         if (nt <= 1u) {
@@ -1244,6 +1448,7 @@ inline void stream_phase12_fused_prime(
             for (uint32_t th = 0; th < nt; ++th) pool.emplace_back(worker);
             for (auto& tr : pool) tr.join();
         }
+        if (first_err) std::rethrow_exception(first_err);
 
         // 2. Write packed A_hat / B_hat slices straight to disk ONCE (zero Phase 2 pass!).
         for (uint32_t w = 0; w < 12u; ++w) {
@@ -1260,7 +1465,9 @@ inline void stream_phase12_fused_prime(
         const uint64_t pad_len = spec.row_bytes - ((spec.cols_n8 / 8ULL) * 50ULL);
         std::vector<uint8_t> zeros(pad_len, 0);
         for (uint32_t w = 0; w < 12u; ++w) {
-            files[w].write_all((n1 - 1ULL) * spec.row_bytes + ((spec.cols_n8 / 8ULL) * 50ULL), zeros.data(), pad_len);
+            if (!files[w].write_all((n1 - 1ULL) * spec.row_bytes + ((spec.cols_n8 / 8ULL) * 50ULL), zeros.data(), pad_len)) {
+                throw std::runtime_error("phase12_fused tail pad write failed");
+            }
         }
     }
     for (uint32_t w = 0; w < 12u; ++w) files[w].close();
@@ -1292,41 +1499,50 @@ inline void stream_phase3_channel_fast(
     const uint32_t nt = std::max(1u, std::min({cfg.nthreads, max_nt_ram, static_cast<uint32_t>(n1)}));
 
     std::atomic<uint64_t> next_m{0};
+    std::atomic<bool> abort_flag{false};
+    std::mutex err_mu;
+    std::exception_ptr first_err;
     auto worker = [&]() {
-        // Per-thread DirectStripeFile => dedicated io_uring queue + zero mutex contention!
-        DirectStripeFile fa, fb;
-        if (!fa.open_file(path_a_hat, false, cfg.use_direct)) throw std::runtime_error("phase3_fast open A failed");
-        if (!fb.open_file(path_b_hat, false, cfg.use_direct)) throw std::runtime_error("phase3_fast open B failed");
-        AlignedBuffer raw_a(spec.row_bytes), raw_b(spec.row_bytes);
-        std::vector<uint64_t> pa(P), pb(P);
+        try {
+            // Per-thread DirectStripeFile => dedicated io_uring queue + zero mutex contention!
+            DirectStripeFile fa, fb;
+            if (!fa.open_file(path_a_hat, false, cfg.use_direct, /*enable_uring=*/true)) throw std::runtime_error("phase3_fast open A failed");
+            if (!fb.open_file(path_b_hat, false, cfg.use_direct, /*enable_uring=*/true)) throw std::runtime_error("phase3_fast open B failed");
+            AlignedBuffer raw_a(spec.row_bytes), raw_b(spec.row_bytes);
+            std::vector<uint64_t> pa(P), pb(P);
 
-        while (true) {
-            const uint64_t m = next_m.fetch_add(1ULL);
-            if (m >= n1) break;
-            if (!fa.read_all(m * spec.row_bytes, raw_a.data, spec.row_bytes) ||
-                !fb.read_all(m * spec.row_bytes, raw_b.data, spec.row_bytes)) {
-                throw std::runtime_error("phase3_fast read row failed");
-            }
-            std::fill(pa.begin(), pa.end(), 0ULL);
-            std::fill(pb.begin(), pb.end(), 0ULL);
-            unpack_row_50(raw_a.data, n2, pa.data());
-            unpack_row_50(raw_b.data, n2, pb.data());
-            plan.ntt_P.convolve_inplace(pa.data(), pb.data());
-            const uint64_t rm = roots[m];
-            for (uint64_t j = 0; j < n2; ++j) {
-                uint64_t v = pa[j];
-                if (j + n2 < P && pa[j + n2] != 0ULL) {
-                    v = add_mod_q(v, mulmod64(pa[j + n2], rm, q), q);
+            while (!abort_flag.load(std::memory_order_relaxed)) {
+                const uint64_t m = next_m.fetch_add(1ULL);
+                if (m >= n1) break;
+                if (!fa.read_all(m * spec.row_bytes, raw_a.data, spec.row_bytes) ||
+                    !fb.read_all(m * spec.row_bytes, raw_b.data, spec.row_bytes)) {
+                    throw std::runtime_error("phase3_fast read row failed");
                 }
-                pa[j] = v;
+                std::fill(pa.begin(), pa.end(), 0ULL);
+                std::fill(pb.begin(), pb.end(), 0ULL);
+                unpack_row_50(raw_a.data, n2, pa.data());
+                unpack_row_50(raw_b.data, n2, pb.data());
+                plan.ntt_P.convolve_inplace(pa.data(), pb.data());
+                const uint64_t rm = roots[m];
+                for (uint64_t j = 0; j < n2; ++j) {
+                    uint64_t v = pa[j];
+                    if (j + n2 < P && pa[j + n2] != 0ULL) {
+                        v = add_mod_q(v, mulmod64(pa[j + n2], rm, q), q);
+                    }
+                    pa[j] = v;
+                }
+                pack_row_50(pa.data(), n2, raw_b.data);
+                if (!fb.write_all(m * spec.row_bytes, raw_b.data, spec.row_bytes)) {
+                    throw std::runtime_error("phase3_fast write row failed");
+                }
             }
-            pack_row_50(pa.data(), n2, raw_b.data);
-            if (!fb.write_all(m * spec.row_bytes, raw_b.data, spec.row_bytes)) {
-                throw std::runtime_error("phase3_fast write row failed");
-            }
+            fa.close();
+            fb.close();
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (!first_err) first_err = std::current_exception();
+            abort_flag.store(true, std::memory_order_relaxed);
         }
-        fa.close();
-        fb.close();
     };
     if (nt <= 1u) {
         worker();
@@ -1336,6 +1552,7 @@ inline void stream_phase3_channel_fast(
         for (uint32_t th = 0; th < nt; ++th) pool.emplace_back(worker);
         for (auto& tr : pool) tr.join();
     }
+    if (first_err) std::rethrow_exception(first_err);
 }
 
 // Fused Tile Evaluation (all 6 primes) leaving S_slot in BH_p{s}_w{w}.f50.
@@ -1383,7 +1600,8 @@ inline Phase4Result stream_phase4_fused_idft_crt_gcs87(
     uint32_t prev_tiles_count,
     const std::string& scratch_dir,
     const std::string& tile_dir,
-    const StreamConfig& cfg)
+    const StreamConfig& cfg,
+    bool persist_tile)
 {
     Phase4Result out{};
     const size_t t = plans.size();
@@ -1419,22 +1637,37 @@ inline Phase4Result stream_phase4_fused_idft_crt_gcs87(
 
     const std::string stage_dir = scratch_dir + "/stage";
     ensure_dir(stage_dir);
-    std::vector<DirectStripeFile> stage_f(cfg.num_shards);
     std::vector<std::vector<uint8_t>> stage_buf(cfg.num_shards);
     std::vector<std::string> stage_paths(cfg.num_shards);
     std::vector<uint64_t> stage_off(cfg.num_shards, 0);
+    std::vector<std::mutex> shard_mu(cfg.num_shards);
+    const size_t flush_threshold = std::max<size_t>(rec_bytes, ((4ULL << 20) / rec_bytes) * rec_bytes);
     for (uint32_t sh = 0; sh < cfg.num_shards; ++sh) {
         char fname[64];
         std::snprintf(fname, sizeof(fname), "/sh_%04u.raw", sh);
         stage_paths[sh] = stage_dir + fname;
-        if (!stage_f[sh].open_file(stage_paths[sh], true, false)) throw std::runtime_error("phase4_fused stage open failed");
+        create_empty_stage_file(stage_paths[sh]);
         stage_buf[sh].reserve(4096 * rec_bytes);
     }
+    struct FusedCleanupGuard {
+        const std::vector<std::string>& stage_paths;
+        const std::string& scratch_dir;
+        size_t t;
+        bool keep_tmp;
+        bool active = true;
+        ~FusedCleanupGuard() {
+            if (!active) return;
+            for (const auto& p : stage_paths) ::unlink(p.c_str());
+            if (!keep_tmp) {
+                for (size_t s = 0; s < t; ++s) {
+                    for (uint32_t w = 0; w < 12u; ++w) ::unlink(stream_slot_path(scratch_dir, "BH", s, w).c_str());
+                }
+            }
+        }
+    } cleanup{stage_paths, scratch_dir, t, cfg.keep_tmp, true};
     auto flush_shard = [&](uint32_t sh) {
         if (stage_buf[sh].empty()) return;
-        if (!stage_f[sh].write_all(stage_off[sh], stage_buf[sh].data(), stage_buf[sh].size())) {
-            throw std::runtime_error("phase4_fused stage write failed");
-        }
+        append_stage_file(stage_paths[sh], stage_buf[sh].data(), stage_buf[sh].size());
         stage_off[sh] += stage_buf[sh].size();
         stage_buf[sh].clear();
     };
@@ -1449,6 +1682,27 @@ inline Phase4Result stream_phase4_fused_idft_crt_gcs87(
     std::vector<std::vector<std::vector<uint64_t>>> slabs(t, std::vector<std::vector<uint64_t>>(12));
     std::vector<uint8_t> packed_slice;
     const uint32_t nt = std::max(1u, cfg.nthreads);
+
+    // Per-thread reusable scratch buffers allocated ONCE outside the j0 stripe loop.
+    struct P4ThreadScratch {
+        std::vector<GenericDFTPlan::Workspace> ws_n1, ws12;
+        std::vector<uint64_t> col_in, col_out, schan_col, crt_mat;
+        std::vector<std::vector<uint8_t>> local_buf;
+    };
+    std::vector<P4ThreadScratch> tscratch(nt);
+    for (uint32_t th = 0; th < nt; ++th) {
+        tscratch[th].ws_n1.resize(t);
+        tscratch[th].ws12.resize(t);
+        for (size_t s = 0; s < t; ++s) {
+            tscratch[th].ws_n1[s].init_for(plans[s].dft_n1);
+            tscratch[th].ws12[s].init_for(plans[s].dft12);
+        }
+        tscratch[th].col_in.resize(n1);
+        tscratch[th].col_out.resize(n1);
+        tscratch[th].schan_col.resize(t * 12ULL * n1);
+        tscratch[th].crt_mat.resize(t * 12ULL);
+        tscratch[th].local_buf.resize(cfg.num_shards);
+    }
 
     for (uint64_t j0 = 0; j0 < n2; j0 += step_cols) {
         const uint64_t j1 = std::min(n2, j0 + step_cols);
@@ -1473,93 +1727,116 @@ inline Phase4Result stream_phase4_fused_idft_crt_gcs87(
 
         // Parallel fused IDFT_{n1} + untwist + IDFT12 + Explicit-CRT + sentinel + Hash87!
         std::atomic<bool> found_sentinel{false};
+        std::atomic<bool> abort_flag{false};
         U128 sentinel_a{};
         std::mutex stage_mu;
+        std::mutex err_mu;
+        std::exception_ptr first_err;
         std::atomic<uint64_t> next_jj{0};
-        auto worker = [&]() {
-            std::vector<GenericDFTPlan::Workspace> ws_n1(t), ws12(t);
-            for (size_t s = 0; s < t; ++s) {
-                ws_n1[s].init_for(plans[s].dft_n1);
-                ws12[s].init_for(plans[s].dft12);
-            }
-            std::vector<uint64_t> col_in(n1), col_out(n1);
-            std::vector<uint64_t> schan_col(t * 12ULL * n1);
-            uint64_t tmp12[12], out12[12], col_crt[16];
-            std::vector<std::vector<uint8_t>> local_buf(cfg.num_shards);
+        const uint64_t kappa_n_orb = (plans[0].kappa * n_orb) % d_ord;
+        auto worker = [&](uint32_t th) {
+            try {
+                auto& ws_n1 = tscratch[th].ws_n1;
+                auto& ws12 = tscratch[th].ws12;
+                auto& col_in = tscratch[th].col_in;
+                auto& col_out = tscratch[th].col_out;
+                auto& schan_col = tscratch[th].schan_col;
+                auto& crt_mat = tscratch[th].crt_mat;
+                auto& local_buf = tscratch[th].local_buf;
+                for (uint32_t sh = 0; sh < cfg.num_shards; ++sh) local_buf[sh].clear();
+                uint64_t tmp12[12], out12[12], col_crt[16];
 
-            while (true) {
-                if (found_sentinel.load(std::memory_order_relaxed)) break;
-                const uint64_t jj = next_jj.fetch_add(1ULL);
-                if (jj >= cur_cols) break;
-                const uint64_t j_abs = j0 + jj;
+                while (!abort_flag.load(std::memory_order_relaxed) &&
+                       !found_sentinel.load(std::memory_order_relaxed)) {
+                    const uint64_t jj = next_jj.fetch_add(1ULL);
+                    if (jj >= cur_cols) break;
+                    const uint64_t j_abs = j0 + jj;
 
-                // 1. Inverse DFT_{n1} + untwist for every (s, w)
-                for (size_t s = 0; s < t; ++s) {
-                    const uint64_t q = plans[s].q;
-                    for (uint32_t w = 0; w < 12u; ++w) {
-                        for (uint64_t m = 0; m < n1; ++m) col_in[m] = slabs[s][w][static_cast<size_t>(m * cur_cols + jj)];
-                        plans[s].dft_n1.apply_ws(col_in.data(), col_out.data(), /*inv=*/true, ws_n1[s]);
-                        uint64_t* dst = schan_col.data() + (s * 12ULL + w) * n1;
-                        for (uint64_t i = 0; i < n1; ++i) dst[i] = mulmod64(col_out[i], inv_eta_pow[s][w][i], q);
-                    }
-                }
-
-                // 2. IDFT12 -> Explicit-CRT -> sentinel -> Hash87
-                std::vector<uint64_t> crt_mat(t * 12ULL);
-                for (uint64_t i = 0; i < n1; ++i) {
+                    // 1. Inverse DFT_{n1} + untwist for every (s, w)
                     for (size_t s = 0; s < t; ++s) {
-                        for (uint32_t w = 0; w < 12u; ++w) tmp12[w] = schan_col[(s * 12ULL + w) * n1 + i];
-                        plans[s].dft12.apply_ws(tmp12, out12, /*inv=*/true, ws12[s]);
-                        for (uint32_t r0 = 0; r0 < 12u; ++r0) crt_mat[r0 * t + s] = out12[r0];
+                        const uint64_t q = plans[s].q;
+                        for (uint32_t w = 0; w < 12u; ++w) {
+                            for (uint64_t m = 0; m < n1; ++m) col_in[m] = slabs[s][w][static_cast<size_t>(m * cur_cols + jj)];
+                            plans[s].dft_n1.apply_ws(col_in.data(), col_out.data(), /*inv=*/true, ws_n1[s]);
+                            uint64_t* dst = schan_col.data() + (s * 12ULL + w) * n1;
+                            for (uint64_t i = 0; i < n1; ++i) dst[i] = mulmod64(col_out[i], inv_eta_pow[s][w][i], q);
+                        }
                     }
-                    const uint64_t j0_base = i * n2 + j_abs;
-                    for (uint32_t r0 = 0; r0 < 12u; ++r0) {
-                        for (size_t s = 0; s < t; ++s) col_crt[s] = crt_mat[r0 * t + s];
-                        const U128 val = crt.reconstruct(col_crt);
-                        if (val == sentinel) {
-                            const uint64_t phi_idx = (j0_base + static_cast<uint64_t>(r0) * n_orb) % d_ord;
-                            const U128 den = modr.mul_std(beta, modr.pow_std(omega, U128{phi_idx, 0}));
-                            if (!den.is_zero()) {
-                                const U128 a_cand = modr.mul_std(modr.neg(alpha), modr.inv_std(den));
-                                if (ctx.pow12(g_base, a_cand) == z_target) {
-                                    std::lock_guard<std::mutex> lk(stage_mu);
-                                    if (!found_sentinel.load()) {
-                                        found_sentinel.store(true);
-                                        sentinel_a = a_cand;
+
+                    // 2. IDFT12 -> Explicit-CRT -> sentinel -> Hash87
+                    for (uint64_t i = 0; i < n1; ++i) {
+                        for (size_t s = 0; s < t; ++s) {
+                            for (uint32_t w = 0; w < 12u; ++w) tmp12[w] = schan_col[(s * 12ULL + w) * n1 + i];
+                            plans[s].dft12.apply_ws(tmp12, out12, /*inv=*/true, ws12[s]);
+                            for (uint32_t r0 = 0; r0 < 12u; ++r0) crt_mat[r0 * t + s] = out12[r0];
+                        }
+                        const uint64_t j0_base = i * n2 + j_abs;
+                        for (uint32_t r0 = 0; r0 < 12u; ++r0) {
+                            for (size_t s = 0; s < t; ++s) col_crt[s] = crt_mat[r0 * t + s];
+                            const U128 val = crt.reconstruct(col_crt);
+                            if (val == sentinel) {
+                                const uint64_t phi_idx = (j0_base + (static_cast<uint64_t>(r0) * kappa_n_orb) % d_ord) % d_ord;
+                                const U128 den = modr.mul_std(beta, modr.pow_std(omega, U128{phi_idx, 0}));
+                                if (!den.is_zero()) {
+                                    const U128 a_cand = modr.mul_std(modr.neg(alpha), modr.inv_std(den));
+                                    if (ctx.pow12(g_base, a_cand) == z_target) {
+                                        std::lock_guard<std::mutex> lk(stage_mu);
+                                        if (!found_sentinel.load()) {
+                                            found_sentinel.store(true);
+                                            sentinel_a = a_cand;
+                                        }
+                                        return;
                                     }
-                                    return;
                                 }
                             }
-                        }
-                        const Hash87 h = hash_fp128_87(val);
-                        const uint32_t sh = h87_shard(h, cfg.num_shards);
-                        if (use_10b) {
-                            const RawHash10 r10 = pack_h87_10(h);
-                            local_buf[sh].insert(local_buf[sh].end(), r10.b, r10.b + sizeof(RawHash10));
-                        } else {
-                            const RawHash87 r11 = pack_h87_11(h);
-                            local_buf[sh].insert(local_buf[sh].end(), r11.b, r11.b + sizeof(RawHash87));
+                            const Hash87 h = hash_fp128_87(val);
+                            const uint32_t sh = h87_shard(h, cfg.num_shards);
+                            if (use_10b) {
+                                const RawHash10 r10 = pack_h87_10(h);
+                                local_buf[sh].insert(local_buf[sh].end(), r10.b, r10.b + sizeof(RawHash10));
+                            } else {
+                                const RawHash87 r11 = pack_h87_11(h);
+                                local_buf[sh].insert(local_buf[sh].end(), r11.b, r11.b + sizeof(RawHash87));
+                            }
                         }
                     }
                 }
-            }
-            // Merge local shard buffers once per thread!
-            std::lock_guard<std::mutex> lk(stage_mu);
-            for (uint32_t sh = 0; sh < cfg.num_shards; ++sh) {
-                if (!local_buf[sh].empty()) {
-                    stage_buf[sh].insert(stage_buf[sh].end(), local_buf[sh].begin(), local_buf[sh].end());
-                    if (stage_buf[sh].size() >= 65536u * rec_bytes) flush_shard(sh);
+                // Merge local shard buffers under stage_mu; perform disk I/O outside stage_mu!
+                std::vector<std::pair<uint32_t, std::vector<uint8_t>>> pending_flushes;
+                {
+                    std::lock_guard<std::mutex> lk(stage_mu);
+                    for (uint32_t sh = 0; sh < cfg.num_shards; ++sh) {
+                        if (!local_buf[sh].empty()) {
+                            stage_buf[sh].insert(stage_buf[sh].end(), local_buf[sh].begin(), local_buf[sh].end());
+                            if (stage_buf[sh].size() >= flush_threshold) {
+                                std::vector<uint8_t> chunk;
+                                chunk.swap(stage_buf[sh]);
+                                pending_flushes.emplace_back(sh, std::move(chunk));
+                            }
+                        }
+                    }
                 }
+                for (auto& pf : pending_flushes) {
+                    const uint32_t sh = pf.first;
+                    std::lock_guard<std::mutex> slk(shard_mu[sh]);
+                    append_stage_file(stage_paths[sh], pf.second.data(), pf.second.size());
+                    stage_off[sh] += pf.second.size();
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!first_err) first_err = std::current_exception();
+                abort_flag.store(true, std::memory_order_relaxed);
             }
         };
         if (nt <= 1u) {
-            worker();
+            worker(0u);
         } else {
             std::vector<std::thread> pool;
             pool.reserve(nt);
-            for (uint32_t th = 0; th < nt; ++th) pool.emplace_back(worker);
+            for (uint32_t th = 0; th < nt; ++th) pool.emplace_back(worker, th);
             for (auto& tr : pool) tr.join();
         }
+        if (first_err) std::rethrow_exception(first_err);
         if (found_sentinel.load()) {
             out.hit_zero_sentinel = true;
             out.secret_a = sentinel_a;
@@ -1575,7 +1852,6 @@ inline Phase4Result stream_phase4_fused_idft_crt_gcs87(
     }
     if (out.hit_zero_sentinel) {
         for (uint32_t sh = 0; sh < cfg.num_shards; ++sh) {
-            stage_f[sh].close();
             ::unlink(stage_paths[sh].c_str());
         }
         return out;
@@ -1583,10 +1859,9 @@ inline Phase4Result stream_phase4_fused_idft_crt_gcs87(
 
     for (uint32_t sh = 0; sh < cfg.num_shards; ++sh) {
         flush_shard(sh);
-        stage_f[sh].close();
     }
 
-    ensure_dir(gcs_tile_subdir(tile_dir, tile_idx));
+    if (persist_tile) ensure_dir(gcs_tile_subdir(tile_dir, tile_idx));
     double total_bits = 0.0;
     uint64_t total_entries = 0;
     for (uint32_t sh = 0; sh < cfg.num_shards; ++sh) {
@@ -1615,13 +1890,24 @@ inline Phase4Result stream_phase4_fused_idft_crt_gcs87(
         }
         ::unlink(stage_paths[sh].c_str());
 
-        const double bpe = write_gcs87_shard(gcs_shard_path(tile_dir, tile_idx, sh), tile_idx, sh, cfg.num_shards, entries);
-        total_bits += bpe * static_cast<double>(n);
+        if (persist_tile) {
+            const double bpe = write_gcs87_shard(gcs_shard_path(tile_dir, tile_idx, sh), tile_idx, sh, cfg.num_shards, entries);
+            total_bits += bpe * static_cast<double>(n);
+        } else {
+            std::sort(entries.begin(), entries.end());
+        }
         total_entries += n;
 
+        // Check within-tile duplicate hashes (self-correlation) once per distinct hash.
+        for (size_t k = 1; k < entries.size(); ++k) {
+            if (entries[k] == entries[k - 1] && (k == 1 || !(entries[k] == entries[k - 2]))) {
+                out.hits.push_back(StreamHit{tile_idx, entries[k]});
+            }
+        }
         if (!entries.empty()) {
             for (uint32_t prev = 0; prev < prev_tiles_count; ++prev) {
-                const std::vector<Hash87> prior = read_gcs87_shard(gcs_shard_path(tile_dir, prev, sh));
+                const std::vector<Hash87> prior = read_gcs87_shard(
+                    gcs_shard_path(tile_dir, prev, sh), true, prev, sh, cfg.num_shards);
                 size_t ia = 0, ib = 0;
                 while (ia < entries.size() && ib < prior.size()) {
                     if (entries[ia] == prior[ib]) {
@@ -1636,7 +1922,8 @@ inline Phase4Result stream_phase4_fused_idft_crt_gcs87(
             }
         }
     }
-    out.avg_bits_per_entry = total_entries == 0 ? 0.0 : (total_bits / static_cast<double>(total_entries));
+    cleanup.active = false;
+    out.avg_bits_per_entry = (!persist_tile || total_entries == 0) ? 0.0 : (total_bits / static_cast<double>(total_entries));
     return out;
 }
 
@@ -1675,14 +1962,15 @@ inline std::vector<uint64_t> stream_find_indices_for_hash_fused(
         }
     }
 
-    const uint64_t blk_cols = std::max<uint64_t>(8ULL, std::min<uint64_t>(cfg.stripe_cols, n2) & ~7ULL);
+    const uint64_t max_slab_bytes = 32ULL << 30;
+    const uint64_t per_col = std::max<uint64_t>(1ULL, static_cast<uint64_t>(t) * 12ULL * n1 * sizeof(uint64_t));
+    const uint64_t cap_cols = std::max<uint64_t>(8ULL, (max_slab_bytes / per_col) & ~7ULL);
+    const uint64_t blk_cols = std::max<uint64_t>(8ULL, std::min({cfg.stripe_cols, cap_cols, n2}) & ~7ULL);
     const uint64_t step_cols = blk_cols == 0 ? n2 : blk_cols;
     std::vector<std::vector<std::vector<uint64_t>>> slabs(t, std::vector<std::vector<uint64_t>>(12));
     std::vector<uint8_t> packed_slice;
-    std::vector<GenericDFTPlan::Workspace> ws_n1(t), ws12(t);
-    for (size_t s = 0; s < t; ++s) { ws_n1[s].init_for(plans[s].dft_n1); ws12[s].init_for(plans[s].dft12); }
-    std::vector<uint64_t> col_in(n1), col_out(n1), schan_col(t * 12ULL * n1), crt_mat(t * 12ULL);
-    uint64_t tmp12[12], out12[12], col_crt[16];
+    const uint32_t nt = std::max(1u, cfg.nthreads);
+    const uint64_t kappa_n_orb = (plans[0].kappa * n_orb) % d_ord;
 
     for (uint64_t j0 = 0; j0 < n2; j0 += step_cols) {
         const uint64_t j1 = std::min(n2, j0 + step_cols);
@@ -1702,31 +1990,62 @@ inline std::vector<uint64_t> stream_find_indices_for_hash_fused(
                 }
             }
         }
-        for (uint64_t jj = 0; jj < cur_cols; ++jj) {
-            for (size_t s = 0; s < t; ++s) {
-                const uint64_t q = plans[s].q;
-                for (uint32_t w = 0; w < 12u; ++w) {
-                    for (uint64_t m = 0; m < n1; ++m) col_in[m] = slabs[s][w][static_cast<size_t>(m * cur_cols + jj)];
-                    plans[s].dft_n1.apply_ws(col_in.data(), col_out.data(), true, ws_n1[s]);
-                    uint64_t* dst = schan_col.data() + (s * 12ULL + w) * n1;
-                    for (uint64_t i = 0; i < n1; ++i) dst[i] = mulmod64(col_out[i], inv_eta_pow[s][w][i], q);
-                }
-            }
-            for (uint64_t i = 0; i < n1; ++i) {
+        std::atomic<uint64_t> next_jj{0};
+        std::atomic<bool> abort_flag{false};
+        std::mutex found_mu, err_mu;
+        std::exception_ptr first_err;
+        auto worker = [&]() {
+            try {
+                std::vector<GenericDFTPlan::Workspace> ws_n1(t), ws12(t);
                 for (size_t s = 0; s < t; ++s) {
-                    for (uint32_t w = 0; w < 12u; ++w) tmp12[w] = schan_col[(s * 12ULL + w) * n1 + i];
-                    plans[s].dft12.apply_ws(tmp12, out12, true, ws12[s]);
-                    for (uint32_t r0 = 0; r0 < 12u; ++r0) crt_mat[r0 * t + s] = out12[r0];
+                    ws_n1[s].init_for(plans[s].dft_n1);
+                    ws12[s].init_for(plans[s].dft12);
                 }
-                const uint64_t j0_base = i * n2 + (j0 + jj);
-                for (uint32_t r0 = 0; r0 < 12u; ++r0) {
-                    for (size_t s = 0; s < t; ++s) col_crt[s] = crt_mat[r0 * t + s];
-                    if (hash_fp128_87(crt.reconstruct(col_crt)) == target_h) {
-                        found_js.push_back((j0_base + static_cast<uint64_t>(r0) * n_orb) % d_ord);
+                std::vector<uint64_t> col_in(n1), col_out(n1), schan_col(t * 12ULL * n1), crt_mat(t * 12ULL);
+                uint64_t tmp12[12], out12[12], col_crt[16];
+                while (!abort_flag.load(std::memory_order_relaxed)) {
+                    const uint64_t jj = next_jj.fetch_add(1ULL);
+                    if (jj >= cur_cols) break;
+                    for (size_t s = 0; s < t; ++s) {
+                        const uint64_t q = plans[s].q;
+                        for (uint32_t w = 0; w < 12u; ++w) {
+                            for (uint64_t m = 0; m < n1; ++m) col_in[m] = slabs[s][w][static_cast<size_t>(m * cur_cols + jj)];
+                            plans[s].dft_n1.apply_ws(col_in.data(), col_out.data(), true, ws_n1[s]);
+                            uint64_t* dst = schan_col.data() + (s * 12ULL + w) * n1;
+                            for (uint64_t i = 0; i < n1; ++i) dst[i] = mulmod64(col_out[i], inv_eta_pow[s][w][i], q);
+                        }
+                    }
+                    for (uint64_t i = 0; i < n1; ++i) {
+                        for (size_t s = 0; s < t; ++s) {
+                            for (uint32_t w = 0; w < 12u; ++w) tmp12[w] = schan_col[(s * 12ULL + w) * n1 + i];
+                            plans[s].dft12.apply_ws(tmp12, out12, true, ws12[s]);
+                            for (uint32_t r0 = 0; r0 < 12u; ++r0) crt_mat[r0 * t + s] = out12[r0];
+                        }
+                        const uint64_t j0_base = i * n2 + (j0 + jj);
+                        for (uint32_t r0 = 0; r0 < 12u; ++r0) {
+                            for (size_t s = 0; s < t; ++s) col_crt[s] = crt_mat[r0 * t + s];
+                            if (hash_fp128_87(crt.reconstruct(col_crt)) == target_h) {
+                                std::lock_guard<std::mutex> lk(found_mu);
+                                found_js.push_back((j0_base + (static_cast<uint64_t>(r0) * kappa_n_orb) % d_ord) % d_ord);
+                            }
+                        }
                     }
                 }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!first_err) first_err = std::current_exception();
+                abort_flag.store(true, std::memory_order_relaxed);
             }
+        };
+        if (nt <= 1u) {
+            worker();
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve(nt);
+            for (uint32_t th = 0; th < nt; ++th) pool.emplace_back(worker);
+            for (auto& tr : pool) tr.join();
         }
+        if (first_err) std::rethrow_exception(first_err);
     }
     for (size_t s = 0; s < t; ++s) {
         for (uint32_t w = 0; w < 12u; ++w) {
@@ -1758,15 +2077,28 @@ inline bool parse_u128_hex(const std::string& s, U128& out) noexcept {
     return true;
 }
 
-inline bool load_fp12_target_file(const std::string& path, const Fp12Ctx& ctx, Fp12& g_out, Fp12& z_out) {
+inline bool load_fp12_target_file(
+    const std::string& path, const Fp12Ctx& ctx, const Mod128& modr, Fp12& g_out, Fp12& z_out)
+{
     std::ifstream is(path);
     if (!is) return false;
     std::vector<U128> vals;
     std::string tok;
     while (is >> tok) {
-        if (tok[0] == '#') { std::string rest; std::getline(is, rest); continue; }
+        const size_t cpos = tok.find('#');
+        if (cpos != std::string::npos) {
+            if (cpos > 0) {
+                const std::string head = tok.substr(0, cpos);
+                U128 u{};
+                if (!parse_u128_hex(head, u) || !(u < ctx.fp.m)) return false;
+                vals.push_back(ctx.fp.to_mont(u));
+            }
+            std::string rest;
+            std::getline(is, rest);
+            continue;
+        }
         U128 u{};
-        if (!parse_u128_hex(tok, u)) return false;
+        if (!parse_u128_hex(tok, u) || !(u < ctx.fp.m)) return false;
         vals.push_back(ctx.fp.to_mont(u));
     }
     if (vals.size() != 24u) return false;
@@ -1776,6 +2108,11 @@ inline bool load_fp12_target_file(const std::string& path, const Fp12Ctx& ctx, F
         z_out.c[k].c0 = vals[12 + 2 * k];
         z_out.c[k].c1 = vals[12 + 2 * k + 1];
     }
+    // Verify both elements lie in the order-r cyclotomic subgroup G_T with g != 1.
+    const Fp12 one = ctx.one12();
+    if (g_out == one) return false;
+    if (ctx.pow12(g_out, modr.m) != one) return false;
+    if (ctx.pow12(z_out, modr.m) != one) return false;
     return true;
 }
 

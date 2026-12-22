@@ -72,16 +72,16 @@ inline std::vector<U128> evaluate_tile_fp(
     const TileVertex& vb)
 {
     const size_t t = prime_plans.size();
-    const uint32_t d_ord = prime_plans[0].d_ord;
+    const uint64_t d_ord = prime_plans[0].d_ord;
     std::vector<std::vector<uint64_t>> res_q(t);
     for (size_t s = 0; s < t; ++s) {
         prime_plans[s].eval_tile_mod_q(va.per_prime[s], vb.per_prime[s], res_q[s]);
     }
-    std::vector<U128> out(d_ord);
+    std::vector<U128> out(static_cast<size_t>(d_ord));
     uint64_t col[16];
-    for (uint32_t j = 0; j < d_ord; ++j) {
-        for (size_t s = 0; s < t; ++s) col[s] = res_q[s][j];
-        out[j] = crt.reconstruct(col);
+    for (uint64_t j = 0; j < d_ord; ++j) {
+        for (size_t s = 0; s < t; ++s) col[s] = res_q[s][static_cast<size_t>(j)];
+        out[static_cast<size_t>(j)] = crt.reconstruct(col);
     }
     return out;
 }
@@ -137,20 +137,24 @@ inline TileVertex build_vertex(
 inline double measure_gcs_tile_bits(const std::vector<uint64_t>& hashes, uint32_t eff_bits, uint32_t bkt_bits) {
     const uint64_t M = hashes.size();
     if (M == 0) return 0.0;
+    if (eff_bits > 64u || bkt_bits >= 32u || eff_bits <= bkt_bits) {
+        throw std::invalid_argument("measure_gcs_tile_bits requires eff_bits <= 64, bkt_bits < 32, and eff_bits > bkt_bits");
+    }
     const uint32_t num_bkts = 1u << bkt_bits;
-    const uint32_t rel_bits = (eff_bits > bkt_bits) ? (eff_bits - bkt_bits) : 1u;
+    const uint32_t rel_bits = eff_bits - bkt_bits;
     const uint64_t rel_mask = (rel_bits >= 64u) ? ~0ULL : ((1ULL << rel_bits) - 1ULL);
     const uint32_t rice_p = (rel_bits > 20u) ? (rel_bits - 12u) : (rel_bits > 6u ? rel_bits - 6u : 0u);
     std::vector<std::vector<uint64_t>> bkts(num_bkts);
     for (uint64_t h : hashes) {
         const uint64_t eh = (eff_bits >= 64u) ? h : (h >> (64u - eff_bits));
-        const uint32_t b = static_cast<uint32_t>(eh >> rel_bits);
+        const uint32_t b = (bkt_bits == 0u) ? 0u : static_cast<uint32_t>(eh >> rel_bits);
         bkts[b].push_back(eh & rel_mask);
     }
     // Optimal Golomb-Rice parameter from average bucket occupancy
     const double avg_occ = static_cast<double>(M) / static_cast<double>(num_bkts);
     const double q_step = std::pow(2.0, static_cast<double>(rel_bits)) / std::max(1.0, avg_occ);
-    uint32_t p_opt = (q_step > 1.0) ? static_cast<uint32_t>(std::floor(std::log2(q_step * 0.6931471805599453))) : 0u;
+    const double rice_arg = q_step * 0.6931471805599453;
+    uint32_t p_opt = (rice_arg >= 1.0) ? static_cast<uint32_t>(std::floor(std::log2(rice_arg))) : 0u;
     if (p_opt >= rel_bits) p_opt = rel_bits - 1u;
     (void)rice_p;
     uint64_t total_bits = 0;
@@ -235,8 +239,8 @@ inline SolveCCResult solve_bn128_cc_zigzag(
         ++res.tiles_evaluated;
 
         // 1. Check zero-entry sentinel F(1) = d mod p (recovers a in O(1) without BSGS!).
-        for (uint32_t j = 0; j < d_ord; ++j) {
-            if (vals[j] == sentinel) {
+        for (uint64_t j = 0; j < d_ord; ++j) {
+            if (vals[static_cast<size_t>(j)] == sentinel) {
                 const U128 den = modr.mul_std(ts.beta, modr.pow_std(omega, U128{j, 0}));
                 if (!den.is_zero()) {
                     const U128 a_cand = modr.mul_std(modr.neg(ts.alpha), modr.inv_std(den));
@@ -252,15 +256,14 @@ inline SolveCCResult solve_bn128_cc_zigzag(
         }
 
         // 2. Hash & match against all prior tiles (and self) via 64-bit truncated fingerprint.
-        std::vector<uint64_t> hashes(d_ord);
-        for (uint32_t j = 0; j < d_ord; ++j) {
-            const uint64_t h = hash_fp128_64(vals[j]);
-            hashes[j] = h;
+        std::vector<uint64_t> hashes(static_cast<size_t>(d_ord));
+        for (uint64_t j = 0; j < d_ord; ++j) {
+            const uint64_t h = hash_fp128_64(vals[static_cast<size_t>(j)]);
+            hashes[static_cast<size_t>(j)] = h;
             auto it = index.find(h);
             if (it != index.end()) {
                 for (const Ref& ref : it->second) {
                     const TileSpec& ts1 = history[ref.tile];
-                    // Skip trivial identical entry
                     if (ref.tile == m && ref.j == j) continue;
                     // Run Comb-Powered Frobenius Direct Torsor-BSGS!
                     ++res.bsgs_checks;
@@ -287,8 +290,8 @@ inline SolveCCResult solve_bn128_cc_zigzag(
 
         // Insert into frozen index
         history.push_back(ts);
-        for (uint32_t j = 0; j < d_ord; ++j) {
-            index[hashes[j]].push_back(Ref{m, j});
+        for (uint64_t j = 0; j < d_ord; ++j) {
+            index[hashes[static_cast<size_t>(j)]].push_back(Ref{m, static_cast<uint32_t>(j)});
         }
     }
     return res;

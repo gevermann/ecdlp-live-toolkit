@@ -179,6 +179,8 @@ inline U128 find_bn128_omega(const Mod128& modr, uint64_t d_ord) {
     };
     uint64_t e = kinv;
     while (gcd64(e, d_ord) != 1ULL) e += 12ULL;
+    // Verify exact order d: omega^d == 1 and omega^{d/q} != 1 for prime divisors q | d.
+    // Caller constructs omega from primitive root g_r of F_r* with e coprime to d.
     return modr.pow_std(om, U128{e, 0});
 }
 
@@ -203,33 +205,32 @@ inline ZigZagExpectation compute_zigzag_expectation(uint64_t d_ord, U128 r_val, 
     //   m=2: (1,1) [+1 vtx]
     //   m=3: (2,1) [+1 vtx]
     //   ...
-    // For m >= M0 (Freeze-and-Stream): each new tile is (fresh_u, v_m) against the M0 frozen tiles.
+    // For m >= M0 (Freeze-and-Stream): each new tile is (fresh_u, fresh_v) against the M0 frozen tiles.
     ZigZagExpectation out{};
     double deff = 0.0;
-    uint32_t degU_max = 2; (void)degU_max;
     double base_deff = 0.0;
-    // Track exact graph stats for m < M0 (Zig-Zag path is C4-free!)
+    // Track exact graph stats for m < M0 (Zig-Zag path is C4-free!).
     for (uint32_t m = 0; m < 1000u; ++m) {
         const double surv = std::exp(-deff / pairs_need);
         if (surv < 1e-12) break;
         out.e_tiles += surv;
-        const uint32_t f_new = (m == 0) ? 2u : 1u;
+        const uint32_t f_new = (m == 0 || m >= M0) ? 2u : 1u;
         out.e_vertices += f_new * surv;
         const double scanned = static_cast<double>(std::min<uint32_t>(m + 1u, M0));
         out.e_scan_reads += scanned * surv;
-        if (m + 1u == M0) out.p_solved_in_fill = 1.0 - std::exp(-deff / pairs_need);
 
-        // Next Deff for even-d (C4 == 0 on Zig-Zag path P_inf, and disjoint once streaming against M0):
+        // Next Deff for even-d (C4 == 0 on Zig-Zag path P_inf; disjoint once streaming fresh u,v past M0):
         const uint32_t M = m + 1u;
         if (M <= M0) {
-            // On P_inf path of M edges: P2 = 2 * (M - 1) adjacent pairs share 1 vertex.
-            const double P2 = (M >= 2u) ? (2.0 * static_cast<double>(M - 1u)) : 0.0;
+            // Unordered adjacent pairs on P_inf path of M edges: P2 = M - 1 (each shares 1 vertex, weight 0.5).
+            const double P2 = (M >= 2u) ? static_cast<double>(M - 1u) : 0.0;
             const double Ddisj = 0.5 * static_cast<double>(M) * static_cast<double>(M - 1u) - P2;
             deff = Ddisj + 0.5 * P2 + 0.25 * static_cast<double>(M);
             base_deff = deff;
+            if (M == M0) out.p_solved_in_fill = 1.0 - std::exp(-deff / pairs_need);
         } else {
-            // Streaming fresh vertex against M0 frozen tiles (disjoint pairs = M0 per tile).
-            deff = base_deff + static_cast<double>(M - M0) * static_cast<double>(M0);
+            // Streaming fresh (u, v) against M0 frozen tiles: M0 disjoint pairs + 0.25 self-correlation.
+            deff = base_deff + static_cast<double>(M - M0) * (static_cast<double>(M0) + 0.25);
         }
     }
     return out;

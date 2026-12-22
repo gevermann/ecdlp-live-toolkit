@@ -25,13 +25,18 @@
 #include "bn128_cc_simd.hpp"
 #include "bn128_cc_stream.hpp"
 
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 using namespace bn128_cc;
@@ -233,7 +238,7 @@ static int cmd_selftest() {
 
     // 9. GCS-87b Golomb-Rice tile codec + FrozenShard10 round-trip + disk crash-resume E2E
     {
-        const std::string tmpdir = "/tmp/bn128_cc_selftest_campaign";
+        const std::string tmpdir = "/tmp/bn128_cc_selftest_campaign_" + std::to_string(::getpid());
         ensure_dir(tmpdir);
         std::vector<Hash87> hlist(1024);
         for (size_t i = 0; i < hlist.size(); ++i) {
@@ -282,6 +287,9 @@ static int cmd_selftest() {
         ::unlink((tmpdir + "/campaign_state.json").c_str());
         ::unlink((tmpdir + "/tiles/tile_0000.gcs87").c_str());
         for (int s = 0; s < 6; ++s) ::unlink((tmpdir + "/scratch/prime_" + std::to_string(s) + ".bin").c_str());
+        ::rmdir((tmpdir + "/tiles").c_str());
+        ::rmdir((tmpdir + "/scratch").c_str());
+        ::rmdir(tmpdir.c_str());
         printf("  [ok] GCS-87b codec (%.1f b/e test), FrozenShard10 (d-1), & disk crash-resume E2E (%s) exact!\n",
                bpe, io_backend_name());
     }
@@ -289,7 +297,7 @@ static int cmd_selftest() {
     // 10. Out-of-core Consume-and-Replace Option-A streaming Phase 1-4 bit-exact vs in-memory
     //     + sharded GCS-87b two-pointer sorted merge-join + hit-tile recompute + BSGS recovery!
     {
-        const std::string sdir = "/tmp/bn128_cc_selftest_stream";
+        const std::string sdir = "/tmp/bn128_cc_selftest_stream_" + std::to_string(::getpid());
         const std::string scratch = sdir + "/scratch";
         const std::string tiles = sdir + "/tiles_gcs87";
         ensure_dir(sdir); ensure_dir(scratch); ensure_dir(tiles);
@@ -405,7 +413,7 @@ static int cmd_selftest() {
             }
         }
 
-        const std::string sdir = "/tmp/bn128_cc_selftest_fused";
+        const std::string sdir = "/tmp/bn128_cc_selftest_fused_" + std::to_string(::getpid());
         const std::string scratch = sdir + "/scratch";
         const std::string tiles = sdir + "/tiles_gcs87";
         ensure_dir(sdir); ensure_dir(scratch); ensure_dir(tiles);
@@ -480,6 +488,73 @@ static int cmd_selftest() {
                old_bytes / 1e6, new_bytes / 1e6,
                new_bytes > 0 ? (static_cast<double>(old_bytes) / static_cast<double>(new_bytes)) : 0.0);
         (void)p4_0;
+    }
+
+    // 12. Freeze-and-Stream eviction (m >= m0) + run_streaming_campaign --resume test
+    {
+        const std::string edir = "/tmp/bn128_cc_selftest_evict_" + std::to_string(::getpid());
+        ensure_dir(edir);
+        const SplitPreset& pr = PRESET_BN128_TEST;
+        const Fp12 z = ctx.pow12(g, U128{0x123456789abcdefULL, 42ULL});
+        const std::vector<PrimeSpec> primes(BN128_PRIMES50.begin(), BN128_PRIMES50.end());
+
+        StreamConfig scfg{};
+        scfg.work_dir = edir; scfg.nthreads = 4; scfg.num_shards = 16;
+        scfg.stripe_cols = 16; scfg.comb_bits = 10; scfg.use_direct = false; scfg.quiet = true;
+
+        const uint32_t m0 = 2u;
+        const SolveCCResult e1 = run_streaming_campaign(ctx, modr, pr, primes, g, z, m0, 1u, false, scfg);
+        CHECK(!e1.found && e1.tiles_evaluated == 1u, "streaming phase 1 stopped at 1 tile");
+        const SolveCCResult e2 = run_streaming_campaign(ctx, modr, pr, primes, g, z, m0, 2u, true, scfg);
+        CHECK(e2.tiles_evaluated == 3u, "streaming --resume ran tiles 1 and 2 (total 3)");
+
+        struct stat stbuf{};
+        const std::string tdir = edir + "/tiles_gcs87";
+        CHECK(::stat(gcs_tile_subdir(tdir, 0u).c_str(), &stbuf) == 0, "frozen tile 0 exists on disk");
+        CHECK(::stat(gcs_tile_subdir(tdir, 1u).c_str(), &stbuf) == 0, "frozen tile 1 exists on disk");
+        CHECK(::stat(gcs_tile_subdir(tdir, 2u).c_str(), &stbuf) != 0, "evicted tile 2 NOT persisted on disk");
+
+        // Verify load_fp12_target_file inline comments + subgroup/range validation
+        const std::string tf_good = edir + "/target_good.hex";
+        const std::string tf_bad = edir + "/target_bad.hex";
+        auto write_hex_file = [&](const std::string& p, const Fp12& a, const Fp12& b, bool corrupt_limbp) {
+            FILE* fp = std::fopen(p.c_str(), "w");
+            if (!fp) return;
+            for (int which = 0; which < 2; ++which) {
+                const Fp12& el = (which == 0) ? a : b;
+                for (int k = 0; k < 6; ++k) {
+                    const U128 c0 = ctx.fp.from_mont(el.c[k].c0);
+                    const U128 c1 = ctx.fp.from_mont(el.c[k].c1);
+                    const U128 v0 = (corrupt_limbp && which == 0 && k == 0) ? ctx.fp.m : c0;
+                    std::fprintf(fp, "%016llx%016llx#inline\n",
+                                 static_cast<unsigned long long>(v0.hi), static_cast<unsigned long long>(v0.lo));
+                    std::fprintf(fp, "%016llx%016llx\n",
+                                 static_cast<unsigned long long>(c1.hi), static_cast<unsigned long long>(c1.lo));
+                }
+            }
+            std::fclose(fp);
+        };
+        write_hex_file(tf_good, g, z, false);
+        write_hex_file(tf_bad, g, z, true);
+        Fp12 lg{}, lz{};
+        CHECK(load_fp12_target_file(tf_good, ctx, modr, lg, lz) && lg == g && lz == z,
+              "load_fp12_target_file parses inline #comment and verifies G_T");
+        CHECK(!load_fp12_target_file(tf_bad, ctx, modr, lg, lz),
+              "load_fp12_target_file rejects limb >= p");
+
+        // Cleanup
+        ::unlink(tf_good.c_str());
+        ::unlink(tf_bad.c_str());
+        for (uint32_t t_i = 0; t_i < 2u; ++t_i) {
+            for (uint32_t sh = 0; sh < scfg.num_shards; ++sh) ::unlink(gcs_shard_path(tdir, t_i, sh).c_str());
+            ::rmdir(gcs_tile_subdir(tdir, t_i).c_str());
+        }
+        ::unlink((edir + "/campaign_state.json").c_str());
+        ::rmdir((edir + "/scratch/stage").c_str());
+        ::rmdir((edir + "/scratch").c_str());
+        ::rmdir(tdir.c_str());
+        ::rmdir(edir.c_str());
+        printf("  [ok] Freeze-and-Stream eviction (m0=2, 3 tiles), --resume, & target validator exact!\n");
     }
 
     if (g_fails != 0) {
@@ -575,16 +650,48 @@ static int cmd_bench() {
 }
 
 int main(int argc, char** argv) {
+    auto parse_u64_strict = [](const char* s, const char* flag, uint64_t& out) {
+        if (!s || *s == '\0' || !std::isdigit(static_cast<unsigned char>(*s))) {
+            fprintf(stderr, "Invalid unsigned integer for %s: '%s'\n", flag, s ? s : "");
+            std::exit(1);
+        }
+        errno = 0;
+        char* end = nullptr;
+        const unsigned long long v = std::strtoull(s, &end, 10);
+        if (errno != 0 || end == s || *end != '\0') {
+            fprintf(stderr, "Invalid unsigned integer for %s: '%s'\n", flag, s);
+            std::exit(1);
+        }
+        out = static_cast<uint64_t>(v);
+    };
     if (argc < 2 || std::strcmp(argv[1], "selftest") == 0) return cmd_selftest();
     if (std::strcmp(argv[1], "bench") == 0) return cmd_bench();
     if (std::strcmp(argv[1], "plan") == 0) { print_bn128_plan(); return 0; }
     if (std::strcmp(argv[1], "io_bench") == 0) {
         const std::string dir = argc >= 3 ? argv[2] : "/tmp";
-        const size_t mb = argc >= 4 ? static_cast<size_t>(std::strtoull(argv[3], nullptr, 10)) : 512ULL;
-        run_io_bench(dir, mb, 4ULL);
-        return 0;
+        uint64_t mb = 512ULL;
+        if (argc >= 4) parse_u64_strict(argv[3], "io_bench MB", mb);
+        return run_io_bench(dir, static_cast<size_t>(mb), 4ULL) ? 0 : 1;
     }
     if (std::strcmp(argv[1], "run") == 0) {
+        auto parse_u32_strict = [&](const char* s, const char* flag) -> uint32_t {
+            uint64_t v = 0;
+            parse_u64_strict(s, flag, v);
+            if (v > std::numeric_limits<uint32_t>::max()) {
+                fprintf(stderr, "Value out of uint32 range for %s: '%s'\n", flag, s);
+                std::exit(1);
+            }
+            return static_cast<uint32_t>(v);
+        };
+        auto parse_int_strict = [&](const char* s, const char* flag) -> int {
+            uint64_t v = 0;
+            parse_u64_strict(s, flag, v);
+            if (v > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+                fprintf(stderr, "Value out of int range for %s: '%s'\n", flag, s);
+                std::exit(1);
+            }
+            return static_cast<int>(v);
+        };
         CampaignOptions opt{};
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -596,14 +703,15 @@ int main(int argc, char** argv) {
             else if (arg == "--mode") opt.mode = next();
             else if (arg == "--work-dir") opt.work_dir = next();
             else if (arg == "--target-file") opt.target_file = next();
-            else if (arg == "--threads") opt.threads = static_cast<uint32_t>(std::strtoul(next(), nullptr, 10));
-            else if (arg == "--m0") opt.m0 = static_cast<uint32_t>(std::strtoul(next(), nullptr, 10));
-            else if (arg == "--max-tiles") opt.max_tiles = static_cast<uint32_t>(std::strtoul(next(), nullptr, 10));
-            else if (arg == "--shards") opt.num_shards = static_cast<uint32_t>(std::strtoul(next(), nullptr, 10));
-            else if (arg == "--stripe-cols") opt.stripe_cols = static_cast<uint64_t>(std::strtoull(next(), nullptr, 10));
-            else if (arg == "--comb-bits") opt.comb_bits = std::atoi(next());
+            else if (arg == "--threads") opt.threads = parse_u32_strict(next(), "--threads");
+            else if (arg == "--m0") opt.m0 = parse_u32_strict(next(), "--m0");
+            else if (arg == "--max-tiles") opt.max_tiles = parse_u32_strict(next(), "--max-tiles");
+            else if (arg == "--shards") opt.num_shards = parse_u32_strict(next(), "--shards");
+            else if (arg == "--stripe-cols") { uint64_t v = 0; parse_u64_strict(next(), "--stripe-cols", v); opt.stripe_cols = v; }
+            else if (arg == "--comb-bits") opt.comb_bits = parse_int_strict(next(), "--comb-bits");
             else if (arg == "--resume") opt.resume = true;
             else if (arg == "--dry-run") opt.dry_run = true;
+            else if (arg == "--quiet") opt.quiet = true;
             else { fprintf(stderr, "Unknown flag: %s\n", arg.c_str()); return 1; }
         }
         return cmd_run(opt);

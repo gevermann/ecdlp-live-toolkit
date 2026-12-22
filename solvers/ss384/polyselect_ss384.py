@@ -30,7 +30,9 @@ def _dot(u, v):
 
 def lll_reduce(basis, delta=Fraction(99, 100)):
     """Exact Lenstra-Lenstra-Lovasz reduction for modest dimensions (d <= 10)."""
-    B = [list(map(int, row)) for row in basis]
+    B = [list(map(int, row)) for row in basis if any(x != 0 for x in row)]
+    if len(B) <= 1:
+        return B
     n = len(B)
     m = len(B[0])
 
@@ -119,59 +121,58 @@ def fp2_eval_poly_zi(coeffs, m):
 
 # ---------------- Polynomial Builders ----------------
 def build_std_jl(d0, d1, c_const):
-    """StdJL(d0, d1) over Q[x]: f0(x) = x^{d0} - c_const (irred over F_p? root m = c^{1/d0} in F_{p^2}).
-
-    Uses f0(x) = (x^2 - c)^2 - d? Simpler & exact for d0=4: x^4 - c where c = r^2 is a non-square mod p,
-    wait: for d0=4 we want a root m in F_{p^2} (deg 2 over F_p!).
-    Pick small irreducible quadratic q(x) = x^2 - c (non-square c mod p), and define f0(x) = q(x) * r(x)
-    Wait: f0 MUST be irreducible over Q! So take f0(x) = x^4 + a*x^2 + b where b - ... has a quadratic factor mod p!
-    Scan tiny (a, b) where f0(x) = x^4 + a*x^2 + b has a root m in F_{p^2} (i.e. m^2 = (-a +- sqrt(a^2 - 4b))/2 in F_p)!
+    """StdJL(4, 3) over Q[x]: finds irreducible f0(x) = x^4 + c_const*x^2 + b with a root m in
+    F_{p^2} \\ F_p, then constructs a degree-3 primitive irreducible f1(x) vanishing at m via
+    exact 2D LLL on the x^2 + r^2 congruence lattice (||f1||_inf ~ p^(1/2) = 192b).
     """
     assert d0 == 4 and d1 == 3, "StdJL builder currently targets (4, 3)"
-    # Pick small monic degree-4 polynomial f0(x) = x^4 + a*x^2 + b that:
-    #   1) is irreducible over Q (e.g., Eisenstein or discriminant non-sq; verified below)
-    #   2) has a root m in F_{p^2} \ F_p (exact deg-2 irreducible factor mod p -> maps to F_{p^2}!)
     for b in range(2, 50):
         disc = c_const * c_const - 4 * b
-        if disc == 0 or math.isqrt(abs(disc)) ** 2 == abs(disc):
+        if disc == 0:
             continue
-        # Check if disc is a square in F_p -> y = (-a + sqrt(disc))/2 in F_p -> m = sqrt(y) in F_{p^2}!
+        if disc > 0 and math.isqrt(disc) ** 2 == disc:
+            continue  # reducible over Q as (x^2 - r1)(x^2 - r2)
+        sb = math.isqrt(b)
+        if sb * sb == b:
+            if any(s2 >= 0 and math.isqrt(s2) ** 2 == s2 for s2 in (2 * sb - c_const, -2 * sb - c_const)):
+                continue  # reducible over Q as (x^2 + s*x +/- sb)(x^2 - s*x +/- sb)
         if pow(disc % P, (P - 1) // 2, P) == 1:
             sd = pow(disc % P, (P + 1) // 4, P)
             for sgn in (1, -1):
                 y = ((-c_const + sgn * sd) * pow(2, -1, P)) % P
-                # Pick non-square y in F_p so m = sqrt(y) lies strictly in F_{p^2} \ F_p!
                 if pow(y, (P - 1) // 2, P) == P - 1:
                     m = fp2_sqrt_of_neg_int(y)
                     f0 = [b, 0, c_const, 0, 1]
                     assert fp2_eval_poly_q(f0, m) == (0, 0)
-                    # Build exact 4D lattice of f1(x) = u0 + u1*x + u2*x^2 + u3*x^3 in Z[x] with f1(m) == 0 in F_{p^2}!
-                    # Note: m = (0, r) => m^0=(1,0), m^1=(0,r), m^2=(-r^2,0), m^3=(0,-r^3)!
-                    # REAL part: u0 - r^2*u2 == 0 (mod p)
-                    # IMAG part: r*u1 - r^3*u3 == 0 (mod p) <=> u1 - r^2*u3 == 0 (mod p)!
-                    # Notice: m^2 = -r^2 mod p! That splits cleanly into TWO 2D lattices -> even better:
-                    # Wait: x^2 + r^2 == 0 (mod p) has coeff r^2 ~ p, giving dim=2 => ||u|| = sqrt(p) = 192b!
-                    r2 = (-m[1] * m[1]) % P  # m^2 == r2 in F_p!
-                    lat2 = [
-                        [P, 0],
-                        [(-r2) % P, 1],
-                    ]
-                    red = lll_reduce(lat2)
+                    r2 = (-m[1] * m[1]) % P
+                    red = lll_reduce([[P, 0], [(-r2) % P, 1]])
                     u0, u2 = red[0]
                     v0, v2 = red[1]
-                    # Pick f1 = (u0 + u2*x^2) + x*(v0 + v2*x^2), verified to vanish at m AND irreducibility-checked.
                     f1 = [u0, v0, u2, v2]
-                    assert fp2_eval_poly_q(f1, m) == (0, 0), "f1(m) != 0 in F_{p^2}"
+                    if f1[-1] < 0:
+                        f1 = [-c for c in f1]
+                    assert f1[-1] != 0 and math.gcd(*f1) == 1
+                    assert m[1] != 0 and fp2_eval_poly_q(f1, m) == (0, 0)
+                    # Certify irreducibility of f1 over Q via irreducibility mod a small prime q (deg 3 => no roots mod q).
+                    cert_q = None
+                    for q in (3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43):
+                        if f1[-1] % q == 0:
+                            continue
+                        if all(sum((c % q) * pow(xv, k, q) for k, c in enumerate(f1)) % q != 0 for xv in range(q)):
+                            cert_q = q
+                            break
+                    if cert_q is None:
+                        continue
                     return f0, f1, m
     raise RuntimeError("no StdJL(4,3) polynomial found")
 
 
-def build_tower_jl(d0, d1, d_const):
+def build_tower_jl(d0, d1, d_const=2):
     """TowerJL(d0, d1) over K_0 = Q[t]/(t^2 + 1) with d1 < d0 (ZERO trivial multiples of f0!).
 
-    f0(x) = x^{d0} - d_const (in Z[x], small O(1) coeffs) with a root m in F_{p^2}.
-    Finds f1(x) in Z[t][x] of degree d1 < d0 vanishing at m via exact 2*(d1+1)-dim LLL!
-    Minkowski bound: ||f1||_inf ~ p^(1 / (d1 + 1)) (128b for (3,2), 96b for (4,3))!
+    Uses an irreducible cubic x^3 + a*x + b (d0=3) or x^4 - c (d0=4) over Q with a root
+    m in F_{p^2} \\ F_p, then finds f1 in Z[t][x] of degree d1 < d0 vanishing at m via
+    exact 2*(d1+1)-dim LLL (||f1||_inf ~ p^(1 / (d1 + 1))).
     """
     assert d1 < d0
     # Find small (a0, a1) with m = (a0, a1) in F_{p^2} solving m^{d0} == d_const in F_{p^2},
@@ -243,7 +244,8 @@ def build_tower_jl(d0, d1, d_const):
                     qa = r
                     qb = (r * r + a_c) % P
                     disc = (qa * qa - 4 * qb) % P
-                    assert pow(disc, (P - 1) // 2, P) == P - 1
+                    if disc == 0 or pow(disc, (P - 1) // 2, P) != P - 1:
+                        continue
                     sd = pow((-disc) % P, (P + 1) // 4, P)
                     inv2 = pow(2, -1, P)
                     m = ((-qa * inv2) % P, (sd * inv2) % P)
@@ -323,7 +325,10 @@ def build_tower_jl(d0, d1, d_const):
     red = lll_reduce(lat)
     v = red[0]
     f1 = [(v[2 * k], v[2 * k + 1]) for k in range(d1 + 1)]
-    assert any(c != (0, 0) for c in f1)
+    assert f1[-1] != (0, 0), "TowerJL f1 dropped degree"
+    assert m[1] != 0, "common root m unexpectedly in F_p"
+    content_g = math.gcd(*[abs(x) for pair in f1 for x in pair])
+    assert content_g == 1, f"TowerJL f1 not primitive (Z-content={content_g})"
     assert fp2_eval_poly_zi(f1, m) == (0, 0), "TowerJL f1(m) != 0 in F_{p^2}"
     return f0, f1, m
 
@@ -378,8 +383,6 @@ def run_all(export_path=None):
     print(f"    Verified common root m in F_{{p^2}} \\ F_p: f0(m)=0, f1(m)=0  [EXACT]")
 
     print("\nALL SS-384 POLYNOMIAL PAIRS GENERATED & VERIFIED EXACTLY IN F_{p^2}!")
-    (void_ms, void_32, void_43) = (m_s, m_32, m_43)
-    del void_ms, void_32, void_43
 
 
 def main():

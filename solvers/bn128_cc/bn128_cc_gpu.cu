@@ -11,11 +11,13 @@
 //       https://github.com/juho-hanhimaki/bls12-184-campaign
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 #define CUDA_CHECK(call) do {                                                                 \
@@ -168,7 +170,8 @@ __global__ void k_strided_shoup(uint64_t* __restrict__ a, Prime62CC p,
                                 uint32_t L, int logL, uint64_t suffix, uint64_t num_hi,
                                 bool forward, uint64_t scale_mont) {
     extern __shared__ uint64_t smem[];
-    uint64_t* s_b1 = smem + L * TILE;
+    const uint32_t smem_stride = TILE + 1u; // +1 eliminates 2-way SMEM bank conflicts on uint64_t[16]
+    uint64_t* s_b1 = smem + L * smem_stride;
     uint64_t* s_bK_pow = s_b1 + TILE;
     const uint64_t lo_tile = static_cast<uint64_t>(blockIdx.x) * TILE;
     const uint64_t hi = static_cast<uint64_t>(blockIdx.y) + static_cast<uint64_t>(blockIdx.z) * gridDim.y;
@@ -205,7 +208,7 @@ __global__ void k_strided_shoup(uint64_t* __restrict__ a, Prime62CC p,
         for (uint32_t idx = tid; idx < L * TILE; idx += nthr) {
             const uint32_t r = idx >> 4, tc = idx & 15u;
             const uint64_t lo = lo_tile + tc;
-            smem[idx] = (lo < suffix) ? a[base + static_cast<uint64_t>(r) * suffix + lo] : 0ULL;
+            smem[r * smem_stride + tc] = (lo < suffix) ? a[base + static_cast<uint64_t>(r) * suffix + lo] : 0ULL;
         }
         build_tw();
         __syncthreads();
@@ -224,11 +227,11 @@ __global__ void k_strided_shoup(uint64_t* __restrict__ a, Prime62CC p,
             for (uint32_t k = 0; k < K; ++k) {
                 const uint32_t j = (logK > 0) ? bitrev(k, logK) : 0u;
                 const uint32_t r = r0 + (j << 4);
-                smem[(r << 4) + t] = mont_mul_lazy(a[base + static_cast<uint64_t>(r) * suffix + lo], cur, p);
+                smem[r * smem_stride + t] = mont_mul_lazy(a[base + static_cast<uint64_t>(r) * suffix + lo], cur, p);
                 if (k + 1u < K) cur = mont_mul_lazy(cur, b1, p);
             }
         } else {
-            for (uint32_t idx = tid; idx < L * TILE; idx += nthr) smem[idx] = 0ULL;
+            for (uint32_t r = r0; r < L; r += (nthr >> 4)) smem[r * smem_stride + t] = 0ULL;
         }
         __syncthreads();
     }
@@ -239,9 +242,9 @@ __global__ void k_strided_shoup(uint64_t* __restrict__ a, Prime62CC p,
             for (uint32_t pidx = tid; pidx < halfL * TILE; pidx += nthr) {
                 const uint32_t tc = pidx & 15u, bf = pidx >> 4;
                 const uint32_t j = bf & (mh - 1u), i0 = (bf >> sh) * m + j, i1 = i0 + mh;
-                const uint64_t u = smem[i0 * TILE + tc], v = smem[i1 * TILE + tc];
-                smem[i0 * TILE + tc] = add_lazy(u, v, p);
-                smem[i1 * TILE + tc] = shoup_mul_lazy(sub_lazy(u, v, p), rs[mh + j], rsh[mh + j], p);
+                const uint64_t u = smem[i0 * smem_stride + tc], v = smem[i1 * smem_stride + tc];
+                smem[i0 * smem_stride + tc] = add_lazy(u, v, p);
+                smem[i1 * smem_stride + tc] = shoup_mul_lazy(sub_lazy(u, v, p), rs[mh + j], rsh[mh + j], p);
             }
             __syncthreads();
         }
@@ -252,10 +255,10 @@ __global__ void k_strided_shoup(uint64_t* __restrict__ a, Prime62CC p,
             for (uint32_t pidx = tid; pidx < halfL * TILE; pidx += nthr) {
                 const uint32_t tc = pidx & 15u, bf = pidx >> 4;
                 const uint32_t j = bf & (mh - 1u), i0 = (bf >> sh) * m + j, i1 = i0 + mh;
-                const uint64_t u = smem[i0 * TILE + tc];
-                const uint64_t v = shoup_mul_lazy(smem[i1 * TILE + tc], rs[mh + j], rsh[mh + j], p);
-                smem[i0 * TILE + tc] = add_lazy(u, v, p);
-                smem[i1 * TILE + tc] = sub_lazy(u, v, p);
+                const uint64_t u = smem[i0 * smem_stride + tc];
+                const uint64_t v = shoup_mul_lazy(smem[i1 * smem_stride + tc], rs[mh + j], rsh[mh + j], p);
+                smem[i0 * smem_stride + tc] = add_lazy(u, v, p);
+                smem[i1 * smem_stride + tc] = sub_lazy(u, v, p);
             }
             __syncthreads();
         }
@@ -273,7 +276,7 @@ __global__ void k_strided_shoup(uint64_t* __restrict__ a, Prime62CC p,
             for (uint32_t k = 0; k < K; ++k) {
                 const uint32_t j = (logK > 0) ? bitrev(k, logK) : 0u;
                 const uint32_t r = r0 + (j << 4);
-                a[base + static_cast<uint64_t>(r) * suffix + lo] = mont_mul_lazy(smem[(r << 4) + t], cur, p);
+                a[base + static_cast<uint64_t>(r) * suffix + lo] = mont_mul_lazy(smem[r * smem_stride + t], cur, p);
                 if (k + 1u < K) cur = mont_mul_lazy(cur, b1, p);
             }
         }
@@ -282,7 +285,7 @@ __global__ void k_strided_shoup(uint64_t* __restrict__ a, Prime62CC p,
             const uint32_t r = idx >> 4, tc = idx & 15u;
             const uint64_t lo = lo_tile + tc;
             if (lo < suffix) {
-                uint64_t v = smem[idx];
+                uint64_t v = smem[r * smem_stride + tc];
                 if (scale_mont != 0ULL) v = reduce1q(mont_mul_lazy(v, scale_mont, p), p);
                 a[base + static_cast<uint64_t>(r) * suffix + lo] = v;
             }
@@ -311,14 +314,45 @@ struct PlanCC {
         return {a, b, k - a - b};
     }
 
+    PlanCC() = default;
+    PlanCC(const PlanCC&) = delete;
+    PlanCC& operator=(const PlanCC&) = delete;
+
     void init(int k, Prime62CC prime) {
+        destroy();
+        if (k < 1 || k > 25) {
+            fprintf(stderr, "PlanCC::init supports 1 <= k <= 25 (got %d)\n", k);
+            std::exit(1);
+        }
+        int max_optin = 48 * 1024;
+        CUDA_CHECK(cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
         logN = k; N = 1ULL << k; p = prime; axes = split(k);
+        auto smem_for_L = [](uint32_t L) -> uint32_t {
+            return static_cast<uint32_t>((L * (TILE + 1u) + 5u * TILE) * 8u);
+        };
+        while (true) {
+            bool split_any = false;
+            for (size_t i = 0; i < axes.size(); ++i) {
+                if (smem_for_L(1u << axes[i]) > static_cast<uint32_t>(max_optin) && axes[i] >= 8) {
+                    const int a0 = axes[i] - 4;
+                    axes[i] = 4;
+                    axes.insert(axes.begin() + static_cast<std::ptrdiff_t>(i) + 1, a0);
+                    split_any = true;
+                    break;
+                }
+            }
+            if (!split_any) break;
+        }
         inv_n_mont = to_mont(powmod_host(N % p.q, p.q - 2ULL, p.q), p);
         uint32_t max_smem = 0;
         uint64_t suf = N;
         for (size_t i = 0; i < axes.size(); ++i) {
             const uint32_t L = 1u << axes[i];
             suf >>= axes[i];
+            if (suf > 1ULL && axes[i] < 4) {
+                fprintf(stderr, "PlanCC::init requires strided axis logL >= 4 (got %d)\n", axes[i]);
+                std::exit(1);
+            }
             const int log_suf = (suf > 1ULL) ? __builtin_ctzll(suf) : 0;
             const int lp = axes[i] + log_suf;
             const uint64_t wf_s = powmod_host(p.w_2_25, 1ULL << (25 - lp), p.q);
@@ -326,7 +360,7 @@ struct PlanCC {
             uint64_t *dtf = nullptr, *dti = nullptr;
             int limbs = 0;
             if (suf > 1ULL) {
-                max_smem = std::max(max_smem, static_cast<uint32_t>((L * TILE + 5u * TILE) * 8u));
+                max_smem = std::max(max_smem, smem_for_L(L));
                 limbs = (log_suf + 7) / 8;
                 auto mk_tab = [&](uint64_t w_std) {
                     std::vector<uint64_t> tab(limbs * 256, p.one_mont);
@@ -387,7 +421,7 @@ struct PlanCC {
             const uint32_t gy = static_cast<uint32_t>((hi + gx - 1ULL) / gx);
             k_row_shoup<<<dim3(gx, gy), 128u, L * 8u>>>(d_a, p, rs, rsh, L, hi, fwd, sc);
         } else {
-            const uint32_t smem = (L * TILE + 5u * TILE) * 8u;
+            const uint32_t smem = (L * (TILE + 1u) + 5u * TILE) * 8u;
             const uint32_t gx = static_cast<uint32_t>((suf + TILE - 1ULL) / TILE);
             const uint32_t gy = static_cast<uint32_t>(std::min<uint64_t>(hi, 65535ULL));
             const uint32_t gz = static_cast<uint32_t>((hi + gy - 1ULL) / gy);
@@ -409,12 +443,15 @@ struct PlanCC {
             suf <<= axes[i];
         }
     }
-    void destroy() {
+    ~PlanCC() { destroy(); }
+    void destroy() noexcept {
         for (size_t i = 0; i < axes.size(); ++i) {
-            cudaFree(d_rf[i]); cudaFree(d_rf_s[i]); cudaFree(d_ri[i]); cudaFree(d_ri_s[i]);
-            if (d_twf[i]) cudaFree(d_twf[i]);
-            if (d_twi[i]) cudaFree(d_twi[i]);
+            (void)cudaFree(d_rf[i]); (void)cudaFree(d_rf_s[i]);
+            (void)cudaFree(d_ri[i]); (void)cudaFree(d_ri_s[i]);
+            if (d_twf[i]) (void)cudaFree(d_twf[i]);
+            if (d_twi[i]) (void)cudaFree(d_twi[i]);
         }
+        axes.clear();
         d_rf.clear(); d_rf_s.clear(); d_ri.clear(); d_ri_s.clear();
         d_twf.clear(); d_twi.clear(); tw_limbs.clear();
     }
@@ -448,6 +485,7 @@ int main() {
         CUDA_CHECK(cudaMemcpy(db, hmb.data(), N * 8, cudaMemcpyHostToDevice));
         plan.forward(da); plan.forward(db);
         k_pointwise_mul<<<static_cast<uint32_t>((N + 255) / 256), 256>>>(da, db, N, p);
+        CUDA_CHECK(cudaGetLastError());
         plan.inverse(da);
         CUDA_CHECK(cudaMemcpy(ho.data(), da, N * 8, cudaMemcpyDeviceToHost));
         for (int t = 0; t < 16; ++t) {
@@ -462,21 +500,41 @@ int main() {
                 return 1;
             }
         }
-        cudaFree(db); cudaFree(da); plan.destroy();
+        CUDA_CHECK(cudaFree(db)); CUDA_CHECK(cudaFree(da)); plan.destroy();
         printf("  [ok] BN128_PRIMES62[%d] (q=%#llx) k=16 cyclic conv exact\n", pi, (unsigned long long)p.q);
     }
 
-    // 2. Benchmark real production inner NTT sizes P = 2^20 and P = 2^25 (256 MiB/prime -> <10 GB VRAM!)
+    // 2. Non-zero correctness verification + benchmark at P = 2^20, 2^24, 2^25 (256 MiB/prime!)
     for (int k : {20, 24, 25}) {
         const uint64_t N = 1ULL << k;
         const Prime62CC p = PRIMES_RAW[0];
         PlanCC plan; plan.init(k, p);
         uint64_t *da, *db;
         CUDA_CHECK(cudaMalloc(&da, N * 8)); CUDA_CHECK(cudaMalloc(&db, N * 8));
-        CUDA_CHECK(cudaMemset(da, 0, N * 8)); CUDA_CHECK(cudaMemset(db, 0, N * 8));
+        std::vector<uint64_t> ha_sparse(N, 0ULL), hb_sparse(N, 0ULL), ho(N);
+        for (int i = 0; i < 8; ++i) {
+            ha_sparse[(static_cast<uint64_t>(i) * 131071ULL) & (N - 1ULL)] = to_mont(rng() % p.q, p);
+            hb_sparse[i] = to_mont(rng() % p.q, p);
+        }
+        CUDA_CHECK(cudaMemcpy(da, ha_sparse.data(), N * 8, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(db, hb_sparse.data(), N * 8, cudaMemcpyHostToDevice));
         plan.forward(da); plan.forward(db);
         k_pointwise_mul<<<static_cast<uint32_t>((N + 255) / 256), 256>>>(da, db, N, p);
+        CUDA_CHECK(cudaGetLastError());
         plan.inverse(da);
+        CUDA_CHECK(cudaMemcpy(ho.data(), da, N * 8, cudaMemcpyDeviceToHost));
+        for (int i = 0; i < 8; ++i) {
+            const uint64_t base_i = (static_cast<uint64_t>(i) * 131071ULL) & (N - 1ULL);
+            const uint64_t av = from_mont(ha_sparse[base_i], p);
+            for (int j = 0; j < 8; ++j) {
+                const uint64_t idx = (base_i + j) & (N - 1ULL);
+                const uint64_t ref = mulmod_host(av, from_mont(hb_sparse[j], p), p.q);
+                if (from_mont(ho[idx], p) != ref) {
+                    fprintf(stderr, "FAIL: k=%d non-zero conv mismatch at idx=%llu\n", k, (unsigned long long)idx);
+                    return 1;
+                }
+            }
+        }
         CUDA_CHECK(cudaDeviceSynchronize());
 
         cudaEvent_t e0, e1; CUDA_CHECK(cudaEventCreate(&e0)); CUDA_CHECK(cudaEventCreate(&e1));
@@ -485,16 +543,17 @@ int main() {
         for (int it = 0; it < ITERS; ++it) {
             plan.forward(da); plan.forward(db);
             k_pointwise_mul<<<static_cast<uint32_t>((N + 255) / 256), 256>>>(da, db, N, p);
+            CUDA_CHECK(cudaGetLastError());
             plan.inverse(da);
         }
         CUDA_CHECK(cudaEventRecord(e1));
         CUDA_CHECK(cudaEventSynchronize(e1));
         float ms = 0; CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
         ms /= ITERS;
-        printf("  BENCH P=2^%d (%.1f MiB/buf, full conv fwd+fwd+pw+inv): %.2f ms (%.2e conv/s, %.1f G elem/s)\n",
+        printf("  BENCH P=2^%d (%.1f MiB/buf, full conv fwd+fwd+pw+inv, verified): %.2f ms (%.2e conv/s, %.1f G elem/s)\n",
                k, N * 8.0 / (1024.0 * 1024.0), ms, 1e3 / ms, (3.0 * N / (ms * 1e-3)) / 1e9);
-        cudaEventDestroy(e1); cudaEventDestroy(e0);
-        cudaFree(db); cudaFree(da); plan.destroy();
+        CUDA_CHECK(cudaEventDestroy(e1)); CUDA_CHECK(cudaEventDestroy(e0));
+        CUDA_CHECK(cudaFree(db)); CUDA_CHECK(cudaFree(da)); plan.destroy();
     }
     printf("ALL BN-128 CYCLIC-CORRELATION GPU INNER-NTT TESTS PASSED\n");
     return 0;
