@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -49,6 +50,18 @@ inline const char* io_backend_name() noexcept {
 #else
     return "POSIX pread/pwrite fallback";
 #endif
+}
+
+// Process-wide atomic disk I/O byte telemetry (reset per tile or benchmark).
+struct IOStats {
+    std::atomic<uint64_t> read_bytes{0};
+    std::atomic<uint64_t> write_bytes{0};
+    void reset() noexcept { read_bytes.store(0); write_bytes.store(0); }
+    uint64_t total_bytes() const noexcept { return read_bytes.load() + write_bytes.load(); }
+};
+inline IOStats& global_io_stats() noexcept {
+    static IOStats st{};
+    return st;
 }
 
 // 4 KiB-aligned buffer suitable for O_DIRECT NVMe RAID-0 transfers.
@@ -170,6 +183,7 @@ public:
             }
             done += static_cast<size_t>(w);
         }
+        global_io_stats().write_bytes.fetch_add(len, std::memory_order_relaxed);
         return true;
     }
 
@@ -192,6 +206,7 @@ public:
             }
             done += static_cast<size_t>(r);
         }
+        global_io_stats().read_bytes.fetch_add(len, std::memory_order_relaxed);
         return true;
     }
 
@@ -228,6 +243,8 @@ private:
             if (res != static_cast<int>(expected)) return false;
             --inflight;
         }
+        if (is_read) global_io_stats().read_bytes.fetch_add(len, std::memory_order_relaxed);
+        else         global_io_stats().write_bytes.fetch_add(len, std::memory_order_relaxed);
         return true;
     }
     struct io_uring ring_{};

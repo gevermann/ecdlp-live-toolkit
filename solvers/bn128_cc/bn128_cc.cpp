@@ -391,6 +391,97 @@ static int cmd_selftest() {
                p4_0.avg_bits_per_entry);
     }
 
+    // 11. Fused Phase 1+2 / lock-free O_DIRECT Phase 3 / fused Phase 4 (IDFT_{n1}+IDFT12+CRT+GCS)
+    //     Measures exact disk I/O byte reduction vs unfused path AND verifies 10-byte staging + EXACT a!
+    {
+        // Verify exact 10-byte staging round-trip for num_shards = 256 & 4096.
+        for (uint32_t ns : {256u, 4096u}) {
+            CHECK(can_use_10b_stage(ns), "can_use_10b_stage true for pow2 >= 256");
+            for (int t = 0; t < 256; ++t) {
+                const Hash87 h = hash_fp128_87(U128{rng(), rng()});
+                const uint32_t sh = h87_shard(h, ns);
+                const Hash87 h2 = unpack_h87_10(pack_h87_10(h), sh, ns);
+                CHECK(h2 == h, "10-byte implicit-shard Hash87 round-trip exact");
+            }
+        }
+
+        const std::string sdir = "/tmp/bn128_cc_selftest_fused";
+        const std::string scratch = sdir + "/scratch";
+        const std::string tiles = sdir + "/tiles_gcs87";
+        ensure_dir(sdir); ensure_dir(scratch); ensure_dir(tiles);
+
+        const SplitPreset& pr = PRESET_BN128_TEST;
+        const uint64_t d_ord = pr.d_ord(), n1 = pr.n1(), n2 = pr.n2;
+        const U128 omega = find_bn128_omega(modr, d_ord);
+        const U128 p_mr = modr.reduce(ctx.fp.m);
+        const U128 al0{10001ULL, 1ULL}, al1{20002ULL, 2ULL}, be0{40004ULL, 4ULL};
+        const U128 h = modr.mul_std(modr.pow_std(omega, U128{4321ULL, 0}), modr.pow_std(p_mr, U128{5ULL, 0}));
+        const U128 a_true = modr.mul_std(
+            modr.sub(modr.mul_std(h, al1), al0),
+            modr.inv_std(modr.sub(modr.mul_std(be0, modr.pow_std(omega, U128{1234ULL, 0})),
+                                  modr.mul_std(h, modr.mul_std(be0, modr.pow_std(omega, U128{56789ULL, 0}))))));
+        const Fp12 z = ctx.pow12(g, a_true);
+        SignedComb128 combZ; combZ.build(ctx, modr, z, 10);
+        std::vector<PrimeSpec> primes(BN128_PRIMES50.begin(), BN128_PRIMES50.end());
+        std::vector<PrimeCorrPlan> plans(primes.size());
+        std::vector<uint64_t> qv;
+        for (size_t s = 0; s < primes.size(); ++s) { plans[s].init(primes[s], pr); qv.push_back(primes[s].q); }
+        ExplicitCRT128 crt; crt.init(ctx.fp, qv, true);
+
+        StreamConfig scfg{};
+        scfg.work_dir = sdir; scfg.nthreads = 4; scfg.num_shards = 16;
+        scfg.stripe_cols = 16; scfg.comb_bits = 10; scfg.use_direct = false; scfg.quiet = true;
+
+        // Measure OLD unfused disk I/O bytes on tile 0
+        global_io_stats().reset();
+        stream_eval_tile_all_primes(ctx, modr, combG, combZ, plans, omega, al0, be0, scratch, scfg);
+        const Phase4Result old_p4 = stream_phase4_crt_and_gcs87(
+            ctx, modr, crt, g, z, omega, d_ord, n1, n2, al0, be0, 0u, 0u, scratch, tiles, scfg);
+        const uint64_t old_bytes = global_io_stats().total_bytes();
+        (void)old_p4;
+        for (uint32_t sh = 0; sh < scfg.num_shards; ++sh) ::unlink(gcs_shard_path(tiles, 0, sh).c_str());
+
+        // Measure NEW fused disk I/O bytes on tile 0 + tile 1 + hit-tile recompute + BSGS exact a!
+        global_io_stats().reset();
+        stream_eval_fused_tile_all_primes(ctx, modr, combG, combZ, plans, omega, al0, be0, scratch, scfg);
+        const Phase4Result p4_0 = stream_phase4_fused_idft_crt_gcs87(
+            ctx, modr, plans, crt, g, z, omega, al0, be0, 0u, 0u, scratch, tiles, scfg);
+        const uint64_t new_bytes = global_io_stats().total_bytes();
+        CHECK(new_bytes * 2ULL < old_bytes + (old_bytes / 10ULL), "fused pipeline cuts disk I/O by ~2x!");
+
+        stream_eval_fused_tile_all_primes(ctx, modr, combG, combZ, plans, omega, al1, be0, scratch, scfg);
+        const Phase4Result p4_1 = stream_phase4_fused_idft_crt_gcs87(
+            ctx, modr, plans, crt, g, z, omega, al1, be0, 1u, 1u, scratch, tiles, scfg);
+        CHECK(!p4_1.hits.empty(), "fused two-pointer merge-join detected planted collision");
+        bool recovered = false;
+        for (const StreamHit& hit : p4_1.hits) {
+            const auto j1s = stream_find_indices_for_hash_fused(
+                ctx, modr, combG, combZ, plans, crt, omega, al0, be0, hit.hash, scratch, scfg);
+            const auto j2s = stream_find_indices_for_hash_fused(
+                ctx, modr, combG, combZ, plans, crt, omega, al1, be0, hit.hash, scratch, scfg);
+            for (uint64_t j1 : j1s) {
+                for (uint64_t j2 : j2s) {
+                    const BSGSResult128 br = run_comb_frob_bsgs128(
+                        ctx, modr, combG, combZ, g, z, omega, d_ord, p_mr, al0, be0, j1, al1, be0, j2);
+                    if (br.found && br.secret_a == a_true) recovered = true;
+                }
+            }
+        }
+        CHECK(recovered, "fused Phase 1-4 streaming recovered EXACT secret a!");
+        for (uint32_t t_i = 0; t_i < 2u; ++t_i) {
+            for (uint32_t sh = 0; sh < scfg.num_shards; ++sh) ::unlink(gcs_shard_path(tiles, t_i, sh).c_str());
+            ::rmdir(gcs_tile_subdir(tiles, t_i).c_str());
+        }
+        ::rmdir((scratch + "/stage").c_str());
+        ::rmdir(scratch.c_str());
+        ::rmdir(tiles.c_str());
+        ::rmdir(sdir.c_str());
+        printf("  [ok] FUSED Phase 1-4 (lock-free O_DIRECT, 10B stage exact): I/O %.2f MB -> %.2f MB (%.2fx less!), EXACT a recovered!\n",
+               old_bytes / 1e6, new_bytes / 1e6,
+               new_bytes > 0 ? (static_cast<double>(old_bytes) / static_cast<double>(new_bytes)) : 0.0);
+        (void)p4_0;
+    }
+
     if (g_fails != 0) {
         fprintf(stderr, "FAILED: %d check(s)\n", g_fails);
         return 1;
