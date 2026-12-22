@@ -38,6 +38,10 @@ make -C solvers/bwc_gfr gpu SM=120      # CUDA binaries (SM=89 Ada, SM=120 Black
   - `n=262,144, deg=24` (`6.29M nnz`): `scalar krylov` **`32.595 Gnz/s`** | `warp spmv` `10.246` | **`batch4 spmv` `78.873 eff-Gnz/s`** (`6.6×` higher vs `bwc_gfr` `U128` single-lane Krylov at `n=65k`)
   - On uniform `deg=24` rows, `scalar` beat `warp` by `3.2×` (warp lanes sit mostly idle on short bucket lists), confirming density-split (scalar for sparse rows, warp/CTA only for dense rows).
   - Projected `3n` SpMVs @ `78.9 eff-Gnz/s` (`deg=40`): `250k` → **`~1.6 min`**, `500k` → **`~6.3 min`**, `1M` → **`~25.4 min`**.
+- **`bwc_u384` (`U384`, `ss-384 N`, `+2SM`):** `selftest` PASS (`63x(61+2SM)` scalar/batch4 + `dot(513)` exact parity + Wiedemann nullspace mod `N`):
+  - `n=65,536, deg=24` (`1.57M nnz`): `scalar krylov` `14.542 Gnz/s` | `scalar spmv` `36.525 Gnz/s` | **`batch4 spmv` `40.293 eff-Gnz/s`**
+  - `n=262,144, deg=24` (`6.29M nnz`): `scalar krylov` **`27.718 Gnz/s`** | `scalar spmv` **`42.949 Gnz/s`** | **`batch4 spmv` `44.452 eff-Gnz/s`** (`3.7×` faster than `bwc_gfr` `U128` at `n=65k`)
+  - *Note:* Synthetic uniform `deg=24` benchmarks are friendlier than real skewed post-merge matrices; expect ~`1.5×–3×` slowdown on real workloads without density-split dispatch.
 
 ## License Audit & Clean-Room Acknowledgments
 
