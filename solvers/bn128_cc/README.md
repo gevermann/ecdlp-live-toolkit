@@ -10,7 +10,7 @@ Clean-room MIT implementation of the **multiplicative-shift cyclic-correlation G
 4. **Two deterministic CRT prime sets** (both strictly above `d * (p - 1)^2 ≈ 2^294.25` — **25% fewer primes than `bls12-184`** because `bn-128` `p` is 128-bit!):
    - **CPU:** `6 × < 2^50` Harvey-lazy primes (`log2(prod) = 299.92`, `4q < 2^52`, fused 50-bit packer `6.25 B/elem`).
    - **GPU (`bn128_cc_gpu.cu`):** `5 × < 2^62` primes (`log2(prod) = 310.00`, `P = 2^25` = `256 MiB`/prime — `< 10 GB` VRAM!).
-5. **1-slot rolling Zig-Zag `P_∞` + `Option-A` + `GCS-87b` / `FrozenShard10` planner** fitting **`bn-128` on a single `138 TB` local-NVMe node (`136.6 TB` peak, `M0 = 9`, `E[M] = 14.22`, zero remote upload bottleneck)**.
+5. **1-slot rolling Zig-Zag `P_∞` + `Option-A` + `GCS-87b` / `FrozenShard10` planner** fitting **`bn-128` on a single `138 TB` local-NVMe node (`136.6 TB` peak, `M0 = 9`, `E[M] = 13.61`, zero remote upload bottleneck)**.
 
 ## Credits
 - **Juho Hanhimäki** — Multiplicative-shift cyclic correlation, ≤14-mul Kummer $\sigma^2$-eigenbasis conversion (Prop. 3.3), zero-cost `R_M^{-2}` cancellation, signed-digit free-inversion comb (Lemma 3.8), Comb-Powered Frobenius Direct Torsor-BSGS (Lemma 3.9), 50-bit Harvey-lazy packing, and Zig-Zag `P_∞` / Option-A scheduling (`MIT License`):
@@ -41,13 +41,13 @@ make -C solvers/bn128_cc gpu SM=80
 
 | Schedule / Storage Mode | `M0` | `E[M]` | `E[F]` | Eff. Work | Peak NVMe |
 |---|---:|---:|---:|---:|---:|
-| `Option-A + FrozenShard10 (1p)` | `5` | `19.15` | `20.15` | `25.08 T` | `130.9 TB` |
-| `Option-A + GCS-87b (i7ie,120)` | `6` | `17.12` | `18.12` | `25.03 T` | `112.9 TB` |
-| **`Option-A + GCS-87b (138TB!)`** | **`9`** | **`14.22`** | **`15.22`** | **`21.23 T`** | **`136.6 TB`** |
-| `2-Vtx + GCS-87b (138TB!)` | `5` | `19.15` | `20.15` | `27.70 T` | `137.7 TB` |
-| `2-Vtx + GCS-56b (2-pass)` | `12` | `13.21` | `14.21` | `34.58 T` | `132.2 TB` |
-| `2-Vtx + FrozenShard10` | `12` | `13.21` | `14.21` | `17.29 T` | `255.3 TB` |
-| `Option-A + FrozenShard10 (inf)` | `20` | `12.66` | `13.66` | `16.58 T` | `327.3 TB` |
+| `Option-A + FrozenShard10 (1p)` | `5` | `18.11` | `32.33` | `23.71 T` | `130.9 TB` |
+| `Option-A + GCS-87b (i7ie,120)` | `6` | `16.27` | `27.77` | `23.92 T` | `112.9 TB` |
+| **`Option-A + GCS-87b (138TB!)`** | **`9`** | **`13.61`** | **`20.15`** | **`20.44 T`** | **`136.6 TB`** |
+| `2-Vtx + GCS-87b (138TB!)` | `5` | `18.11` | `32.33` | `26.32 T` | `137.7 TB` |
+| `2-Vtx + GCS-56b (2-pass)` | `12` | `12.67` | `16.57` | `33.18 T` | `132.2 TB` |
+| `2-Vtx + FrozenShard10` | `12` | `12.67` | `16.57` | `16.59 T` | `255.3 TB` |
+| `Option-A + FrozenShard10 (inf)` | `20` | `12.16` | `13.53` | `15.92 T` | `327.3 TB` |
 
 *Note: `bn-128` has `p / r = 1.0000`, so `L = 1` remains heuristic (synthetic `k = 2` BN-like audits and our toy BN checks matched uniform random collision rates).*
 
@@ -65,14 +65,14 @@ make -C solvers/bn128_cc gpu SM=80
 
 New campaign modules in `solvers/bn128_cc/`:
 - `bn128_cc_simd.hpp`: AVX-512 **IFMA52** (`vpmadd52huq`/`vpmadd52luq`) 8-lane 50-bit Harvey-lazy Shoup butterflies (`4q < 2^52`) with bit-exact scalar fallback on ARM64/non-IFMA hosts.
-- `bn128_cc_io.hpp`: `io_uring` + `O_DIRECT` (auto-detected via `pkg-config liburing` on Linux, POSIX `pread`/`pwrite` fallback elsewhere), `GCS-87b` Golomb-Rice codec (FNV-1a checksummed buckets), `FrozenShard10` (`39b` hash + `41b` index), and atomic `campaign_state.json` checkpoints.
+- `bn128_cc_io.hpp`: `io_uring` + `O_DIRECT` (auto-detected via `pkg-config liburing` on Linux, POSIX `pread`/`pwrite` fallback elsewhere; `io_uring` is enabled only on large Phase 3 striped files), `GCS-87b` Golomb-Rice codec (whole-header+payload FNV-1a-seeded 64-bit word-wide integrity checksums), `FrozenShard10` (`39b` hash + `41b` index), and atomic `campaign_state.json` checkpoints.
 - `bn128_cc_campaign.hpp`: multi-threaded per-prime tile evaluator, disk-backed Option-A scratch files, single-pass `GCS-87b` hit-tile recompute, `--resume` crash recovery, and `--dry-run` preflight.
-- `bn128_cc_stream.hpp`: Out-of-core **fused Phase 1–4 Consume-and-Replace Option-A** streaming engine (peak = `7 × 8.18 TB = 57.3 TB` during Phases 1–3 + `M0 × 7.90 TB` frozen `GCS-87b` tiles — strictly inside `136.6 TB` at `M0 = 9`, `112.9 TB` at `M0 = 6`):
+- `bn128_cc_stream.hpp`: Out-of-core **fused Phase 1–4 Consume-and-Replace Option-A** streaming engine (peak = `7 × 8.18 TB = 57.3 TB` during Phases 1–3 + `M0 × 7.90 TB` frozen `GCS-87b` tiles — strictly inside `136.6 TB` at `M0 = 9`, `112.9 TB` at `M0 = 6`; streamed tiles past `M0` are merge-joined and discarded without persisting `.g87` shards):
   - **Fused Phase 1+2:** Generates `A_hat` / `B_hat` directly in one `j`-striped pass with zero-heap `DFTWorkspace` (**eliminates Phase 2 disk reads/writes**).
   - **Lock-free Phase 3:** Per-thread `DirectStripeFile` (`O_DIRECT` + `io_uring`, `4 KiB`-aligned rows: `+0.0018%` on `bn-128`), **zero `io_mu` mutex**, writes `S_slot` directly (**eliminates separate `IDFT_{n1}` pass**).
-  - **Fused Phase 4:** Streams `S_slot` directly across all 6 primes & 12 channels, runs `IDFT_{n1} + IDFT12 + Explicit-CRT + zero-sentinel + Hash87` in RAM (**eliminates `out_s` pass**), stages compact **`10 B/rec`** records when `num_shards` is pow2 ≥ 256 (`4096` shards ≈ `3.8 GB`/shard RAM on `bn-128`), runs two-pointer sorted merge-join, recomputes only colliding tiles on hit, and evicts past `M0`.
+  - **Fused Phase 4:** Streams `S_slot` directly across all 6 primes & 12 channels, runs `IDFT_{n1} + IDFT12 + Explicit-CRT + zero-sentinel + Hash87` in RAM (**eliminates `out_s` pass**), stages compact **`10 B/rec`** records via short-lived `O_APPEND` writes (never holding `4,096` FDs open) when `num_shards` is pow2 in `[256, 2^23]` (`4096` shards ≈ **`8.3–12.2 GB`/shard** RAM when unpacked + sorted + joined on `bn-128`), runs two-pointer sorted merge-join, recomputes only colliding tiles on hit (multi-threaded), and skips persisting tiles past `M0`.
   - **Measured on `PRESET_BN128_TEST` (`102,120` elems, `use_direct=false` apples-to-apples):** disk I/O **`61.13 MB → 28.01 MB` (`2.18×` less!)**, tile wall time **`1.23 s → 0.32 s` (`3.84×` faster!)**, exact `a` recovered!
-  - **Projected full `bn-128` (`Option-A + GCS-87b, M0 = 9, E[M] = 14.22`, Azure `L160iaos_v5` `~$5.36/hr` Spot):** `~340–365 TB/tile` → **`~31 hrs` (`~$166`) at `43.5 GB/s`** or **`~16–20 hrs` (`~$86–$107`) at `70–85 GB/s`** sustained!
+  - **Projected full `bn-128` (`Option-A + GCS-87b, M0 = 9, E[M] = 13.61`, Azure `L160iaos_v5` `~$5.36/hr` Spot):** **`~399.8 TB/tile`** (10 B staging) → **`~35 hrs` (`~$186`) at `43.5 GB/s`** or **`~18–21 hrs` (`~$95–$115`) at `70–85 GB/s`** sustained!
 - `scripts/setup_nvme_raid.sh` (dry-run by default; `--apply` formats `mdadm` RAID-0 + XFS `reflink=0,rmapbt=0`) and `scripts/run_bn128_campaign.sh` (runs `selftest`, `bench`, disk E2E, `test-stream`, `io_bench`, and `--dry-run`).
 
 ```bash
@@ -115,8 +115,8 @@ All host selftests (`Mod128`, `F_{p^12}`, Kummer `≤14`-mul primal/dual trace `
 
 ### Extrapolation vs Measurement Note (Inner-NTT GPU ALU Only)
 
-- **Projected from measured `10.16 ms` (`8× A100`, linear scaling, no `REG-256`):** `12 * 5 * 8,510 = 510,600` `P = 2^25` convs/tile → **`~10.8 min/tile`**. At `E[M] = 12.66`–`14.22` tiles, that is **`~2.3–2.6 hrs`** of inner-NTT GPU ALU (excluding tile-generation/comb, host I/O, and outer `n1/n2` steps).
-- **Projected with `REG-256` port (`unmeasured` in `bn128_cc_gpu.cu`):** `~6.8 min/tile` → **`~1.4–1.6 hrs`** inner-NTT GPU ALU across `8× A100`.
+- **Projected from measured `10.16 ms` (`8× A100`, linear scaling, no `REG-256`):** `12 * 5 * 8,510 = 510,600` `P = 2^25` convs/tile → **`~10.8 min/tile`**. At `E[M] = 12.16`–`13.61` tiles, that is **`~2.2–2.5 hrs`** of inner-NTT GPU ALU (excluding tile-generation/comb, host I/O, and outer `n1/n2` steps).
+- **Projected with `REG-256` port (`unmeasured` in `bn128_cc_gpu.cu`):** `~6.8 min/tile` → **`~1.4–1.5 hrs`** inner-NTT GPU ALU across `8× A100`.
 
 ## Comparison vs Prior `solvers/bn128/` (Botrel Rational-Series)
 

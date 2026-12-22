@@ -12,10 +12,10 @@ Clean-room MIT algebraic foundation and empirical 6D norm sampler for the unbrok
 
 ## Verified Results (`python3 solvers/mnt6_159/mnt6_159_algebra.py all`)
 - Curve membership, `R * G == O`, Tate pairing bilinearity in `F_{p^6}^*`, Frobenius (`w^p = sigma^1(w)`, `X^p = -X`), `C_6` orbit canonical direction (`6` ideals), and `Z^4 + 1 == 0` ring identity: **PASS**.
-- Empirical 6D norm distribution (`2,000` random samples):
-  - `H = 32` (`box ~2^26.4`): `Ng` med `267b` (`p10 = 258b`) | `Nf(Z^4 + 1)` med **`65b`** (`p10 = 57b`).
-  - `H = 64` (`box ~2^32.4`): `Ng` med `272b` (`p10 = 265b`) | `Nf(Z^4 + 1)` med **`77b`** (`p10 = 69b`).
-  - `H = 96` (`box ~2^35.9`): `Ng` med `276b` (`p10 = 268b`) | `Nf(Z^4 + 1)` med **`84b`** (`p10 = 76b`).
+- Empirical 6D norm distribution (`2,000` random samples, `a != 0` and coprime `gcd(*a, *b) == 1`):
+  - `H = 32` (`box ~2^32.5`, `n=1958`): `Ng` med `267b` (`p10 = 258b`) | `Nf(Z^4 + 1)` med **`65b`** (`p10 = 57b`).
+  - `H = 64` (`box ~2^38.5`, `n=1969`): `Ng` med `272b` (`p10 = 265b`) | `Nf(Z^4 + 1)` med **`77b`** (`p10 = 69b`).
+  - `H = 96` (`box ~2^42.0`, `n=1963`): `Ng` med `276b` (`p10 = 268b`) | `Nf(Z^4 + 1)` med **`84b`** (`p10 = 76b`).
 
 ## Status
 Algebraic core verified locally (zero-spend). Full solve requires scaling `solvers/mnt6_124/` 6D GPU sieve + `solvers/bwc_gfr/` LA (`~208×` sieve work / `~17M` pre-filter FB vs `mnt6-124`).

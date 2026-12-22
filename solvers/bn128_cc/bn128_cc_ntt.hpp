@@ -26,11 +26,6 @@ namespace bn128_cc {
 // ============================================================================
 // 50-bit Harvey-Lazy Arithmetic (< 2^50, 4q < 2^52)
 // ============================================================================
-inline uint64_t shoup_mul_lazy50(uint64_t a, uint64_t w, uint64_t ws, uint64_t q) noexcept {
-    const uint64_t t = static_cast<uint64_t>((static_cast<unsigned __int128>(a) * ws) >> 64);
-    return a * w - t * q; // in [0, 2q) for a in [0, 4q), q < 2^50
-}
-
 inline uint64_t cond_sub_u64(uint64_t x, uint64_t bound) noexcept {
     return x >= bound ? (x - bound) : x;
 }
@@ -165,7 +160,14 @@ struct Pow2NTT {
     }
 
     // Fast cyclic convolution C = A * B mod (X^N - 1) using DIF/IDIT (zero bitrev!).
+    // Handles aliasing (a == b) safely by squaring in frequency domain.
     void convolve_inplace(uint64_t* a, uint64_t* b) const noexcept {
+        if (a == b) {
+            forward(a);
+            pointwise_mul_50(a, a, N, q);
+            inverse(a);
+            return;
+        }
         forward(a);
         forward(b);
         pointwise_mul_50(a, b, N, q);
@@ -273,6 +275,7 @@ struct GenericDFTPlan {
     // Evaluates X[k] = sum_{j=0}^{M-1} x[j] * (inv ? inv_root : root)^{j*k} mod q.
     // When inv == true, scales by 1/M. Zero heap allocations when using Workspace!
     void apply_ws(const uint64_t* in, uint64_t* out, bool inv, Workspace& ws) const noexcept {
+        assert(in != out || !use_table);
         if (use_table) {
             const uint64_t* tbl = inv ? tbl_inv.data() : tbl_fwd.data();
             for (uint32_t k = 0; k < M; ++k) {
@@ -395,7 +398,8 @@ struct ExplicitCRT128 {
 // ============================================================================
 struct PrimeCorrPlan {
     uint64_t q = 0;
-    uint32_t n1 = 0, n2 = 0, n_orb = 0, d_ord = 0;
+    uint32_t n1 = 0, n2 = 0;
+    uint64_t n_orb = 0, d_ord = 0;
     uint32_t P = 0;
     uint64_t kappa = 1, kappa_bar = 1;
     uint64_t psi = 1;       // primitive (12 * n1)-th root of unity mod q
@@ -411,8 +415,8 @@ struct PrimeCorrPlan {
         q = ps.q;
         n1 = static_cast<uint32_t>(pr.n1());
         n2 = static_cast<uint32_t>(pr.n2);
-        n_orb = static_cast<uint32_t>(pr.n_orb());
-        d_ord = static_cast<uint32_t>(pr.d_ord());
+        n_orb = pr.n_orb();
+        d_ord = pr.d_ord();
         P = static_cast<uint32_t>(pr.P);
         kappa = pr.kappa;
         kappa_bar = pr.kappa_bar;
@@ -439,10 +443,12 @@ struct PrimeCorrPlan {
     void eval_tile_mod_q(const std::vector<std::array<uint64_t, 12>>& a_q,
                          const std::vector<std::array<uint64_t, 12>>& b_q,
                          std::vector<uint64_t>& out_d) const {
-        out_d.assign(d_ord, 0ULL);
-        // Schan[w][0..n_orb-1]
-        std::vector<std::vector<uint64_t>> Schan(12, std::vector<uint64_t>(n_orb, 0ULL));
-        std::vector<uint64_t> a_hat(n_orb), b_hat(n_orb), a_rev(n_orb);
+        if (d_ord > (1ULL << 26)) {
+            throw std::invalid_argument("eval_tile_mod_q is in-memory only; use stream_eval_fused_tile_all_primes for large d");
+        }
+        out_d.assign(static_cast<size_t>(d_ord), 0ULL);
+        std::vector<std::vector<uint64_t>> Schan(12, std::vector<uint64_t>(static_cast<size_t>(n_orb), 0ULL));
+        std::vector<uint64_t> a_hat(static_cast<size_t>(n_orb)), b_hat(static_cast<size_t>(n_orb)), a_rev(static_cast<size_t>(n_orb));
         std::vector<uint64_t> col_a(n1), col_b(n1), eval_a(n1), eval_b(n1);
         std::vector<uint64_t> Am(static_cast<size_t>(n1) * n2);
         std::vector<uint64_t> Bm(static_cast<size_t>(n1) * n2);
@@ -450,33 +456,31 @@ struct PrimeCorrPlan {
         std::vector<uint64_t> pa(P), pb(P), in_n1(n1), out_n1(n1);
 
         for (uint32_t w = 0; w < 12u; ++w) {
-            // DFT12 forward on a_q, inverse (unscaled) on b_q
             uint64_t tmp12[12], out12[12];
-            for (uint32_t i = 0; i < n_orb; ++i) {
-                for (uint32_t u = 0; u < 12u; ++u) tmp12[u] = a_q[i][u];
+            for (uint64_t i = 0; i < n_orb; ++i) {
+                for (uint32_t u = 0; u < 12u; ++u) tmp12[u] = a_q[static_cast<size_t>(i)][u];
                 dft12.apply(tmp12, out12, false);
-                a_hat[i] = out12[w];
-                // b_hat[i] = sum_u b_q[i][u] * zeta_k^{-w*u} (unscaled inverse DFT12)
-                for (uint32_t u = 0; u < 12u; ++u) tmp12[u] = b_q[i][u];
+                a_hat[static_cast<size_t>(i)] = out12[w];
+                for (uint32_t u = 0; u < 12u; ++u) tmp12[u] = b_q[static_cast<size_t>(i)][u];
                 dft12.apply(tmp12, out12, true);
-                b_hat[i] = mulmod64(out12[w], 12ULL, q);
+                b_hat[static_cast<size_t>(i)] = mulmod64(out12[w], 12ULL, q);
             }
             const uint64_t wk = (w * kappa_bar) % 12ULL;
             const uint64_t gamma_w = powmod64(zeta_k, (12ULL - wk) % 12ULL, q);
             a_rev[0] = a_hat[0];
-            for (uint32_t i = 1; i < n_orb; ++i) {
-                a_rev[n_orb - i] = mulmod64(gamma_w, a_hat[i], q);
+            for (uint64_t i = 1; i < n_orb; ++i) {
+                a_rev[static_cast<size_t>(n_orb - i)] = mulmod64(gamma_w, a_hat[static_cast<size_t>(i)], q);
             }
 
             const uint64_t eta_w = powmod64(psi, (w * kappa_bar) % (12ULL * n1), q);
             const uint64_t inv_eta_w = invmod64(eta_w, q);
 
-            // Twist by eta_w^i and forward DFT_{n1} along axis i = 0..n1-1 for each j = 0..n2-1
             for (uint32_t j = 0; j < n2; ++j) {
                 uint64_t ep = 1ULL;
                 for (uint32_t i = 0; i < n1; ++i) {
-                    col_a[i] = mulmod64(a_rev[i * n2 + j], ep, q);
-                    col_b[i] = mulmod64(b_hat[i * n2 + j], ep, q);
+                    const size_t idx = static_cast<size_t>(i) * n2 + j;
+                    col_a[i] = mulmod64(a_rev[idx], ep, q);
+                    col_b[i] = mulmod64(b_hat[idx], ep, q);
                     ep = mulmod64(ep, eta_w, q);
                 }
                 dft_n1.apply(col_a.data(), eval_a.data(), false);
@@ -487,7 +491,6 @@ struct PrimeCorrPlan {
                 }
             }
 
-            // Length-P cyclic convolution + negacyclic fold mod (X^{n2} - root_m) for each slot m
             uint64_t root_m = eta_w;
             for (uint32_t m = 0; m < n1; ++m) {
                 std::fill(pa.begin(), pa.end(), 0ULL);
@@ -508,26 +511,24 @@ struct PrimeCorrPlan {
                 root_m = mulmod64(root_m, omega_n1, q);
             }
 
-            // Inverse DFT_{n1} and untwist by eta_w^{-i}
             for (uint32_t j = 0; j < n2; ++j) {
                 for (uint32_t m = 0; m < n1; ++m) in_n1[m] = slot_acc[static_cast<size_t>(m) * n2 + j];
                 dft_n1.apply(in_n1.data(), out_n1.data(), true);
                 uint64_t iep = 1ULL;
                 for (uint32_t i = 0; i < n1; ++i) {
-                    Schan[w][i * n2 + j] = mulmod64(out_n1[i], iep, q);
+                    Schan[w][static_cast<size_t>(i) * n2 + j] = mulmod64(out_n1[i], iep, q);
                     iep = mulmod64(iep, inv_eta_w, q);
                 }
             }
         }
 
-        // Inverse DFT12 + Frobenius channel folding: phiIdx = (j0 + r0 * kappa * n) % d
         uint64_t tmp12[12], out12[12];
-        for (uint32_t j0 = 0; j0 < n_orb; ++j0) {
-            for (uint32_t w = 0; w < 12u; ++w) tmp12[w] = Schan[w][j0];
-            dft12.apply(tmp12, out12, true); // already scaled by 1/12
-            for (uint32_t r0 = 0; r0 < 12u; ++r0) {
-                const uint32_t phi_idx = (j0 + static_cast<uint32_t>((static_cast<uint64_t>(r0) * kappa * n_orb) % d_ord)) % d_ord;
-                out_d[phi_idx] = out12[r0];
+        for (uint64_t j0 = 0; j0 < n_orb; ++j0) {
+            for (uint32_t w = 0; w < 12u; ++w) tmp12[w] = Schan[w][static_cast<size_t>(j0)];
+            dft12.apply(tmp12, out12, true);
+            for (uint64_t r0 = 0; r0 < 12ULL; ++r0) {
+                const uint64_t phi_idx = (j0 + (r0 * kappa * n_orb) % d_ord) % d_ord;
+                out_d[static_cast<size_t>(phi_idx)] = out12[r0];
             }
         }
     }

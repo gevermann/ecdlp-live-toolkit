@@ -20,8 +20,10 @@ URING_LIBS  := $(shell pkg-config --libs liburing)
 endif
 endif
 
-CXXFLAGS  ?= -O3 $(ARCH_FLAGS) -std=c++20 -Wall -Wextra -Werror -pthread $(URING_FLAGS)
-LDFLAGS   ?= $(URING_LIBS)
+CXXFLAGS  ?= -O3 $(ARCH_FLAGS) -std=c++20 -Wall -Wextra -Werror -pthread
+override CXXFLAGS += $(URING_FLAGS)
+LDFLAGS   ?=
+override LDFLAGS  += $(URING_LIBS)
 NVCCFLAGS ?= -O3 -std=c++17 -arch=sm_$(SM) -Xcompiler "-Wall -Wextra"
 
 HDRS := bn128_cc_field.hpp bn128_cc_config.hpp bn128_cc_comb.hpp \
@@ -35,7 +37,7 @@ all: bn128_cc
 bn128_cc: bn128_cc.cpp $(HDRS)
 	$(CXX) $(CXXFLAGS) bn128_cc.cpp -o bn128_cc $(LDFLAGS)
 
-bn128_cc_gpu: bn128_cc_gpu.cu
+bn128_cc_gpu: bn128_cc_gpu.cu bn128_cc_config.hpp
 	$(NVCC) $(NVCCFLAGS) bn128_cc_gpu.cu -o bn128_cc_gpu
 
 gpu: bn128_cc_gpu

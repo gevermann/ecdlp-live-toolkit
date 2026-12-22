@@ -108,8 +108,13 @@ inline uint64_t query_free_bytes(const std::string& path) noexcept {
 }
 
 inline bool ensure_dir(const std::string& path) {
+    if (path.empty()) return false;
     struct stat st{};
     if (stat(path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
+    const size_t slash = path.find_last_of('/');
+    if (slash != std::string::npos && slash > 0) {
+        if (!ensure_dir(path.substr(0, slash))) return false;
+    }
     return mkdir(path.c_str(), 0755) == 0 || errno == EEXIST;
 }
 
@@ -121,7 +126,10 @@ public:
     DirectStripeFile(const DirectStripeFile&) = delete;
     DirectStripeFile& operator=(const DirectStripeFile&) = delete;
 
-    bool open_file(const std::string& path, bool create_trunc, bool use_direct = true) {
+    // enable_uring should be true only for large striped data files (avoid exhausting
+    // RLIMIT_MEMLOCK / FDs with thousands of idle rings on small/staging/metadata files).
+    bool open_file(const std::string& path, bool create_trunc,
+                   bool use_direct = true, bool enable_uring = false) {
         close();
         path_ = path;
         int flags = O_RDWR;
@@ -134,7 +142,6 @@ public:
         fd_ = ::open(path.c_str(), flags, 0644);
 #if defined(__linux__) && defined(O_DIRECT)
         if (fd_ < 0 && use_direct && (errno == EINVAL || errno == EOPNOTSUPP)) {
-            // Filesystem (e.g., tmpfs) may reject O_DIRECT; fall back cleanly.
             direct_ = false;
             flags &= ~O_DIRECT;
             fd_ = ::open(path.c_str(), flags, 0644);
@@ -144,9 +151,11 @@ public:
 #endif
         if (fd_ < 0) return false;
 #if BN128_CC_HAS_IO_URING
-        if (io_uring_queue_init(64, &ring_, 0) == 0) {
+        if (enable_uring && io_uring_queue_init(64, &ring_, 0) == 0) {
             ring_ok_ = true;
         }
+#else
+        (void)enable_uring;
 #endif
         return true;
     }
@@ -177,10 +186,11 @@ public:
         size_t done = 0;
         while (done < len) {
             const ssize_t w = ::pwrite(fd_, buf + done, len - done, static_cast<off_t>(offset + done));
-            if (w <= 0) {
+            if (w < 0) {
                 if (errno == EINTR) continue;
                 return false;
             }
+            if (w == 0) return false;
             done += static_cast<size_t>(w);
         }
         global_io_stats().write_bytes.fetch_add(len, std::memory_order_relaxed);
@@ -200,10 +210,11 @@ public:
         size_t done = 0;
         while (done < len) {
             const ssize_t r = ::pread(fd_, buf + done, len - done, static_cast<off_t>(offset + done));
-            if (r <= 0) {
-                if (r < 0 && errno == EINTR) continue;
+            if (r < 0) {
+                if (errno == EINTR) continue;
                 return false;
             }
+            if (r == 0) return false;
             done += static_cast<size_t>(r);
         }
         global_io_stats().read_bytes.fetch_add(len, std::memory_order_relaxed);
@@ -216,32 +227,105 @@ public:
 
 private:
 #if BN128_CC_HAS_IO_URING
+    struct UringReq {
+        uint64_t off;
+        uint8_t* ptr;
+        size_t rem;
+    };
     bool submit_uring(bool is_read, uint64_t offset, uint8_t* buf, size_t len,
                       size_t chunk_bytes, unsigned qd) {
-        size_t pos = 0;
-        unsigned inflight = 0;
+        if (chunk_bytes == 0) chunk_bytes = (4u << 20);
+        if (chunk_bytes > (256u << 20)) chunk_bytes = (256u << 20);
         if (qd == 0) qd = 1;
         if (qd > 32) qd = 32;
-        while (pos < len || inflight > 0) {
-            while (pos < len && inflight < qd) {
-                const size_t n = std::min(chunk_bytes, len - pos);
+
+        std::vector<UringReq> slots(qd);
+        std::vector<unsigned> free_slots(qd);
+        for (unsigned i = 0; i < qd; ++i) free_slots[i] = i;
+
+        size_t pos = 0;
+        unsigned queued = 0;
+        unsigned submitted = 0;
+        bool failed = false;
+
+        auto drain_all = [&]() {
+            while (submitted > 0) {
+                struct io_uring_cqe* cqe = nullptr;
+                const int wr = io_uring_wait_cqe(&ring_, &cqe);
+                if (wr == -EINTR || wr == -EAGAIN) continue;
+                if (wr < 0) break;
+                io_uring_cqe_seen(&ring_, cqe);
+                --submitted;
+            }
+            // Tear down the ring so any unsubmitted (queued > 0) SQEs referencing
+            // this call's buffer can never be submitted by a later read_all/write_all.
+            io_uring_queue_exit(&ring_);
+            ring_ok_ = false;
+        };
+
+        while (!failed && (pos < len || queued > 0 || submitted > 0)) {
+            while (pos < len && !free_slots.empty()) {
                 struct io_uring_sqe* sqe = io_uring_get_sqe(&ring_);
                 if (!sqe) break;
-                if (is_read) io_uring_prep_read(sqe, fd_, buf + pos, static_cast<unsigned>(n), offset + pos);
-                else         io_uring_prep_write(sqe, fd_, buf + pos, static_cast<unsigned>(n), offset + pos);
-                io_uring_sqe_set_data64(sqe, static_cast<uint64_t>(n));
+                const unsigned sid = free_slots.back();
+                free_slots.pop_back();
+                const size_t n = std::min(chunk_bytes, len - pos);
+                slots[sid] = UringReq{offset + pos, buf + pos, n};
+                if (is_read) io_uring_prep_read(sqe, fd_, slots[sid].ptr, static_cast<unsigned>(n), slots[sid].off);
+                else         io_uring_prep_write(sqe, fd_, slots[sid].ptr, static_cast<unsigned>(n), slots[sid].off);
+                io_uring_sqe_set_data64(sqe, static_cast<uint64_t>(sid));
                 pos += n;
-                ++inflight;
+                ++queued;
             }
-            const int sr = io_uring_submit(&ring_);
-            if (sr < 0) return false;
-            struct io_uring_cqe* cqe = nullptr;
-            if (io_uring_wait_cqe(&ring_, &cqe) < 0) return false;
-            const uint64_t expected = io_uring_cqe_get_data64(cqe);
-            const int res = cqe->res;
-            io_uring_cqe_seen(&ring_, cqe);
-            if (res != static_cast<int>(expected)) return false;
-            --inflight;
+            while (queued > 0) {
+                const int sr = io_uring_submit(&ring_);
+                if (sr == -EINTR || sr == -EAGAIN) continue;
+                if (sr < 0) { failed = true; break; }
+                if (sr == 0) {
+                    if (submitted == 0) { failed = true; break; }
+                    break;
+                }
+                queued -= static_cast<unsigned>(sr);
+                submitted += static_cast<unsigned>(sr);
+            }
+            if (failed) break;
+            if (submitted > 0) {
+                struct io_uring_cqe* cqe = nullptr;
+                const int wr = io_uring_wait_cqe(&ring_, &cqe);
+                if (wr == -EINTR || wr == -EAGAIN) continue;
+                if (wr < 0) { failed = true; break; }
+                const unsigned sid = static_cast<unsigned>(io_uring_cqe_get_data64(cqe));
+                const int res = cqe->res;
+                io_uring_cqe_seen(&ring_, cqe);
+                --submitted;
+                if (res == -EINTR || res == -EAGAIN) {
+                    struct io_uring_sqe* sqe = io_uring_get_sqe(&ring_);
+                    if (!sqe) { failed = true; break; }
+                    if (is_read) io_uring_prep_read(sqe, fd_, slots[sid].ptr, static_cast<unsigned>(slots[sid].rem), slots[sid].off);
+                    else         io_uring_prep_write(sqe, fd_, slots[sid].ptr, static_cast<unsigned>(slots[sid].rem), slots[sid].off);
+                    io_uring_sqe_set_data64(sqe, static_cast<uint64_t>(sid));
+                    ++queued;
+                } else if (res <= 0) {
+                    failed = true;
+                } else if (static_cast<size_t>(res) < slots[sid].rem) {
+                    const size_t got = static_cast<size_t>(res);
+                    slots[sid].off += got;
+                    slots[sid].ptr += got;
+                    slots[sid].rem -= got;
+                    struct io_uring_sqe* sqe = io_uring_get_sqe(&ring_);
+                    if (!sqe) { failed = true; break; }
+                    if (is_read) io_uring_prep_read(sqe, fd_, slots[sid].ptr, static_cast<unsigned>(slots[sid].rem), slots[sid].off);
+                    else         io_uring_prep_write(sqe, fd_, slots[sid].ptr, static_cast<unsigned>(slots[sid].rem), slots[sid].off);
+                    io_uring_sqe_set_data64(sqe, static_cast<uint64_t>(sid));
+                    ++queued;
+                } else {
+                    free_slots.push_back(sid);
+                }
+            }
+        }
+        if (failed) {
+            drain_all();
+            return false;
         }
         if (is_read) global_io_stats().read_bytes.fetch_add(len, std::memory_order_relaxed);
         else         global_io_stats().write_bytes.fetch_add(len, std::memory_order_relaxed);
@@ -305,6 +389,7 @@ public:
         write_bits_fast(static_cast<uint64_t>(v), 64u);
         write_bits_fast(static_cast<uint64_t>(v >> 64), n - 64u);
     }
+    void reserve_bytes(size_t nbytes) { buf_.reserve(nbytes); }
     const std::vector<uint8_t>& bytes() const noexcept { return buf_; }
     uint64_t bit_count() const noexcept { return pos_; }
 private:
@@ -373,10 +458,24 @@ struct GCSTileHeader {
 };
 static_assert(sizeof(GCSTileHeader) == 64, "GCSTileHeader must be 64 bytes");
 
-inline uint64_t fnv1a_64(const uint8_t* data, size_t n) noexcept {
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < n; ++i) { h ^= data[i]; h *= 1099511628211ULL; }
-    return h;
+// Fast word-wide 64-bit integrity hash (8-byte unrolled, ~10x faster than byte-by-byte FNV-1a).
+inline uint64_t fnv1a_64(const uint8_t* data, size_t n, uint64_t seed = 0x9e3779b97f4a7c15ULL) noexcept {
+    uint64_t h = seed ^ (static_cast<uint64_t>(n) * 0xbf58476d1ce4e5b9ULL);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w = 0;
+        std::memcpy(&w, data + i, 8);
+        w *= 0x94d049bb133111ebULL;
+        h ^= w ^ (w >> 31);
+        h = ((h << 27) | (h >> 37)) * 0xbf58476d1ce4e5b9ULL;
+    }
+    for (; i < n; ++i) {
+        h ^= static_cast<uint64_t>(data[i]);
+        h *= 0x100000001b3ULL;
+    }
+    h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27; h *= 0x94d049bb133111ebULL;
+    return h ^ (h >> 31);
 }
 
 // Compute optimal Golomb-Rice parameter p for 87-bit hashes split into 2^bkt_bits buckets.
@@ -421,6 +520,7 @@ inline double save_gcs87_tile(
     }
 
     SafeBitWriter bw;
+    bw.reserve_bytes(static_cast<size_t>(n * 7ULL + 64ULL));
     std::vector<uint64_t> bkt_bit_offsets(num_bkts + 1u, 0);
     for (uint32_t b = 0; b < num_bkts; ++b) {
         bkt_bit_offsets[b] = bw.bit_count();
@@ -430,8 +530,9 @@ inline double save_gcs87_tile(
         for (size_t i = 0; i < bk.size(); ++i) {
             const unsigned __int128 gap = (i == 0) ? bk[i] : (bk[i] - prev);
             prev = bk[i];
-            // Rice encode gap (handle gaps > 64 bits safely in high bits if bkt_bits is very small)
-            const uint64_t q = static_cast<uint64_t>(gap >> rice_p);
+            const unsigned __int128 q128 = gap >> rice_p;
+            if (q128 > (1ULL << 20)) throw std::runtime_error("save_gcs87_tile: unary quotient overflow");
+            const uint64_t q = static_cast<uint64_t>(q128);
             const unsigned __int128 rem = gap & ((static_cast<unsigned __int128>(1) << rice_p) - 1);
             for (uint64_t k = 0; k < q; ++k) bw.write_bit(1);
             bw.write_bit(0);
@@ -449,7 +550,9 @@ inline double save_gcs87_tile(
     hdr.rice_p = rice_p;
     hdr.entry_count = n;
     hdr.payload_bytes = payload.size();
-    hdr.checksum = fnv1a_64(payload.data(), payload.size());
+    hdr.checksum = 0;
+    const uint64_t hdr_hash = fnv1a_64(reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr));
+    hdr.checksum = fnv1a_64(payload.data(), payload.size(), hdr_hash);
 
     DirectStripeFile f;
     if (!f.open_file(path, true, /*use_direct=*/false)) {
@@ -477,7 +580,8 @@ inline std::vector<Hash87> load_gcs87_tile(const std::string& path, GCSTileHeade
     }
     GCSTileHeader hdr{};
     if (!f.read_all(0, reinterpret_cast<uint8_t*>(&hdr), sizeof(hdr)) ||
-        hdr.magic != 0x3738534347423231ULL) {
+        hdr.magic != 0x3738534347423231ULL ||
+        hdr.bkt_bits >= 30u || hdr.rice_p > 87u) {
         throw std::runtime_error("load_gcs87_tile: invalid header in " + path);
     }
     const uint32_t num_bkts = 1u << hdr.bkt_bits;
@@ -491,7 +595,11 @@ inline std::vector<Hash87> load_gcs87_tile(const std::string& path, GCSTileHeade
         !f.read_all(sizeof(hdr) + dir_bytes, payload.data(), payload.size())) {
         throw std::runtime_error("load_gcs87_tile: payload read failed");
     }
-    if (fnv1a_64(payload.data(), payload.size()) != hdr.checksum) {
+    const uint64_t saved_chk = hdr.checksum;
+    hdr.checksum = 0;
+    const uint64_t hdr_hash = fnv1a_64(reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr));
+    hdr.checksum = saved_chk;
+    if (fnv1a_64(payload.data(), payload.size(), hdr_hash) != saved_chk) {
         throw std::runtime_error("load_gcs87_tile: checksum mismatch in " + path);
     }
     std::vector<Hash87> out;
@@ -500,8 +608,10 @@ inline std::vector<Hash87> load_gcs87_tile(const std::string& path, GCSTileHeade
     for (uint32_t b = 0; b < num_bkts; ++b) {
         const uint64_t bit0 = bkt_bit_offsets[b];
         const uint64_t bit1 = bkt_bit_offsets[b + 1u];
+        if (bit1 < bit0) throw std::runtime_error("load_gcs87_tile: corrupted bucket offset order");
         const size_t byte0 = static_cast<size_t>(bit0 >> 3);
         const size_t byte1 = static_cast<size_t>((bit1 + 7ULL) >> 3);
+        if (byte1 > payload.size()) throw std::runtime_error("load_gcs87_tile: bucket offset OOB");
         const uint64_t span = bit1 - bit0;
         SafeBitReader br(payload.data() + byte0, byte1 - byte0, (bit0 & 7ULL) + span);
         // Skip initial bit offset inside first byte
@@ -553,32 +663,87 @@ struct CampaignState {
     std::string mode = "opta-gcs87";
     std::string preset = "full";
     uint32_t m0 = 9;
+    uint32_t num_shards = 0;
     uint32_t tiles_done = 0;
     bool solved = false;
     std::string secret_a_hex;
+    std::string target_hash;
     std::vector<std::string> tile_files;
 };
 
+inline std::string json_escape(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (unsigned char c : in) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else out += static_cast<char>(c);
+    }
+    return out;
+}
+
+inline std::string json_unescape(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '\\' && i + 1 < in.size()) {
+            const char nx = in[++i];
+            if (nx == 'n') out += '\n';
+            else if (nx == 'r') out += '\r';
+            else if (nx == 't') out += '\t';
+            else out += nx;
+        } else {
+            out += in[i];
+        }
+    }
+    return out;
+}
+
 inline bool save_campaign_state(const std::string& path, const CampaignState& st) {
     const std::string tmp = path + ".tmp";
+    std::string body;
     {
-        std::ofstream os(tmp, std::ios::out | std::ios::trunc);
-        if (!os) return false;
+        std::ostringstream os;
         os << "{\n"
-           << "  \"mode\": \"" << st.mode << "\",\n"
-           << "  \"preset\": \"" << st.preset << "\",\n"
+           << "  \"mode\": \"" << json_escape(st.mode) << "\",\n"
+           << "  \"preset\": \"" << json_escape(st.preset) << "\",\n"
            << "  \"m0\": " << st.m0 << ",\n"
+           << "  \"num_shards\": " << st.num_shards << ",\n"
            << "  \"tiles_done\": " << st.tiles_done << ",\n"
            << "  \"solved\": " << (st.solved ? "true" : "false") << ",\n"
-           << "  \"secret_a_hex\": \"" << st.secret_a_hex << "\",\n"
+           << "  \"secret_a_hex\": \"" << json_escape(st.secret_a_hex) << "\",\n"
+           << "  \"target_hash\": \"" << json_escape(st.target_hash) << "\",\n"
            << "  \"tile_files\": [";
         for (size_t i = 0; i < st.tile_files.size(); ++i) {
             if (i > 0) os << ", ";
-            os << "\"" << st.tile_files[i] << "\"";
+            os << "\"" << json_escape(st.tile_files[i]) << "\"";
         }
         os << "]\n}\n";
+        body = os.str();
     }
-    return std::rename(tmp.c_str(), path.c_str()) == 0;
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+    size_t done = 0;
+    while (done < body.size()) {
+        const ssize_t w = ::write(fd, body.data() + done, body.size() - done);
+        if (w < 0) { if (errno == EINTR) continue; ::close(fd); ::unlink(tmp.c_str()); return false; }
+        if (w == 0) { ::close(fd); ::unlink(tmp.c_str()); return false; }
+        done += static_cast<size_t>(w);
+    }
+    if (::fsync(fd) != 0) { ::close(fd); ::unlink(tmp.c_str()); return false; }
+    ::close(fd);
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    const size_t slash = path.find_last_of('/');
+    const std::string pdir = (slash == std::string::npos) ? "." : (slash == 0 ? "/" : path.substr(0, slash));
+    const int dfd = ::open(pdir.c_str(), O_RDONLY);
+    if (dfd >= 0) { (void)::fsync(dfd); ::close(dfd); }
+    return true;
 }
 
 inline bool load_campaign_state(const std::string& path, CampaignState& st) {
@@ -587,12 +752,25 @@ inline bool load_campaign_state(const std::string& path, CampaignState& st) {
     std::stringstream ss;
     ss << is.rdbuf();
     const std::string s = ss.str();
-    auto get_str = [&](const char* key) -> std::string {
+    if (s.find('{') == std::string::npos || s.find('}') == std::string::npos ||
+        s.find("\"tiles_done\": ") == std::string::npos || s.find("\"mode\": \"") == std::string::npos) {
+        return false;
+    }
+    auto find_closing_quote = [&](size_t start) -> size_t {
+        bool esc = false;
+        for (size_t i = start; i < s.size(); ++i) {
+            if (esc) { esc = false; continue; }
+            if (s[i] == '\\') { esc = true; continue; }
+            if (s[i] == '"') return i;
+        }
+        return std::string::npos;
+    };
+    auto get_str = [&](const char* key, const std::string& def) -> std::string {
         const std::string pat = std::string("\"") + key + "\": \"";
         const size_t p = s.find(pat);
-        if (p == std::string::npos) return "";
-        const size_t q = s.find('"', p + pat.size());
-        return q == std::string::npos ? "" : s.substr(p + pat.size(), q - (p + pat.size()));
+        if (p == std::string::npos) return def;
+        const size_t q = find_closing_quote(p + pat.size());
+        return q == std::string::npos ? def : json_unescape(s.substr(p + pat.size(), q - (p + pat.size())));
     };
     auto get_u32 = [&](const char* key, uint32_t def) -> uint32_t {
         const std::string pat = std::string("\"") + key + "\": ";
@@ -600,32 +778,55 @@ inline bool load_campaign_state(const std::string& path, CampaignState& st) {
         if (p == std::string::npos) return def;
         return static_cast<uint32_t>(std::strtoul(s.c_str() + p + pat.size(), nullptr, 10));
     };
-    st.mode = get_str("mode");
-    st.preset = get_str("preset");
+    st.mode = get_str("mode", st.mode);
+    st.preset = get_str("preset", st.preset);
     st.m0 = get_u32("m0", st.m0);
+    st.num_shards = get_u32("num_shards", 0);
     st.tiles_done = get_u32("tiles_done", 0);
     st.solved = (s.find("\"solved\": true") != std::string::npos);
-    st.secret_a_hex = get_str("secret_a_hex");
+    st.secret_a_hex = get_str("secret_a_hex", "");
+    st.target_hash = get_str("target_hash", "");
     st.tile_files.clear();
     const size_t arr = s.find("\"tile_files\": [");
     if (arr != std::string::npos) {
         size_t pos = arr + 15;
-        const size_t end = s.find(']', pos);
-        while (end != std::string::npos && pos < end) {
-            const size_t q1 = s.find('"', pos);
-            if (q1 == std::string::npos || q1 >= end) break;
-            const size_t q2 = s.find('"', q1 + 1);
-            if (q2 == std::string::npos || q2 >= end) break;
-            st.tile_files.push_back(s.substr(q1 + 1, q2 - q1 - 1));
+        bool expect_elem = false;
+        bool closed = false;
+        while (pos < s.size()) {
+            while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r')) {
+                ++pos;
+            }
+            if (pos >= s.size()) return false;
+            if (!expect_elem && s[pos] == ']') { closed = true; break; }
+            if (s[pos] != '"') return false;
+            const size_t q2 = find_closing_quote(pos + 1);
+            if (q2 == std::string::npos) return false;
+            st.tile_files.push_back(json_unescape(s.substr(pos + 1, q2 - pos - 1)));
             pos = q2 + 1;
+            while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\n' || s[pos] == '\r')) {
+                ++pos;
+            }
+            if (pos >= s.size()) return false;
+            if (s[pos] == ']') { closed = true; break; }
+            if (s[pos] != ',') return false;
+            ++pos;
+            expect_elem = true;
         }
+        if (!closed) return false;
     }
     return true;
 }
 
 // Measure sustained NVMe sequential write & read bandwidth (O_DIRECT + io_uring when available).
-inline void run_io_bench(const std::string& work_dir, size_t total_mb = 512, size_t chunk_mb = 4) {
-    ensure_dir(work_dir);
+inline bool run_io_bench(const std::string& work_dir, size_t total_mb = 512, size_t chunk_mb = 4) {
+    if (total_mb == 0 || chunk_mb == 0) {
+        fprintf(stderr, "io_bench: total_mb and chunk_mb must be > 0\n");
+        return false;
+    }
+    if (!ensure_dir(work_dir)) {
+        fprintf(stderr, "io_bench: failed to create %s\n", work_dir.c_str());
+        return false;
+    }
     const std::string path = work_dir + "/bn128_cc_io_bench.tmp";
     const size_t total_bytes = total_mb * (1ULL << 20);
     const size_t chunk_bytes = chunk_mb * (1ULL << 20);
@@ -633,13 +834,12 @@ inline void run_io_bench(const std::string& work_dir, size_t total_mb = 512, siz
     std::memset(buf.data, 0x5a, total_bytes);
 
     DirectStripeFile f;
-    if (!f.open_file(path, true, /*use_direct=*/true)) {
+    if (!f.open_file(path, true, /*use_direct=*/true, /*enable_uring=*/true)) {
         fprintf(stderr, "io_bench: failed to open %s\n", path.c_str());
-        return;
+        return false;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    const bool wok = f.write_all(0, buf.data, total_bytes, chunk_bytes, 32);
-    f.fsync_file();
+    const bool wok = f.write_all(0, buf.data, total_bytes, chunk_bytes, 32) && f.fsync_file();
     const auto t1 = std::chrono::steady_clock::now();
     const bool rok = f.read_all(0, buf.data, total_bytes, chunk_bytes, 32);
     const auto t2 = std::chrono::steady_clock::now();
@@ -653,6 +853,7 @@ inline void run_io_bench(const std::string& work_dir, size_t total_mb = 512, siz
            io_backend_name(), f.is_direct() ? "on" : "off", total_mb, chunk_mb);
     printf("  Sequential write: %s  %6.2f GB/s (%.3f s)\n", wok ? "[ok]" : "[ERR]", gb / w_s, w_s);
     printf("  Sequential read:  %s  %6.2f GB/s (%.3f s)\n", rok ? "[ok]" : "[ERR]", gb / r_s, r_s);
+    return wok && rok;
 }
 
 } // namespace bn128_cc

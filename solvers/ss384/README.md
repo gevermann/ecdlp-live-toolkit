@@ -10,7 +10,7 @@ All three avoid trivial multiples (`d_1 < d_0`) and hit Minkowski's theoretical 
 |---|---|---|---:|---:|---|
 | **`StdJL(4, 3)`** | `Q[x]` | `x^4 + x^2 + 3` (`2b`) | **`193b`** | `192b` | 2D `CADO-NFS` (exported: [`ss384_stdjl43.poly`](ss384_stdjl43.poly)) |
 | **`TowerJL(3, 2)`** | `Q[t]/(t^2+1)[x]` | `x^3 + x + 4` (`3b`) | **`128b`** | **`128b`** | 4D tower lattice sieve |
-| **`TowerJL(4, 3)`** | `Q[t]/(t^2+1)[x]` | `x^4 - 2` (`2b`) | **`96b`** | **`96b`** | 4D tower lattice sieve (`~2^55.6` est. sieve work) |
+| **`TowerJL(4, 3)`** | `Q[t]/(t^2+1)[x]` | `x^4 - 2` (`2b`) | **`96b`** | **`96b`** | 4D tower lattice sieve (`~2^55.6` Dickman toy-model est.) |
 
 Every pair is verified to share an exact common root `m ∈ F_{p^2} \ F_p` (`f_0(m) = f_1(m) = 0`).
 

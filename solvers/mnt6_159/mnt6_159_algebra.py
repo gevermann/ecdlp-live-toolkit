@@ -103,6 +103,10 @@ def fp3_is_sq(a):
 
 
 def fp3_sqrt(a):
+    if a == (0, 0, 0):
+        return (0, 0, 0)
+    if not fp3_is_sq(a):
+        raise ValueError("fp3_sqrt called on non-square in F_{p^3}")
     q_m1 = P**3 - 1
     s = 0
     while (q_m1 & 1) == 0:
@@ -155,7 +159,7 @@ def ec_add(P1, P2):
     x1, y1 = P1
     x2, y2 = P2
     if x1 == x2:
-        if (y1 + y2) % P == 0:
+        if (y1 + y2) % P == 0 or y1 % P == 0:
             return None
         lam = (3 * x1 * x1 + A) * pow(2 * y1, -1, P) % P
     else:
@@ -194,7 +198,16 @@ def tate_pairing(P_pt, T_pair):
     f = ((1, 0, 0), (0, 0, 0))
     S = P_pt
     for bit in bin(R)[3:]:
+        if S is None:
+            f = fp6_mul(f, f)
+            if bit == "1":
+                S = P_pt
+            continue
         xS, yS = S
+        if yS % P == 0:
+            f = fp6_mul(fp6_mul(f, f), (fp3_sub(xt, (xS, 0, 0)), (0, 0, 0)))
+            S = P_pt if bit == "1" else None
+            continue
         lam = (3 * xS * xS + A) * pow(2 * yS, -1, P) % P
         dx = fp3_sub(xt, (xS, 0, 0))
         c0 = fp3_sub(((-yS) % P, 0, 0), fp3_scale(dx, lam))
@@ -339,8 +352,15 @@ def _pow_mod(x, e, mod, mul_fn, one):
 
 
 def sm_g(a, b):
+    """Exact Schirokauer map on K_g = K_3[Z]/(Z^2 - M) mod R.
+
+    Because R % 7 == 1 and Legendre(M, R) == 1, O_{K_g}/R ~= F_R^6, so exponent R - 1
+    (3x faster than R^3 - 1) produces the exact same map.
+    """
     x = (tuple(v % R2 for v in a), tuple(v % R2 for v in b))
-    pw = _pow_mod(x, R**3 - 1, R2, _kg_mul_mod, ((1, 0, 0), (0, 0, 0)))
+    pw = _pow_mod(x, R - 1, R2, _kg_mul_mod, ((1, 0, 0), (0, 0, 0)))
+    if (pw[0][0] % R) != 1 or any((pw[0][c] % R) != 0 for c in (1, 2)) or any((pw[1][c] % R) != 0 for c in range(3)):
+        raise ValueError("sm_g input is not a unit mod R")
     return (
         ((pw[0][0] - 1) // R) % R, (pw[0][1] // R) % R, (pw[0][2] // R) % R,
         (pw[1][0] // R) % R, (pw[1][1] // R) % R, (pw[1][2] // R) % R,
@@ -348,8 +368,18 @@ def sm_g(a, b):
 
 
 def sm_f(a, b):
+    """Exact Schirokauer map on pure Phi_8 K_f = K_3[Z]/(Z^4 + 1) mod R.
+
+    Because R % 7 == 1 and R % 8 == 5, O_{K_f}/R ~= F_{R^2}^6, so exponent R^2 - 1
+    (6x faster than R^12 - 1) produces the exact same map.
+    """
     x = (tuple(v % R2 for v in a), tuple(v % R2 for v in b), (0, 0, 0), (0, 0, 0))
-    pw = _pow_mod(x, R**12 - 1, R2, _kf_mul_mod_phi8, ((1, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)))
+    pw = _pow_mod(x, R * R - 1, R2, _kf_mul_mod_phi8, ((1, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)))
+    for i in range(4):
+        for c in range(3):
+            expected = 1 if (i == 0 and c == 0) else 0
+            if (pw[i][c] % R) != expected:
+                raise ValueError("sm_f input is not a unit mod R")
     out = []
     for i in range(4):
         for c in range(3):
@@ -364,7 +394,9 @@ def _sample_norm_distribution(H=32, trials=2000, seed=159):
     for _ in range(trials):
         a = (rng.randint(-H, H), rng.randint(-H, H), rng.randint(-H, H))
         b = (rng.randint(-H, H), rng.randint(-H, H), rng.randint(-H, H))
-        if b == (0, 0, 0):
+        if a == (0, 0, 0) or b == (0, 0, 0):
+            continue
+        if math.gcd(a[0], a[1], a[2], b[0], b[1], b[2]) > 1:
             continue
         ng, nf = eval_norms(a, b)
         if ng > 0 and nf > 0:
@@ -427,22 +459,49 @@ def selftest():
             checked_c6 += 1
     assert checked_c6 >= 4, f"expected >=4 C_6 direction checks, got {checked_c6}"
 
-    # Verify Schirokauer homomorphic property on pure Phi_8 K_f: sm_f(x * y) == sm_f(x) + sm_f(y) mod R
-    # (Quick check on _kf_mul_mod_phi8 ring identity: Z^4 + 1 == 0!)
+    # Verify Schirokauer ring identity (Z^4 == -1) AND homomorphic + non-unit + non-degeneracy checks!
+    assert R % 7 == 1 and pow(M_PARAM % R, (R - 1) // 2, R) == 1 and R % 8 == 5
     z = ((0, 0, 0), (1, 0, 0), (0, 0, 0), (0, 0, 0))
     z2 = _kf_mul_mod_phi8(z, z, R2)
     z4 = _kf_mul_mod_phi8(z2, z2, R2)
     assert z4 == ((R2 - 1, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)), "Z^4 != -1 in K_f"
 
+    x1 = ((2, 1, -1), (3, -2, 1))
+    x2 = ((1, -3, 2), (2, 1, 4))
+    prod_g = _kg_mul_mod(x1, x2, R2)
+    sg1, sg2, sgp = sm_g(*x1), sm_g(*x2), sm_g(*prod_g)
+    assert any(v != 0 for v in sg1), "sm_g degenerate"
+    assert sgp == tuple((sg1[i] + sg2[i]) % R for i in range(6)), "sm_g not homomorphic"
+    try:
+        sm_g((0, 0, 0), (0, 0, 0))
+        raise AssertionError("sm_g accepted non-unit 0")
+    except ValueError:
+        pass
+
+    # Test sm_f homomorphic property via full deg-3 product (direct check on Z-linear * Z-linear -> quadratic via _kf_mul_mod_phi8)
+    y1 = (x1[0], x1[1], (0, 0, 0), (0, 0, 0))
+    y2 = (x2[0], x2[1], (0, 0, 0), (0, 0, 0))
+    prod_f = _kf_mul_mod_phi8(y1, y2, R2)
+    pw_f = _pow_mod(prod_f, R * R - 1, R2, _kf_mul_mod_phi8, ((1, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)))
+    sfp = tuple(((pw_f[i][c] - (1 if (i == 0 and c == 0) else 0)) // R) % R for i in range(4) for c in range(3))
+    sf1, sf2 = sm_f(*x1), sm_f(*x2)
+    assert any(v != 0 for v in sf1), "sm_f degenerate"
+    assert sfp == tuple((sf1[i] + sf2[i]) % R for i in range(12)), "sm_f not homomorphic"
+    try:
+        sm_f((0, 0, 0), (0, 0, 0))
+        raise AssertionError("sm_f accepted non-unit 0")
+    except ValueError:
+        pass
+
     print(f"[PASS] MNT6-159 K_{{3,7}} + PURE Phi_8 (Z^4 + 1): curve, Tate pairing in F_{{p^6}}^*, "
-          f"C_6 direction ({checked_c6} ideals), & ring identity verified!")
+          f"C_6 direction ({checked_c6} ideals), & sm_g/sm_f homomorphic checks verified!")
     print(f"       p = 4*x^2 + 1, |x| = {X_ABS} (79b), M = 2*|x| = {M_PARAM} (80b), w^p = sigma^{frob_c3}(w)")
 
 
 def bench():
     for H in (32, 64, 96):
         s = _sample_norm_distribution(H=H, trials=2000, seed=159)
-        print(f"  H={H:2d} (box ~2^{6*math.log2(H)-math.log2(12):.1f}): "
+        print(f"  H={H:2d} (box ~2^{6*math.log2(2*H+1)-math.log2(12):.1f}, n={s['samples']}): "
               f"Ng med={s['ng_median']}b (p10={s['ng_p10']}b) | "
               f"Nf(Z^4+1) med={s['nf_median']}b (p10={s['nf_p10']}b)")
 
