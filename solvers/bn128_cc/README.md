@@ -42,6 +42,7 @@ make -C solvers/bn128_cc gpu SM=80
 | Schedule / Storage Mode | `M0` | `E[M]` | `E[F]` | Eff. Work | Peak NVMe |
 |---|---:|---:|---:|---:|---:|
 | `Option-A + FrozenShard10 (1p)` | `5` | `19.15` | `20.15` | `25.08 T` | `130.9 TB` |
+| `Option-A + GCS-87b (i7ie,120)` | `6` | `17.12` | `18.12` | `25.03 T` | `112.9 TB` |
 | **`Option-A + GCS-87b (138TB!)`** | **`9`** | **`14.22`** | **`15.22`** | **`21.23 T`** | **`136.6 TB`** |
 | `2-Vtx + GCS-87b (138TB!)` | `5` | `19.15` | `20.15` | `27.70 T` | `137.7 TB` |
 | `2-Vtx + GCS-56b (2-pass)` | `12` | `13.21` | `14.21` | `34.58 T` | `132.2 TB` |
@@ -49,6 +50,33 @@ make -C solvers/bn128_cc gpu SM=80
 | `Option-A + FrozenShard10 (inf)` | `20` | `12.66` | `13.66` | `16.58 T` | `327.3 TB` |
 
 *Note: `bn-128` has `p / r = 1.0000`, so `L = 1` remains heuristic (synthetic `k = 2` BN-like audits and our toy BN checks matched uniform random collision rates).*
+
+## Where to Rent a Single `120–138 TB` Local-NVMe AVX-512 Box
+
+| Provider / SKU | CPU / ISA | RAM | Local NVMe | On-Demand | Spot (approx.) | Best Preset |
+|---|---|---:|---:|---:|---:|---|
+| **Azure `Standard_L160iaos_v5`** (`eastus`, `westus3`) | AMD EPYC 9005 Turin (80c/160t, AVX-512 IFMA52) | `1,040 GiB` | **`138.2 TB`** (9 drives) | `$26.82/hr` | **`~$5.36/hr`** | `Option-A + GCS-87b, M0 = 9` (`136.6 TB`) |
+| **AWS `i7ie.48xlarge` / `metal-48xl`** (`us-east-1`, `us-west-2`, `eu-north-1`) | Intel Xeon 5th Gen Emerald Rapids (192 vCPU, AVX-512 IFMA52) | `1,536 GiB` | **`120.0 TB`** (16×7.5 TB Gen5) | `$24.95/hr` | **`~$2.61–$6.30/hr`** | `Option-A + GCS-87b, M0 = 6` (`112.9 TB`) |
+| **Custom Bare Metal** (AlphaVPS, Leaseweb, NovoServe, DataPacket) | AMD EPYC 9004/9005 (AVX-512) | `512 GiB–1 TiB` | `120–150 TB` U.2/U.3 | Monthly quote | — | Custom 1-month lease |
+
+*Tip: Local NVMe is ephemeral on Spot — keep `campaign_state.json` + tiles on RAID-0 and remember AWS/Azure give short preemption notices (up to 2 min).*
+
+## Campaign Engine & Provisioning Scripts
+
+New campaign modules in `solvers/bn128_cc/`:
+- `bn128_cc_simd.hpp`: AVX-512 **IFMA52** (`vpmadd52huq`/`vpmadd52luq`) 8-lane 50-bit Harvey-lazy Shoup butterflies (`4q < 2^52`) with bit-exact scalar fallback on ARM64/non-IFMA hosts.
+- `bn128_cc_io.hpp`: `io_uring` + `O_DIRECT` (auto-detected via `pkg-config liburing` on Linux, POSIX `pread`/`pwrite` fallback elsewhere), `GCS-87b` Golomb-Rice codec (FNV-1a checksummed buckets), `FrozenShard10` (`39b` hash + `41b` index), and atomic `campaign_state.json` checkpoints.
+- `bn128_cc_campaign.hpp`: multi-threaded per-prime tile evaluator, disk-backed Option-A scratch files, single-pass `GCS-87b` hit-tile recompute, `--resume` crash recovery, and `--dry-run` preflight.
+- `scripts/setup_nvme_raid.sh` (dry-run by default; `--apply` formats `mdadm` RAID-0 + XFS `reflink=0,rmapbt=0`) and `scripts/run_bn128_campaign.sh` (runs `selftest`, `bench`, disk E2E, `io_bench`, and `--dry-run`).
+
+```bash
+# On a rented Azure L160iaos_v5 or AWS i7ie.48xlarge (inspect lsblk first!):
+./solvers/bn128_cc/scripts/setup_nvme_raid.sh
+./solvers/bn128_cc/scripts/setup_nvme_raid.sh --apply --devs '/dev/nvme1n1 /dev/nvme2n1 ...'
+./solvers/bn128_cc/scripts/run_bn128_campaign.sh /mnt/nvme0/bn128_cc opta-gcs87 9
+```
+
+*Readiness status:* SIMD IFMA52 arithmetic, `io_uring` + `O_DIRECT` layer, `GCS-87b` / `FrozenShard10` codecs, crash-resume checkpointing, and disk-backed multi-threaded E2E (`--preset test`) are verified. Out-of-core **sharded Phase 2–4 streaming** at full `d = 1.31T` (`136.6 TB`) is the remaining engineering step before running `--preset full`.
 
 ## Measured Verification & Benchmarks
 

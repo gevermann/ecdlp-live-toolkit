@@ -11,6 +11,7 @@
 
 #include "bn128_cc_config.hpp"
 #include "bn128_cc_field.hpp"
+#include "bn128_cc_simd.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -94,9 +95,9 @@ struct Pow2NTT {
     size_t N = 0;
     int logN = 0;
     uint64_t invN = 0;
-    uint64_t invN_shoup = 0;
-    std::vector<uint64_t> fwd_w, fwd_ws;
-    std::vector<uint64_t> inv_w, inv_ws;
+    uint64_t invN_ws52 = 0;
+    std::vector<uint64_t> fwd_w, fwd_ws52;
+    std::vector<uint64_t> inv_w, inv_ws52;
     std::vector<uint32_t> bitrev;
 
     void init(uint64_t mod_q, size_t n, uint64_t root_n) {
@@ -107,12 +108,12 @@ struct Pow2NTT {
         while ((size_t{1} << logN) < n) ++logN;
         if ((size_t{1} << logN) != n) throw std::invalid_argument("Pow2NTT requires power-of-2 N");
         invN = invmod64(n, q);
-        invN_shoup = shoup_precomp64(invN, q);
+        invN_ws52 = shoup_precomp_backend(invN, q);
 
         fwd_w.assign(N, 1ULL);
-        fwd_ws.assign(N, shoup_precomp64(1ULL, q));
+        fwd_ws52.assign(N, shoup_precomp_backend(1ULL, q));
         inv_w.assign(N, 1ULL);
-        inv_ws.assign(N, shoup_precomp64(1ULL, q));
+        inv_ws52.assign(N, shoup_precomp_backend(1ULL, q));
         const uint64_t inv_root = invmod64(root_n, q);
 
         for (size_t mh = 1; mh < N; mh <<= 1) {
@@ -121,9 +122,9 @@ struct Pow2NTT {
             uint64_t cf = 1ULL, ci = 1ULL;
             for (size_t j = 0; j < mh; ++j) {
                 fwd_w[mh + j] = cf;
-                fwd_ws[mh + j] = shoup_precomp64(cf, q);
+                fwd_ws52[mh + j] = shoup_precomp_backend(cf, q);
                 inv_w[mh + j] = ci;
-                inv_ws[mh + j] = shoup_precomp64(ci, q);
+                inv_ws52[mh + j] = shoup_precomp_backend(ci, q);
                 cf = mulmod64(cf, sf, q);
                 ci = mulmod64(ci, si, q);
             }
@@ -137,30 +138,17 @@ struct Pow2NTT {
     }
 
     // Forward DIF (natural -> bit-reversed, outputs in [0, q)).
+    // Uses AVX-512 IFMA52 8-lane blocks automatically on Zen 5 / Emerald Rapids!
     void forward(uint64_t* a) const noexcept {
         for (size_t m = N; m >= 2; m >>= 1) {
             const size_t mh = m >> 1;
             const uint64_t* w = fwd_w.data() + mh;
-            const uint64_t* ws = fwd_ws.data() + mh;
+            const uint64_t* ws = fwd_ws52.data() + mh;
             for (size_t blk = 0; blk < N; blk += m) {
-                for (size_t j = 0; j < mh; ++j) {
-                    uint64_t u = a[blk + j];
-                    uint64_t v = a[blk + j + mh];
-                    if (u >= q2) u -= q2;
-                    if (v >= q2) v -= q2;
-                    const uint64_t s = u + v;
-                    const uint64_t d = u + q2 - v;
-                    a[blk + j] = s;
-                    a[blk + j + mh] = shoup_mul_lazy50(d, w[j], ws[j], q);
-                }
+                dif_block_50(a + blk, a + blk + mh, w, ws, mh, q, q2);
             }
         }
-        for (size_t i = 0; i < N; ++i) {
-            uint64_t x = a[i];
-            if (x >= q2) x -= q2;
-            if (x >= q) x -= q;
-            a[i] = x;
-        }
+        reduce_4q_to_q_50(a, N, q);
     }
 
     // Inverse DIT (bit-reversed -> natural, scaled by 1/N, outputs in [0, q)).
@@ -168,29 +156,19 @@ struct Pow2NTT {
         for (size_t m = 2; m <= N; m <<= 1) {
             const size_t mh = m >> 1;
             const uint64_t* w = inv_w.data() + mh;
-            const uint64_t* ws = inv_ws.data() + mh;
+            const uint64_t* ws = inv_ws52.data() + mh;
             for (size_t blk = 0; blk < N; blk += m) {
-                for (size_t j = 0; j < mh; ++j) {
-                    uint64_t u = a[blk + j];
-                    if (u >= q2) u -= q2;
-                    const uint64_t v = shoup_mul_lazy50(a[blk + j + mh], w[j], ws[j], q);
-                    a[blk + j] = u + v;
-                    a[blk + j + mh] = u + q2 - v;
-                }
+                dit_block_50(a + blk, a + blk + mh, w, ws, mh, q, q2);
             }
         }
-        for (size_t i = 0; i < N; ++i) {
-            uint64_t x = shoup_mul_lazy50(a[i], invN, invN_shoup, q);
-            if (x >= q) x -= q;
-            a[i] = x;
-        }
+        scale_mod_50(a, N, invN, invN_ws52, q);
     }
 
     // Fast cyclic convolution C = A * B mod (X^N - 1) using DIF/IDIT (zero bitrev!).
     void convolve_inplace(uint64_t* a, uint64_t* b) const noexcept {
         forward(a);
         forward(b);
-        for (size_t i = 0; i < N; ++i) a[i] = mulmod64(a[i], b[i], q);
+        pointwise_mul_50(a, b, N, q);
         inverse(a);
     }
 };
