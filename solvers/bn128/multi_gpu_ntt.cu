@@ -457,7 +457,7 @@ static int run_real_multi_gpu(int P, int logN, bool do_verify) {
                 rad_ms += wall_ms([&]() {
                     for (int d = 0; d < P; ++d) {
                         CUDA_CHECK(cudaSetDevice(d));
-                        launch_radixP(d_t[d], C, P, prime, w_P_fwd, true);
+                        launch_radixP(d_t[d], C, P, prime, w_P_fwd, true, streams[d]);
                     }
                     sync_all();
                 });
