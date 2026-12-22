@@ -419,7 +419,7 @@ def _is_irreducible_biquadratic(a2, a1, a0):
     return True
 
 
-def build_even_conj42(max_a2=4, max_a1=12, max_a0=12):
+def build_even_conj42(max_a2=4, max_a1=12, max_a0=12, w0=1.0):
     """BGGM15 Even(4, 2) Conjugation over Q[x] with exact C_2 automorphism x -> -x:
       f0(x) = a2*x^4 + a1*x^2 + a0   (deg 4, tiny coeffs, even)
       f1(x) = u2*x^2 + u0            (deg 2, ~p^{1/2} = 192b, even; imaginary quad u0*u2>0 => unit_rank=0!)
@@ -469,7 +469,7 @@ def build_even_conj42(max_a2=4, max_a1=12, max_a0=12):
                     f0_bits = math.log2(max(f0_s, 1.0))
                     al0 = _murphy_alpha(f0)
                     al1 = _murphy_alpha(f1)
-                    eff = skew_bits + f0_bits + (al0 + al1) / math.log(2)
+                    eff = skew_bits + al1 / math.log(2) + w0 * (f0_bits + al0 / math.log(2))
                     # Mild preference for imaginary quadratic side 1 (unit_rank_1 == 0, 0 SMs on g!)
                     imag = (u0 > 0)
                     rank_key = eff - (0.05 if imag else 0.0)
@@ -477,7 +477,7 @@ def build_even_conj42(max_a2=4, max_a1=12, max_a0=12):
                         m = (0, pow((-y0) % P, (P + 1) // 4, P))
                         best = {
                             "rank_key": rank_key, "eff": eff, "skew_bits": skew_bits,
-                            "skew": skew, "al0": al0, "al1": al1, "imag": imag,
+                            "f0_bits": f0_bits, "skew": skew, "al0": al0, "al1": al1, "imag": imag,
                             "f0": f0, "f1": f1, "m": m, "res_cof": abs(res_g) // P,
                             "checked": checked,
                         }
@@ -577,7 +577,7 @@ def max_bits_zi(coeffs):
     return max(max(abs(a).bit_length(), abs(b).bit_length()) for a, b in coeffs)
 
 
-def run_all(export_path=None, export_even42=None, export_autom22g=None, even_bound=12):
+def run_all(export_path=None, export_even42=None, export_autom22g=None, even_bound=12, max_a2=4, w0=1.0):
     print("=== SS-384 Exact LLL Polynomial Selection (p = 384b, p == 3 mod 4, F_{p^2} = 768b) ===")
 
     # 1. StdJL(4, 3) over Q[x]
@@ -592,9 +592,9 @@ def run_all(export_path=None, export_even42=None, export_autom22g=None, even_bou
         print(f"    Exported CADO-NFS poly -> {export_path}")
 
     # 2. Even(4, 2) Conjugation (BGGM15) — RECOMMENDED (C_2: x -> -x, autom2-neg / CADO autom2.2)
-    ev = build_even_conj42(max_a2=4, max_a1=even_bound, max_a0=even_bound)
-    print(f"\n[2] Even(4, 2) Conjugation [RECOMMENDED, C_2 x->-x, autom2-neg / CADO autom2.2] (scanned {ev['checked']} quadratics):")
-    print(f"    f0(x) = {ev['f0']}  (deg 4, even, max coeff {max_bits_q(ev['f0'])}b, alpha={ev['al0']:+.2f})")
+    ev = build_even_conj42(max_a2=max_a2, max_a1=even_bound, max_a0=even_bound, w0=w0)
+    print(f"\n[2] Even(4, 2) Conjugation [RECOMMENDED, C_2 x->-x, autom2-neg / CADO autom2.2, w0={w0}] (scanned {ev['checked']} quadratics):")
+    print(f"    f0(x) = {ev['f0']}  (deg 4, even, max coeff {max_bits_q(ev['f0'])}b, s0={ev['f0_bits']:.2f}b, alpha={ev['al0']:+.2f})")
     print(f"    f1(x) = deg 2, even  (max coeff {max_bits_q(ev['f1'])}b, sqrt|uv|={ev['skew_bits']:.2f}b, "
           f"skew={ev['skew']:.3f}, alpha={ev['al1']:+.2f}, eff={ev['eff']:.2f}b, imag={ev['imag']}, Res/p={ev['res_cof']})")
     print(f"    Verified common roots +/-m in F_{{p^2}} \\ F_p: f0(+/-m)=f1(+/-m)=0  [EXACT]")
@@ -639,8 +639,11 @@ def main():
     ap.add_argument("--export-even42", default="", help="Write Even(4,2) Conjugation (autom2-neg / CADO autom2.2) .poly file here")
     ap.add_argument("--export-autom22g", default="", help="Write autom2.2g Conjugation(4,2) .poly file here")
     ap.add_argument("--even-bound", type=int, default=12, help="Search bound for |a1|, |a0| in Even(4,2) (default: 12)")
+    ap.add_argument("--max-a2", type=int, default=4, help="Search bound for a2 in Even(4,2) (default: 4)")
+    ap.add_argument("--w0", type=float, default=1.0, help="Side-0 weight in Even(4,2) eff score (default: 1.0; ~0.5-0.6 for Dickman)")
     args = ap.parse_args()
-    run_all(args.export_cado or None, args.export_even42 or None, args.export_autom22g or None, args.even_bound)
+    run_all(args.export_cado or None, args.export_even42 or None, args.export_autom22g or None,
+            args.even_bound, args.max_a2, args.w0)
 
 
 if __name__ == "__main__":

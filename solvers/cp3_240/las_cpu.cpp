@@ -1574,10 +1574,11 @@ static int run_self_test() {
             return 1;
         }
         struct FixedCase { u64 q, rho; double skew; };
-        const FixedCase fcases[4] = {
+        const FixedCase fcases[5] = {
             {8000009ULL, 0ULL, 0.3357},
             {5ULL, 0ULL, 10.0},
             {8000009ULL, 8000009ULL, 0.3357},
+            {2ULL, 2ULL, 0.3357},
             {2ULL, 1ULL, 0.3357},
         };
         for (const auto &fc : fcases) {
@@ -1587,6 +1588,15 @@ static int run_self_test() {
                 return 1;
             }
             QBasis qb_fc = reduce_q_lattice(fc.q, fc.rho, fc.skew);
+            if (fc.rho == fc.q) {
+                i128 det = (i128)qb_fc.a0 * qb_fc.b1 - (i128)qb_fc.a1 * qb_fc.b0;
+                if ((det != (i128)fc.q && det != -(i128)fc.q) ||
+                    (qb_fc.b0 % (i64)fc.q != 0) || (qb_fc.b1 % (i64)fc.q != 0)) {
+                    fprintf(stderr, "FAIL: projective reduce_q_lattice(%llu,%llu) did not satisfy q|b and |det|==q!\n",
+                            (unsigned long long)fc.q, (unsigned long long)fc.rho);
+                    return 1;
+                }
+            }
             const u32 hw_fc = 4u, J_fc = 4u;
             std::set<std::pair<i64, i64>> canon_orbs, kept, kept_canon;
             for (u32 j = 1; j < J_fc; j++) {

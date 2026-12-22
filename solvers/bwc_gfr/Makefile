@@ -14,10 +14,10 @@ NVCCFLAGS ?= -O3 -std=c++17 -arch=sm_$(SM) -Xcompiler "-Wall -Wextra"
 
 all: test_bwc_gfr
 
-test_bwc_gfr: test_bwc_gfr.cpp bwc_gfr_cpu.hpp bwc_csr.hpp gfr_field.hpp
+test_bwc_gfr: test_bwc_gfr.cpp bwc_gfr_cpu.hpp bwc_csr.hpp gfr_field.hpp gfr_field_n.hpp
 	$(CXX) $(CXXFLAGS) test_bwc_gfr.cpp -o test_bwc_gfr
 
-bwc_gfr: bwc_gfr.cu bwc_gfr_cpu.hpp bwc_csr.hpp gfr_field.hpp
+bwc_gfr: bwc_gfr.cu bwc_gfr_cpu.hpp bwc_csr.hpp gfr_field.hpp gfr_field_n.hpp
 	$(NVCC) $(NVCCFLAGS) bwc_gfr.cu -o bwc_gfr
 
 gpu: bwc_gfr
