@@ -585,7 +585,7 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const SideSm
 
     // 2. Choose single-stripe streaming (total_blocks <= 1024: ALL I<=13, most I=14) vs multi-stripe
     static constexpr u32 SINGLE_STRIPE_MAX = 1024u;
-    static constexpr u32 MULTI_STRIPE_BLKS = 512u;
+    static constexpr u32 MULTI_STRIPE_BLKS = 1024u;
     const bool single_stripe = (total_blocks <= SINGLE_STRIPE_MAX);
 
     // Exact real roots & local extrema of H(u) = F(u*a0 + a1, u*b0 + b1) for zero-error valley thresholds

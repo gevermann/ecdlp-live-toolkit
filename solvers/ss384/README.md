@@ -45,6 +45,8 @@ Every pair is verified to share an exact common root `m ∈ F_{p^2} \ F_p` (`f_0
 
 *Note on `I=15`:* `mfb0=94, lambda0=2.8` hit **`0.30 core-s/rel`** (`1,117.5M pts/s`, `fill=36%`, `cofac=33%`, `tier1=13%`, `tier2=6%`, `resieve=6%`, `transform=4%`, `scan=1%`) — **`1.27×` faster** than `I=14` (`0.38`) and **`82.3×` faster** than `StdJL(4,3)` at `I=12` (`24.68`). Because `lpb=35/33` increases the factor base and resulting LA matrix size vs `lpb=34/32`, choosing `I=14` vs `I=15` for a full solve should balance sieve savings against LA cost (and duplicate/yield rate across the full `q` range).
 
+*Measured `MULTI_STRIPE_BLKS` sweep in `las_cpu.cpp` (`I=15`, `q=[64M, 64.001M)`, `29` sqs, `8,736.3M` pts, `322` rels, `699,816` surv):* `128`: `fill=50.88s` (`0.37 core-s/rel`) → `256`: `40.40s` (`0.34`) → `512`: `32.17s` (`0.31`) → **`1024`: `28.38–28.93s` (`0.29–0.30 core-s/rel`, `-11%` fill / `1,099–1,112M pts/s`)** → `2048`: `29.42s` (`0.30`) → `4096`: `35.78s` (`0.33`). Default raised `512u -> 1024u`.
+
 *Heavy-side (`side 0 = Y`) `mfb0 / lambda0` Pareto sweep (`I=14`, `q=[32M, 32.002M)`, `58` sqs, `4,811.5M` pts, `lim=16M/8M`, `lpb=34/32`, `mfb1=108, lambda1=3.4`, `--profile`):*
 
 | `mfb0 / lambda0` | Surv | Rels (`rel/sq`) | `cofac` share | `core-s / rel` | `pts/s` |

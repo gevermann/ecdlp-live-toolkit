@@ -511,6 +511,24 @@ def classify_ideal_phi8(ell):
     return {"ell": ell, "k3_type": k3_type, "phi8_type": phi8_type, "is_free": is_free}
 
 
+def is_free_linear_phi8(side, ell):
+    """Return True iff every prime above ell contributes 0 to omega_6^1-eigenspace on Z-linear (a + bZ).
+
+    On K_f = K_3[Z]/(Z^4 + 1), for ell % 8 in (3, 7) the two irreducible degree-2 factors
+    q_1(Z), q_2(Z) of Z^4 + 1 mod ell are swapped by Z -> -Z (eigenvalue omega_6^3 = -1).
+    Because a + bZ has Z-degree <= 1, q_i(Z) | (a_w + b_w Z) mod ell iff a_w == b_w == 0 mod ell,
+    so by induction v_{P_1}(a + bZ) == v_{P_2}(a + bZ) and their logs cancel mod R.
+    """
+    if side not in (0, 1):
+        raise ValueError("side must be 0 or 1")
+    if ell < 2:
+        raise ValueError("ell must be prime >= 2")
+    if side == 1:
+        meta = classify_ideal_phi8(ell)
+        return meta["is_free"] or (meta["phi8_type"] == "quad2_swapped")
+    return ideal_map_phi8(0, ell, 0, 0)[3]
+
+
 def ideal_map_phi8(side, ell, wl, rl):
     """Map an ideal (side, ell, w=wl, Z=rl) to its canonical C_6 orbit + Phi_6 weight.
 
@@ -734,6 +752,20 @@ def selftest():
     assert ideal_map_phi8(0, 41, 14, 0)[3] is True  # 41%7==6 & M non-square mod 41 -> z_inert!
     for ell_chk, exp_free in ((2, True), (3, True), (5, True), (7, True), (13, True), (17, True), (43, False)):
         assert ideal_map_phi8(1, ell_chk, 0, 0)[3] is exp_free, f"ideal_map_phi8(1, {ell_chk}) mismatch"
+    # On Z-linear (a + bZ) relations, quad2_swapped primes (e.g. 43, 83, 127, 139, 167) cancel identically:
+    for ell_chk, exp_lin_free in ((43, True), (83, True), (127, True), (139, True), (167, True),
+                                  (41, False), (97, False), (113, False)):
+        assert is_free_linear_phi8(1, ell_chk) is exp_lin_free, f"is_free_linear_phi8(1, {ell_chk}) mismatch"
+    # Verify algebraic precondition for ell=43: ell | N_f(a+bZ) => a(w) == b(w) == 0 mod ell for some w root
+    w43 = [w for w in range(43) if (w * w * w + w * w - 2 * w - 1) % 43 == 0]
+    rng43 = random.Random(43)
+    for _ in range(300):
+        a43 = (rng43.randint(-43, 43), rng43.randint(-43, 43), rng43.randint(-43, 43))
+        b43 = (rng43.randint(-43, 43), rng43.randint(-43, 43), rng43.randint(-43, 43))
+        if eval_norms(a43, b43)[1] % 43 == 0:
+            assert any(((a43[0] + a43[1] * w + a43[2] * w * w) % 43 == 0 and
+                        (b43[0] + b43[1] * w + b43[2] * w * w) % 43 == 0) for w in w43)
+    assert is_free_linear_phi8(0, 13) is False and is_free_linear_phi8(0, 41) is True
 
     # Verify zero-mul 2-bucket Phi_6 accumulation matches direct weighted sum mod R
     test_terms = [(0, 3), (1, -1), (2, 2), (3, 1), (4, -2), (5, 4)]

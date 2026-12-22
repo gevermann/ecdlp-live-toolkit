@@ -493,8 +493,9 @@ def collect_relations_demo(q_ell=337, Bg=500, Bf=500, H0=64, H1=6, strict_smooth
             for ell, exp_e in facs.items():
                 matched = _match_dividing_ideal(side, ell, a, b, exp_e)
                 if matched is None:
-                    # Provably free primes contribute zero to the omega_6^1-eigenspace matrix
-                    if alg.ideal_map_phi8(side, ell, 0, 0)[3]:
+                    # Provably free primes on Z-linear (a + bZ) relations (incl. K_f quad2_swapped,
+                    # where v_{P_1}(a+bZ) == v_{P_2}(a+bZ) cancels under Z -> -Z) contribute zero.
+                    if alg.is_free_linear_phi8(side, ell):
                         continue
                     if strict_smooth:
                         complete = False
