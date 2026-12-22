@@ -61,6 +61,8 @@ solvers/bn128/ntt62_gpu
 solvers/bn128/orbit_gpu_test
 solvers/bn128/multi_gpu_ntt
 solvers/bn128/solinas64_ntt_gpu
+solvers/bn128_cc/bn128_cc
+solvers/bn128_cc/bn128_cc_gpu
 solvers/pre80/pre80
 .build_flags
 .env

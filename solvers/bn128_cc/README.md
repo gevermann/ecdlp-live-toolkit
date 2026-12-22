@@ -1,0 +1,86 @@
+# `bn128_cc` — Multiplicative-Shift Cyclic-Correlation Solver for `bn-128`
+
+Clean-room MIT implementation of the **multiplicative-shift cyclic-correlation Gaussian-period** framework for `bn-128` (`ecdlp.live`), replacing Botrel's rational-series orbit-batch pipeline (`solvers/bn128/`) with:
+
+1. **Zero subproduct trees, zero Newton inversion, zero rational-series streaming** — evaluates
+   $$C_{\alpha,\beta}[j] = \sum_{m=0}^{d-1} g^{\alpha \omega^m} z^{\beta \omega^{m+j}}$$
+   via 3-level Frobenius-folded splitting (`d = 12 * 370 * 23 * 12,821,227 = 2^40.252`, `kappa = 1`, `P = 2^25`).
+2. **Sharpened ≤14-mul Kummer $\sigma^2$-eigenbasis conversion** (`xi = 5 + i`, shift-add `0`-mul `mul_xi`) with **zero-cost `R_M^{-2}` Montgomery cancellation** absorbed into Explicit-CRT.
+3. **Signed-digit free-inversion multi-window comb** (`x^{-1} = sigma^6(x)`) + **Comb-Powered Frobenius Direct Torsor-BSGS** (`0` variable-base exponentiations, `0`-mul Frobenius-invariant `c_{0,0}` hash).
+4. **Two deterministic CRT prime sets** (both strictly above `d * (p - 1)^2 ≈ 2^294.25` — **25% fewer primes than `bls12-184`** because `bn-128` `p` is 128-bit!):
+   - **CPU:** `6 × < 2^50` Harvey-lazy primes (`log2(prod) = 299.92`, `4q < 2^52`, fused 50-bit packer `6.25 B/elem`).
+   - **GPU (`bn128_cc_gpu.cu`):** `5 × < 2^62` primes (`log2(prod) = 310.00`, `P = 2^25` = `256 MiB`/prime — `< 10 GB` VRAM!).
+5. **1-slot rolling Zig-Zag `P_∞` + `Option-A` + `GCS-87b` / `FrozenShard10` planner** fitting **`bn-128` on a single `138 TB` local-NVMe node (`136.6 TB` peak, `M0 = 9`, `E[M] = 14.22`, zero remote upload bottleneck)**.
+
+## Credits
+- **Juho Hanhimäki** — Multiplicative-shift cyclic correlation, ≤14-mul Kummer $\sigma^2$-eigenbasis conversion (Prop. 3.3), zero-cost `R_M^{-2}` cancellation, signed-digit free-inversion comb (Lemma 3.8), Comb-Powered Frobenius Direct Torsor-BSGS (Lemma 3.9), 50-bit Harvey-lazy packing, and Zig-Zag `P_∞` / Option-A scheduling (`MIT License`):
+  - [`juho-hanhimaki/cyclic-correlation-gaussian-period-dlp`](https://github.com/juho-hanhimaki/cyclic-correlation-gaussian-period-dlp)
+  - [`juho-hanhimaki/bls12-184-campaign`](https://github.com/juho-hanhimaki/bls12-184-campaign)
+- **Gautam Botrel** — Prior `G_T` Gaussian-period cube-root framework (`orbit-batch`).
+
+## Build & Test
+
+Host (zero external dependencies, `-Wall -Wextra -Werror`):
+```bash
+make -C solvers/bn128_cc test
+./solvers/bn128_cc/bn128_cc plan
+./solvers/bn128_cc/bn128_cc bench
+```
+
+GPU (`5 × 62-bit`, `P = 2^25`, `< 10 GB` VRAM; set `SM=80` for A100, `SM=89` for L4/4090, `SM=90` for H100/H200, `SM=120` for 5090):
+```bash
+make -C solvers/bn128_cc gpu SM=80
+./solvers/bn128_cc/bn128_cc_gpu
+```
+
+## Exact `bn-128` Blueprint (`./bn128_cc plan`)
+
+- `d = 1,309,303,701,240` (`2^40.252`) = `12 * 370 * 23 * 12,821,227`, `kappa = 1` exact (`omega = 0x153a8d7f53e8fc55ac9f5bdb50dc2947`).
+- `1` prime (`50b` packed, `12 * n * 6.25 B`): **`8.18 TB`** | `1` vertex (`6p`): **`49.10 TB`** | `Option-A` (`8p`): **`65.47 TB`**.
+- `1` frozen tile: `FrozenShard10` (`10 B/rec`) = **`13.09 TB`** | `GCS-87b` (`48.30 b/e` exact Shannon + `0.11 b`, recomputes only `2` colliding tiles on hit) = **`7.90 TB`** | `GCS-56b` (`2-pass`) = **`2.83 TB`**.
+
+| Schedule / Storage Mode | `M0` | `E[M]` | `E[F]` | Eff. Work | Peak NVMe |
+|---|---:|---:|---:|---:|---:|
+| `Option-A + FrozenShard10 (1p)` | `5` | `19.15` | `20.15` | `25.08 T` | `130.9 TB` |
+| **`Option-A + GCS-87b (138TB!)`** | **`9`** | **`14.22`** | **`15.22`** | **`21.23 T`** | **`136.6 TB`** |
+| `2-Vtx + GCS-87b (138TB!)` | `5` | `19.15` | `20.15` | `27.70 T` | `137.7 TB` |
+| `2-Vtx + GCS-56b (2-pass)` | `12` | `13.21` | `14.21` | `34.58 T` | `132.2 TB` |
+| `2-Vtx + FrozenShard10` | `12` | `13.21` | `14.21` | `17.29 T` | `255.3 TB` |
+| `Option-A + FrozenShard10 (inf)` | `20` | `12.66` | `13.66` | `16.58 T` | `327.3 TB` |
+
+*Note: `bn-128` has `p / r = 1.0000`, so `L = 1` remains heuristic (synthetic `k = 2` BN-like audits and our toy BN checks matched uniform random collision rates).*
+
+## Measured Verification & Benchmarks
+
+All host selftests (`Mod128`, `F_{p^12}`, Kummer `≤14`-mul primal/dual trace `16/16`, `50b` packer, `SignedComb128` `16/16`, `6×50b` & `5×62b` Explicit-CRT `R_M^{-2}` cancellation, 3-level cyclic correlation `d = 102,120` `16/16` bit-exact, blind Zig-Zag `P_∞` E2E recovery `d = 102,120`) pass on both macOS ARM64 (`-Wall -Wextra -Werror` + ASan/UBSan) and Linux x86_64.
+
+### Single-Thread Host Microbenchmarks (Measured)
+
+| Benchmark | Linux x86_64 (1T, portable) | macOS ARM64 (1T) |
+|---|---:|---:|
+| `comb12` + Kummer `to_normal12` | `0.038 M leaves/s` | `0.170 M leaves/s` |
+| `50b` Harvey-Shoup NTT `P = 2^20` (`fwd+inv`) | `65.89 ms` (`31.8 M elem/s`) | `12.03 ms` (`174.3 M elem/s`) |
+| `50`-bit fused pack (`6.25 B/elem`) | `5.88 GB/s` | `11.56 GB/s` |
+| `6`-prime Explicit-CRT | `4.54 M recs/s` | `23.94 M recs/s` |
+
+### GPU `5 × 62-bit` Inner-NTT Suite (`NVIDIA A100-SXM4-40GB`, `sm_80`, Measured)
+
+- `ptxas`: `0` spills, `0 B` stack frame (`k_strided_shoup`: `40` regs, `k_row_shoup`: `29` regs, `k_pointwise_mul`: `22` regs).
+- Correctness: **`5/5` `BN128_PRIMES62[0..4]`** verified bit-exact on `k = 16` cyclic convolution.
+
+| Size `P` | Buffer / Prime | Full Conv (`fwd+fwd+pw+inv`) | Throughput |
+|---|---:|---:|---:|
+| `2^20` | `8.0 MiB` | `0.32 ms` | `3.15e+03 conv/s` (`9.9 G elem/s`) |
+| `2^24` | `128.0 MiB` | `4.78 ms` | `2.09e+02 conv/s` (`10.5 G elem/s`) |
+| **`2^25`** | **`256.0 MiB`** | **`10.16 ms`** | **`9.84e+01 conv/s` (`9.9 G elem/s`)** |
+
+### Extrapolation vs Measurement Note (Inner-NTT GPU ALU Only)
+
+- **Projected from measured `10.16 ms` (`8× A100`, linear scaling, no `REG-256`):** `12 * 5 * 8,510 = 510,600` `P = 2^25` convs/tile → **`~10.8 min/tile`**. At `E[M] = 12.66`–`14.22` tiles, that is **`~2.3–2.6 hrs`** of inner-NTT GPU ALU (excluding tile-generation/comb, host I/O, and outer `n1/n2` steps).
+- **Projected with `REG-256` port (`unmeasured` in `bn128_cc_gpu.cu`):** `~6.8 min/tile` → **`~1.4–1.6 hrs`** inner-NTT GPU ALU across `8× A100`.
+
+## Comparison vs Prior `solvers/bn128/` (Botrel Rational-Series)
+
+- **Algorithmic work:** `2^52.67 → 2^50.50` $\mathbb{F}_p$-eq (**`4.50×` less work**, Table 3 of `cyclic-correlation-gaussian-period-dlp`).
+- **Active FFT memory:** `> 268 GB`/prime (`804 GB` for `N, D, I`) → **`< 10 GB` per GPU** (`P = 2^25` = `256 MiB`/prime).
+- **Single-node feasibility:** Fits inside a single **`138 TB` local-NVMe** CPU VM (`Option-A + GCS-87b`, `136.6 TB` peak) or a **single `< 10 GB`/GPU** node with `256–300 TB` NVMe, eliminating remote upload bottlenecks.
