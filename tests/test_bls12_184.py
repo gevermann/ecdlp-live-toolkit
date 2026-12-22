@@ -6,7 +6,7 @@ Verifies:
   1. bls12-184 curve parameters (and cross-checks against local pairing_curves.json
      if present; skips file check cleanly in standalone CI).
   2. Complete factorization / divisor checks for d ~ 2^20, 2^24, 2^28 and 12 | d | r-1.
-  3. All seven 62-bit NTT primes (64-bit deterministic Miller-Rabin, primitive roots,
+  3. All seven 58-bit NTT primes (64-bit deterministic Miller-Rabin, primitive roots,
      omega_{2^40}, Montgomery inverses, and CRT product bound prod(q_i) > 2^35*(p-1)^2).
   4. Independent Python big-int tower F_{p^2}/F_{p^6}/F_{p^12}, Optimal Ate pairing
      bilinearity & order checks, and direct F_{p^12} expansion vs prop:torus12.
@@ -63,15 +63,15 @@ B_TWIST = (
 # Validated Phase 3 divisor sizes 12 | d | (r - 1)
 DIVISORS_D = (969252, 16629936, 267762768)
 
-# Seven 62-bit NTT primes: (q_i, primitive_root, omega_{2^40}, -q_i^{-1} mod 2^64)
+# Seven 58-bit NTT primes: (q_i, primitive_root, omega_{2^40}, -q_i^{-1} mod 2^64)
 NTT_PRIMES = (
-    (0x3FFFC00000000001, 11, 0x39838AF561BD7783, 0x3FFFBFFFFFFFFFFF),
-    (0x3FFFBE0000000001, 3, 0x040BFD1A25AAD193, 0x3FFFBDFFFFFFFFFF),
-    (0x3FFF840000000001, 19, 0x05D6AE89B783BE26, 0x3FFF83FFFFFFFFFF),
-    (0x3FFF810000000001, 5, 0x2FD4758F138E2044, 0x3FFF80FFFFFFFFFF),
-    (0x3FFF6D0000000001, 3, 0x352994C42355A0C1, 0x3FFF6CFFFFFFFFFF),
-    (0x3FFF540000000001, 5, 0x14E40D2D58EC2587, 0x3FFF53FFFFFFFFFF),
-    (0x3FFF450000000001, 10, 0x0C46B203C30DA561, 0x3FFF44FFFFFFFFFF),
+    (0x03FFEE0000000001, 3, 0x023F146965E0F4EC, 0x03FFEDFFFFFFFFFF),
+    (0x03FFC70000000001, 11, 0x0194FA1F21CF3874, 0x03FFC6FFFFFFFFFF),
+    (0x03FFC60000000001, 7, 0x0026B9FB7EDBB582, 0x03FFC5FFFFFFFFFF),
+    (0x03FFBE0000000001, 3, 0x03375AD6CA9A7DC5, 0x03FFBDFFFFFFFFFF),
+    (0x03FFB40000000001, 14, 0x00D4D7B3CD161E30, 0x03FFB3FFFFFFFFFF),
+    (0x03FFAC0000000001, 3, 0x02C76146C0396348, 0x03FFABFFFFFFFFFF),
+    (0x03FF7F0000000001, 3, 0x01DD0ECD3B599E54, 0x03FF7EFFFFFFFFFF),
 )
 
 
@@ -686,10 +686,10 @@ def test_ntt_primes():
     t0 = time.time()
     q_prod = 1
     two40 = 1 << 40
-    two62 = 1 << 62
+    two58 = 1 << 58
     two64 = 1 << 64
     for idx, (q, prim_root, omega, neg_q_inv) in enumerate(NTT_PRIMES):
-        assert q < two62, f"q_{idx} >= 2^62"
+        assert q < two58, f"q_{idx} >= 2^58"
         assert (q - 1) % two40 == 0, f"q_{idx} - 1 not divisible by 2^40"
         assert is_prime_u64(q), f"q_{idx} failed deterministic Miller-Rabin"
         assert (q * neg_q_inv) % two64 == two64 - 1, f"q_{idx} Montgomery inverse mismatch"
@@ -710,7 +710,7 @@ def test_ntt_primes():
         q_prod *= q
 
     assert q_prod > (1 << 35) * ((P - 1) ** 2), "CRT product bound Q > 2^35 * (p-1)^2 failed"
-    print(f"[PASS] Stage 2: 7x 62-bit NTT primes, primitive roots, omega_2^40 & CRT bound verified ({time.time() - t0:.2f}s)")
+    print(f"[PASS] Stage 2: 7x 58-bit NTT primes, primitive roots, omega_2^40 & CRT bound verified ({time.time() - t0:.2f}s)")
 
 
 def test_python_pairing_and_torus12():
