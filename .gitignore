@@ -53,7 +53,10 @@ solvers/cp3_240/las_gpu
 solvers/cp3_240/test_gpu_emu
 solvers/cp3_240/init_split_sieve
 solvers/bwc_gfr/test_bwc_gfr
+solvers/bwc_gfr/test_bm_hgcd
 solvers/bwc_gfr/bwc_gfr
+solvers/bwc_gfr/bwc_phi6_192
+solvers/bwc_gfr/bwc_u384
 solvers/bn128/test_gcs_dupset
 solvers/bn128/test_bn128_e2e
 solvers/bn128/test_bn128_scale

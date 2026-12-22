@@ -32,6 +32,7 @@ filter_ss384: filter_ss384.cpp
 test: filter_ss384
 	./filter_ss384 selftest
 	python3 filter_ss384.py selftest
+	python3 verify_ss384_dlog.py selftest
 
 clean:
 	rm -f filter_ss384
