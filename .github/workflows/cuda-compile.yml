@@ -68,43 +68,46 @@ jobs:
 
       - run: nvcc --version
 
-      - name: '[1/10] solvers/small/pre64.cu'
+      - name: '[1/11] solvers/small/pre64.cu'
         run: nvcc -O3 -std=c++17 -arch=sm_${{ matrix.sm }} solvers/small/pre64.cu -o "$RUNNER_TEMP/pre64" -lpthread
 
-      - name: '[2/10] solvers/pre80/pre80.cu'
+      - name: '[2/11] solvers/pre80/pre80.cu'
         run: nvcc -O3 -std=c++17 -arch=sm_${{ matrix.sm }} -I solvers/pre80 solvers/pre80/pre80.cu -o "$RUNNER_TEMP/pre80" -lpthread
 
-      - name: '[3/10] solvers/pre96/pre96.cu'
+      - name: '[3/11] solvers/pre96/pre96.cu'
         run: nvcc -O3 -std=c++17 -arch=sm_${{ matrix.sm }} -I solvers/pre96 solvers/pre96/pre96.cu -o "$RUNNER_TEMP/pre96" -lpthread
 
-      - name: '[4/10] solvers/bn96/src/rho109.cu (-DW109_R96)'
+      - name: '[4/11] solvers/bn96/src/rho109.cu (-DW109_R96)'
         run: |
           nvcc -O3 -std=c++17 -arch=sm_${{ matrix.sm }} -DW109_R96 -I solvers/bn96/src \
                solvers/bn96/src/rho109.cu -o "$RUNNER_TEMP/rho96" -lpthread
 
-      - name: '[5/10] solvers/eccp109/src/rho109.cu (-DW109_R116) + mkfilter109'
+      - name: '[5/11] solvers/eccp109/src/rho109.cu (-DW109_R116) + mkfilter109'
         run: |
           nvcc -O3 -std=c++17 -arch=sm_${{ matrix.sm }} -DW109_R116 -I solvers/eccp109/src \
                solvers/eccp109/src/rho109.cu -o "$RUNNER_TEMP/rho109" -lpthread
           cc -O3 -std=gnu11 -DW109_R116 -pthread -o "$RUNNER_TEMP/mkfilter109" \
              solvers/eccp109/src/mkfilter109.c -lm
 
-      - name: '[6/10] solvers/mnt6_124 (USE_CUDA=1 SM=${{ matrix.sm }})'
+      - name: '[6/11] solvers/mnt6_124 (USE_CUDA=1 SM=${{ matrix.sm }})'
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq libgmp-dev
           export CUDA_HOME="${CUDA_HOME:-${CUDA_PATH:-$(dirname "$(dirname "$(command -v nvcc)")")}}"
           make -C solvers/mnt6_124 USE_CUDA=1 SM=${{ matrix.sm }}
 
-      - name: '[7/10] solvers/cp3_240/las_gpu.cu (SM=${{ matrix.sm }})'
+      - name: '[7/11] solvers/cp3_240/las_gpu.cu (SM=${{ matrix.sm }})'
         run: make -C solvers/cp3_240 las_gpu SM=${{ matrix.sm }}
 
-      - name: '[8/10] solvers/bn128 + solvers/bn128_cc (SM=${{ matrix.sm }})'
+      - name: '[8/11] solvers/bn128 + solvers/bn128_cc (SM=${{ matrix.sm }})'
         run: |
           make -C solvers/bn128 gpu gpu_e2e multi_gpu solinas SM=${{ matrix.sm }}
           make -C solvers/bn128_cc gpu SM=${{ matrix.sm }}
 
-      - name: '[9/10] solvers/mnt6_159/sieve6d_sq_159.cu (SM=${{ matrix.sm }})'
+      - name: '[9/11] solvers/mnt6_159/sieve6d_sq_159.cu (SM=${{ matrix.sm }})'
         run: make -C solvers/mnt6_159 gpu SM=${{ matrix.sm }}
 
-      - name: '[10/10] solvers/bwc_gfr/bwc_phi6_192.cu (SM=${{ matrix.sm }})'
+      - name: '[10/11] solvers/bwc_gfr/bwc_phi6_192.cu (SM=${{ matrix.sm }})'
         run: make -C solvers/bwc_gfr bwc_phi6_192 SM=${{ matrix.sm }}
+
+      - name: '[11/11] solvers/bwc_gfr/bwc_u384.cu (SM=${{ matrix.sm }})'
+        run: make -C solvers/bwc_gfr bwc_u384 SM=${{ matrix.sm }}

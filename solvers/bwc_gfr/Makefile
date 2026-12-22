@@ -23,10 +23,13 @@ bwc_gfr: bwc_gfr.cu bwc_gfr_cpu.hpp bwc_csr.hpp gfr_field.hpp gfr_field_n.hpp
 bwc_phi6_192: bwc_phi6_192.cu gfr_field.hpp gfr_field_n.hpp
 	$(NVCC) $(NVCCFLAGS) bwc_phi6_192.cu -o bwc_phi6_192
 
-gpu: bwc_gfr bwc_phi6_192
+bwc_u384: bwc_u384.cu gfr_field.hpp gfr_field_n.hpp
+	$(NVCC) $(NVCCFLAGS) bwc_u384.cu -o bwc_u384
+
+gpu: bwc_gfr bwc_phi6_192 bwc_u384
 
 test: test_bwc_gfr
 	./test_bwc_gfr
 
 clean:
-	rm -f test_bwc_gfr bwc_gfr bwc_phi6_192
+	rm -f test_bwc_gfr bwc_gfr bwc_phi6_192 bwc_u384
