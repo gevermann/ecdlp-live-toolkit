@@ -2001,10 +2001,13 @@ struct QBasis {
     i64 a1, b1;
 };
 
-// Skewed 2D Lagrange/Gauss reduction of lattice (q, 0), (rho, 1) matching CADO-NFS skew metric
+// Skewed 2D Lagrange/Gauss reduction of lattice (q, 0), (rho, 1) matching CADO-NFS skew metric.
+// When rho == q (projective root inf), initializes the exact q | b lattice (1, 0), (0, q).
 LAS_HD QBasis reduce_q_lattice(u64 q, u64 rho, double skew = 1.0) {
-    i64 a0 = (i64)q, b0 = 0;
-    i64 a1 = (i64)rho, b1 = 1;
+    i64 a0 = (rho == q) ? 1LL : (i64)q;
+    i64 b0 = 0LL;
+    i64 a1 = (rho == q) ? 0LL : (i64)rho;
+    i64 b1 = (rho == q) ? (i64)q : 1LL;
     double s2 = skew * skew;
     for (int it = 0; it < 500; it++) {
         double n0 = (double)a0 * a0 + s2 * (double)b0 * b0;
@@ -2013,6 +2016,7 @@ LAS_HD QBasis reduce_q_lattice(u64 q, u64 rho, double skew = 1.0) {
             i64 ta = a0, tb = b0; a0 = a1; b0 = b1; a1 = ta; b1 = tb;
             double tn = n0; n0 = n1; n1 = tn;
         }
+        if (n0 == 0.0) break;
         double dot = (double)a0 * a1 + s2 * (double)b0 * b1;
         i64 mu = (i64)llround(dot / n0);
         if (mu == 0) break;

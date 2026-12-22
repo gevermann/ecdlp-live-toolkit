@@ -53,6 +53,22 @@ W6_POW = (
     (-(OMEGA6 * OMEGA6)) % R,
 )
 
+# Exact Phi_6 decomposition: omega_6^j == c0 + c1 * M_PARAM (mod R) with c0, c1 in {-1, 0, +1}.
+# Enables zero-multiply 2-bucket SpMV (pure add/sub per nonzero + one 80b*158b mul per row).
+assert R % 6 == 1
+assert OMEGA6 == (-M_PARAM) % R
+assert (M_PARAM * M_PARAM + M_PARAM + 1) % R == 0
+W6_PHI6_DECOMP = (
+    (1, 0),    # j = 0:  1
+    (0, -1),   # j = 1: -M
+    (-1, -1),  # j = 2: -1 - M
+    (-1, 0),   # j = 3: -1
+    (0, 1),    # j = 4:  M
+    (1, 1),    # j = 5:  1 + M
+)
+for _j, (_c0, _c1) in enumerate(W6_PHI6_DECOMP):
+    assert (_c0 + _c1 * M_PARAM) % R == W6_POW[_j]
+
 
 # ---------------- F_p, F_{p^3} = F_p[w]/(w^3 + w^2 - 2w - 1), F_{p^6} = F_{p^3}[Z]/(Z^2 - M) ----------------
 def fp3_add(a, b):
@@ -388,6 +404,138 @@ def sm_f(a, b):
     return tuple(out)
 
 
+def pi6_proj(v):
+    """Exact C_3 eigenspace projection Pi_6: F_R^3 -> F_R in power basis {1, w, w^2}.
+
+    Satisfies Pi_6(sigma(v)) == M * Pi_6(v) == omega_6^4 * Pi_6(v) (mod R) with
+    NO trace-0 requirement because sigma(1) = 1 contributes 0 to w and w^2.
+    """
+    return (v[1] + M_PARAM * v[2]) % R
+
+
+def _sm_g_from_full(x_pair):
+    pw = _pow_mod(x_pair, R - 1, R2, _kg_mul_mod, ((1, 0, 0), (0, 0, 0)))
+    if (pw[0][0] % R) != 1 or any((pw[0][c] % R) != 0 for c in (1, 2)) or any((pw[1][c] % R) != 0 for c in range(3)):
+        raise ValueError("sm_g input is not a unit mod R")
+    return (
+        ((pw[0][0] - 1) // R) % R, (pw[0][1] // R) % R, (pw[0][2] // R) % R,
+        (pw[1][0] // R) % R, (pw[1][1] // R) % R, (pw[1][2] // R) % R,
+    )
+
+
+def _sm_f_from_full(x_quad):
+    pw = _pow_mod(x_quad, R * R - 1, R2, _kf_mul_mod_phi8, ((1, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)))
+    for i in range(4):
+        for c in range(3):
+            expected = 1 if (i == 0 and c == 0) else 0
+            if (pw[i][c] % R) != expected:
+                raise ValueError("sm_f input is not a unit mod R")
+    return tuple(
+        ((pw[i][c] - (1 if (i == 0 and c == 0) else 0)) // R) % R
+        for i in range(4) for c in range(3)
+    )
+
+
+def phi_c6_k3(v):
+    """C_3 generator sigma(w) = w^2 - 2 on a K_3 tuple (mod any ring)."""
+    return sigma_k3(v)
+
+
+def sm_g_proj6(a, b):
+    """Exact omega_6^1-eigenspace SM column for K_g = K_3[Z]/(Z^2 - M) (1 dense col).
+
+    Computes sum_{j=0}^5 omega_6^{-j} * Pi_6(sm_g(phi^j(a + bZ))_{Z^1}) mod R.
+    Equivariant: sm_g_proj6(sigma(a), -sigma(b)) == omega_6 * sm_g_proj6(a, b) (mod R).
+    """
+    ca = tuple(v % R2 for v in a)
+    cb = tuple(v % R2 for v in b)
+    acc = 0
+    for j in range(6):
+        sg = _sm_g_from_full((ca, cb))
+        acc = (acc + W6_POW[(6 - j) % 6] * pi6_proj(sg[3:6])) % R
+        ca = tuple(v % R2 for v in sigma_k3(ca))
+        cb = tuple((-v) % R2 for v in sigma_k3(cb))
+    return acc
+
+
+def sm_f_proj6(a, b):
+    """Exact omega_6^1-eigenspace SM columns for pure Phi_8 K_f = K_3[Z]/(Z^4 + 1) (2 dense cols).
+
+    Returns (col_Z1, col_Z3) where Z^0, Z^2 vanish identically under the omega_6^1 projection.
+    """
+    ca = tuple(v % R2 for v in a)
+    cb = tuple(v % R2 for v in b)
+    acc1 = 0
+    acc3 = 0
+    for j in range(6):
+        sf = _sm_f_from_full((ca, cb, (0, 0, 0), (0, 0, 0)))
+        wt = W6_POW[(6 - j) % 6]
+        acc1 = (acc1 + wt * pi6_proj(sf[3:6])) % R
+        acc3 = (acc3 + wt * pi6_proj(sf[9:12])) % R
+        ca = tuple(v % R2 for v in sigma_k3(ca))
+        cb = tuple((-v) % R2 for v in sigma_k3(cb))
+    return (acc1, acc3)
+
+
+def classify_ideal_phi8(ell):
+    """Classify rational prime ell in K_3 = Q[w]/(w^3+w^2-2w-1) and K_f = K_3[Z]/(Z^4+1).
+
+    Returns dict with:
+      - k3_type: 'ramified' (ell==7), 'split' (ell%7 in {1,6}), or 'inert'
+      - phi8_type: 'ramified' (ell==2), 'split4' (ell%8==1), 'quad2_fixed' (ell%8==5),
+                   or 'quad2_swapped' (ell%8 in {3,7})
+      - is_free: True iff every prime ideal above ell has trivial omega_6^1-eigenspace log
+                 (i.e. fixed by a nontrivial element of C_6 with eigenvalue != 1 mod R).
+    """
+    if ell < 2:
+        raise ValueError("ell must be prime >= 2")
+    if ell == 7:
+        k3_type = "ramified"
+    elif (ell % 7) in (1, 6):
+        k3_type = "split"
+    else:
+        k3_type = "inert"
+
+    if ell == 2:
+        phi8_type = "ramified"
+    elif (ell % 8) == 1:
+        phi8_type = "split4"
+    elif (ell % 8) == 5:
+        phi8_type = "quad2_fixed"
+    else:
+        phi8_type = "quad2_swapped"
+
+    # Free whenever sigma fixes the K_3 prime (k3_type != 'split', since omega_6^4 = M != 1)
+    # OR Z -> -Z fixes each Z^4+1 factor (ramified ell=2 or ell%8==5, since omega_6^3 = -1 != 1).
+    is_free = (k3_type != "split") or (phi8_type in ("ramified", "quad2_fixed"))
+    return {"ell": ell, "k3_type": k3_type, "phi8_type": phi8_type, "is_free": is_free}
+
+
+def ideal_map_phi8(side, ell, wl, rl):
+    """Map an ideal (side, ell, w=wl, Z=rl) to its canonical C_6 orbit + Phi_6 weight.
+
+    Returns (canon_key, orbit_j, phi6_c0c1, is_free, meta).
+    For side==1 (Z^4+1), meta comes from classify_ideal_phi8(ell); for side==0 (Z^2-M),
+    ideals with ell%7 not in {1,6}, ell==2, M%ell==0, or (M|ell)==-1 (inert degree-2) are fixed (free).
+    """
+    if side not in (0, 1):
+        raise ValueError("side must be 0 or 1")
+    if ell < 2:
+        raise ValueError("ell must be prime >= 2")
+    canon_key, orbit_j = canon_orbit_c6(side, ell, wl, rl)
+    if side == 1:
+        meta = classify_ideal_phi8(ell)
+        is_free = meta["is_free"]
+    else:
+        k3_split = (ell % 7) in (1, 6)
+        z_inert = (ell > 2) and ((M_PARAM % ell) != 0) and (pow(M_PARAM % ell, (ell - 1) // 2, ell) == ell - 1)
+        z_fixed = (ell == 2) or ((M_PARAM % ell) == 0) or z_inert
+        is_free = (not k3_split) or z_fixed
+        meta = {"ell": ell, "k3_type": "split" if k3_split else ("ramified" if ell == 7 else "inert"),
+                "z_fixed": z_fixed, "z_inert": z_inert, "is_free": is_free}
+    return canon_key, orbit_j, W6_PHI6_DECOMP[orbit_j], is_free, meta
+
+
 def _sample_norm_distribution(H=32, trials=2000, seed=159):
     rng = random.Random(seed)
     ng_bits, nf_bits = [], []
@@ -493,8 +641,113 @@ def selftest():
     except ValueError:
         pass
 
+    # Verify omega_6^1-eigenspace Pi_6 SM projection (Z^0, Z^2 vanish; K_g Z^1 & K_f Z^1,Z^3 collapse to 6*Pi_6)
+    def _proj_comp(sm_fn, x_val, slc, is_f=False):
+        ca = tuple(v % R2 for v in x_val[0])
+        cb = tuple(v % R2 for v in x_val[1])
+        acc = 0
+        for j in range(6):
+            sv = sm_fn((ca, cb, (0, 0, 0), (0, 0, 0)) if is_f else (ca, cb))
+            acc = (acc + W6_POW[(6 - j) % 6] * pi6_proj(sv[slc[0]:slc[1]])) % R
+            ca = tuple(v % R2 for v in sigma_k3(ca))
+            cb = tuple((-v) % R2 for v in sigma_k3(cb))
+        return acc
+
+    assert _proj_comp(_sm_g_from_full, x1, (0, 3), is_f=False) == 0, "K_g Z^0 did not vanish under omega_6^1 projection"
+    assert _proj_comp(_sm_f_from_full, x1, (0, 3), is_f=True) == 0, "K_f Z^0 did not vanish under omega_6^1 projection"
+    assert _proj_comp(_sm_f_from_full, x1, (6, 9), is_f=True) == 0, "K_f Z^2 did not vanish under omega_6^1 projection"
+
+    pg1 = sm_g_proj6(*x1)
+    pg2 = sm_g_proj6(*x2)
+    assert pg1 != 0 and pg1 == (6 * pi6_proj(sg1[3:6])) % R, "sm_g_proj6 != 6*Pi_6(sm_g_{Z^1})"
+    pg_phi = sm_g_proj6(sigma_k3(x1[0]), tuple(-v for v in sigma_k3(x1[1])))
+    assert pg_phi == (OMEGA6 * pg1) % R, "sm_g_proj6 not C_6-equivariant"
+    # Verify homomorphic property via _sm_g_from_full(prod_g)
+    sgp_proj = 0
+    _pa, _pb = prod_g
+    for j in range(6):
+        _s = _sm_g_from_full((_pa, _pb))
+        sgp_proj = (sgp_proj + W6_POW[(6 - j) % 6] * pi6_proj(_s[3:6])) % R
+        _pa = tuple(v % R2 for v in sigma_k3(_pa))
+        _pb = tuple((-v) % R2 for v in sigma_k3(_pb))
+    assert sgp_proj == (pg1 + pg2) % R, "sm_g_proj6 not homomorphic"
+
+    pf1 = sm_f_proj6(*x1)
+    pf2 = sm_f_proj6(*x2)
+    assert pf1[0] != 0 and pf1[1] != 0, "sm_f_proj6 degenerate"
+    assert pf1 == ((6 * pi6_proj(sf1[3:6])) % R, (6 * pi6_proj(sf1[9:12])) % R), "sm_f_proj6 != 6*Pi_6"
+    pf_phi = sm_f_proj6(sigma_k3(x1[0]), tuple(-v for v in sigma_k3(x1[1])))
+    assert pf_phi == ((OMEGA6 * pf1[0]) % R, (OMEGA6 * pf1[1]) % R), "sm_f_proj6 not C_6-equivariant"
+    # Linear independence of (Z^1, Z^3) columns across x1 and x2 + direct homomorphism check on prod_f
+    det_f = (pf1[0] * pf2[1] - pf1[1] * pf2[0]) % R
+    assert det_f != 0, "sm_f_proj6 Z^1 and Z^3 columns are linearly dependent"
+    pf_prod1 = 0
+    pf_prod3 = 0
+    _cur_f = prod_f
+    for j in range(6):
+        _sf = _sm_f_from_full(_cur_f)
+        _wt = W6_POW[(6 - j) % 6]
+        pf_prod1 = (pf_prod1 + _wt * pi6_proj(_sf[3:6])) % R
+        pf_prod3 = (pf_prod3 + _wt * pi6_proj(_sf[9:12])) % R
+        _cur_f = tuple(
+            tuple(((-v) if (deg & 1) else v) % R2 for v in sigma_k3(_cur_f[deg]))
+            for deg in range(4)
+        )
+    assert (pf_prod1, pf_prod3) == ((pf1[0] + pf2[0]) % R, (pf1[1] + pf2[1]) % R), "sm_f_proj6 not homomorphic"
+
+    # Verify classify_ideal_phi8 against exact F_ell factorization for all primes 2 <= ell < 200
+    def _is_prime(n):
+        return n >= 2 and all(n % d != 0 for d in range(2, math.isqrt(n) + 1))
+
+    for ell in range(2, 200):
+        if not _is_prime(ell):
+            continue
+        meta = classify_ideal_phi8(ell)
+        w_roots = [w for w in range(ell) if (w * w * w + w * w - 2 * w - 1) % ell == 0]
+        if ell == 7:
+            assert meta["k3_type"] == "ramified" and len(w_roots) == 1
+        elif (ell % 7) in (1, 6):
+            assert meta["k3_type"] == "split" and len(w_roots) == 3
+        else:
+            assert meta["k3_type"] == "inert" and len(w_roots) == 0
+        f_roots = [r for r in range(ell) if (r**4 + 1) % ell == 0]
+        if ell == 2:
+            assert meta["phi8_type"] == "ramified" and f_roots == [1] and meta["is_free"]
+        elif (ell % 8) == 1:
+            assert meta["phi8_type"] == "split4" and len(f_roots) == 4
+            assert meta["is_free"] == (meta["k3_type"] != "split")
+        elif (ell % 8) == 5:
+            assert meta["phi8_type"] == "quad2_fixed" and len(f_roots) == 0 and meta["is_free"]
+        else:
+            assert meta["phi8_type"] == "quad2_swapped" and len(f_roots) == 0
+            assert meta["is_free"] == (meta["k3_type"] != "split")
+        # Also verify ideal_map_phi8 agrees with canon_orbit_c6 & W6_PHI6_DECOMP on split primes
+        if w_roots and f_roots:
+            ck, oj, (c0, c1), is_free, _ = ideal_map_phi8(1, ell, w_roots[0], f_roots[0])
+            assert ck == canon_orbit_c6(1, ell, w_roots[0], f_roots[0])[0]
+            assert (c0 + c1 * M_PARAM) % R == W6_POW[oj] and (not is_free)
+
+    # Verify ideal_map_phi8 edge cases on BOTH sides (ramified, inert, z_inert on K_g, split)
+    assert ideal_map_phi8(0, 2, 0, 0)[3] is True
+    assert ideal_map_phi8(0, 7, 2, 0)[3] is True
+    assert ideal_map_phi8(0, 13, 7, 6)[3] is False  # 13%7==6 (split K_3) & M square mod 13 (root r=6)
+    assert ideal_map_phi8(0, 41, 14, 0)[3] is True  # 41%7==6 & M non-square mod 41 -> z_inert!
+    for ell_chk, exp_free in ((2, True), (3, True), (5, True), (7, True), (13, True), (17, True), (43, False)):
+        assert ideal_map_phi8(1, ell_chk, 0, 0)[3] is exp_free, f"ideal_map_phi8(1, {ell_chk}) mismatch"
+
+    # Verify zero-mul 2-bucket Phi_6 accumulation matches direct weighted sum mod R
+    test_terms = [(0, 3), (1, -1), (2, 2), (3, 1), (4, -2), (5, 4)]
+    acc_direct = sum(W6_POW[j] * (v % R) for j, v in test_terms) % R
+    acc0, acc1 = 0, 0
+    for j, v in test_terms:
+        c0, c1 = W6_PHI6_DECOMP[j]
+        acc0 = (acc0 + c0 * v) % R
+        acc1 = (acc1 + c1 * v) % R
+    assert (acc0 + M_PARAM * acc1) % R == acc_direct, "2-bucket Phi_6 accumulation mismatch"
+
     print(f"[PASS] MNT6-159 K_{{3,7}} + PURE Phi_8 (Z^4 + 1): curve, Tate pairing in F_{{p^6}}^*, "
-          f"C_6 direction ({checked_c6} ideals), & sm_g/sm_f homomorphic checks verified!")
+          f"C_6 direction ({checked_c6} ideals), Pi_6 SM projection (3 cols), Z^4+1 map (2<=ell<200), "
+          f"2-bucket Phi_6, & sm_g/sm_f homomorphic checks verified!")
     print(f"       p = 4*x^2 + 1, |x| = {X_ABS} (79b), M = 2*|x| = {M_PARAM} (80b), w^p = sigma^{frob_c3}(w)")
 
 

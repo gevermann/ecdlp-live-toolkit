@@ -1,4 +1,5 @@
 #include "bwc_gfr_cpu.hpp"
+#include "gfr_field_n.hpp"
 
 #include <chrono>
 #include <climits>
@@ -438,11 +439,264 @@ static void bench_cpu_spmv() {
            m.nrows, static_cast<unsigned long long>(m.nnz()), p.num_dense(), p.num_sparse(), gnz);
 }
 
+static void test_u192_u384_phi6_and_batch() {
+    // 1. U192 / MontCtx192 on exact mnt6-159 subgroup order R (158b) AND boundary 2^192 - 237 (bit 191 set!)
+    const char* p192_hex[] = {
+        "0x248abc9cebcc918727469694bc7f6b835b34c6fd",         // mnt6-159 R (158-bit)
+        "0xffffffffffffffffffffffffffffffffffffffffffffff13", // 2^192 - 237 (bit 191 set)
+    };
+    std::mt19937_64 rng(0x159384ULL);
+    for (const char* hex : p192_hex) {
+        U192 p = U192::from_hex(hex);
+        CHECK(U192::from_hex(p.to_hex()).eq(p), "U192 hex round-trip");
+        MontCtx192 f = MontCtx192::make(p);
+        CHECK(f.from_mont(f.one).is_one(), "U192 from_mont(one)");
+        CHECK(f.add(f.one, f.from_i64_mont(-1)).is_zero(), "U192 1 + (-1) == 0");
+        if (p.w[2] >> 63) {
+            U192 big = {UINT64_MAX, UINT64_MAX, UINT64_MAX};
+            U192 bm = f.to_mont(big);
+            CHECK(f.mul(bm, f.inv_mod(bm)).eq(f.one), "U192 2^192-1 to_mont/inv");
+        }
+        for (int t = 0; t < 100; ++t) {
+            U192 a = rand_elem_mont_n(f, rng);
+            U192 b = rand_elem_mont_n(f, rng);
+            U192 c = rand_elem_mont_n(f, rng);
+            CHECK(f.mul(f.add(a, b), c).eq(f.add(f.mul(a, c), f.mul(b, c))), "U192 distributivity");
+            if (!a.is_zero()) CHECK(f.mul(a, f.inv_mod(a)).eq(f.one), "U192 inv_mod");
+        }
+    }
+
+    // 2. U384 / MontCtx384 on exact ss-384 N (382b) AND boundary 2^384 - 317 (bit 383 set!)
+    const char* p384_hex[] = {
+        "0x2ebb04cb221d0d827fdac7be96f4de978b6c3459a3a78a7472b2a92c36e5518303797299551f811f569f1faedd0c48e3",
+        "0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffec3",
+    };
+    for (const char* hex : p384_hex) {
+        U384 p = U384::from_hex(hex);
+        CHECK(U384::from_hex(p.to_hex()).eq(p), "U384 hex round-trip");
+        MontCtx384 f = MontCtx384::make(p);
+        CHECK(f.from_mont(f.one).is_one(), "U384 from_mont(one)");
+        CHECK(f.add(f.one, f.from_i64_mont(-1)).is_zero(), "U384 1 + (-1) == 0");
+        if (p.w[5] >> 63) {
+            U384 big = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
+            U384 bm = f.to_mont(big);
+            CHECK(f.mul(bm, f.inv_mod(bm)).eq(f.one), "U384 2^384-1 to_mont/inv");
+        }
+        for (int t = 0; t < 50; ++t) {
+            U384 a = rand_elem_mont_n(f, rng);
+            U384 b = rand_elem_mont_n(f, rng);
+            U384 c = rand_elem_mont_n(f, rng);
+            CHECK(f.mul(f.add(a, b), c).eq(f.add(f.mul(a, c), f.mul(b, c))), "U384 distributivity");
+            if (!a.is_zero()) CHECK(f.mul(a, f.inv_mod(a)).eq(f.one), "U384 inv_mod");
+        }
+    }
+    CHECK(throws_exception([] { MontCtx192::make(U192::from_u64(2)); }), "U192 even rejected");
+    CHECK(throws_exception([] { MontCtx384::make(U384::from_u64(1)); }), "U384 mod=1 rejected");
+
+    // 3. Zero-mul 2-bucket Phi_6 SpMV on exact mnt6-159 R, M = 2|x|, omega_6 = -M mod R
+    const U192 mnt_r = U192::from_hex("0x248abc9cebcc918727469694bc7f6b835b34c6fd");
+    const U192 mnt_m = U192::from_hex("0xa7861529d98d1433ef32");
+    const U192 mnt_om = U192::from_hex("0x248abc9cebcc91872745ef0ea75591f64700d7cb");
+    const MontCtx192 f192 = MontCtx192::make(mnt_r);
+    const U192 m_mont = f192.to_mont(mnt_m);
+    const U192 om_mont = f192.to_mont(mnt_om);
+    CHECK(f192.add(m_mont, om_mont).is_zero(), "mnt6-159 omega_6 == -M mod R");
+    CHECK(f192.add(f192.add(f192.mul(m_mont, m_mont), m_mont), f192.one).is_zero(), "M^2+M+1 == 0 mod R");
+
+    U192 w6[6];
+    w6[0] = f192.one;
+    for (int j = 1; j < 6; ++j) w6[j] = f192.mul(w6[j - 1], om_mont);
+    CHECK(w6[0].eq(f192.one) && f192.mul(w6[5], om_mont).eq(f192.one), "omega_6^6 == 1");
+
+    // Build a small random Phi_6 CSR matrix (exact duplicate rows => guaranteed singular!)
+    const uint32_t np = 24u;
+    Phi6CsrMatrix phi;
+    phi.nrows = np;
+    phi.ncols = np;
+    phi.row_ptr.push_back(0u);
+    std::vector<uint32_t> r0_cols;
+    std::vector<uint8_t> r0_j;
+    std::vector<int32_t> r0_v;
+    for (uint32_t r = 0; r < np; ++r) {
+        if (r + 1 == np) {
+            // Last row = omega_6^2 * row 0 => guarantees singular matrix!
+            for (size_t k = 0; k < r0_cols.size(); ++k) {
+                phi.cols.push_back(r0_cols[k]);
+                phi.j_exp.push_back(static_cast<uint8_t>((r0_j[k] + 2u) % 6u));
+                phi.vals.push_back(r0_v[k]);
+            }
+        } else {
+            uint32_t deg = 4u + (static_cast<uint32_t>(rng()) % 4u);
+            for (uint32_t k = 0; k < deg; ++k) {
+                uint32_t col = static_cast<uint32_t>(rng()) % np;
+                uint8_t je = static_cast<uint8_t>(rng() % 6u);
+                int32_t val = (rng() & 1u) ? 1 : -1;
+                if (r == 0) { r0_cols.push_back(col); r0_j.push_back(je); r0_v.push_back(val); }
+                phi.cols.push_back(col);
+                phi.j_exp.push_back(je);
+                phi.vals.push_back(val);
+            }
+        }
+        phi.row_ptr.push_back(static_cast<uint32_t>(phi.cols.size()));
+    }
+    auto spmv_phi6_explicit = [&](const U192* ix, U192* oy) {
+        for (uint32_t r = 0; r < phi.nrows; ++r) {
+            U192 acc = U192::zero();
+            for (uint32_t q = phi.row_ptr[r]; q < phi.row_ptr[r + 1]; ++q) {
+                U192 term = f192.mul(w6[phi.j_exp[q]], ix[phi.cols[q]]);
+                acc = f192.mac_i32(acc, phi.vals[q], term);
+            }
+            oy[r] = acc;
+        }
+    };
+    std::vector<U192> x192(np), y_2b(np), y_ex(np);
+    for (uint32_t i = 0; i < np; ++i) x192[i] = rand_elem_mont_n(f192, rng);
+    spmv_phi6_2bucket(f192, phi, m_mont, x192.data(), y_2b.data());
+    spmv_phi6_explicit(x192.data(), y_ex.data());
+    for (uint32_t i = 0; i < np; ++i) CHECK(y_2b[i].eq(y_ex[i]), "2-bucket Phi_6 == explicit");
+
+    // End-to-end Wiedemann nullspace recovery on Phi_6 matrix over mnt6-159 R
+    std::vector<U192> sol192;
+    bool ok_p6 = wiedemann_solve_gfr_n(
+        f192, np, [&](const U192* ix, U192* oy) { spmv_phi6_2bucket(f192, phi, m_mont, ix, oy); },
+        sol192, 0x159ULL);
+    CHECK(ok_p6, "Phi_6 U192 Wiedemann nullspace recovered");
+    if (ok_p6) {
+        spmv_phi6_explicit(sol192.data(), y_ex.data());
+        for (uint32_t i = 0; i < np; ++i) CHECK(y_ex[i].is_zero(), "Phi_6 explicit M*x == 0");
+    }
+
+    // 4. Batched W=4 AoS Wiedemann on BOTH U192 (mnt6-159 Phi_6) and U384 (ss-384 N)
+    constexpr uint32_t W = 4u;
+    std::vector<U192> sol192b;
+    auto apply_phi6_batch = [&](const U192* ix, U192* oy) {
+        for (uint32_t r = 0; r < phi.nrows; ++r) {
+            for (uint32_t w = 0; w < W; ++w) {
+                U192 a0 = U192::zero(), a1 = U192::zero();
+                static constexpr int8_t C0[6] = { 1,  0, -1, -1, 0, 1};
+                static constexpr int8_t C1[6] = { 0, -1, -1,  0, 1, 1};
+                for (uint32_t q = phi.row_ptr[r]; q < phi.row_ptr[r + 1]; ++q) {
+                    const uint8_t je = phi.j_exp[q] % 6u;
+                    const int32_t v = phi.vals[q];
+                    const U192& xj = ix[static_cast<size_t>(phi.cols[q]) * W + w];
+                    if (C0[je] != 0) a0 = mac_signed_i32(f192, a0, C0[je], v, xj);
+                    if (C1[je] != 0) a1 = mac_signed_i32(f192, a1, C1[je], v, xj);
+                }
+                oy[static_cast<size_t>(r) * W + w] = a1.is_zero() ? a0 : f192.add(a0, f192.mul(m_mont, a1));
+            }
+        }
+    };
+    bool ok_b192 = wiedemann_solve_batch_gfr_n(f192, np, W, apply_phi6_batch, sol192b, 0xB159ULL);
+    CHECK(ok_b192, "batched W=4 U192 Phi_6 Wiedemann solved");
+    if (ok_b192) {
+        spmv_phi6_explicit(sol192b.data(), y_ex.data());
+        for (uint32_t i = 0; i < np; ++i) CHECK(y_ex[i].is_zero(), "batched U192 M*x == 0");
+    }
+
+    const MontCtx384 f384 = MontCtx384::make(U384::from_hex(p384_hex[0]));
+    const uint32_t n384 = 16u;
+    std::vector<std::vector<std::pair<uint32_t, int32_t>>> rows384(n384);
+    for (uint32_t r = 0; r + 1 < n384; ++r) {
+        for (uint32_t k = 0; k < 4u; ++k) {
+            rows384[r].push_back({static_cast<uint32_t>(rng()) % n384, (rng() & 1u) ? 1 : -1});
+        }
+    }
+    rows384[n384 - 1] = rows384[0]; // duplicate row => guaranteed singular over ss-384 N
+    auto apply_384_batch = [&](const U384* ix, U384* oy) {
+        for (uint32_t r = 0; r < n384; ++r) {
+            for (uint32_t w = 0; w < W; ++w) {
+                U384 acc = U384::zero();
+                for (const auto& [col, val] : rows384[r]) {
+                    acc = f384.mac_i32(acc, val, ix[static_cast<size_t>(col) * W + w]);
+                }
+                oy[static_cast<size_t>(r) * W + w] = acc;
+            }
+        }
+    };
+    std::vector<U384> sol384b;
+    bool ok_b384 = wiedemann_solve_batch_gfr_n(f384, n384, W, apply_384_batch, sol384b, 0xB384ULL);
+    CHECK(ok_b384, "batched W=4 U384 ss-384 Wiedemann solved");
+    if (ok_b384) {
+        for (uint32_t r = 0; r < n384; ++r) {
+            U384 acc = U384::zero();
+            for (const auto& [col, val] : rows384[r]) acc = f384.mac_i32(acc, val, sol384b[col]);
+            CHECK(acc.is_zero(), "batched U384 M*x == 0");
+        }
+    }
+
+    // 5. Microbench: branchless 4-bucket Phi_6 SpMV vs branching 2-bucket vs explicit omega_6^j-mul (n=4096, avg_nnz=24)
+    const uint32_t nb = 4096u;
+    Phi6CsrMatrix pb;
+    pb.nrows = nb; pb.ncols = nb; pb.row_ptr.push_back(0u);
+    for (uint32_t r = 0; r < nb; ++r) {
+        for (uint32_t k = 0; k < 24u; ++k) {
+            pb.cols.push_back(static_cast<uint32_t>(rng()) % nb);
+            pb.j_exp.push_back(static_cast<uint8_t>(rng() % 6u));
+            pb.vals.push_back((k == 0 && (r & 7u) == 0u) ? 3 : ((rng() & 1u) ? 1 : -1)); // exercises overflow list too!
+        }
+        pb.row_ptr.push_back(static_cast<uint32_t>(pb.cols.size()));
+    }
+    Phi6BucketCsr pbb = Phi6BucketCsr::from_phi6_csr(pb);
+    std::vector<U192> xb(nb), yb1(nb), yb2(nb), yb3(nb);
+    for (uint32_t i = 0; i < nb; ++i) xb[i] = rand_elem_mont_n(f192, rng);
+    constexpr int iters = 40;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int it = 0; it < iters; ++it) spmv_phi6_2bucket(f192, pb, m_mont, xb.data(), yb1.data());
+    double s_2b = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    auto t_b = std::chrono::steady_clock::now();
+    for (int it = 0; it < iters; ++it) spmv_phi6_branchless(f192, pbb, m_mont, xb.data(), yb3.data());
+    double s_4b = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_b).count();
+    auto t1 = std::chrono::steady_clock::now();
+    for (int it = 0; it < iters; ++it) {
+        for (uint32_t r = 0; r < nb; ++r) {
+            U192 acc = U192::zero();
+            for (uint32_t q = pb.row_ptr[r]; q < pb.row_ptr[r + 1]; ++q) {
+                acc = f192.mac_i32(acc, pb.vals[q], f192.mul(w6[pb.j_exp[q]], xb[pb.cols[q]]));
+            }
+            yb2[r] = acc;
+        }
+    }
+    double s_ex = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+    for (uint32_t i = 0; i < nb; ++i) {
+        CHECK(yb1[i].eq(yb2[i]), "bench 2-bucket == explicit");
+        CHECK(yb3[i].eq(yb2[i]), "bench branchless 4-bucket == explicit");
+    }
+    // Edge-case coverage: mod.w[0]==1, pow(x,0), to_mont(2^192-1) on mnt6-159 R, mac_i32 INT32_MIN/MAX,
+    // and Phi_6 SpMV with v in {0, INT32_MIN} + manual ov_j_exp >= 6.
+    {
+        MontCtx192 fw1 = MontCtx192::make(U192::from_hex("0x100000000000000000000000000000001"));
+        CHECK(fw1.add(fw1.one, fw1.from_i64_mont(-1)).is_zero(), "U192 mod.w[0]==1 1+(-1)");
+        U192 two1 = fw1.from_i64_mont(2);
+        CHECK(fw1.mul(two1, fw1.inv_mod(two1)).eq(fw1.one), "U192 mod.w[0]==1 inv_mod borrow");
+        U192 big192 = {UINT64_MAX, UINT64_MAX, UINT64_MAX};
+        U192 bm = f192.to_mont(big192);
+        CHECK(f192.pow(bm, U192::zero()).eq(f192.one), "U192 pow(x, 0) == 1");
+        CHECK(f192.mul(bm, f192.inv_mod(bm)).eq(f192.one), "U192 to_mont(>=2*mod) inv_mod");
+        CHECK(f192.mac_i32(bm, INT32_MIN, f192.one).eq(f192.add(bm, f192.from_i64_mont(INT32_MIN))), "U192 mac INT32_MIN");
+        CHECK(f192.mac_i32(bm, INT32_MAX, f192.one).eq(f192.add(bm, f192.from_i64_mont(INT32_MAX))), "U192 mac INT32_MAX");
+
+        Phi6CsrMatrix pe; pe.nrows = 1; pe.ncols = 2; pe.row_ptr = {0, 3};
+        pe.cols = {0, 1, 0}; pe.j_exp = {2, 1, 8}; pe.vals = {INT32_MIN, 0, INT32_MIN};
+        U192 xe[2] = {f192.one, bm}, ye2b[1], ye4b[1], yeex[1];
+        spmv_phi6_2bucket(f192, pe, m_mont, xe, ye2b);
+        Phi6BucketCsr peb = Phi6BucketCsr::from_phi6_csr(pe);
+        peb.ov_j_exp[1] = 8u; // verify manual ov_j_exp >= 6 normalization
+        spmv_phi6_branchless(f192, peb, m_mont, xe, ye4b);
+        yeex[0] = f192.add(f192.mac_i32(U192::zero(), INT32_MIN, w6[2]),
+                           f192.mac_i32(U192::zero(), INT32_MIN, w6[2]));
+        CHECK(ye2b[0].eq(yeex[0]) && ye4b[0].eq(yeex[0]), "Phi_6 INT32_MIN/0/j>=6 exact");
+    }
+    printf("  [ok] U192 (mnt6-159 R, 2^192-237), U384 (ss-384 N, 2^384-317), 2b/4b Phi_6, batched W=4\n");
+    printf("  [bench] Phi_6 U192 SpMV (n=%u, nnz=%zu): 4b-branchless=%.4fs vs 2b=%.4fs vs explicit=%.4fs (4b=%.2fx vs explicit)\n",
+           nb, pb.nnz(), s_4b, s_2b, s_ex, s_4b > 0.0 ? s_ex / s_4b : 0.0);
+}
+
 int main() {
     printf("bwc_gfr test suite:\n");
     test_field_arithmetic();
     test_spmv_and_partitioning();
     test_wiedemann_e2e();
+    test_u192_u384_phi6_and_batch();
     bench_cpu_spmv();
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d check(s) failed\n", g_failures);

@@ -9,6 +9,7 @@ Public 2026 GPU linear-algebra implementations for NFS/QS (`doublegate/cado-nfs-
 ## Architecture
 
 - **`gfr_field.hpp`** — Portable `__host__ __device__` overflow-proof 2-limb CIOS Montgomery arithmetic for any odd prime $r < 2^{128}$ (including primes with bit 127 set), with unit-weight `±1` / `±2` fast paths skipping Montgomery multiplication.
+- **`gfr_field_n.hpp`** — Generalized `__host__ __device__` overflow-proof $N$-limb CIOS Montgomery arithmetic (`U192` / `MontCtx192` for `mnt6-159` 158-bit `R`, `U384` / `MontCtx384` for `ss-384` 382-bit `N`), zero-multiply `Phi_6` CSR SpMV (`spmv_phi6_2bucket` + pre-split branchless 4-bucket `Phi6BucketCsr` / `spmv_phi6_branchless`, measured **`2.63×` faster** than explicit `omega_6^j` multiply on ARM64 `n=4096, nnz=98k`, with `5.25×` smaller per-nonzero `cols` vs `(col + U192 val)` / `~4.55×` total CSR incl. `row_ptr` and overflow list), and batched `W`-lane AoS Wiedemann (`wiedemann_solve_batch_gfr_n`).
 - **`bwc_csr.hpp`** — SoA CSR format matching CADO-NFS signed-weight DLP conventions (`load_sparse_text` / `save_sparse_text`), `transpose()`, `PartitionedCsr` (dense vs. sparse row split), exact binary-search `merge_path_search`, and a power-law NFS-like singular matrix generator.
 - **`bwc_gfr_cpu.hpp`** — Host reference SpMV (naive, merge-path partitioned, batched multi-column AoS `W`), dot product, exact Berlekamp–Massey over $\mathrm{GF}(r)$, and end-to-end Wiedemann nullspace recovery (`M * x == 0`, `x != 0`).
 - **`bwc_gfr.cu`** — Device-resident CUDA implementation:
