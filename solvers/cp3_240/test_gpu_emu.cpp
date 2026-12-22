@@ -1034,6 +1034,64 @@ int main() {
         printf("[PASS] 5. Mont96 boundary/ECM96 sigma-clamp AND 100-bit q128->q96/q64 fallback pipeline verified!\n");
     }
 
+    // 6. AUTOM2_NEG (x -> -x) fixed-point duplicate suppression in gpu_cofac_td_filter_one (incl. i==-halfW & q=2, rho=1)
+    {
+        PolyPair pe{};
+        pe.deg[0] = 2; pe.deg[1] = 2;
+        pe.c[0][0] = i256::from_i64(1); pe.c[0][1] = i256::zero(); pe.c[0][2] = i256::from_i64(1); // x^2 + 1
+        pe.c[1][0] = i256::from_i64(1); pe.c[1][1] = i256::zero(); pe.c[1][2] = i256::from_i64(1);
+        for (int s = 0; s < 2; s++) {
+            pe.cd[s][0] = 1.0; pe.cd[s][1] = 0.0; pe.cd[s][2] = 1.0;
+        }
+        DevicePoly dpe = make_device_poly(pe);
+        const struct { u64 q, rho; double skew; } fcs[3] = {
+            {5ULL, 0ULL, 10.0},
+            {7ULL, 0ULL, 0.3357},
+            {2ULL, 1ULL, 0.3357},
+        };
+        for (const auto &fc : fcs) {
+            DeviceSieveParams sp{};
+            sp.qb = reduce_q_lattice(fc.q, fc.rho, fc.skew);
+            sp.sq_q = fc.q;
+            sp.logI = 3; sp.W = 8; sp.halfW = 4; sp.J = 4;
+            sp.lim[0] = sp.lim[1] = 10000;
+            sp.lpb[0] = sp.lpb[1] = 20;
+            sp.mfb[0] = sp.mfb[1] = 40;
+            sp.fixed_neg_sq = is_autom2_neg_fixed_sq(fc.q, fc.rho) ? 1u : 0u;
+            std::set<std::pair<i64, i64>> canon, kept, kept_canon;
+            for (u32 j = 1; j < sp.J; j++) {
+                for (i32 i = -(i32)sp.halfW; i < (i32)sp.halfW; i++) {
+                    i64 a = i * sp.qb.a0 + (i64)j * sp.qb.a1;
+                    i64 b = i * sp.qb.b0 + (i64)j * sp.qb.b1;
+                    if (b < 0 || (b == 0 && a < 0)) { a = -a; b = -b; }
+                    if (a == 0 && b == 0) continue;
+                    u64 aa = (a < 0) ? (u64)(-(a + 1)) + 1ULL : (u64)a;
+                    if (gcd64(aa, (u64)b) != 1ULL) continue;
+                    canon.insert({(i64)aa, b});
+                    DeviceSurvivor sv{};
+                    sv.gpos = ((u64)j << sp.logI) | (u64)(i + (i32)sp.halfW);
+                    DeviceCofacTask tk{};
+                    int rc = gpu_cofac_td_filter_one(dpe, sp, sv, 0, nullptr, nullptr, nullptr, nullptr,
+                                                     nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, false, tk);
+                    if (rc > 0) {
+                        i64 ab = (tk.a < 0) ? -tk.a : tk.a;
+                        if (!kept.insert({tk.a, (i64)tk.b}).second || !kept_canon.insert({ab, (i64)tk.b}).second) {
+                            fprintf(stderr, "FAIL: GPU AUTOM2_NEG emitted duplicate/twin (%lld,%lld) on q=%llu rho=%llu!\n",
+                                    (long long)tk.a, (long long)tk.b, (unsigned long long)fc.q, (unsigned long long)fc.rho);
+                            return 1;
+                        }
+                    }
+                }
+            }
+            if (kept_canon != canon) {
+                fprintf(stderr, "FAIL: GPU AUTOM2_NEG kept %zu != canonical %zu on q=%llu rho=%llu!\n",
+                        kept.size(), canon.size(), (unsigned long long)fc.q, (unsigned long long)fc.rho);
+                return 1;
+            }
+        }
+        printf("[PASS] 6. GPU AUTOM2_NEG fixed-point dedup & i==-halfW boundary preservation verified!\n");
+    }
+
     printf("=== ALL GPU v4 HOST-EMULATION TESTS PASSED ===\n");
     return 0;
 }

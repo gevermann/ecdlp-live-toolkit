@@ -218,6 +218,7 @@ struct DeviceSieveParams {
     double log2_sq;
     u8 fast_add_ok[2];
     u8 content_truncated[2];
+    u8 fixed_neg_sq;
     u32 n_content[2];
     u32 n_td_primes[2];
     u32 content_primes[2][GPU_MAX_CONTENT];
@@ -676,6 +677,8 @@ LAS_HD int gpu_cofac_td_filter_one(const DevicePoly &pp, const DeviceSieveParams
     i64 b_val = (i64)b128;
     if (b_val < 0 || (b_val == 0 && a < 0)) { a = -a; b_val = -b_val; }
     if (a == 0 && b_val == 0) return 0;
+    // Under x -> -x (AUTOM2_NEG) fixed-point special-q, skip a < 0 iff twin (-a, b) lies inside the sieve box.
+    if (sp.fixed_neg_sq && a < 0 && autom2_neg_twin_in_box(sp.qb, sp.halfW, sp.J, a, b_val)) return 0;
     u64 abs_a = (a < 0) ? (u64)(-(a + 1)) + 1ULL : (u64)a;
     if (gcd64(abs_a, (u64)b_val) != 1ULL) return 0;
 

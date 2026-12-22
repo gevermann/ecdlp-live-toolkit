@@ -1,5 +1,5 @@
 # CADO-NFS polynomial pair for SS-384 (ss384_conj42_a22g)
-# Conjugation(4,2) invariant under x -> -1/x; native CADO-NFS / cp3_240 -galois autom2.2g -sqside 0 (Y=g heavy side)
+# Conjugation(4,2) invariant under x -> -1/x; cp3_240 -galois autom2.2g (historical name, not upstream CADO-NFS autom2.2) -sqside 0 (Y=g heavy side)
 n: 28769954706603509085651070498885722268871955913442408497083511209975090097495595931674001838083344157701058321261451
 skew: 1.0
 c0: 4
