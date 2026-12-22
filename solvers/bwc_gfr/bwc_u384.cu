@@ -15,8 +15,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -639,13 +641,184 @@ static int cmd_bench(uint32_t n, uint32_t deg, uint32_t iters) {
     return 0;
 }
 
+static uint64_t parse_u64_seed_strict(const std::string& tok) {
+    if (tok.empty()) throw std::invalid_argument("invalid --seed: empty");
+    int base = 10;
+    size_t start = 0u;
+    if (tok.size() > 2u && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) {
+        base = 16;
+        start = 2u;
+    }
+    for (size_t i = start; i < tok.size(); ++i) {
+        char c = tok[i];
+        bool ok = (c >= '0' && c <= '9') || (base == 16 && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')));
+        if (!ok) throw std::invalid_argument("invalid --seed: " + tok);
+    }
+    size_t pos = 0u;
+    unsigned long long v = 0ULL;
+    try {
+        v = std::stoull(tok, &pos, base);
+    } catch (const std::exception&) {
+        throw std::invalid_argument("out-of-range --seed: " + tok);
+    }
+    if (pos != tok.size()) throw std::invalid_argument("invalid --seed: " + tok);
+    return static_cast<uint64_t>(v);
+}
+
+static SignedBucketCsr load_signed_sparse_text(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) throw std::runtime_error("load_signed_sparse_text: cannot open " + path);
+    auto parse_u32 = [](const std::string& tok, const char* what) -> uint32_t {
+        const uint64_t v = Phi6CsrMatrix::parse_u64_strict_(tok, what, "load_signed_sparse_text");
+        if (v > UINT32_MAX) {
+            throw std::runtime_error(std::string("load_signed_sparse_text: out-of-range ") + what);
+        }
+        return static_cast<uint32_t>(v);
+    };
+    auto parse_i32 = [](const std::string& tok) -> int32_t {
+        return Phi6CsrMatrix::parse_i32_strict_(tok);
+    };
+    std::string line;
+    bool got_hdr = false;
+    uint32_t nrows = 0u, ncols = 0u, rows_read = 0u;
+    uint64_t total_nnz = 0ULL;
+    std::vector<std::vector<std::pair<uint32_t, int32_t>>> rows;
+    while (std::getline(in, line)) {
+        size_t s = line.find_first_not_of(" \t\r\n");
+        if (s == std::string::npos || line[s] == '#') continue;
+        std::istringstream iss(line.substr(s));
+        if (!got_hdr) {
+            std::string tr, tc, ex;
+            if (!(iss >> tr >> tc) || (iss >> ex)) throw std::runtime_error("load_signed_sparse_text: bad header");
+            nrows = parse_u32(tr, "nrows");
+            ncols = parse_u32(tc, "ncols");
+            if (nrows > (1u << 26) || ncols > (1u << 26)) {
+                throw std::runtime_error("load_signed_sparse_text: dimensions exceed safety cap");
+            }
+            rows.reserve(std::min<uint32_t>(nrows, 1u << 16));
+            got_hdr = true;
+        } else {
+            if (rows_read >= nrows) throw std::runtime_error("load_signed_sparse_text: extra rows");
+            std::string tk;
+            if (!(iss >> tk)) throw std::runtime_error("load_signed_sparse_text: missing row count");
+            uint32_t k = parse_u32(tk, "row_len");
+            if (k > (1u << 24) || total_nnz + static_cast<uint64_t>(k) > UINT32_MAX) {
+                throw std::runtime_error("load_signed_sparse_text: row_len or cumulative nnz exceeds safety cap");
+            }
+            total_nnz += static_cast<uint64_t>(k);
+            std::vector<std::pair<uint32_t, int32_t>> row;
+            row.reserve(std::min<uint32_t>(k, 1u << 16));
+            for (uint32_t i = 0u; i < k; ++i) {
+                std::string tok;
+                if (!(iss >> tok)) throw std::runtime_error("load_signed_sparse_text: truncated row");
+                size_t col_pos = tok.find(':');
+                uint32_t col = 0u;
+                int32_t val = 1;
+                if (col_pos == std::string::npos) {
+                    col = parse_u32(tok, "col");
+                } else {
+                    col = parse_u32(tok.substr(0, col_pos), "col");
+                    val = parse_i32(tok.substr(col_pos + 1));
+                }
+                if (col >= ncols) throw std::runtime_error("load_signed_sparse_text: col out of range");
+                row.push_back({col, val});
+            }
+            std::string ex;
+            if (iss >> ex) throw std::runtime_error("load_signed_sparse_text: trailing token");
+            rows.push_back(std::move(row));
+            ++rows_read;
+        }
+    }
+    if (in.bad()) throw std::runtime_error("load_signed_sparse_text: I/O error reading " + path);
+    if (!got_hdr || rows_read != nrows) throw std::runtime_error("load_signed_sparse_text: row count mismatch");
+    return SignedBucketCsr::from_rows(nrows, ncols, rows);
+}
+
+static int cmd_solve(const std::string& mat_path, const std::string& sm_path,
+                     const std::string& out_path, uint64_t seed) {
+    const U384 ss_n = U384::from_hex(SS384_N_HEX);
+    const MontCtx384 f = MontCtx384::make(ss_n);
+    const SignedBucketCsr m = load_signed_sparse_text(mat_path);
+    const DenseSmMatrix<6> sm = DenseSmMatrix<6>::load_sm_text(sm_path);
+    if (!sm.mod.eq(ss_n)) {
+        fprintf(stderr, "ERROR: SM modulus does not match SS-384 N\n");
+        return 1;
+    }
+    if (sm.nrows != m.nrows) {
+        fprintf(stderr, "ERROR: SM nrows (%u) != matrix nrows (%u)\n", sm.nrows, m.nrows);
+        return 1;
+    }
+    if (static_cast<uint64_t>(m.ncols) + static_cast<uint64_t>(sm.nsm) != static_cast<uint64_t>(m.nrows)) {
+        fprintf(stderr, "ERROR: solve requires square augmented system (nrows=%u != ncols=%u + nsm=%u)\n",
+                m.nrows, m.ncols, sm.nsm);
+        return 1;
+    }
+    if (m.nrows == 0u) {
+        fprintf(stderr, "ERROR: empty matrix\n");
+        return 1;
+    }
+    const DenseSmMatrix<6> sm_mont = sm.to_mont_copy(f);
+    DeviceSignedBucket dm;
+    dm.upload(m, &sm_mont);
+
+    const uint32_t dim = m.nrows;
+    CudaBuf<U384> d_x(dim), d_y(dim);
+    std::vector<U384> sol;
+    auto t0 = std::chrono::steady_clock::now();
+    bool ok = wiedemann_solve_gfr_n(
+        f, dim,
+        [&](const U384* ix, U384* oy) {
+            CUDA_CHECK(cudaMemcpy(d_x.ptr, ix, static_cast<size_t>(dim) * sizeof(U384), cudaMemcpyHostToDevice));
+            launch_spmv(f, dm, d_x.ptr, d_y.ptr);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaMemcpy(oy, d_y.ptr, static_cast<size_t>(dim) * sizeof(U384), cudaMemcpyDeviceToHost));
+        },
+        sol, seed);
+    double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (!ok || sol.size() != dim) {
+        fprintf(stderr, "ERROR: Wiedemann failed to find a nontrivial nullspace vector\n");
+        return 1;
+    }
+    bool nz = false;
+    for (const auto& v : sol) if (!v.is_zero()) nz = true;
+    if (!nz) {
+        fprintf(stderr, "ERROR: returned nullspace vector is zero\n");
+        return 1;
+    }
+    std::vector<U384> res(dim);
+    cpu_spmv_signed_sm(f, m, &sm_mont, sol.data(), res.data());
+    for (uint32_t r = 0u; r < dim; ++r) {
+        if (!res[r].is_zero()) {
+            fprintf(stderr, "ERROR: residual nonzero at row %u\n", r);
+            return 1;
+        }
+    }
+    printf("[PASS] bwc_u384 solve: dim=%u (%u+%uSM) nnz=%zu in %.3fs (M*x == 0 mod N verified!)\n",
+           dim, m.ncols, sm.nsm, m.nnz(), sec);
+    if (!out_path.empty()) {
+        std::ofstream out(out_path);
+        if (!out) {
+            fprintf(stderr, "ERROR: cannot write %s\n", out_path.c_str());
+            return 1;
+        }
+        out << "# ss-384 bwc_u384 nullspace vector (dim=" << dim << ", mod=" << SS384_N_HEX << ")\n";
+        for (const auto& v : sol) out << f.from_mont(v).to_hex() << "\n";
+        out.flush();
+        if (!out.good()) {
+            fprintf(stderr, "ERROR: I/O error writing %s\n", out_path.c_str());
+            return 1;
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         if (argc < 2 || std::string(argv[1]) == "selftest") {
             if (argc > 2) {
-                fprintf(stderr, "Usage: %s [selftest | bench [n] [deg] [iters]]\n", argv[0]);
+                fprintf(stderr, "Usage: %s [selftest | bench [n] [deg] [iters] | solve --mat <m> --sm <s> [--out <o>] [--seed <k>]]\n", argv[0]);
                 return 2;
             }
             return cmd_selftest();
@@ -656,7 +829,31 @@ int main(int argc, char** argv) {
             uint32_t iters = (argc >= 5) ? parse_pos_u32(argv[4], "iters") : 200u;
             return cmd_bench(n, deg, iters);
         }
-        fprintf(stderr, "Usage: %s [selftest | bench [n] [deg] [iters]]\n", argv[0]);
+        if (std::string(argv[1]) == "solve") {
+            std::string mat_path, sm_path, out_path;
+            uint64_t seed = 0x384ULL;
+            for (int i = 2; i < argc; ++i) {
+                std::string a = argv[i];
+                auto need = [&](const char* f) -> const char* {
+                    if (i + 1 >= argc) throw std::invalid_argument(std::string("missing value for ") + f);
+                    return argv[++i];
+                };
+                if (a == "--mat") mat_path = need("--mat");
+                else if (a == "--sm") sm_path = need("--sm");
+                else if (a == "--out") out_path = need("--out");
+                else if (a == "--seed") seed = parse_u64_seed_strict(need("--seed"));
+                else {
+                    fprintf(stderr, "Unknown solve arg: %s\n", a.c_str());
+                    return 2;
+                }
+            }
+            if (mat_path.empty() || sm_path.empty()) {
+                fprintf(stderr, "Usage: %s solve --mat <m> --sm <s> [--out <o>] [--seed <k>]\n", argv[0]);
+                return 2;
+            }
+            return cmd_solve(mat_path, sm_path, out_path, seed);
+        }
+        fprintf(stderr, "Usage: %s [selftest | bench [n] [deg] [iters] | solve --mat <m> --sm <s> [--out <o>] [--seed <k>]]\n", argv[0]);
         return 2;
     } catch (const std::exception& e) {
         fprintf(stderr, "ERROR: %s\n", e.what());
