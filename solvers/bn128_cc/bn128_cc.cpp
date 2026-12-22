@@ -5,7 +5,9 @@
 //                           50-bit packer, 3-level cyclic correlation vs schoolbook F_p,
 //                           and blind planted-x Zig-Zag P_inf E2E recovery on real bn-128!
 //   ./bn128_cc bench      - Measures live CPU throughput of every hot kernel.
-//   ./bn128_cc plan       - Prints optimal bn-128 CPU/NVMe blueprints (FrozenShard10 vs GCS-DupSet).
+//   ./bn128_cc plan       - Prints optimal bn-128 CPU/NVMe blueprints (FrozenShard10 vs GCS-87b).
+//   ./bn128_cc io_bench [dir] [MB] - Benchmarks NVMe O_DIRECT + io_uring sequential I/O.
+//   ./bn128_cc run [opts] - Runs disk-backed, checkpoint-resumable campaign or --dry-run preflight.
 //
 // Credits:
 //   - Cyclic-correlation framework, <=14-mul Kummer conversion, 50-bit Harvey-lazy NTT,
@@ -13,17 +15,22 @@
 //       https://github.com/juho-hanhimaki/cyclic-correlation-gaussian-period-dlp
 //       https://github.com/juho-hanhimaki/bls12-184-campaign
 //   - Companion reference: Gautam Botrel (orbit-batch).
+#include "bn128_cc_campaign.hpp"
 #include "bn128_cc_comb.hpp"
 #include "bn128_cc_config.hpp"
 #include "bn128_cc_engine.hpp"
 #include "bn128_cc_field.hpp"
+#include "bn128_cc_io.hpp"
 #include "bn128_cc_ntt.hpp"
+#include "bn128_cc_simd.hpp"
 
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 using namespace bn128_cc;
@@ -203,6 +210,81 @@ static int cmd_selftest() {
                sres.avg_bits_per_entry);
     }
 
+    // 8. IFMA52 Shoup 52-bit scalar/SIMD formula exactness across all 6 BN128_PRIMES50
+    {
+        for (const auto& ps : BN128_PRIMES50) {
+            const uint64_t q = ps.q;
+            CHECK(q < (1ULL << 50), "BN128_PRIMES50 q < 2^50");
+            CHECK(4ULL * q < (1ULL << 52), "BN128_PRIMES50 4q < 2^52");
+            for (int t = 0; t < 256; ++t) {
+                const uint64_t a = rng() % (4ULL * q);
+                const uint64_t w = rng() % q;
+                const uint64_t ws52 = shoup_precomp52(w, q);
+                const uint64_t got = ifma52_shoup_mul_lazy_scalar(a, w, ws52, q);
+                CHECK(got < 2ULL * q, "IFMA52 Shoup lazy output in [0, 2q)");
+                const uint64_t ref = mulmod64(a % q, w, q);
+                CHECK((got >= q ? got - q : got) == ref, "IFMA52 Shoup exact mod q");
+            }
+        }
+        printf("  [ok] IFMA52 52-bit Shoup exactness across 6x BN128_PRIMES50 (%s)\n",
+               simd_backend_name());
+    }
+
+    // 9. GCS-87b Golomb-Rice tile codec + FrozenShard10 round-trip + disk crash-resume E2E
+    {
+        const std::string tmpdir = "/tmp/bn128_cc_selftest_campaign";
+        ensure_dir(tmpdir);
+        std::vector<Hash87> hlist(1024);
+        for (size_t i = 0; i < hlist.size(); ++i) {
+            hlist[i] = hash_fp128_87(U128{rng(), rng()});
+        }
+        const std::string gpath = tmpdir + "/test_codec.gcs87";
+        const double bpe = save_gcs87_tile(gpath, 0, 0, 0, hlist, 10u);
+        GCSTileHeader hdr{};
+        std::vector<Hash87> loaded = load_gcs87_tile(gpath, &hdr);
+        std::vector<Hash87> expected = hlist;
+        std::sort(expected.begin(), expected.end());
+        std::sort(loaded.begin(), loaded.end());
+        CHECK(hdr.entry_count == hlist.size() && loaded == expected, "GCS-87b round-trip exact");
+        ::unlink(gpath.c_str());
+
+        uint64_t h39_out = 0, j41_out = 0;
+        const uint64_t h39_in = 0x5a12345678ULL & ((1ULL << 39) - 1ULL);
+        const uint64_t j41_in = 1309303701239ULL; // max d-1 for full bn-128!
+        unpack_frozen10(pack_frozen10(h39_in, j41_in), h39_out, j41_out);
+        CHECK(h39_out == h39_in && j41_out == j41_in, "FrozenShard10 max-d round-trip exact");
+
+        // Crash-resume E2E: run tile 0 only, save checkpoint, resume on tile 1 -> EXACT secret a!
+        const SplitPreset& pr = PRESET_BN128_TEST;
+        const U128 omega = find_bn128_omega(modr, pr.d_ord());
+        const std::vector<U128> alphas = {U128{10001ULL, 1ULL}, U128{20002ULL, 2ULL}, U128{30003ULL, 3ULL}};
+        const std::vector<U128> betas  = {U128{40004ULL, 4ULL}, U128{50005ULL, 5ULL}, U128{60006ULL, 6ULL}};
+        const U128 p_mr = modr.reduce(ctx.fp.m);
+        const U128 h = modr.mul_std(modr.pow_std(omega, U128{4321ULL, 0}), modr.pow_std(p_mr, U128{5ULL, 0}));
+        const U128 be1 = modr.mul_std(betas[0], modr.pow_std(omega, U128{1234ULL, 0}));
+        const U128 be2 = modr.mul_std(betas[0], modr.pow_std(omega, U128{56789ULL, 0}));
+        const U128 a_true = modr.mul_std(modr.sub(modr.mul_std(h, alphas[1]), alphas[0]),
+                                         modr.inv_std(modr.sub(be1, modr.mul_std(h, be2))));
+        const Fp12 z = ctx.pow12(g, a_true);
+
+        CampaignOptions c1{};
+        c1.preset = "test"; c1.mode = "opta-gcs87"; c1.work_dir = tmpdir;
+        c1.threads = 4; c1.max_tiles = 1; c1.resume = false; c1.quiet = true;
+        const SolveCCResult r1 = run_campaign_disk_e2e(c1, ctx, modr, g, z, alphas, betas);
+        CHECK(!r1.found && r1.tiles_evaluated == 1, "campaign phase-1 checkpoint stopped at 1 tile");
+
+        CampaignOptions c2 = c1;
+        c2.max_tiles = 0; c2.resume = true;
+        const SolveCCResult r2 = run_campaign_disk_e2e(c2, ctx, modr, g, z, alphas, betas);
+        CHECK(r2.found && r2.secret_a == a_true, "campaign --resume recovered exact a from GCS-87b disk");
+        // Clean up temp selftest files
+        ::unlink((tmpdir + "/campaign_state.json").c_str());
+        ::unlink((tmpdir + "/tiles/tile_0000.gcs87").c_str());
+        for (int s = 0; s < 6; ++s) ::unlink((tmpdir + "/scratch/prime_" + std::to_string(s) + ".bin").c_str());
+        printf("  [ok] GCS-87b codec (%.1f b/e test), FrozenShard10 (d-1), & disk crash-resume E2E (%s) exact!\n",
+               bpe, io_backend_name());
+    }
+
     if (g_fails != 0) {
         fprintf(stderr, "FAILED: %d check(s)\n", g_fails);
         return 1;
@@ -299,6 +381,32 @@ int main(int argc, char** argv) {
     if (argc < 2 || std::strcmp(argv[1], "selftest") == 0) return cmd_selftest();
     if (std::strcmp(argv[1], "bench") == 0) return cmd_bench();
     if (std::strcmp(argv[1], "plan") == 0) { print_bn128_plan(); return 0; }
-    fprintf(stderr, "Usage: %s [selftest | bench | plan]\n", argv[0]);
+    if (std::strcmp(argv[1], "io_bench") == 0) {
+        const std::string dir = argc >= 3 ? argv[2] : "/tmp";
+        const size_t mb = argc >= 4 ? static_cast<size_t>(std::strtoull(argv[3], nullptr, 10)) : 512ULL;
+        run_io_bench(dir, mb, 4ULL);
+        return 0;
+    }
+    if (std::strcmp(argv[1], "run") == 0) {
+        CampaignOptions opt{};
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            auto next = [&]() -> const char* {
+                if (i + 1 >= argc) { fprintf(stderr, "Missing value for %s\n", arg.c_str()); std::exit(1); }
+                return argv[++i];
+            };
+            if (arg == "--preset") opt.preset = next();
+            else if (arg == "--mode") opt.mode = next();
+            else if (arg == "--work-dir") opt.work_dir = next();
+            else if (arg == "--threads") opt.threads = static_cast<uint32_t>(std::strtoul(next(), nullptr, 10));
+            else if (arg == "--m0") opt.m0 = static_cast<uint32_t>(std::strtoul(next(), nullptr, 10));
+            else if (arg == "--max-tiles") opt.max_tiles = static_cast<uint32_t>(std::strtoul(next(), nullptr, 10));
+            else if (arg == "--resume") opt.resume = true;
+            else if (arg == "--dry-run") opt.dry_run = true;
+            else { fprintf(stderr, "Unknown flag: %s\n", arg.c_str()); return 1; }
+        }
+        return cmd_run(opt);
+    }
+    fprintf(stderr, "Usage: %s [selftest | bench | plan | io_bench [dir] [MB] | run [opts]]\n", argv[0]);
     return 1;
 }

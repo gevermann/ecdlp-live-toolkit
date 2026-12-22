@@ -279,6 +279,7 @@ inline void print_bn128_plan() {
                label, M0, ez.e_tiles, ez.e_vertices, eff_tiles * d / 1e12, peak);
     };
     row("Option-A + FrozenShard10 (1p)", optA_50_tb, tile_fz10_tb, 5, 1.0, 0.0);
+    row("Option-A + GCS-87b (i7ie,120)", optA_50_tb, tile_gcs87_tb, 6, 1.0, 2.0);
     row("Option-A + GCS-87b (138TB!)",   optA_50_tb, tile_gcs87_tb, 9, 1.0, 2.0);
     row("2-Vtx    + GCS-87b (138TB!)",   2.0 * one_vtx_50_tb, tile_gcs87_tb, 5, 1.0, 2.0);
     row("2-Vtx    + GCS-56b (2-pass)",   2.0 * one_vtx_50_tb, tile_gcs56_tb, 12, 2.0, 0.0);
