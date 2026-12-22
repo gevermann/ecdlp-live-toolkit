@@ -5,32 +5,39 @@ Clean-room MIT building blocks for attacking `bn-128` (`ecdlp.live`) via `G_T` o
 1. **`gcs_dupset.hpp` — Shannon-optimal 2-pass duplicate finder (`GCS-DupSet`).** Drops the index field completely in Pass 1 and Golomb-Rice delta-encodes sorted bucket-relative truncated hashes (preserving `gap == 0` for duplicates). Pass 2 streams outputs once more and checks an `O(K)`-RAM `DupSet` with zero false negatives.
 2. **`ntt62_gpu.cu` — In-place CUDA 62-bit Harvey-lazy-Montgomery multi-axis NTT.** Zero scratch buffer, 100% coalesced `TILE=16` (`128 B` cache line) global accesses, BSGS shared-memory twiddle tables (1 multiply per element), fused `inv_n_mont` exit scaling (eliminates the separate scaling DRAM pass), and minimal-pass axis splitting (`k=24..27` in 3 passes, `k=28..30` in 4 passes). Uses the first 5 primes `q_i = k_i * 2^40 + 1 < 2^62` from [`solvers/bls12_184/ntt62.hpp`](../bls12_184/ntt62.hpp) (`prod ~= 2^310.0 > 2^297 >= d * (p-1)^2`).
 
-> **Status:** End-to-end Gate 1 (`bn-128` planted-`x` `G_T` DLP solves on both host and GPU with 5-prime Garner CRT-NTT, `torus12_orbit_leaf`, `StreamingGcsDupSet`, and `FrobBSGSTable`) and Gate 2 (`k = 20..24` 5-prime CRT + D2H + GCS overhead probe on `NVIDIA L4`) are **wired and passing**. Multi-GPU NVLink transpose (`k = 33..36`) and parallel/GPU-accelerated GCS shard encoding remain follow-up work before running Gate 3 on `8x H100/H200`.
+> **Status:** Gate 1 (host & GPU `bn-128` planted-`x` E2E solves), Gate 2 (`k = 20..24` CRT5 overhead probe), and **Gate 3 prep** (1-all-to-all multi-GPU NVLink NTT verified for `P = 2, 4, 8`, multi-threaded bucket-prefixed real-NVMe `FastBucketGcs` hitting **`142.2 M/s`**, `prop:cyclic` 5-block streaming verified, and single-command `gate3_bench.sh` runbook) are **wired and passing**.
 
 ---
 
 ## Build & Test
 
-Host (`GCS-DupSet` + Gate 1 end-to-end `bn-128` solver, zero external deps):
+Host (`GCS-DupSet` + Gate 1 end-to-end + `FastBucketGcs` & `prop:cyclic` scale tests, zero external deps):
 ```bash
 make -C solvers/bn128 clean test
+./solvers/bn128/test_bn128_scale bench-gcs 23
 ```
 
-GPU (`ntt62_gpu` + Gate 1/2 `orbit_gpu_test`, CUDA 12/13, set `SM=89` for L4/4090, `SM=90` for H100, `SM=120` for 5090):
+GPU (`ntt62_gpu` + Gate 1/2 `orbit_gpu_test` + 1-all-to-all `multi_gpu_ntt`, CUDA 12/13, set `SM=80` for A100, `SM=89` for L4/4090, `SM=90` for H100/H200, `SM=120` for 5090):
 ```bash
-make -C solvers/bn128 gpu gpu_e2e SM=89
+make -C solvers/bn128 gpu gpu_e2e multi_gpu SM=80
 ./solvers/bn128/ntt62_gpu verify
-./solvers/bn128/ntt62_gpu bench
 ./solvers/bn128/orbit_gpu_test
+./solvers/bn128/multi_gpu_ntt verify-dist
+```
+
+Single-command Gate 3 benchmark on a rented `4x`/`8x A100 SXM4` or `8x H100/H200 SXM` node:
+```bash
+bash solvers/bn128/gate3_bench.sh 27 /tmp/bn128_gcs
 ```
 
 ### Files
 - `bn128_field.hpp`: Native 2-limb (128-bit) Montgomery `Fp`/`Fr`, `F_{p^12}` tower (`i^2+1`, `v^3-(5+i)`, `w^2-v`), Frobenius, `G_T` generator (exact base-`p` hard part), and `torus12_orbit_leaf`.
 - `frob_bsgs128.hpp`: `O(sqrt(d/12))` Frobenius-quotiented BSGS collision recovery.
-- `gcs_dupset.hpp` / `gcs_external.hpp`: In-memory reference and disk-backed streaming `GCS-DupSet` with compact open-addressed `CompactDupSet` and k-way compressed shard merge.
+- `gcs_dupset.hpp` / `gcs_external.hpp` / `gcs_fast.hpp`: In-memory reference, single-threaded streaming shard prototype, and multi-threaded bucket-prefixed real-NVMe `FastBucketGcs` (`64`-bit buffered bit I/O, `142.2 M/s` at `M = 2^23`).
 - `orbit_bn128.hpp`: End-to-end 2-pass `GCS-DupSet` orbit-batch solver (`build_orbit_tree`, Newton inversion, rational expansion) with pluggable `PolyMulFn`.
 - `ntt62_gpu.cuh` / `ntt62_gpu.cu`: Reusable CUDA 62-bit Harvey-lazy-Montgomery multi-axis NTT + 5-prime Garner CRT reconstruction (`k_crt5_to_fp128`).
-- `test_gcs_dupset.cpp`, `test_bn128_e2e.cpp`, `orbit_gpu_test.cu`: Host and GPU test/benchmark suites.
+- `multi_gpu_ntt.cu`: 1-all-to-all P2P/NVLink distributed 4-step 62-bit NTT (`P in {1, 2, 4, 8}`, zero NCCL dependency).
+- `test_gcs_dupset.cpp`, `test_bn128_e2e.cpp`, `test_bn128_scale.cpp`, `orbit_gpu_test.cu`, `gate3_bench.sh`: Host/GPU tests and Gate 3 runbook.
 
 ---
 
@@ -160,4 +167,10 @@ Compiled in `9.9 s` (`-std=c++17`) with **zero warnings, zero spills** (`k_crt5_
 | 22 | 2,097,152 | 13.94 ms | 2.48 ms | 0.69 ms | **1.23x** | 7.21 ms | 338.54 ms | `8.55 b/e` (sh `8.44`, `8,240`) |
 | 24 | 8,388,608 | 80.91 ms | 10.87 ms | 2.83 ms | **1.17x** | 28.52 ms | 1,421.98 ms | `8.55 b/e` (sh `8.44`, `32,163`) |
 
-- **Gate 2 engineering finding:** GPU 5-prime Garner CRT is only **`3.5%`** of NTT time (`1.17x–1.23x` GPU-only overhead), **but** the unoptimized single-threaded host `StreamingGcsDupSet` (`std::sort` + bit-by-bit `BitWriter` at `~5.9M elem/s`) is **`17.6x` slower** than the `L4` GPU NTT at `k = 24`. Production Gate 3 must parallelize shard hash/sort/Golomb-Rice encoding across CPU threads — or better yet, run hash + DP + `cub::DeviceRadixSort` + warp Golomb-Rice directly on GPU to eliminate `D2H` too.
+- **Gate 2 engineering finding (fixed by `FastBucketGcs`):** The initial single-threaded `StreamingGcsDupSet` (`5.9M elem/s`) was `17.6x` slower than the `L4` GPU NTT at `k = 24`. Replacing it with multi-threaded bucket-prefixed `FastBucketGcs` (`gcs_fast.hpp`, `64`-bit buffered bit I/O writing real compacted NVMe bucket files) hit **`142.2 M/s` (`~59 ms` for `M = 2^23`, `24.1x` faster — now faster than the `L4` GPU NTT!)** at **`8.55 b/e` vs `8.44` Shannon (`+0.11 b/e`, `326.5 MB/s` NVMe write)**.
+
+### Gate 3 Prep — Multi-GPU 1-All-to-All NTT & Scale Tests
+- `prop:cyclic` 5-block streaming (`d = 120, B = 64, M = 320`): **bit-exact PASS**
+- Real `bn-128` planted-`x` E2E solves at `d = 240, 480` (`M_A = M_B = 64`): **exact `x` recovered PASS**
+- `FastBucketGcs` (`4` runs × `256` real NVMe buckets, `M = 2^20`, ASan+UBSan clean): final **`8.59 b/e` vs `8.44` Shannon (`+0.14 b/e`)**, peak `10.70 b/e`, exact `dups = 3,940`.
+- `multi_gpu_ntt verify-dist` (Colab `NVIDIA L4`, `sm_89`, `6.1 s` compile, `0` warnings, `0` spills): **1-all-to-all round-trip + cyclic convolution bit-exact PASS for `P = 2, 4, 8`** (`N = 16,384`) + real `1`-GPU `k = 20` round-trip PASS. Ready for `bash solvers/bn128/gate3_bench.sh` on `4x`/`8x A100 SXM4` or `8x H100/H200 SXM`.
