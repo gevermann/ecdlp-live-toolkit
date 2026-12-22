@@ -22,7 +22,7 @@ endif
 
 all: las_cpu
 
-las_cpu: las_cpu.cpp las_common.h
+las_cpu: las_cpu.cpp las_common.h cofac_u192.hpp
 	$(CXX) $(CXXFLAGS) las_cpu.cpp -o las_cpu
 
 las_gpu: las_gpu.cu las_gpu_kernels.h las_common.h

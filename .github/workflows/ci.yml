@@ -218,6 +218,10 @@ jobs:
       - uses: actions/checkout@v7
       - name: mnt6-159 algebra & norm sampler
         run: python3 solvers/mnt6_159/mnt6_159_algebra.py all
+      - name: mnt6-159 pure-Phi_8 6D sieve host test
+        run: make -C solvers/mnt6_159 test_sieve6d_159 && ./solvers/mnt6_159/test_sieve6d_159
+      - name: bwc_gfr U128/U192/U384 & Phi_6 SpMV tests
+        run: make -C solvers/bwc_gfr test
       - name: ss-384 LLL polyselect & committed .poly drift check
         run: |
           python3 solvers/ss384/polyselect_ss384.py --export-cado /tmp/ss384_check.poly

@@ -4,6 +4,7 @@
 // 32 KB L1-blocked slice-hint sieving with NEON/SSE2 scan & zero-trialdiv resieving,
 // Hensel exact division, dead-zone pruning, and 64/128-bit P-1 + P+1 + Suyama-ECM + SQUFOF64.
 #include "las_common.h"
+#include "cofac_u192.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -1207,25 +1208,30 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const SideSm
                     }
 
                     int rbits = val.bit_length();
-                    if (rbits > cfg.mfb[side] || rbits > 127 || !val.fits_u128()) { pre_ok = false; break; }
+                    if (rbits > cfg.mfb[side] || rbits > 191 || (val.w[3] | val.w[4]) != 0ULL) { pre_ok = false; break; }
 
                     // Guaranteed min remaining prime factor > cfg.lim[side]!
                     // Instant O(1) dead-zone & base-2 PRP rejection before running ANY ECM!
                     if (!val.is_one()) {
                         const u64 lpb_lim = (side == 0) ? lpb_lim0 : lpb_lim1;
                         const u64 min_p = (u64)cfg.lim[side] + 1ULL;
-                        const u128 min_p2 = (u128)min_p * min_p;
-                        const u128 lpb2 = (u128)lpb_lim * lpb_lim;
-                        const u128 min_p3 = (min_p < (1ULL << 42)) ? (min_p2 * min_p) : 0;
-                        u128 v128 = val.to_u128();
-                        if (v128 > lpb_lim) {
-                            if (v128 < min_p2) { pre_ok = false; break; }
-                            if (min_p3 > 0 && v128 > lpb2 && v128 < min_p3) { pre_ok = false; break; }
-                            if (v128 <= ~0ULL) {
-                                if (is_prp64_base2((u64)v128)) { pre_ok = false; break; }
-                            } else {
-                                if (is_prp128_base2(v128)) { pre_ok = false; break; }
+                        if (rbits <= 127 && val.fits_u128()) {
+                            const u128 min_p2 = (u128)min_p * min_p;
+                            const u128 lpb2 = (u128)lpb_lim * lpb_lim;
+                            const u128 min_p3 = (min_p < (1ULL << 42)) ? (min_p2 * min_p) : 0;
+                            u128 v128 = val.to_u128();
+                            if (v128 > lpb_lim) {
+                                if (v128 < min_p2) { pre_ok = false; break; }
+                                if (min_p3 > 0 && v128 > lpb2 && v128 < min_p3) { pre_ok = false; break; }
+                                if (v128 <= ~0ULL) {
+                                    if (is_prp64_base2((u64)v128)) { pre_ok = false; break; }
+                                } else {
+                                    if (is_prp128_base2(v128)) { pre_ok = false; break; }
+                                }
                             }
+                        } else if (is_prp192_base2(u192::from_u256(val))) {
+                            pre_ok = false;
+                            break;
                         }
                     }
                     rem[side] = val;
@@ -1242,8 +1248,14 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const SideSm
                     CofacOut co;
                     u64 lpb_lim = (side == 0) ? lpb_lim0 : lpb_lim1;
                     u64 min_p = (u64)cfg.lim[side] + 1ULL;
-                    if (!cofac_split_u128(rem[side].to_u128(), lpb_lim, cfg.mfb[side],
-                                          cfg.ncurves[side], cfg.ecm_b1, co, min_p)) {
+                    if (rem[side].bit_length() <= 127 && rem[side].fits_u128()) {
+                        if (!cofac_split_u128(rem[side].to_u128(), lpb_lim, cfg.mfb[side],
+                                              cfg.ncurves[side], cfg.ecm_b1, co, min_p)) {
+                            both_ok = false;
+                            break;
+                        }
+                    } else if (!cofac_split_u192(rem[side], lpb_lim, cfg.mfb[side],
+                                                 cfg.ncurves[side], cfg.ecm_b1, co, min_p, true)) {
                         both_ok = false;
                         break;
                     }
@@ -1653,6 +1665,61 @@ static int run_self_test() {
                ng.bit_length());
     }
 
+    // 6. 192-bit (>127b) cofactorizer fallback (for SS-384 I=14..17 degree-2 f1 cofactors)
+    {
+        // 133-bit 4-prime product: 10000000019 * 10000000033 * 10000000061 * 10000000069 (> 2^132)
+        const u64 qs[4] = {10000000019ULL, 10000000033ULL, 10000000061ULL, 10000000069ULL};
+        u256 prod = u256::from_u64(qs[0]);
+        for (int k = 1; k < 4; ++k) prod = mul_u256_u64(prod, qs[k]);
+        CofacOut co192;
+        if (prod.bit_length() <= 127 ||
+            !cofac_split_u192(prod, 1ULL << 35, 160, 24, 315u, co192, 1000ULL) ||
+            co192.count != 4) {
+            fprintf(stderr, "FAIL: cofac_split_u192 failed to split %d-bit 4LP composite (count=%d)!\n",
+                    prod.bit_length(), co192.count);
+            return 1;
+        }
+        std::sort(co192.primes, co192.primes + co192.count);
+        for (int k = 0; k < 4; ++k) {
+            if (co192.primes[k] != qs[k]) {
+                fprintf(stderr, "FAIL: cofac_split_u192 wrong prime[%d]=%llu!\n", k, (unsigned long long)co192.primes[k]);
+                return 1;
+            }
+        }
+        // Verify mp3 dead-zone rejects 133-bit product when min_p > prod^(1/3) (min_p = 2^45 => min_p^3 = 2^135 > prod)
+        if (cofac_split_u192(prod, 1ULL << 35, 160, 24, 315u, co192, 1ULL << 45)) {
+            fprintf(stderr, "FAIL: cofac_split_u192 did not reject mp3 dead-zone product!\n");
+            return 1;
+        }
+        // Verify ncurves == 0 skips ECM safely (and still rejects a 140-bit prime); check 2^192 - 1 boundary math
+        u192 all1(~0ULL, ~0ULL, ~0ULL), g192, q192, r192;
+        Mont192 Mmax(all1, true);
+        u192 inv_2 = Mmax.inv_mont(Mmax.to(u192(2ULL)), g192);
+        if (!(Mmax.from(Mmax.mul(inv_2, Mmax.to(u192(2ULL)))) == 1ULL)) {
+            fprintf(stderr, "FAIL: Mont192(2^192-1) inv_mont check failed!\n");
+            return 1;
+        }
+        q192 = divmod_u192(all1, u192(3ULL), r192);
+        if (!r192.is_zero() || q192.w[0] != 0x5555555555555555ULL ||
+            q192.w[1] != 0x5555555555555555ULL || q192.w[2] != 0x5555555555555555ULL) {
+            fprintf(stderr, "FAIL: divmod_u192(2^192-1, 3) mismatch!\n");
+            return 1;
+        }
+        // Reject a 140-bit prime: 2^140 - 27 (also verify ncurves == 0 skips ECM safely on 133-bit composite)
+        if (split_composite192(u192::from_u256(prod), 0, 210u) == u192(1ULL)) {
+            fprintf(stderr, "FAIL: split_composite192(ncurves=0) returned trivial factor 1!\n");
+            return 1;
+        }
+        u192 pr140(0ULL - 27ULL, ~0ULL, (1ULL << 12) - 1ULL);
+        u256 pr140_256 = {{pr140.w[0], pr140.w[1], pr140.w[2], 0ULL, 0ULL}};
+        if (!is_prp192_base2(pr140) || cofac_split_u192(pr140_256, 1ULL << 35, 160, 0, 210u, co192, 1000ULL)) {
+            fprintf(stderr, "FAIL: cofac_split_u192 did not reject 140-bit prime!\n");
+            return 1;
+        }
+        printf("[PASS] 6. 192-bit (>127b) cofactorizer split %d-bit 4LP, checked mp3/2^192-1, & rejected 140-bit prime!\n",
+               prod.bit_length());
+    }
+
     printf("=== ALL SELF-TESTS PASSED ===\n");
     return 0;
 }
@@ -1669,7 +1736,7 @@ static void print_usage(const char *prog) {
             "  --lim0 N --lim1 N     Factor base limits (default: 10000000, 16000000)\n"
             "  --small-lim N         Tier-1 direct-sieve cutoff (default: 2048)\n"
             "  --lpb0 N --lpb1 N     Large prime bit bounds (default: 31, 32)\n"
-            "  --mfb0 N --mfb1 N     Cofactor max bit bounds (default: 93, 96)\n"
+            "  --mfb0 N --mfb1 N     Cofactor max bit bounds (1..191, default: 93, 96)\n"
             "  --lambda0 F --lambda1 F Threshold multipliers (default: 2.85, 2.90)\n"
             "  --ncurves0 N --ncurves1 N ECM curve counts (default: 12, 14)\n"
             "  --galois none|autom3.2g|autom2.2g|autom2-neg  Galois orbit filter (default: autom3.2g; autom2.2g=-1/x, autom2-neg=-x / CADO autom2.2)\n"
@@ -1757,8 +1824,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Unsupported --lpb%d %d (expected 1..63)\n", s, cfg.lpb[s]);
             return 1;
         }
-        if (cfg.mfb[s] < 1 || cfg.mfb[s] > 127) {
-            fprintf(stderr, "Unsupported --mfb%d %d (expected 1..127)\n", s, cfg.mfb[s]);
+        if (cfg.mfb[s] < 1 || cfg.mfb[s] > 191) {
+            fprintf(stderr, "Unsupported --mfb%d %d (expected 1..191)\n", s, cfg.mfb[s]);
             return 1;
         }
         if (!std::isfinite(cfg.lambda[s]) || cfg.lambda[s] <= 0.0 || cfg.lambda[s] > 100.0) {
