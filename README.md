@@ -60,9 +60,14 @@ ecdlp-live-toolkit/
 │   ├── eccp109/             # 109-bit CUDA walker, dpserver, and 1 GiB Blocked Bloom Filter
 │   ├── mnt4_126/            # Clean-room MIT Phase-B STNFS descent solver (8D LLL + GMP Bernstein + 4D sieve)
 │   ├── mnt6_124/            # Clean-room MIT Phase-B SexTNFS descent solver (CUDA 6D special-Q + GMP)
+│   ├── mnt6_159/            # Algebraic core & 6D norm sampler for mnt6-159 (K_{3,7} + pure Phi_8 Z^4 + 1)
 │   ├── ss_128/              # Supersingular k=2 (128-bit) Tate-pairing + T_2(F_p) 2D Lagrange-Gauss lift solver
+│   ├── ss384/               # Exact LLL Joux-Lercier / TowerJL polynomial selector for ss-384 (CADO-NFS poly export)
 │   ├── char3/               # Characteristic-3 (char3-97, char3-163) QPA + Block Wiedemann solvers
+│   ├── bwc_gfr/             # Clean-room GPU/CPU Block Wiedemann linear algebra over GF(r)
 │   ├── bls12_184/           # C++20 orbit-batch + 4-step 62-bit NTT solver
+│   ├── bn128/               # Earlier rational-series orbit-batch bn-128 solver
+│   ├── bn128_cc/            # Clean-room MIT cyclic-correlation bn-128 solver (AVX-512 IFMA52, CUDA 5x62b, streaming)
 │   ├── cp3_240/             # Reusable 2D Conjugation NFS CPU/CUDA siever & Colab/HF runner
 │   └── ss512_trapdoor/      # Structure & hidden-SNFS trapdoor scanner (ss-512-trapdoor, robinson-1)
 ├── tests/
@@ -194,7 +199,7 @@ python3 runner/daily.py --curves ecdlp-80
 ## Documentation
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — The low-latency submission pipeline, Blackwell `sm_120` CUDA optimizations, product-tree `block_inv80` with Kaliski inversion, 12-byte sidecar design, walker geometry, and the 1 GiB blocked Bloom filter for `eccp-109`.
 - **[docs/TABLES.md](docs/TABLES.md)** — Exact commands to build, merge, and verify precomputed tables for every curve.
-- **[CREDITS.md](CREDITS.md)** — Acknowledgments and upstream references.
+- **[CREDITS.md](CREDITS.md)** — Acknowledgments and upstream references (including Juho Hanhimäki's MIT cyclic-correlation framework implemented in `solvers/bn128_cc/`).
 - **[LICENSE](LICENSE)** — MIT License.
 
 ---
@@ -206,3 +211,5 @@ python3 runner/daily.py --curves ecdlp-80
 - **[jgajek/ecdlp-live](https://github.com/jgajek/ecdlp-live)** — Native CPU/CUDA client, precomputation, and RTX 4090 benchmarks across `ecdlp.live` curves.
 - **[brianstrauch/ecdlp](https://github.com/brianstrauch/ecdlp)** — Apple Metal solvers for `ecdlp.live` prime puzzles through `ecdlp-96`.
 - **[nate-santos/ss256-mov-nfs](https://github.com/nate-santos/ss256-mov-nfs)** — Rust MOV/Tate + NFS pipeline for `ss-256`.
+- **[juho-hanhimaki/cyclic-correlation-gaussian-period-dlp](https://github.com/juho-hanhimaki/cyclic-correlation-gaussian-period-dlp)** — Multiplicative-shift cyclic-correlation Gaussian-period DLP framework and preprint (`MIT License`, credited in `solvers/bn128_cc/`).
+- **[juho-hanhimaki/bls12-184-campaign](https://github.com/juho-hanhimaki/bls12-184-campaign)** — `bls12-184` cyclic-correlation campaign implementation (`MIT License`).
