@@ -173,4 +173,24 @@ Compiled in `9.9 s` (`-std=c++17`) with **zero warnings, zero spills** (`k_crt5_
 - `prop:cyclic` 5-block streaming (`d = 120, B = 64, M = 320`): **bit-exact PASS**
 - Real `bn-128` planted-`x` E2E solves at `d = 240, 480` (`M_A = M_B = 64`): **exact `x` recovered PASS**
 - `FastBucketGcs` (`4` runs × `256` real NVMe buckets, `M = 2^20`, ASan+UBSan clean): final **`8.59 b/e` vs `8.44` Shannon (`+0.14 b/e`)**, peak `10.70 b/e`, exact `dups = 3,940`.
-- `multi_gpu_ntt verify-dist` (Colab `NVIDIA L4`, `sm_89`, `6.1 s` compile, `0` warnings, `0` spills): **1-all-to-all round-trip + cyclic convolution bit-exact PASS for `P = 2, 4, 8`** (`N = 16,384`) + real `1`-GPU `k = 20` round-trip PASS. Ready for `bash solvers/bn128/gate3_bench.sh` on `4x`/`8x A100 SXM4` or `8x H100/H200 SXM`.
+- `multi_gpu_ntt verify-dist` (Colab `NVIDIA L4`, `sm_89`, `6.1 s` compile, `0` warnings, `0` spills): **1-all-to-all round-trip + cyclic convolution bit-exact PASS for `P = 2, 4, 8`** (`N = 16,384`) + real `1`-GPU `k = 20` round-trip PASS.
+
+### Gate 3 — Real `8x A100-SXM4-80GB` & Arithmetic Showdown (2026-12-21, `$0.59` total!)
+- **Hardware:** Vast.ai `67225282` (`8x A100-SXM4-80GB`, `NV12` full-mesh NVLink, `128` vCPU, `1.0 TiB` RAM, Texas US, `$7.96/hr`; destroyed immediately after).
+- **100% PASS on first run (`58 s`):** host Gate 1 + scale + `prop:cyclic`, `ntt62_gpu verify`, `orbit_gpu_test`, `multi_gpu_ntt verify-dist` (`P = 2, 4, 8`), and **real `8-GPU` round-trip** over `NV12`.
+- **Measured `8-GPU k = 35` (`256 GiB`) 1-A2A NTT** (now committed to `multi_gpu_ntt.cu`):
+  - Initial incast run: `local=571.2 ms + tw=669.1 ms + comm=458.1 ms (65.6 GB/s/gpu) + radP=72.6 ms = 1,771.1 ms` (`1.94e10 e/s`).
+  - Conflict-free **`RING-DMA`** (`(s + step) % P`): `comm` **`458.1 -> 118.1 ms` (`3.88x` faster — `254.6 GB/s/gpu` unidir / `509.2 GB/s/gpu` bidir = `85%` of `NV12` peak!)**.
+  - 2-level **`BSGS-TW`** (replaces `mont_pow`): `tw` **`669.1 -> 61.5 ms` (`10.9x` faster — `1,117 GB/s/gpu`)**.
+  - Combined measured component total: **`823.4 ms` (`4.17e10 e/s`, `2.15x` faster)** — putting `bn-128` (`d = 2^34.96`, incl. `1.17x` CRT & `1.5x` swap) at **`$311` compute** (`t = 0`, `181.1 TB` GCS), **`$621`** (`t = 2`, `85.0 TB`), or **`$1,239`** (`t = 4`, `39.7 TB`).
+- **Measured `A100` CRT5 & real-disk `FastBucketGcs`:** `k = 24` CRT5 GPU-only overhead **`1.13x`** (`crt = 1.52 ms` vs `28.98 ms` NTT); `FastBucketGcs` (`M = 2^27 = 134M` items, `1,024` files on `overlayfs`): **`66.6 M/s`**, **`8.55 b/e` vs `8.44` Shannon (`+0.11 b/e`)**, exact `dups = 521,491`.
+- **Arithmetic showdown (`solinas64_ntt_gpu`, real `1x A100-SXM4-40GB`, `$0.42/hr`, `k = 32` = `32 GiB`):**
+
+| Backend | `k = 28` fwd / inv | `k = 30` fwd / inv | `k = 32` fwd / inv | `bfly/s` (`k=32`) |
+|---|---:|---:|---:|---:|
+| **`shoup62`** (Mont elems + Shoup std roots, `3` mul64/bfly) | **`28.14 / 29.13 ms`** | **`122.10 / 127.36 ms`** | **`511.42 / 525.31 ms`** | **`134.4 G/s`** |
+| **`mont62`** (lazy Mont, `4` mul64/bfly) | `30.27 / 31.88 ms` | `126.53 / 136.61 ms` | `525.88 / 563.32 ms` | `130.7 G/s` |
+| `goldilocks` (`2^64 - 2^32 + 1`, `v_2 = 32`) | `36.65 / 37.37 ms` | `156.29 / 159.56 ms` | `651.71 / 660.31 ms` | `105.4 G/s` |
+| `solinas64` (`2^64 - 2^40 + 1`, `v_2 = 40`) | `48.53 / 50.80 ms` | `206.60 / 215.14 ms` | `861.22 / 895.56 ms` | `79.8 G/s` |
+
+- **Next real speedup identified (`31.6%` of `k_axis_ntt_strided_fast`!):** On `A100` (`k = 30`, 1 pass `L = 256`), `copy-only = 14.93 ms` (`1,150 GB/s`), `butterfly NO twiddle = 28.58 ms` (`601 GB/s`), `FULL w/ BSGS tw = 41.76 ms` (`411 GB/s`). The extra **`13.18 ms`** is pure `mont_pow(w_tw, lo)` preamble with 240/256 threads idle — replacing it with a 2-level L2-cached table lookup + `shoup62` butterflies targets **`~29 ms`/pass (~`32%` faster local NTT!)**.
