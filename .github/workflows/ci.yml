@@ -220,18 +220,20 @@ jobs:
         run: python3 solvers/mnt6_159/mnt6_159_algebra.py all
       - name: mnt6-159 pure-Phi_8 6D sieve host test
         run: make -C solvers/mnt6_159 test_sieve6d_159 && ./solvers/mnt6_159/test_sieve6d_159
-      - name: mnt6-159 6D collector & cross-language .phi6 E2E
+      - name: mnt6-159 6D collector & cross-language .phi6+.sm E2E
         run: |
-          tmp="$(mktemp /tmp/e2e_159.XXXXXX.phi6)"
-          trap 'rm -f "$tmp"' EXIT
+          tmp=""; sm=""
+          trap 'rm -f ${tmp:+"$tmp"} ${sm:+"$sm"}' EXIT
+          tmp="$(mktemp "$RUNNER_TEMP/e2e_159.XXXXXX")"
+          sm="$(mktemp "$RUNNER_TEMP/e2e_159_sm.XXXXXX")"
           python3 solvers/mnt6_159/collect_mnt6_159.py selftest
-          python3 solvers/mnt6_159/collect_mnt6_159.py export --out "$tmp"
+          python3 solvers/mnt6_159/collect_mnt6_159.py export --out "$tmp" --sm-out "$sm"
           make -C solvers/bwc_gfr test
-          ./solvers/bwc_gfr/test_bwc_gfr --verify-phi6 "$tmp"
+          ./solvers/bwc_gfr/test_bwc_gfr --verify-phi6 "$tmp" --sm "$sm"
       - name: ss-384 LLL polyselect & committed .poly drift check
         run: |
-          python3 solvers/ss384/polyselect_ss384.py --export-cado /tmp/ss384_check.poly
-          diff -u solvers/ss384/ss384_stdjl43.poly /tmp/ss384_check.poly
+          python3 solvers/ss384/polyselect_ss384.py --export-cado "$RUNNER_TEMP/ss384_check.poly"
+          diff -u solvers/ss384/ss384_stdjl43.poly "$RUNNER_TEMP/ss384_check.poly"
 
   python:
     # Pinned, not ubuntu-latest: that is now Ubuntu 26.04, and

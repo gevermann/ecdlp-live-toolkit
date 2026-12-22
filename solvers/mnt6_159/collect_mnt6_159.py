@@ -373,7 +373,46 @@ def export_phi6_text(rows, ncols, out_path, comment="MNT6-159 Phi_6 folded matri
     return len(rows), ncols, nnz
 
 
-def collect_relations_demo(q_ell=337, Bg=500, Bf=500, H0=64, H1=6, strict_smooth=False):
+def _validate_sm_rows(sm_rows, mod):
+    if not isinstance(mod, int) or isinstance(mod, bool) or mod < 3 or (mod & 1) == 0:
+        raise ValueError("mod must be an odd int >= 3")
+    if not sm_rows:
+        raise ValueError("sm_rows must be non-empty")
+    nsm = len(sm_rows[0])
+    if nsm < 1 or nsm > 64:
+        raise ValueError(f"nsm must be in 1..64, got {nsm}")
+    for row in sm_rows:
+        if len(row) != nsm:
+            raise ValueError("all SM rows must have equal length")
+        for v in row:
+            if not isinstance(v, int) or isinstance(v, bool):
+                raise ValueError(f"SM value must be int, got {type(v).__name__}")
+            if v < 0 or v >= mod:
+                raise ValueError(f"SM value out of range [0, mod): {v}")
+    return nsm
+
+
+def export_sm_text(sm_rows, out_path, mod=alg.R, comment="MNT6-159 dense Pi_6 SM columns mod R"):
+    """Export aligned dense SM rows to .sm text sidecar loaded by solvers/bwc_gfr DenseSmMatrix."""
+    nsm = _validate_sm_rows(sm_rows, mod)
+    safe_comment = str(comment).replace("\r", " ").replace("\n", " ")
+    out_dir = os.path.dirname(os.path.abspath(out_path)) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".sm_tmp_", dir=out_dir)
+    try:
+        with os.fdopen(fd, "w") as fp:
+            fp.write(f"# {safe_comment}\n")
+            fp.write(f"{len(sm_rows)} {nsm} {hex(mod)}\n")
+            for row in sm_rows:
+                fp.write(" ".join(hex(v) for v in row) + "\n")
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+    return len(sm_rows), nsm
+
+
+def collect_relations_demo(q_ell=337, Bg=500, Bf=500, H0=64, H1=6, strict_smooth=False, require_sm=True):
     """6D special-Q lattice construction, ideal mapping, sieve, & .phi6 folding smoke test.
 
     Sign convention in exported rows: +mult for side 0 (g), -mult for side 1 (f),
@@ -432,7 +471,9 @@ def collect_relations_demo(q_ell=337, Bg=500, Bf=500, H0=64, H1=6, strict_smooth
 
     col_map = {}
     phi6_rows = []
+    sm_rows = []
     sm_checked = 0
+    sm_skipped = 0
     for ab in cands:
         a, b = ab[0:3], ab[3:6]
         ng, nf = alg.eval_norms(a, b)
@@ -476,21 +517,42 @@ def collect_relations_demo(q_ell=337, Bg=500, Bf=500, H0=64, H1=6, strict_smooth
         if not complete:
             continue
 
-        # Check 3 dense omega_6^1-eigenspace SM projections (skip rational sigma-invariant elements & non-units)
-        is_rational = (a[1] == 0 and a[2] == 0 and b[1] == 0 and b[2] == 0)
-        if not is_rational:
+        # Compute 3 dense omega_6^1-eigenspace SM projections (side 0 = +1, side 1 = -1 matching sparse signs).
+        # Any Q-linearly-dependent (a, b) pair (a + bZ = u*(q0 + q1*Z)) vanishes identically in the omega_6^1 eigenspace.
+        is_q_dep = (
+            a[0] * b[1] == a[1] * b[0]
+            and a[0] * b[2] == a[2] * b[0]
+            and a[1] * b[2] == a[2] * b[1]
+        )
+        sm_triple = None
+        sm_missing = False
+        if is_q_dep:
+            if math.gcd(abs(ng), alg.R) != 1 or math.gcd(abs(nf), alg.R) != 1:
+                if require_sm:
+                    continue
+                sm_missing = True
+            else:
+                sm_triple = (0, 0, 0)
+        else:
             try:
-                sg_p = alg.sm_g_proj6(a, b)
+                sg_p = alg.sm_g_proj6(a, b) % alg.R
                 sf_p = alg.sm_f_proj6(a, b)
                 if sg_p == 0 and sf_p == (0, 0):
-                    raise RuntimeError("unexpected zero Pi_6 SM projection on non-rational candidate")
+                    raise RuntimeError("unexpected zero Pi_6 SM projection on Q-independent candidate")
+                sm_triple = (sg_p, (-sf_p[0]) % alg.R, (-sf_p[1]) % alg.R)
                 sm_checked += 1
             except ValueError:
-                pass  # norm shares a factor with R
+                if require_sm:
+                    continue  # skip candidate whose norm shares a factor with R
+                sm_missing = True
 
         row = [(col, oj, val) for (col, oj), val in sorted(row_acc.items()) if val != 0]
         if row:
             phi6_rows.append(row)
+            if sm_missing:
+                sm_skipped += 1
+            else:
+                sm_rows.append(sm_triple)
         if not strict_smooth and len(phi6_rows) >= 8:
             break
 
@@ -500,8 +562,10 @@ def collect_relations_demo(q_ell=337, Bg=500, Bf=500, H0=64, H1=6, strict_smooth
         "inf": len(inf),
         "cands": len(cands),
         "rows": phi6_rows,
+        "sm_rows": sm_rows,
         "ncols": len(col_map),
         "sm_checked": sm_checked,
+        "sm_skipped": sm_skipped,
         "strict_smooth": strict_smooth,
     }
 
@@ -510,13 +574,15 @@ def selftest():
     res = collect_relations_demo()
     with tempfile.TemporaryDirectory() as td:
         tmp_path = os.path.join(td, "mnt6_159_selftest.phi6")
+        sm_path = os.path.join(td, "mnt6_159_selftest.sm")
         comment = "MNT6-159 Phi_6 FB-projection smoke matrix (side0=+1, side1=-1)"
         nrows, ncols, nnz = export_phi6_text(res["rows"], res["ncols"], tmp_path, comment=comment)
-        if nrows < 1 or ncols < 1 or nnz < 1:
-            raise RuntimeError("selftest exported empty .phi6 matrix")
+        sm_rows, nsm = export_sm_text(res["sm_rows"], sm_path)
+        if nrows < 1 or ncols < 1 or nnz < 1 or sm_rows != nrows or nsm != 3:
+            raise RuntimeError("selftest exported empty/misaligned .phi6/.sm matrix")
     print(f"[PASS] MNT6-159 6D collector: Q={res['q']} (|det(V)|==q), FB=({res['ig']}g, {res['inf']}f), "
-          f"{res['cands']} unique cands, exported {nrows}x{ncols} ({nnz} nnz) .phi6 FB-projection matrix "
-          f"(verified {res['sm_checked']} Pi_6 SM checks, kept separate from int32 .phi6)!")
+          f"{res['cands']} unique cands, exported {nrows}x({ncols}+{nsm}SM) ({nnz} nnz) .phi6+.sm "
+          f"(verified {res['sm_checked']} Pi_6 SM triples)!")
 
 
 def main():
@@ -527,21 +593,36 @@ def main():
     ap.add_argument("--bf", type=int, default=500)
     ap.add_argument("--strict-smooth", action="store_true")
     ap.add_argument("--out", default="./mnt6_159.phi6")
+    ap.add_argument("--sm-out", default=None)
     args = ap.parse_args()
     if args.cmd == "selftest":
         selftest()
     else:
         res = collect_relations_demo(
-            q_ell=args.q, Bg=args.bg, Bf=args.bf, strict_smooth=args.strict_smooth
+            q_ell=args.q, Bg=args.bg, Bf=args.bf,
+            strict_smooth=args.strict_smooth, require_sm=bool(args.sm_out),
         )
         if not res["rows"]:
             raise SystemExit("ERROR: zero relations/rows collected; refusing to write empty .phi6")
+        if args.sm_out:
+            if len(res["sm_rows"]) != len(res["rows"]):
+                raise SystemExit("ERROR: internal SM row count mismatch")
+            _validate_sm_rows(res["sm_rows"], alg.R)
         tag = "smooth relations" if res["strict_smooth"] else "FB-projection smoke matrix"
         nrows, ncols, nnz = export_phi6_text(
             res["rows"], res["ncols"], args.out,
             comment=f"MNT6-159 Phi_6 {tag} (side0=+1, side1=-1)",
         )
-        print(f"Exported {nrows}x{ncols} ({nnz} nnz) -> {args.out}")
+        msg = f"Exported {nrows}x{ncols} ({nnz} nnz) -> {args.out}"
+        if args.sm_out:
+            try:
+                sm_n, nsm = export_sm_text(res["sm_rows"], args.sm_out)
+            except BaseException:
+                if os.path.exists(args.out):
+                    os.unlink(args.out)
+                raise
+            msg += f" + {sm_n}x{nsm} SM -> {args.sm_out}"
+        print(msg)
 
 
 if __name__ == "__main__":

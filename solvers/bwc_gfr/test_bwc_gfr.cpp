@@ -744,6 +744,96 @@ static void test_u192_u384_phi6_and_batch() {
             try { (void)Phi6CsrMatrix::load_phi6_text(p6_tmp); }
             catch (const std::runtime_error&) { caught_rt = true; }
             CHECK(caught_rt, "Phi_6 huge integer throws std::runtime_error");
+
+            // DenseSmMatrix<3> round-trip + malformed rejects + fused [Phi_6 | 3-SM] Wiedemann solve
+            DenseSmMatrix<3> sm_rt;
+            sm_rt.nrows = np; sm_rt.nsm = 3u; sm_rt.mod = mnt_r;
+            sm_rt.data.resize(static_cast<size_t>(np) * 3u);
+            for (uint32_t r = 0; r < np; ++r) {
+                for (uint32_t c = 0; c < 3u; ++c) {
+                    sm_rt.data[static_cast<size_t>(r) * 3u + c] =
+                        f192.from_mont(rand_elem_mont_n(f192, rng));
+                }
+            }
+            // Save/load exact round-trip using a second temp file guarded by RAII
+            std::string sm_tmpl =
+                (std::filesystem::temp_directory_path() / "bwc_gfr_test_rt_XXXXXX.sm").string();
+            int sm_fd = mkstemps(sm_tmpl.data(), 3);
+            CHECK(sm_fd >= 0, "mkstemps created temp .sm file");
+            if (sm_fd >= 0) {
+                close(sm_fd);
+                TempFileGuard sm_guard{sm_tmpl};
+                sm_rt.save_sm_text(sm_guard.path);
+                DenseSmMatrix<3> sm_ld = DenseSmMatrix<3>::load_sm_text(sm_guard.path);
+                CHECK(sm_ld.nrows == sm_rt.nrows && sm_ld.nsm == 3u && sm_ld.mod.eq(mnt_r) &&
+                      sm_ld.data.size() == sm_rt.data.size(), "DenseSmMatrix round-trip dims");
+                for (size_t i = 0; i < sm_rt.data.size(); ++i) {
+                    CHECK(sm_ld.data[i].eq(sm_rt.data[i]), "DenseSmMatrix round-trip val");
+                }
+                std::ofstream bsm(sm_guard.path, std::ios::trunc);
+                bsm << "1 1 0x5\n0x5\n"; bsm.flush();
+                CHECK(throws_exception([&] { DenseSmMatrix<3>::load_sm_text(sm_guard.path); }),
+                      "load_sm_text entry >= mod rejected");
+                std::ofstream bsm2(sm_guard.path, std::ios::trunc);
+                bsm2 << "1 1 0x4\n0x1\n"; bsm2.flush();
+                CHECK(throws_exception([&] { DenseSmMatrix<3>::load_sm_text(sm_guard.path); }),
+                      "load_sm_text even mod rejected");
+                std::ofstream bsm3(sm_guard.path, std::ios::trunc);
+                bsm3 << "2 2 0x7\n0x1 0x2\n0x3\n"; bsm3.flush();
+            CHECK(throws_exception([&] { DenseSmMatrix<3>::load_sm_text(sm_guard.path); }),
+                  "load_sm_text truncated row rejected");
+            std::ofstream bsm4(sm_guard.path, std::ios::trunc);
+            bsm4 << "2 0 0x7\n"; bsm4.flush();
+            CHECK(throws_exception([&] { DenseSmMatrix<3>::load_sm_text(sm_guard.path); }),
+                  "load_sm_text nsm=0 nrows>0 rejected");
+        }
+            // Build singular 24x(21+3SM) over mnt6-159 R and solve full right nullspace
+            constexpr uint32_t NSM = 3u, NSP = 21u;
+            Phi6CsrMatrix psm; psm.nrows = np; psm.ncols = NSP; psm.row_ptr.push_back(0u);
+            DenseSmMatrix<3> sm_sq; sm_sq.nrows = np; sm_sq.nsm = NSM; sm_sq.mod = mnt_r;
+            sm_sq.data.resize(static_cast<size_t>(np) * NSM);
+            for (uint32_t r = 0; r < np; ++r) {
+                if (r + 1 == np) {
+                    for (uint32_t q = psm.row_ptr[0]; q < psm.row_ptr[1]; ++q) {
+                        psm.cols.push_back(psm.cols[q]);
+                        psm.j_exp.push_back(static_cast<uint8_t>((psm.j_exp[q] + 2u) % 6u));
+                        psm.vals.push_back(psm.vals[q]);
+                    }
+                    for (uint32_t s = 0; s < NSM; ++s) {
+                        sm_sq.data[static_cast<size_t>(r) * NSM + s] =
+                            f192.from_mont(f192.mul(w6[2], f192.to_mont(sm_sq.data[s])));
+                    }
+                } else {
+                    for (uint32_t k = 0; k < 5u; ++k) {
+                        psm.cols.push_back(static_cast<uint32_t>(rng()) % NSP);
+                        psm.j_exp.push_back(static_cast<uint8_t>(rng() % 3u));
+                        psm.vals.push_back((rng() & 1u) ? 1 : -1);
+                    }
+                    for (uint32_t s = 0; s < NSM; ++s) {
+                        sm_sq.data[static_cast<size_t>(r) * NSM + s] =
+                            f192.from_mont(rand_elem_mont_n(f192, rng));
+                    }
+                }
+                psm.row_ptr.push_back(static_cast<uint32_t>(psm.cols.size()));
+            }
+            const DenseSmMatrix<3> sm_mont = sm_sq.to_mont_copy(f192);
+            const Phi6BucketCsr psm_bkt = Phi6BucketCsr::from_phi6_csr(psm);
+            std::vector<U192> xfull(np), y2_sm(np), y4_sm(np), sol_sm;
+            for (uint32_t i = 0; i < np; ++i) xfull[i] = rand_elem_mont_n(f192, rng);
+            spmv_phi6_2bucket_sm(f192, psm, sm_mont, m_mont, xfull.data(), y2_sm.data());
+            spmv_phi6_branchless_sm(f192, psm_bkt, sm_mont, m_mont, xfull.data(), y4_sm.data());
+            for (uint32_t i = 0; i < np; ++i) CHECK(y2_sm[i].eq(y4_sm[i]), "2b+SM == 4b+SM");
+            bool ok_sm = wiedemann_solve_gfr_n(
+                f192, np,
+                [&](const U192* ix, U192* oy) {
+                    spmv_phi6_branchless_sm(f192, psm_bkt, sm_mont, m_mont, ix, oy);
+                },
+                sol_sm, 0x15953ULL);
+            CHECK(ok_sm, "Phi_6+3SM Wiedemann nullspace solved");
+            if (ok_sm) {
+                spmv_phi6_2bucket_sm(f192, psm, sm_mont, m_mont, sol_sm.data(), y2_sm.data());
+                for (uint32_t i = 0; i < np; ++i) CHECK(y2_sm[i].is_zero(), "Phi_6+3SM M*x == 0");
+            }
         }
     }
     printf("  [ok] U192 (mnt6-159 R, 2^192-237), U384 (ss-384 N, 2^384-317), 2b/4b Phi_6, batched W=4\n");
@@ -751,7 +841,7 @@ static void test_u192_u384_phi6_and_batch() {
            nb, pb.nnz(), s_4b, s_2b, s_ex, s_4b > 0.0 ? s_ex / s_4b : 0.0);
 }
 
-static int verify_phi6_file(const std::string& path) {
+static int verify_phi6_file(const std::string& path, bool has_sm, const std::string& sm_path) {
     try {
         Phi6CsrMatrix m = Phi6CsrMatrix::load_phi6_text(path);
         if (m.nrows == 0 || m.ncols == 0 || m.nnz() == 0) {
@@ -762,8 +852,45 @@ static int verify_phi6_file(const std::string& path) {
         const U192 mnt_m = U192::from_hex("0xa7861529d98d1433ef32");
         const MontCtx192 f = MontCtx192::make(mnt_r);
         const U192 m_mont = f.to_mont(mnt_m);
+        const U192 om_mont = f.neg(m_mont);
+        U192 w6[6];
+        w6[0] = f.one;
+        for (int j = 1; j < 6; ++j) w6[j] = f.mul(w6[j - 1], om_mont);
         Phi6BucketCsr b = Phi6BucketCsr::from_phi6_csr(m);
         std::mt19937_64 rng(0x159E2EULL);
+        if (has_sm) {
+            if (sm_path.empty()) {
+                fprintf(stderr, "FAIL: --sm requires a non-empty path\n");
+                return 2;
+            }
+            DenseSmMatrix<3> sm = DenseSmMatrix<3>::load_sm_text(sm_path);
+            if (sm.nrows != m.nrows || !sm.mod.eq(mnt_r)) {
+                fprintf(stderr, "FAIL: .sm mismatch (nrows=%u/%u or modulus mismatch)\n", sm.nrows, m.nrows);
+                return 1;
+            }
+            DenseSmMatrix<3> sm_mont = sm.to_mont_copy(f);
+            const size_t xlen = static_cast<size_t>(m.ncols) + static_cast<size_t>(sm.nsm);
+            std::vector<U192> x(xlen), y2(m.nrows), y4(m.nrows);
+            for (size_t i = 0; i < xlen; ++i) x[i] = rand_elem_mont_n(f, rng);
+            spmv_phi6_2bucket_sm(f, m, sm_mont, m_mont, x.data(), y2.data());
+            spmv_phi6_branchless_sm(f, b, sm_mont, m_mont, x.data(), y4.data());
+            for (uint32_t i = 0; i < m.nrows; ++i) {
+                U192 ref = U192::zero();
+                for (uint32_t q = m.row_ptr[i]; q < m.row_ptr[i + 1]; ++q) {
+                    ref = f.mac_i32(ref, m.vals[q], f.mul(w6[m.j_exp[q] % 6u], x[m.cols[q]]));
+                }
+                for (uint32_t s = 0; s < sm.nsm; ++s) {
+                    ref = f.add(ref, f.mul(sm_mont.data[static_cast<size_t>(i) * sm.nsm + s], x[m.ncols + s]));
+                }
+                if (!y2[i].eq(ref) || !y4[i].eq(ref)) {
+                    fprintf(stderr, "FAIL: 2b+SM / 4b+SM != explicit at row %u\n", i);
+                    return 1;
+                }
+            }
+            printf("[PASS] verified .phi6+.sm %s + %s: %ux(%u+%uSM) (%zu nnz), 2b+SM == 4b+SM == explicit over mnt6-159 R\n",
+                   path.c_str(), sm_path.c_str(), m.nrows, m.ncols, sm.nsm, m.nnz());
+            return 0;
+        }
         std::vector<U192> x(m.ncols), y2(m.nrows), y4(m.nrows);
         for (uint32_t i = 0; i < m.ncols; ++i) x[i] = rand_elem_mont_n(f, rng);
         spmv_phi6_2bucket(f, m, m_mont, x.data(), y2.data());
@@ -786,13 +913,14 @@ static int verify_phi6_file(const std::string& path) {
 int main(int argc, char** argv) {
     if (argc > 1) {
         if (std::string(argv[1]) == "--verify-phi6") {
-            if (argc != 3) {
-                fprintf(stderr, "Usage: %s --verify-phi6 <path>\n", argv[0]);
-                return 2;
+            if (argc == 3) return verify_phi6_file(argv[2], false, "");
+            if (argc == 5 && std::string(argv[3]) == "--sm") {
+                return verify_phi6_file(argv[2], true, argv[4]);
             }
-            return verify_phi6_file(argv[2]);
+            fprintf(stderr, "Usage: %s --verify-phi6 <path> [--sm <sm_path>]\n", argv[0]);
+            return 2;
         }
-        fprintf(stderr, "Unknown argument: %s\nUsage: %s [--verify-phi6 <path>]\n", argv[1], argv[0]);
+        fprintf(stderr, "Unknown argument: %s\nUsage: %s [--verify-phi6 <path> [--sm <sm_path>]]\n", argv[1], argv[0]);
         return 2;
     }
     printf("bwc_gfr test suite:\n");
