@@ -13,7 +13,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -305,6 +307,165 @@ struct Phi6CsrMatrix {
     std::vector<int32_t>  vals;  // signed multiplicity (typically +-1)
 
     size_t nnz() const { return cols.size(); }
+
+    // Load folded C_6 .phi6 text matrix emitted by solvers/mnt6_159/collect_mnt6_159.py:
+    //   # comment lines allowed
+    //   nrows ncols nnz
+    //   row_len col:j_exp:val ...
+    static uint64_t parse_u64_strict_(const std::string& tok, const char* what) {
+        if (tok.empty()) throw std::runtime_error(std::string("load_phi6_text: empty ") + what);
+        for (char c : tok) {
+            if (c < '0' || c > '9') {
+                throw std::runtime_error(std::string("load_phi6_text: invalid ") + what);
+            }
+        }
+        try {
+            size_t pos = 0;
+            unsigned long long v = std::stoull(tok, &pos, 10);
+            if (pos != tok.size()) {
+                throw std::runtime_error(std::string("load_phi6_text: out-of-range ") + what);
+            }
+            return static_cast<uint64_t>(v);
+        } catch (const std::out_of_range&) {
+            throw std::runtime_error(std::string("load_phi6_text: out-of-range ") + what);
+        }
+    }
+
+    static int32_t parse_i32_strict_(const std::string& tok) {
+        if (tok.empty()) throw std::runtime_error("load_phi6_text: empty val");
+        size_t start = (tok[0] == '-') ? 1u : 0u;
+        if (start == tok.size()) throw std::runtime_error("load_phi6_text: invalid val");
+        for (size_t i = start; i < tok.size(); ++i) {
+            if (tok[i] < '0' || tok[i] > '9') {
+                throw std::runtime_error("load_phi6_text: invalid val");
+            }
+        }
+        try {
+            size_t pos = 0;
+            long long v = std::stoll(tok, &pos, 10);
+            if (pos != tok.size() || v < INT32_MIN || v > INT32_MAX) {
+                throw std::runtime_error("load_phi6_text: out-of-range val");
+            }
+            return static_cast<int32_t>(v);
+        } catch (const std::out_of_range&) {
+            throw std::runtime_error("load_phi6_text: out-of-range val");
+        }
+    }
+
+    static Phi6CsrMatrix load_phi6_text(const std::string& path) {
+        std::ifstream in(path);
+        if (!in) throw std::runtime_error("load_phi6_text: cannot open " + path);
+        std::string line;
+        bool got_hdr = false;
+        Phi6CsrMatrix m;
+        uint64_t expected_nnz = 0;
+        uint32_t rows_read = 0;
+        while (std::getline(in, line)) {
+            size_t s = line.find_first_not_of(" \t\r\n");
+            if (s == std::string::npos || line[s] == '#') continue;
+            std::istringstream iss(line.substr(s));
+            if (!got_hdr) {
+                std::string t_nr, t_nc, t_nz, extra;
+                if (!(iss >> t_nr >> t_nc >> t_nz) || (iss >> extra)) {
+                    throw std::runtime_error("load_phi6_text: bad header");
+                }
+                const uint64_t nr = parse_u64_strict_(t_nr, "nrows");
+                const uint64_t nc = parse_u64_strict_(t_nc, "ncols");
+                expected_nnz = parse_u64_strict_(t_nz, "nnz");
+                if (nr > (1ULL << 28) || nc > UINT32_MAX || expected_nnz > (1ULL << 30)) {
+                    throw std::runtime_error("load_phi6_text: header exceeds safety cap");
+                }
+                if (expected_nnz > 0 && (nr == 0 || nc == 0)) {
+                    throw std::runtime_error("load_phi6_text: nonzero nnz with zero dimension");
+                }
+                m.nrows = static_cast<uint32_t>(nr);
+                m.ncols = static_cast<uint32_t>(nc);
+                // Cap upfront reserves so a 1-line malformed header cannot trigger multi-GB OOM.
+                const size_t init_rows = std::min<size_t>(static_cast<size_t>(m.nrows) + 1u, 1u << 20);
+                const size_t init_nnz = std::min<size_t>(static_cast<size_t>(expected_nnz), 1u << 20);
+                m.row_ptr.reserve(init_rows);
+                m.row_ptr.push_back(0u);
+                m.cols.reserve(init_nnz);
+                m.j_exp.reserve(init_nnz);
+                m.vals.reserve(init_nnz);
+                got_hdr = true;
+            } else {
+                if (rows_read >= m.nrows) throw std::runtime_error("load_phi6_text: extra rows");
+                std::string t_rlen;
+                if (!(iss >> t_rlen)) throw std::runtime_error("load_phi6_text: bad row_len");
+                const uint64_t rlen = parse_u64_strict_(t_rlen, "row_len");
+                if (rlen > expected_nnz || rlen > expected_nnz - m.cols.size()) {
+                    throw std::runtime_error("load_phi6_text: row_len exceeds declared nnz");
+                }
+                for (uint64_t k = 0; k < rlen; ++k) {
+                    std::string tok;
+                    if (!(iss >> tok)) throw std::runtime_error("load_phi6_text: truncated row");
+                    size_t c1 = tok.find(':');
+                    size_t c2 = (c1 == std::string::npos) ? std::string::npos : tok.find(':', c1 + 1);
+                    if (c1 == std::string::npos || c2 == std::string::npos ||
+                        tok.find(':', c2 + 1) != std::string::npos) {
+                        throw std::runtime_error("load_phi6_text: bad col:j:val token");
+                    }
+                    uint64_t col = parse_u64_strict_(tok.substr(0, c1), "col");
+                    uint64_t je = parse_u64_strict_(tok.substr(c1 + 1, c2 - c1 - 1), "j_exp");
+                    int32_t val = parse_i32_strict_(tok.substr(c2 + 1));
+                    if (col >= m.ncols || je >= 6) {
+                        throw std::runtime_error("load_phi6_text: entry out of range");
+                    }
+                    m.cols.push_back(static_cast<uint32_t>(col));
+                    m.j_exp.push_back(static_cast<uint8_t>(je));
+                    m.vals.push_back(val);
+                }
+                std::string extra;
+                if (iss >> extra) throw std::runtime_error("load_phi6_text: unexpected trailing token");
+                m.row_ptr.push_back(static_cast<uint32_t>(m.cols.size()));
+                ++rows_read;
+            }
+        }
+        if (in.bad()) {
+            throw std::runtime_error("load_phi6_text: I/O error reading " + path);
+        }
+        if (!got_hdr || rows_read != m.nrows || m.cols.size() != expected_nnz) {
+            throw std::runtime_error("load_phi6_text: row/nnz count mismatch");
+        }
+        return m;
+    }
+
+    void save_phi6_text(const std::string& path) const {
+        if (row_ptr.size() != static_cast<size_t>(nrows) + 1u) {
+            throw std::invalid_argument("save_phi6_text: row_ptr size mismatch");
+        }
+        if (j_exp.size() != cols.size() || vals.size() != cols.size()) {
+            throw std::invalid_argument("save_phi6_text: CSR array size mismatch");
+        }
+        if (row_ptr[0] != 0u || row_ptr.back() != cols.size()) {
+            throw std::invalid_argument("save_phi6_text: row_ptr boundary mismatch");
+        }
+        for (uint32_t r = 0; r < nrows; ++r) {
+            if (row_ptr[r] > row_ptr[r + 1]) {
+                throw std::invalid_argument("save_phi6_text: row_ptr not monotonic");
+            }
+        }
+        for (size_t q = 0; q < cols.size(); ++q) {
+            if (cols[q] >= ncols || j_exp[q] >= 6u) {
+                throw std::invalid_argument("save_phi6_text: entry out of range");
+            }
+        }
+        std::ofstream out(path);
+        if (!out) throw std::runtime_error("save_phi6_text: cannot open " + path);
+        out << "# MNT6-159 Phi_6 folded matrix\n";
+        out << nrows << " " << ncols << " " << cols.size() << "\n";
+        for (uint32_t r = 0; r < nrows; ++r) {
+            const uint32_t beg = row_ptr[r], end = row_ptr[r + 1];
+            out << (end - beg);
+            for (uint32_t q = beg; q < end; ++q) {
+                out << " " << cols[q] << ":" << static_cast<unsigned>(j_exp[q]) << ":" << vals[q];
+            }
+            out << "\n";
+        }
+        out.flush();
+        if (!out.good()) throw std::runtime_error("save_phi6_text: write failed for " + path);
+    }
 };
 
 template <size_t N>

@@ -685,13 +685,116 @@ static void test_u192_u384_phi6_and_batch() {
         yeex[0] = f192.add(f192.mac_i32(U192::zero(), INT32_MIN, w6[2]),
                            f192.mac_i32(U192::zero(), INT32_MIN, w6[2]));
         CHECK(ye2b[0].eq(yeex[0]) && ye4b[0].eq(yeex[0]), "Phi_6 INT32_MIN/0/j>=6 exact");
+
+        // Round-trip save_phi6_text / load_phi6_text (matches collect_mnt6_159.py format!)
+        std::string p6_tmpl =
+            (std::filesystem::temp_directory_path() / "bwc_gfr_test_rt_XXXXXX.phi6").string();
+        int p6_fd = mkstemps(p6_tmpl.data(), 5);
+        CHECK(p6_fd >= 0, "mkstemps created temp .phi6 file");
+        if (p6_fd >= 0) {
+            close(p6_fd);
+            struct TempFileGuard {
+                std::string path;
+                ~TempFileGuard() {
+                    if (!path.empty()) {
+                        std::error_code ec;
+                        std::filesystem::remove(path, ec);
+                    }
+                }
+            } p6_guard{p6_tmpl};
+            const std::string& p6_tmp = p6_guard.path;
+            phi.save_phi6_text(p6_tmp);
+            Phi6CsrMatrix phi_rt = Phi6CsrMatrix::load_phi6_text(p6_tmp);
+            CHECK(phi_rt.nrows == phi.nrows && phi_rt.ncols == phi.ncols && phi_rt.cols == phi.cols &&
+                  phi_rt.j_exp == phi.j_exp && phi_rt.vals == phi.vals && phi_rt.row_ptr == phi.row_ptr,
+                  "Phi_6 text round-trip exact");
+            // Malformed .phi6 rejection checks (strict parsing, trailing junk, negative col, j>=6, empty row, save invariants)
+            auto write_tmp = [&](const char* content) {
+                std::ofstream out(p6_tmp, std::ios::trunc);
+                out << content;
+                out.flush();
+                CHECK(out.good(), "write_tmp succeeded");
+            };
+            write_tmp("# ok with empty row\n2 3 1\n0\n1 2:5:-1\n");
+            Phi6CsrMatrix phi_empty_row = Phi6CsrMatrix::load_phi6_text(p6_tmp);
+            CHECK(phi_empty_row.nrows == 2 && phi_empty_row.nnz() == 1 && phi_empty_row.row_ptr[1] == 0,
+                  "Phi_6 empty row allowed");
+            write_tmp("1 2 1\n1 0:1:1abc\n");
+            CHECK(throws_exception([&] { Phi6CsrMatrix::load_phi6_text(p6_tmp); }), "Phi_6 trailing suffix rejected");
+            write_tmp("1 2 1\n1 -1:1:1\n");
+            CHECK(throws_exception([&] { Phi6CsrMatrix::load_phi6_text(p6_tmp); }), "Phi_6 negative col rejected");
+            write_tmp("1 2 1\n1 0:6:1\n");
+            CHECK(throws_exception([&] { Phi6CsrMatrix::load_phi6_text(p6_tmp); }), "Phi_6 j_exp>=6 rejected");
+            write_tmp("1 2 1\n1 0:1:1 extra\n");
+            CHECK(throws_exception([&] { Phi6CsrMatrix::load_phi6_text(p6_tmp); }), "Phi_6 trailing token rejected");
+            write_tmp("1 2 1 9\n1 0:1:1\n");
+            CHECK(throws_exception([&] { Phi6CsrMatrix::load_phi6_text(p6_tmp); }), "Phi_6 bad header rejected");
+            write_tmp("0 1 1\n");
+            CHECK(throws_exception([&] { Phi6CsrMatrix::load_phi6_text(p6_tmp); }), "Phi_6 zero-dim nonzero nnz rejected");
+            // Verify save_phi6_text rejects non-monotonic row_ptr and out-of-range col/j_exp
+            Phi6CsrMatrix bad_mono; bad_mono.nrows = 2; bad_mono.ncols = 2; bad_mono.row_ptr = {0, 2, 1};
+            bad_mono.cols = {0}; bad_mono.j_exp = {0}; bad_mono.vals = {1};
+            CHECK(throws_exception([&] { bad_mono.save_phi6_text(p6_tmp); }), "save_phi6_text non-monotonic rejected");
+            Phi6CsrMatrix bad_je; bad_je.nrows = 1; bad_je.ncols = 2; bad_je.row_ptr = {0, 1};
+            bad_je.cols = {0}; bad_je.j_exp = {6}; bad_je.vals = {1};
+            CHECK(throws_exception([&] { bad_je.save_phi6_text(p6_tmp); }), "save_phi6_text j_exp>=6 rejected");
+            // Verify parse_u64_strict_ throws std::runtime_error (not raw std::out_of_range) on huge digits
+            write_tmp("99999999999999999999999999999 1 0\n");
+            bool caught_rt = false;
+            try { (void)Phi6CsrMatrix::load_phi6_text(p6_tmp); }
+            catch (const std::runtime_error&) { caught_rt = true; }
+            CHECK(caught_rt, "Phi_6 huge integer throws std::runtime_error");
+        }
     }
     printf("  [ok] U192 (mnt6-159 R, 2^192-237), U384 (ss-384 N, 2^384-317), 2b/4b Phi_6, batched W=4\n");
     printf("  [bench] Phi_6 U192 SpMV (n=%u, nnz=%zu): 4b-branchless=%.4fs vs 2b=%.4fs vs explicit=%.4fs (4b=%.2fx vs explicit)\n",
            nb, pb.nnz(), s_4b, s_2b, s_ex, s_4b > 0.0 ? s_ex / s_4b : 0.0);
 }
 
-int main() {
+static int verify_phi6_file(const std::string& path) {
+    try {
+        Phi6CsrMatrix m = Phi6CsrMatrix::load_phi6_text(path);
+        if (m.nrows == 0 || m.ncols == 0 || m.nnz() == 0) {
+            fprintf(stderr, "FAIL: empty .phi6 matrix in %s\n", path.c_str());
+            return 1;
+        }
+        const U192 mnt_r = U192::from_hex("0x248abc9cebcc918727469694bc7f6b835b34c6fd");
+        const U192 mnt_m = U192::from_hex("0xa7861529d98d1433ef32");
+        const MontCtx192 f = MontCtx192::make(mnt_r);
+        const U192 m_mont = f.to_mont(mnt_m);
+        Phi6BucketCsr b = Phi6BucketCsr::from_phi6_csr(m);
+        std::mt19937_64 rng(0x159E2EULL);
+        std::vector<U192> x(m.ncols), y2(m.nrows), y4(m.nrows);
+        for (uint32_t i = 0; i < m.ncols; ++i) x[i] = rand_elem_mont_n(f, rng);
+        spmv_phi6_2bucket(f, m, m_mont, x.data(), y2.data());
+        spmv_phi6_branchless(f, b, m_mont, x.data(), y4.data());
+        for (uint32_t i = 0; i < m.nrows; ++i) {
+            if (!y2[i].eq(y4[i])) {
+                fprintf(stderr, "FAIL: 2b != 4b mismatch at row %u\n", i);
+                return 1;
+            }
+        }
+        printf("[PASS] verified .phi6 %s: %ux%u (%zu nnz), 2b == 4b branchless over mnt6-159 R\n",
+               path.c_str(), m.nrows, m.ncols, m.nnz());
+        return 0;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "FAIL: %s\n", e.what());
+        return 1;
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1) {
+        if (std::string(argv[1]) == "--verify-phi6") {
+            if (argc != 3) {
+                fprintf(stderr, "Usage: %s --verify-phi6 <path>\n", argv[0]);
+                return 2;
+            }
+            return verify_phi6_file(argv[2]);
+        }
+        fprintf(stderr, "Unknown argument: %s\nUsage: %s [--verify-phi6 <path>]\n", argv[1], argv[0]);
+        return 2;
+    }
     printf("bwc_gfr test suite:\n");
     test_field_arithmetic();
     test_spmv_and_partitioning();

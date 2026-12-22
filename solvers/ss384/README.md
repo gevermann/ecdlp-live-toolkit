@@ -27,6 +27,22 @@ Every pair is verified to share an exact common root `m ∈ F_{p^2} \ F_p` (`f_0
 
 *Note:* From a `7,145`-quadratic sweep (`a2 <= 8, |a1|, |a0| <= 24`), `3x^4 + 3x^2 + 16` (`alpha0=-0.75, alpha1=-0.84, skew=0.723, sqrt|uv|=189.21b, max_bits(f1)=190b`) beat `StdJL(4,3)` by **`26.2×` survivors/pt**, **`36.2×` verified rels/pt**, and **`33.8×` core-s/rel**, and beat the earlier `3x^4 + 6x^2 + 4` (`12`-bound winner) by **`+29.5%` rels/pt (`475` vs `365`)**. `C_2` also folds the factor base by `2×` (`4×` faster LA). With `imag=False` (`unit_rank_g=1`), `Even(4, 2)` carries `2` odd Schirokauer maps (`1` on each side).
 
+## Measured `I=12 -> I=14` Scaling (`Even(4, 2)` `3x^4 + 3x^2 + 16`, `las_cpu --verify`, `sqside=0`, `autom2-neg`, 12 threads)
+
+*Side numbering note:* In CADO-NFS / `cp3_240` (`las_common.h` and `ss384_conj42_even.poly`), **`side 0` is the heavy `~218b` (post-`/q`) quadratic `Y` polynomial** (`sqside=0`), and **`side 1` is the light `~110b` degree-4 `c` polynomial (`3x^4 + 3x^2 + 16`)** (inverted relative to `f_0`/`f_1` in `polyselect_ss384.py`).
+
+| `I` | `q` range | `lim0 / lim1` | `lpb0 / lpb1` | `mfb0 / mfb1` | `lambda0 / lambda1` | `sqs` | `rel / sq` | Surv | Verified Rels | Core-s / rel |
+|---:|---|---|---|---:|---|---:|---:|---:|---:|---:|
+| `12` | `[8M, 8.2M)` | `4M / 2M` | `32 / 30` | `96 / 90` | default (`2.85 / 2.90`) | `6,278` | `0.076` | `1,049,674` | `475` | `0.73` |
+| `13` | `[16M, 16.05M)` | `8M / 4M` | `33 / 31` | `99 / 124` | `3.0 / 3.8` | `1,492` | `0.46` | `2,155,606` | `680` | `0.48` |
+| **`14`** | **`[32M, 32.01M)`** | **`16M / 8M`** | **`34 / 32`** | **`102 / 127`** | **`3.0 / 3.8`** | **`271`** | **`2.82`** | **`3,051,133`** | **`765`** | **`0.44`** |
+| `14` | `[32M, 32.01M)` | `16M / 8M` | `34 / 32` | `102 / 160` | `3.0 / 4.5` | `271` | `2.82` | `3,051,133` | `765` | `0.45` |
+| `14` | `[32M, 32.01M)` | `16M / 8M` | `34 / 32` | `127 / 108` | `3.8 / 3.4` | `271` | **`6.78`** | `45,858,766` | **`1,838`** | `1.78` |
+
+*Takeaway for GPU porting & cofactor tuning:*
+- **Light `c` side (`side 1`):** Raising `mfb1` from `127 -> 160` (`lambda1` `3.8 -> 4.5`) recovered `0` extra rels (`765` vs `765`, identical `3,051,133` surv; on `q=[32M, 32.0005M)`, `surv` rose from `19,537` at `mfb1=64` → `78,186` at `90` → `101,809` at `100` → `107,920` at `105` → plateaued at `108,032` from `mfb1=110..160`), because `side 1`'s entire norm is only `~110b` at `I=14`.
+- **Heavy `Y` side (`side 0`):** Raising `mfb0` from `102 -> 127` (`lambda0` `3.0 -> 3.8`) increased yield **`2.40×`** (`2.82 -> 6.78 rel/sq`) but blew up survivors `15.0×` (`3.05M -> 45.86M`), making CPU cofactorization **`4.0×` slower per rel (`0.44 -> 1.78 core-s/rel`)**. An `mfb0=160, lambda0=4.5` run on the same `271` sqs did not finish after `>50 min` and was canceled. So `u192` (`>127b`) cofactorization on `side 0` remains **untested to completion** and is only worth porting to `las_gpu.cu` alongside faster multi-stage cofactor filtering (and `mfb0 ~ 102` wins on CPU throughput today).
+
 ## Usage
 ```bash
 # Sweep Even(4, 2) candidates (--w0 0.6 ranks 3x^4+6x^2+4 first by heuristic eff;
