@@ -1,7 +1,7 @@
 // Clean-room MIT shared header for 2D Conjugation NFS special-q lattice sieving (CPU + CUDA).
 // Compatible bit-for-bit with CADO-NFS .poly inputs (poly0/poly1 and classic Y0..Yd/c0..cd up to
 // degree 8, 320-bit exact homogeneous norms covering CP3-240, SS-384, SS-512 up to I=18) and
-// CADO-NFS .rels output format (CP3-240 autom3.2g, SS-384 autom2.2g, or galois=none).
+// CADO-NFS .rels output format (CP3-240 autom3.2g, SS-384 autom2.2g / autom2-neg, or galois=none).
 #pragma once
 
 #include <algorithm>
@@ -2297,7 +2297,9 @@ inline PolyValleys compute_poly_valleys(const double *cd, int deg, const QBasis 
     return pv;
 }
 
-enum class GaloisMode { NONE = 0, AUTOM3_2G = 1, AUTOM2_2G = 2 };
+// Note: cp3_240's historical "autom2.2g" implements x -> -1/x (NOT upstream CADO-NFS autom2.2).
+// "autom2-neg" implements x -> -x (equivalent to upstream CADO-NFS -galois autom2.2).
+enum class GaloisMode { NONE = 0, AUTOM3_2G = 1, AUTOM2_2G = 2, AUTOM2_NEG = 3 };
 
 struct PolyPair {
     int deg[2] = {0, 0};
@@ -2530,9 +2532,38 @@ inline std::vector<u64> filter_galois_roots(const std::vector<u64> &roots, u64 q
             if (r == 0) { out.push_back(r); continue; }
             u64 r1 = submod64(0, invmod64(r, q), q);
             if (r <= r1) out.push_back(r);
+        } else if (mode == GaloisMode::AUTOM2_NEG) {
+            // Order-2 automorphism x -> -x (upstream CADO-NFS autom2.2): canonical rep is min(r, q - r); 0 and inf (q) map to themselves.
+            if (r == 0 || r == q) { out.push_back(r); continue; }
+            u64 r1 = q - r;
+            if (r <= r1) out.push_back(r);
         }
     }
     return out;
+}
+
+// Fixed points of x -> -x on P^1(F_q): 0, inf (represented by q), and r=1 when q=2.
+LAS_HD bool is_autom2_neg_fixed_sq(u64 q, u64 rho) {
+    return rho == 0 || rho == q || (q == 2 && rho == 1);
+}
+
+// Exact check whether normalized twin (-a, b_val) (or its negation (a, -b_val)) lies in [-halfW, halfW) x [1, J).
+// Ensures a < 0 suppression on AUTOM2_NEG fixed-point special-q's emits 0 duplicates AND drops 0 boundary relations (e.g. i == -halfW or q==2, rho==1).
+LAS_HD bool autom2_neg_point_in_box(const QBasis &qb, u32 halfW, u32 J, i64 ta, i64 tb) {
+    i128 det = (i128)qb.a0 * (i128)qb.b1 - (i128)qb.a1 * (i128)qb.b0;
+    if (det == 0) return false;
+    i128 num_i = (i128)ta * (i128)qb.b1 - (i128)tb * (i128)qb.a1;
+    i128 num_j = (i128)qb.a0 * (i128)tb - (i128)qb.b0 * (i128)ta;
+    if (det < 0) { det = -det; num_i = -num_i; num_j = -num_j; }
+    // Check bounds before i128 mod (avoids expensive div/mod on out-of-box points; safe for halfW,J < 2^31, det < 2^63).
+    if (num_i < -(i128)halfW * det || num_i >= (i128)halfW * det) return false;
+    if (num_j < det || num_j >= (i128)J * det) return false;
+    return (num_i % det == 0) && (num_j % det == 0);
+}
+
+LAS_HD bool autom2_neg_twin_in_box(const QBasis &qb, u32 halfW, u32 J, i64 a, i64 b_val) {
+    return autom2_neg_point_in_box(qb, halfW, J, -a, b_val) ||
+           autom2_neg_point_in_box(qb, halfW, J, a, -b_val);
 }
 
 inline std::vector<u32> sieve_primes_upto(u32 lim) {

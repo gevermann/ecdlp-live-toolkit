@@ -5,10 +5,12 @@ SS-384 target:
   - p: 384-bit SHA-512 NUMS prime, p == 3 (mod 4), p + 1 == 4*n (supersingular k = 2)
   - Target field: F_{p^2} = F_p[t] / (t^2 + 1) (768-bit)
 
-Implements three exact non-trivial Joux-Lercier families (d_1 < d_0 avoids trivial multiples):
-  1. StdJL(4, 3)   over Q[x]           -> 4D LLL, ||f_1|| ~ 192b (exports CADO-NFS .poly!)
-  2. TowerJL(3, 2) over Q[t]/(t^2+1)[x]-> 6D LLL, ||f_1|| ~ 128b
-  3. TowerJL(4, 3) over Q[t]/(t^2+1)[x]-> 8D LLL, ||f_1|| ~  96b
+Implements five exact non-trivial Joux-Lercier / Conjugation families:
+  1. StdJL(4, 3)     over Q[x]           -> 2D LLL, ||f_1|| ~ 193b (exports CADO-NFS .poly)
+  2. Even(4, 2)      over Q[x]           -> 2D LLL, x -> -x (cp3_240 autom2-neg / CADO autom2.2)
+  3. autom2.2g (4,2) over Q[x]           -> 2D LLL, x -> -1/x (cp3_240 historical autom2.2g)
+  4. TowerJL(3, 2)   over Q[t]/(t^2+1)[x]-> 6D LLL, ||f_1|| ~ 128b
+  5. TowerJL(4, 3)   over Q[t]/(t^2+1)[x]-> 8D LLL, ||f_1|| ~  96b
 
 Zero external dependencies (pure Python exact-integer/Fraction LLL).
 """
@@ -333,12 +335,233 @@ def build_tower_jl(d0, d1, d_const=2):
     return f0, f1, m
 
 
-def format_cado_poly(f0, f1, name="ss384_stdjl43"):
+def _eval_homog_mod(f, a, b, mod):
+    assert math.gcd(*[abs(c) for c in f]) == 1, "_murphy_alpha requires a primitive polynomial"
+    d = len(f) - 1
+    acc = 0
+    for k, c in enumerate(f):
+        acc = (acc + (c % mod) * pow(a, k, mod) * pow(b, d - k, mod)) % mod
+    return acc
+
+
+def _q_adic_contrib(f, q, r0, projective=False, depth=0, max_depth=8):
+    """Recursive E[v_q] contribution from a non-simple root (affine or projective), truncated at max_depth."""
+    if depth >= max_depth:
+        return 0.0
+    mod = q ** (depth + 1)
+    # Count probability mass within this congruence class divisible by q^(depth+1)
+    # Base case depth==0: called for a single root class r0 mod q (mass 1 / (q + 1))
+    assert math.gcd(*[abs(c) for c in f]) == 1, "_murphy_alpha requires a primitive polynomial"
+    d = len(f) - 1
+    # Check if every lift t in 0..q-1 still vanishes mod q^(depth+2) or lifts cleanly
+    next_mod = q ** (depth + 2)
+    if projective:
+        # F(1, b) with b = r0 + t * q^(depth+1)
+        val_hits = [t for t in range(q) if _eval_homog_mod(f, 1, r0 + t * mod, next_mod) == 0]
+    else:
+        # F(a, 1) with a = r0 + t * q^(depth+1)
+        val_hits = [t for t in range(q) if _eval_homog_mod(f, r0 + t * mod, 1, next_mod) == 0]
+    if not val_hits:
+        return 0.0
+    # Check if every hit is a simple Hensel lift (derivative != 0 mod q): closed form 1/(q-1)!
+    # Recurse directly for non-simple roots (truncation error scales as O(q^{-max_depth / m}) for multiplicity m).
+    sub = 0.0
+    for t in val_hits:
+        next_r = r0 + t * mod
+        # Check if derivative vanishes mod q at the original root? Even simpler: recurse unconditionally up to max_depth!
+        sub += (1.0 / q) * (1.0 + _q_adic_contrib(f, q, next_r, projective, depth + 1, max_depth))
+    return sub
+
+
+def _murphy_alpha(f):
+    """Murphy alpha estimate (smaller / more negative => better smoothness), with exact
+    recursive q-adic lifting for non-simple affine or projective roots mod q.
+    """
+    assert math.gcd(*[abs(c) for c in f]) == 1, "_murphy_alpha requires a primitive polynomial"
+    d = len(f) - 1
+    alpha = 0.0
+    for q in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97):
+        exp_val = 0.0
+        for r in range(q):
+            if sum((c % q) * pow(r, k, q) for k, c in enumerate(f)) % q == 0:
+                deriv = sum((k * (c % q)) * pow(r, k - 1, q) for k, c in enumerate(f) if k >= 1) % q
+                if deriv != 0:
+                    exp_val += q / (q * q - 1.0)
+                else:
+                    exp_val += (1.0 + _q_adic_contrib(f, q, r, projective=False)) / (q + 1.0)
+        if f[-1] % q == 0:
+            if d >= 1 and f[-2] % q != 0:
+                exp_val += q / (q * q - 1.0)
+            else:
+                exp_val += (1.0 + _q_adic_contrib(f, q, 0, projective=True)) / (q + 1.0)
+        alpha += (1.0 / (q - 1.0) - exp_val) * math.log(q)
+    return alpha
+
+
+def _is_irreducible_biquadratic(a2, a1, a0):
+    """Necessary & sufficient check that a2*x^4 + a1*x^2 + a0 (a2>0, a0!=0) is irreducible over Q."""
+    if a0 == 0 or a2 <= 0:
+        return False
+    disc = a1 * a1 - 4 * a2 * a0
+    if disc == 0:
+        return False
+    if disc > 0 and math.isqrt(disc) ** 2 == disc:
+        return False  # factors as (r1*x^2 + s1)(r2*x^2 + s2)
+    # Check factorization into (p*x^2 + s*x +/- q)(p*x^2 - s*x +/- q): requires a2*a0 = t^2 and a2*(+/-2t - a1) = k^2
+    prod = a2 * a0
+    if prod > 0:
+        t = math.isqrt(prod)
+        if t * t == prod:
+            for sgn in (1, -1):
+                s2 = a2 * (2 * sgn * t - a1)
+                if s2 >= 0 and math.isqrt(s2) ** 2 == s2:
+                    return False
+    return True
+
+
+def build_even_conj42(max_a2=4, max_a1=12, max_a0=12):
+    """BGGM15 Even(4, 2) Conjugation over Q[x] with exact C_2 automorphism x -> -x:
+      f0(x) = a2*x^4 + a1*x^2 + a0   (deg 4, tiny coeffs, even)
+      f1(x) = u2*x^2 + u0            (deg 2, ~p^{1/2} = 192b, even; imaginary quad u0*u2>0 => unit_rank=0!)
+    Product norm is p^{1/2} * A^6 (~30b smaller than StdJL(4,3) and TowerJL(4,3)!),
+    plus 2x sieve / 2x FB / 4x LA speedup via x -> -x (cp3_240 autom2-neg / CADO-NFS autom2.2).
+    """
+    best = None
+    checked = 0
+    for a2 in range(1, max_a2 + 1):
+        for a1 in range(-max_a1, max_a1 + 1):
+            for a0 in range(-max_a0, max_a0 + 1):
+                if a0 == 0 or math.gcd(a2, math.gcd(abs(a1), abs(a0))) != 1:
+                    continue
+                if a2 == 1 and a1 == 0 and a0 == 1:
+                    continue  # trivial x^4 + 1
+                if not _is_irreducible_biquadratic(a2, a1, a0):
+                    continue
+                disc = a1 * a1 - 4 * a2 * a0
+                if pow(disc % P, (P - 1) // 2, P) != 1:
+                    continue
+                checked += 1
+                sd = pow(disc % P, (P + 1) // 4, P)
+                inv2a2 = pow(2 * a2, -1, P)
+                for sgn in (1, -1):
+                    y0 = ((-a1 + sgn * sd) * inv2a2) % P
+                    if pow(y0, (P - 1) // 2, P) != P - 1:
+                        continue
+                    red = lll_reduce([[P, 0], [(-y0) % P, 1]])
+                    u0, u2 = red[0]
+                    if u0 == 0 or u2 == 0:
+                        continue
+                    if u2 < 0:
+                        u0, u2 = -u0, -u2
+                    prod = -u0 * u2
+                    if prod >= 0 and math.isqrt(prod) ** 2 == prod:
+                        continue  # f1 reducible over Q
+                    if math.gcd(abs(u0), abs(u2)) != 1:
+                        continue
+                    res_g = a2 * u0 * u0 - a1 * u0 * u2 + a0 * u2 * u2
+                    if res_g % P != 0:
+                        continue
+                    f0 = [a0, 0, a1, 0, a2]
+                    f1 = [u0, 0, u2]
+                    skew = math.sqrt(abs(u0) / abs(u2))
+                    skew_bits = 0.5 * math.log2(max(1.0, abs(u0) * abs(u2)))
+                    f0_s = max(abs(a2) * skew * skew, abs(a1), abs(a0) / (skew * skew))
+                    f0_bits = math.log2(max(f0_s, 1.0))
+                    al0 = _murphy_alpha(f0)
+                    al1 = _murphy_alpha(f1)
+                    eff = skew_bits + f0_bits + (al0 + al1) / math.log(2)
+                    # Mild preference for imaginary quadratic side 1 (unit_rank_1 == 0, 0 SMs on g!)
+                    imag = (u0 > 0)
+                    rank_key = eff - (0.05 if imag else 0.0)
+                    if best is None or rank_key < best["rank_key"]:
+                        m = (0, pow((-y0) % P, (P + 1) // 4, P))
+                        best = {
+                            "rank_key": rank_key, "eff": eff, "skew_bits": skew_bits,
+                            "skew": skew, "al0": al0, "al1": al1, "imag": imag,
+                            "f0": f0, "f1": f1, "m": m, "res_cof": abs(res_g) // P,
+                            "checked": checked,
+                        }
+    if best is None:
+        raise RuntimeError("no Even(4,2) Conjugation pair found")
+    assert fp2_eval_poly_q(best["f0"], best["m"]) == (0, 0)
+    assert fp2_eval_poly_q(best["f1"], best["m"]) == (0, 0)
+    neg_m = ((-best["m"][0]) % P, (-best["m"][1]) % P)
+    assert fp2_eval_poly_q(best["f0"], neg_m) == (0, 0)
+    assert fp2_eval_poly_q(best["f1"], neg_m) == (0, 0)
+    best["checked"] = checked
+    return best
+
+
+def build_autom22g_conj42(max_a0=4, max_a1=8, max_a2=8):
+    """Conjugation(4, 2) invariant under x -> -1/x (cp3_240 --galois autom2.2g; historical name, not upstream CADO-NFS autom2.2):
+      f0(x) = a0*(x^4 + 1) + a1*(x^3 - x) + a2*x^2
+      f1(x) = u0*(x^2 - 1) + u1*x
+    """
+    inv2 = pow(2, -1, P)
+    best = None
+    for a0 in range(1, max_a0 + 1):
+        for a1 in range(-max_a1, max_a1 + 1):
+            for a2 in range(-max_a2, max_a2 + 1):
+                if math.gcd(a0, math.gcd(abs(a1), abs(a2))) != 1:
+                    continue
+                c_z = a2 + 2 * a0
+                disc_z = a1 * a1 - 4 * a0 * c_z
+                if disc_z == 0 or (disc_z > 0 and math.isqrt(disc_z) ** 2 == disc_z):
+                    continue
+                if pow(disc_z % P, (P - 1) // 2, P) != 1:
+                    continue
+                sd = pow(disc_z % P, (P + 1) // 4, P)
+                inv2a0 = pow(2 * a0, -1, P)
+                for sgn in (1, -1):
+                    z = ((-a1 + sgn * sd) * inv2a0) % P
+                    # For prime P > 2*a0 with P \nmid disc_z, disc_x = z^2 + 4 non-square mod P also guarantees f0 is irreducible over Q
+                    # (if f0 split into two quadratics over Q, Q(x) = Q(z) forces z^2 + 4 to be a square mod P).
+                    disc_x = (z * z + 4) % P
+                    if pow(disc_x, (P - 1) // 2, P) != P - 1:
+                        continue
+                    red = lll_reduce([[P, 0], [(-z) % P, 1]])
+                    u1, u0 = red[0]
+                    if u0 == 0 or u1 == 0:
+                        continue
+                    if u0 < 0:
+                        u0, u1 = -u0, -u1
+                    if math.gcd(abs(u0), abs(u1)) != 1:
+                        continue
+                    d1 = u1 * u1 + 4 * u0 * u0
+                    if math.isqrt(d1) ** 2 == d1:
+                        continue  # f1 reducible over Q
+                    f0 = [a0, -a1, a2, a1, a0]
+                    f1 = [-u0, u1, u0]
+                    f0_bits = math.log2(max(abs(c) for c in f0))
+                    norm_bits = 0.5 * math.log2(2 * u0 * u0 + u1 * u1)
+                    al0 = _murphy_alpha(f0)
+                    al1 = _murphy_alpha(f1)
+                    eff_f1 = norm_bits + (al0 + al1) / math.log(2)
+                    eff = eff_f1 + f0_bits
+                    if best is None or eff_f1 < best["eff_f1"]:
+                        sm = pow((-disc_x) % P, (P + 1) // 4, P)
+                        m = ((z * inv2) % P, (sm * inv2) % P)
+                        best = {
+                            "eff": eff, "eff_f1": eff_f1, "norm_bits": norm_bits, "skew": 1.0,
+                            "al0": al0, "al1": al1, "f0": f0, "f1": f1, "m": m,
+                        }
+    if best is None:
+        raise RuntimeError("no autom2.2g Conj(4,2) pair found")
+    assert fp2_eval_poly_q(best["f0"], best["m"]) == (0, 0)
+    assert fp2_eval_poly_q(best["f1"], best["m"]) == (0, 0)
+    return best
+
+
+def format_cado_poly(f0, f1, name="ss384_stdjl43", skew=1.0, comment=None):
     lines = [
         f"# CADO-NFS polynomial pair for SS-384 ({name})",
-        f"n: {P}",
-        "skew: 1.0",
     ]
+    if comment:
+        lines.append(f"# {comment}")
+    lines.extend([
+        f"n: {P}",
+        f"skew: {skew:.4f}" if skew != 1.0 else "skew: 1.0",
+    ])
     for i, c in enumerate(f0):
         lines.append(f"c{i}: {c}")
     for i, c in enumerate(f1):
@@ -354,12 +577,12 @@ def max_bits_zi(coeffs):
     return max(max(abs(a).bit_length(), abs(b).bit_length()) for a, b in coeffs)
 
 
-def run_all(export_path=None):
+def run_all(export_path=None, export_even42=None, export_autom22g=None, even_bound=12):
     print("=== SS-384 Exact LLL Polynomial Selection (p = 384b, p == 3 mod 4, F_{p^2} = 768b) ===")
 
     # 1. StdJL(4, 3) over Q[x]
     f0_s, f1_s, m_s = build_std_jl(4, 3, 1)
-    print(f"\n[1] StdJL(4, 3) over Q[x] (2D CADO-NFS compatible!):")
+    print(f"\n[1] StdJL(4, 3) over Q[x] (2D baseline, no symmetry):")
     print(f"    f0(x) = {f0_s}  (max coeff {max_bits_q(f0_s)}b)")
     print(f"    f1(x) = deg 3  (max coeff {max_bits_q(f1_s)}b, Minkowski target ~192b)")
     print(f"    Verified common root m in F_{{p^2}} \\ F_p: f0(m)=0, f1(m)=0  [EXACT]")
@@ -368,16 +591,41 @@ def run_all(export_path=None):
             fp.write(format_cado_poly(f0_s, f1_s))
         print(f"    Exported CADO-NFS poly -> {export_path}")
 
-    # 2. TowerJL(3, 2) over Q[t]/(t^2+1)[x] (6D exact LLL!)
+    # 2. Even(4, 2) Conjugation (BGGM15) — RECOMMENDED (C_2: x -> -x, autom2-neg / CADO autom2.2)
+    ev = build_even_conj42(max_a2=4, max_a1=even_bound, max_a0=even_bound)
+    print(f"\n[2] Even(4, 2) Conjugation [RECOMMENDED, C_2 x->-x, autom2-neg / CADO autom2.2] (scanned {ev['checked']} quadratics):")
+    print(f"    f0(x) = {ev['f0']}  (deg 4, even, max coeff {max_bits_q(ev['f0'])}b, alpha={ev['al0']:+.2f})")
+    print(f"    f1(x) = deg 2, even  (max coeff {max_bits_q(ev['f1'])}b, sqrt|uv|={ev['skew_bits']:.2f}b, "
+          f"skew={ev['skew']:.3f}, alpha={ev['al1']:+.2f}, eff={ev['eff']:.2f}b, imag={ev['imag']}, Res/p={ev['res_cof']})")
+    print(f"    Verified common roots +/-m in F_{{p^2}} \\ F_p: f0(+/-m)=f1(+/-m)=0  [EXACT]")
+    if export_even42:
+        cmt = f"BGGM15 Even(4,2) Conjugation; x -> -x (cp3_240 -galois autom2-neg / CADO-NFS -galois autom2.2), sqside=0 (Y=g heavy side), imag={ev['imag']} (unit_rank_g={0 if ev['imag'] else 1})"
+        with open(export_even42, "w") as fp:
+            fp.write(format_cado_poly(ev["f0"], ev["f1"], name="ss384_conj42_even", skew=ev["skew"], comment=cmt))
+        print(f"    Exported CADO-NFS poly -> {export_even42}")
+
+    # 3. autom2.2g Conjugation(4, 2) (x -> -1/x, native cp3_240 --galois autom2.2g!)
+    a22 = build_autom22g_conj42(max_a0=4, max_a1=8, max_a2=8)
+    print(f"\n[3] autom2.2g Conjugation(4, 2) [C_2 x->-1/x, cp3_240 historical name]:")
+    print(f"    f0(x) = {a22['f0']}  (deg 4, alpha={a22['al0']:+.2f})")
+    print(f"    f1(x) = deg 2  (max coeff {max_bits_q(a22['f1'])}b, norm={a22['norm_bits']:.2f}b, alpha={a22['al1']:+.2f}, eff={a22['eff']:.2f}b)")
+    print(f"    Verified common root m in F_{{p^2}} \\ F_p: f0(m)=f1(m)=0  [EXACT]")
+    if export_autom22g:
+        cmt = "Conjugation(4,2) invariant under x -> -1/x; cp3_240 -galois autom2.2g (historical name, not upstream CADO-NFS autom2.2) -sqside 0 (Y=g heavy side)"
+        with open(export_autom22g, "w") as fp:
+            fp.write(format_cado_poly(a22["f0"], a22["f1"], name="ss384_conj42_a22g", skew=1.0, comment=cmt))
+        print(f"    Exported CADO-NFS poly -> {export_autom22g}")
+
+    # 4. TowerJL(3, 2) over Q[t]/(t^2+1)[x] (6D exact LLL!)
     f0_32, f1_32, m_32 = build_tower_jl(3, 2, 2)
-    print(f"\n[2] TowerJL(3, 2) over Q[t]/(t^2+1)[x] (6D exact LLL):")
+    print(f"\n[4] TowerJL(3, 2) over Q[t]/(t^2+1)[x] (6D exact LLL):")
     print(f"    f0(x) = {f0_32}  (max coeff {max_bits_zi(f0_32)}b)")
     print(f"    f1(x) = deg 2  (max coeff {max_bits_zi(f1_32)}b, Minkowski target ~128b)")
     print(f"    Verified common root m in F_{{p^2}} \\ F_p: f0(m)=0, f1(m)=0  [EXACT]")
 
-    # 3. TowerJL(4, 3) over Q[t]/(t^2+1)[x] (8D exact LLL!)
+    # 5. TowerJL(4, 3) over Q[t]/(t^2+1)[x] (8D exact LLL!)
     f0_43, f1_43, m_43 = build_tower_jl(4, 3, 2)
-    print(f"\n[3] TowerJL(4, 3) over Q[t]/(t^2+1)[x] (8D exact LLL):")
+    print(f"\n[5] TowerJL(4, 3) over Q[t]/(t^2+1)[x] (8D exact LLL):")
     print(f"    f0(x) = {f0_43}  (max coeff {max_bits_zi(f0_43)}b)")
     print(f"    f1(x) = deg 3  (max coeff {max_bits_zi(f1_43)}b, Minkowski target ~96b)")
     print(f"    Verified common root m in F_{{p^2}} \\ F_p: f0(m)=0, f1(m)=0  [EXACT]")
@@ -388,8 +636,11 @@ def run_all(export_path=None):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--export-cado", default="", help="Write StdJL(4,3) CADO-NFS .poly file here")
+    ap.add_argument("--export-even42", default="", help="Write Even(4,2) Conjugation (autom2-neg / CADO autom2.2) .poly file here")
+    ap.add_argument("--export-autom22g", default="", help="Write autom2.2g Conjugation(4,2) .poly file here")
+    ap.add_argument("--even-bound", type=int, default=12, help="Search bound for |a1|, |a0| in Even(4,2) (default: 12)")
     args = ap.parse_args()
-    run_all(args.export_cado or None)
+    run_all(args.export_cado or None, args.export_even42 or None, args.export_autom22g or None, args.even_bound)
 
 
 if __name__ == "__main__":

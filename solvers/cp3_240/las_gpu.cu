@@ -1636,6 +1636,7 @@ static void sieve_special_q_gpu(const PolyPair &pp, const SideFB fb[2],
     sp.halfW = halfW;
     sp.J = J;
     sp.ecm_b1 = cfg.ecm_b1;
+    sp.fixed_neg_sq = (cfg.galois == GaloisMode::AUTOM2_NEG && is_autom2_neg_fixed_sq(sq.q, sq.rho)) ? 1u : 0u;
     sp.log2_sq = (sq.q > 1) ? fast_log2_pos((double)sq.q) : 0.0;
 
     for (int side = 0; side < 2; side++) {
@@ -1769,7 +1770,7 @@ static void print_usage(const char *prog) {
             "  --mfb0 N --mfb1 N     Cofactor max bit bounds (default: 93, 96)\n"
             "  --lambda0 F --lambda1 F Threshold multipliers (default: 2.95, 3.00)\n"
             "  --ncurves0 N --ncurves1 N ECM curve counts (default: 14, 16)\n"
-            "  --galois none|autom3.2g|autom2.2g  Galois orbit filter (default: autom3.2g)\n"
+            "  --galois none|autom3.2g|autom2.2g|autom2-neg  Galois orbit filter (default: autom3.2g; autom2.2g=-1/x, autom2-neg=-x / CADO autom2.2)\n"
             "  --streams N           Concurrent CUDA streams (default: 8)\n"
             "  --device ID           CUDA device index (default: 0)\n"
             "  --self-test           Run live GPU Mont96 PTX & ECM96 self-test and exit\n"
@@ -1816,6 +1817,7 @@ int main(int argc, char **argv) {
                 if (g == "none") cfg.galois = GaloisMode::NONE;
                 else if (g == "autom3.2g") cfg.galois = GaloisMode::AUTOM3_2G;
                 else if (g == "autom2.2g") cfg.galois = GaloisMode::AUTOM2_2G;
+                else if (g == "autom2-neg") cfg.galois = GaloisMode::AUTOM2_NEG;
                 else { fprintf(stderr, "Unknown galois mode: %s\n", g.c_str()); return 1; }
             } else if (a == "--streams" || a == "-s") cfg.streams = std::stoi(need("--streams"));
             else if (a == "--device" || a == "-d") cfg.device_id = std::stoi(need("--device"));

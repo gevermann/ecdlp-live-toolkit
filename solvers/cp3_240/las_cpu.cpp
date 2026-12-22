@@ -1,5 +1,5 @@
 // Clean-room MIT 2D Conjugation NFS Special-q Lattice Siever (High-Speed CPU Engine).
-// Supports CADO-NFS .poly inputs (CP3-240 autom3.2g, SS-384 autom2.2g, general 2D NFS),
+// Supports CADO-NFS .poly inputs (CP3-240 autom3.2g, SS-384 autom2.2g / autom2-neg, general 2D NFS),
 // 4-wide Montgomery batch-inverted transform + Franke-Kleinjung 2D streaming flat buckets,
 // 32 KB L1-blocked slice-hint sieving with NEON/SSE2 scan & zero-trialdiv resieving,
 // Hensel exact division, dead-zone pruning, and 64/128-bit P-1 + P+1 + Suyama-ECM + SQUFOF64.
@@ -11,6 +11,7 @@
 #include <iostream>
 #include <mutex>
 #include <random>
+#include <set>
 #include <thread>
 
 #ifdef __ARM_NEON
@@ -1135,6 +1136,9 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const SideSm
                 i64 b_val = (i64)b128;
                 if (b_val < 0 || (b_val == 0 && a < 0)) { a = -a; b_val = -b_val; }
                 if (a == 0 && b_val == 0) continue;
+                // Under x -> -x (AUTOM2_NEG) fixed-point special-q, skip a < 0 iff twin (-a, b) lies inside the sieve box.
+                if (cfg.galois == GaloisMode::AUTOM2_NEG && is_autom2_neg_fixed_sq(sq.q, sq.rho) && a < 0 &&
+                    autom2_neg_twin_in_box(sq.qb, halfW, sq.J, a, b_val)) continue;
                 u64 abs_a = (a < 0) ? (u64)(-(a + 1)) + 1ULL : (u64)a;
                 if (gcd64(abs_a, (u64)b_val) != 1ULL) continue;
 
@@ -1556,6 +1560,58 @@ static int run_self_test() {
             fprintf(stderr, "FAIL: autom2.2g root filter expected 1 of 2, got %zu\n", frs.size());
             return 1;
         }
+        // Verify autom2-neg (x -> -x, CADO-NFS autom2.2) root filtering (incl. q=2, empty, unsorted)
+        // and exact fixed-point duplicate suppression (incl. i==-halfW boundary & q=2, rho=1)
+        std::vector<u64> orb_neg = {1000003ULL - 12345ULL, 0ULL, 1000003ULL, 12345ULL};
+        auto f_neg = filter_galois_roots(orb_neg, 1000003ULL, GaloisMode::AUTOM2_NEG);
+        auto f_neg_empty = filter_galois_roots({}, 1000003ULL, GaloisMode::AUTOM2_NEG);
+        auto f_neg_q2 = filter_galois_roots({0ULL, 1ULL, 2ULL}, 2ULL, GaloisMode::AUTOM2_NEG);
+        if (f_neg.size() != 3 || !f_neg_empty.empty() || f_neg_q2.size() != 3 ||
+            std::find(f_neg.begin(), f_neg.end(), 0ULL) == f_neg.end() ||
+            std::find(f_neg.begin(), f_neg.end(), 12345ULL) == f_neg.end() ||
+            std::find(f_neg.begin(), f_neg.end(), 1000003ULL) == f_neg.end()) {
+            fprintf(stderr, "FAIL: autom2-neg root filter check failed!\n");
+            return 1;
+        }
+        struct FixedCase { u64 q, rho; double skew; };
+        const FixedCase fcases[4] = {
+            {8000009ULL, 0ULL, 0.3357},
+            {5ULL, 0ULL, 10.0},
+            {8000009ULL, 8000009ULL, 0.3357},
+            {2ULL, 1ULL, 0.3357},
+        };
+        for (const auto &fc : fcases) {
+            if (!is_autom2_neg_fixed_sq(fc.q, fc.rho)) {
+                fprintf(stderr, "FAIL: is_autom2_neg_fixed_sq missed (%llu, %llu)!\n",
+                        (unsigned long long)fc.q, (unsigned long long)fc.rho);
+                return 1;
+            }
+            QBasis qb_fc = reduce_q_lattice(fc.q, fc.rho, fc.skew);
+            const u32 hw_fc = 4u, J_fc = 4u;
+            std::set<std::pair<i64, i64>> canon_orbs, kept, kept_canon;
+            for (u32 j = 1; j < J_fc; j++) {
+                for (i32 i = -(i32)hw_fc; i < (i32)hw_fc; i++) {
+                    i64 a = i * qb_fc.a0 + (i64)j * qb_fc.a1;
+                    i64 b = i * qb_fc.b0 + (i64)j * qb_fc.b1;
+                    if (b < 0 || (b == 0 && a < 0)) { a = -a; b = -b; }
+                    if (a == 0 && b == 0) continue;
+                    u64 aa = (a < 0) ? (u64)(-(a + 1)) + 1ULL : (u64)a;
+                    if (gcd64(aa, (u64)b) != 1ULL) continue;
+                    canon_orbs.insert({(i64)aa, b});
+                    if (a < 0 && autom2_neg_twin_in_box(qb_fc, hw_fc, J_fc, a, b)) continue;
+                    if (!kept.insert({a, b}).second || !kept_canon.insert({(i64)aa, b}).second) {
+                        fprintf(stderr, "FAIL: autom2-neg emitted duplicate/twin (%lld,%lld) on (%llu,%llu)!\n",
+                                (long long)a, (long long)b, (unsigned long long)fc.q, (unsigned long long)fc.rho);
+                        return 1;
+                    }
+                }
+            }
+            if (kept_canon != canon_orbs) {
+                fprintf(stderr, "FAIL: autom2-neg kept %zu != canonical orbits %zu on (%llu,%llu)!\n",
+                        kept.size(), canon_orbs.size(), (unsigned long long)fc.q, (unsigned long long)fc.rho);
+                return 1;
+            }
+        }
         // Verify cofac_split_u128 NEVER emits a composite <= lpb_lim even if min_p > cur!
         CofacOut co_chk;
         u64 comp_val = 2053ULL * 2063ULL; // composite < 2^31 and < (10M)^2
@@ -1583,7 +1639,7 @@ static int run_self_test() {
             fprintf(stderr, "FAIL: isqrt128 boundary verification failed!\n");
             return 1;
         }
-        printf("[PASS] 5. SS-384 320-bit norm (%d bits), Rolle valleys, Y/c CADO sides, autom3.2g {0,q-1}, & anti-composite guard verified!\n",
+        printf("[PASS] 5. SS-384 320-bit norm (%d bits), Rolle valleys, Y/c CADO sides, autom3.2g/autom2-neg, & anti-composite guard verified!\n",
                ng.bit_length());
     }
 
@@ -1606,7 +1662,7 @@ static void print_usage(const char *prog) {
             "  --mfb0 N --mfb1 N     Cofactor max bit bounds (default: 93, 96)\n"
             "  --lambda0 F --lambda1 F Threshold multipliers (default: 2.85, 2.90)\n"
             "  --ncurves0 N --ncurves1 N ECM curve counts (default: 12, 14)\n"
-            "  --galois none|autom3.2g|autom2.2g  Galois orbit filter (default: autom3.2g)\n"
+            "  --galois none|autom3.2g|autom2.2g|autom2-neg  Galois orbit filter (default: autom3.2g; autom2.2g=-1/x, autom2-neg=-x / CADO autom2.2)\n"
             "  -t N                  Worker threads (default: hardware concurrency)\n"
             "  --verify              Verify every emitted relation algebraically\n"
             "  --quiet               Suppress progress summary\n"
@@ -1650,6 +1706,7 @@ int main(int argc, char **argv) {
                 if (g == "none") cfg.galois = GaloisMode::NONE;
                 else if (g == "autom3.2g") cfg.galois = GaloisMode::AUTOM3_2G;
                 else if (g == "autom2.2g") cfg.galois = GaloisMode::AUTOM2_2G;
+                else if (g == "autom2-neg") cfg.galois = GaloisMode::AUTOM2_NEG;
                 else { fprintf(stderr, "Unknown galois mode: %s\n", g.c_str()); return 1; }
             } else if (a == "-t" || a == "--threads") cfg.threads = std::stoi(need("-t"));
             else if (a == "--verify") cfg.verify_all = true;

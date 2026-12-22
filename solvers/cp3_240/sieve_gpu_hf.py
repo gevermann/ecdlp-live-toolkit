@@ -964,7 +964,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--lambda1", type=float, default=3.00)
     p.add_argument("--ncurves0", type=int, default=18)
     p.add_argument("--ncurves1", type=int, default=22)
-    p.add_argument("--galois", type=str, default="autom3.2g", choices=("none", "autom3.2g", "autom2.2g"))
+    p.add_argument("--galois", type=str, default="autom3.2g", choices=("none", "autom3.2g", "autom2.2g", "autom2-neg"))
 
     # GPU / Hybrid tuning (0 = auto-detect from GPU SM + VRAM)
     p.add_argument("--streams", type=int, default=0, help="CUDA streams (0=auto: 16 on G4, 12 on 5090, 8 else)")
