@@ -19,6 +19,7 @@ on:
       - 'solvers/mnt6_124/**'
       - 'solvers/cp3_240/**'
       - 'solvers/bn128/**'
+      - 'solvers/bn128_cc/**'
       - 'tests/test_cuda_e2e.sh'
       - '.github/workflows/cuda-compile.yml'
   pull_request:
@@ -30,6 +31,7 @@ on:
       - 'solvers/mnt6_124/**'
       - 'solvers/cp3_240/**'
       - 'solvers/bn128/**'
+      - 'solvers/bn128_cc/**'
       - 'tests/test_cuda_e2e.sh'
       - '.github/workflows/cuda-compile.yml'
   workflow_dispatch:
@@ -90,5 +92,7 @@ jobs:
       - name: '[7/8] solvers/cp3_240/las_gpu.cu (SM=${{ matrix.sm }})'
         run: make -C solvers/cp3_240 las_gpu SM=${{ matrix.sm }}
 
-      - name: '[8/8] solvers/bn128 (ntt62_gpu + orbit_gpu_test + multi_gpu_ntt + solinas64_ntt_gpu, SM=${{ matrix.sm }})'
-        run: make -C solvers/bn128 gpu gpu_e2e multi_gpu solinas SM=${{ matrix.sm }}
+      - name: '[8/8] solvers/bn128 + solvers/bn128_cc (SM=${{ matrix.sm }})'
+        run: |
+          make -C solvers/bn128 gpu gpu_e2e multi_gpu solinas SM=${{ matrix.sm }}
+          make -C solvers/bn128_cc gpu SM=${{ matrix.sm }}

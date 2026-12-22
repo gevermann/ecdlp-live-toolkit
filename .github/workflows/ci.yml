@@ -198,6 +198,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: bn-128 GCS-DupSet & Gate 1 host E2E tests
         run: make -C solvers/bn128 clean test
+      - name: bn-128 cyclic-correlation host selftest & plan
+        run: make -C solvers/bn128_cc clean test plan
 
   ss512_trapdoor:
     runs-on: ubuntu-latest
