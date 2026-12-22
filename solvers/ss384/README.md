@@ -38,4 +38,4 @@ python3 solvers/ss384/polyselect_ss384.py --max-a2 8 --even-bound 24 --w0 0.6 \
   --q0 8000000 --q1 8200000 -I 12 --lim0 4000000 --lim1 2000000 --lpb0 32 --lpb1 30 --mfb0 96 --mfb1 90 --verify
 ```
 
-*Note:* `solvers/bwc_gfr/gfr_field_n.hpp` now provides `U384` / `MontCtx384` and batched `W=4` Wiedemann verified on SS-384's 382-bit `N`. Full solve remains a multi-node CPU or GPU cluster campaign (scaling `cp3_240` with `j`-slabbing + `>127b` cofactorizer).
+*Note:* `solvers/bwc_gfr/gfr_field_n.hpp` provides `U384` / `MontCtx384` and batched `W=4` Wiedemann verified on SS-384's 382-bit `N`, and `solvers/cp3_240/cofac_u192.hpp` extends `las_cpu` cofactorization from `127b` up to `191b` (reusing `pm1_stage12`, `pp1_stage12`, and Suyama ECM). Full solve remains a multi-node CPU or GPU cluster campaign (porting `u192` cofactor + `j`-slabbing to `las_gpu.cu`, or building a 4D `TowerJL(4, 3)` siever).
