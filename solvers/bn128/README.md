@@ -193,4 +193,17 @@ Compiled in `9.9 s` (`-std=c++17`) with **zero warnings, zero spills** (`k_crt5_
 | `goldilocks` (`2^64 - 2^32 + 1`, `v_2 = 32`) | `36.65 / 37.37 ms` | `156.29 / 159.56 ms` | `651.71 / 660.31 ms` | `105.4 G/s` |
 | `solinas64` (`2^64 - 2^40 + 1`, `v_2 = 40`) | `48.53 / 50.80 ms` | `206.60 / 215.14 ms` | `861.22 / 895.56 ms` | `79.8 G/s` |
 
-- **Next real speedup identified (`31.6%` of `k_axis_ntt_strided_fast`!):** On `A100` (`k = 30`, 1 pass `L = 256`), `copy-only = 14.93 ms` (`1,150 GB/s`), `butterfly NO twiddle = 28.58 ms` (`601 GB/s`), `FULL w/ BSGS tw = 41.76 ms` (`411 GB/s`). The extra **`13.18 ms`** is pure `mont_pow(w_tw, lo)` preamble with 240/256 threads idle — replacing it with a 2-level L2-cached table lookup + `shoup62` butterflies targets **`~29 ms`/pass (~`32%` faster local NTT!)**.
+- **Next real speedup — DONE (`REG-256` + `Shoup62` + L2 twiddles + fused `ext_tw`):**
+  - Per-pass profiling at `k = 32` (`32 GiB`, `68.7 GB/pass` R+W, `A100-SXM4-40GB` D2D roofline `1,374 GB/s`) revealed the shared-memory kernel was ALU-bound on `mul64` (`106.7 ms` `bfly_notw` + `26–27 ms` twiddle per strided axis, `89.0 ms` row axis).
+  - Moving `L = 256` to **16-elems/thread register-only `REG-256`** (1 barrier vs 8, `0` barriers via `__syncwarp()` on `k_ntt256_reg_row`, skipping `w = 1` butterflies), adding **Harvey-Shoup butterflies (`3 mul64/bfly`)**, **L1 8-bit `tw_tab` + L2 `tw_full` (`256×256` Shoup for `suf=256`) / `bK` Shoup (`suf<=65536`)**, **fusing `k_dist_twiddle_bsgs` into `k_ntt256_reg_row`**, and templating `k_radixP_only_t<P>` (`0 B` stack frame, down from `64 B`) cut `k = 32` from **`525.88 ms → 292.07 ms` fwd (`1.80×`)** and **`563.32 ms → 317.91 ms` inv (`1.77×`)** (`941.1 GB/s`, `235.3 G bfly/s`, `0` spills)!
+
+| `A100-SXM4-40GB` (`k = 32`, `32 GiB`, `8×8×8×8`) | Fwd | Inv | `dram_eff` | `bfly/s` |
+|---|---:|---:|---:|---:|
+| `mont62` baseline | `525.88 ms` | `563.32 ms` | `522.9 GB/s` | `130.7 G/s` |
+| `shoup62` showdown | `511.42 ms` | `525.31 ms` | `537.5 GB/s` | `134.4 G/s` |
+| `shoup62` + `tw_tab` (SMEM) | `487.69 ms` | `493.32 ms` | `563.6 GB/s` | `140.9 G/s` |
+| **`REG-256` + `shoup62` + L2-tw** | **`292.07 ms`** | **`317.91 ms`** | **`941.1 GB/s`** | **`235.3 G/s`** |
+
+  - Per-axis breakdown (`k = 32`, `fwd`): `axis 3` (`REG-ROW`) **`51.81 ms` (`1,326 GB/s` = `96.6%` of D2D!)**, `axis 2` (`L2 256×256 Shoup`) **`64.35 ms` (`1,068 GB/s`)**, `axis 1` (`L2 bK Shoup`) **`79.38 ms` (`866 GB/s`)**, `axis 0` (`1-chain`) **`~91.2 ms` (`753 GB/s`)**.
+  - Verified bit-exact: `ntt62_gpu verify` (`10/10`), full `4.29B`-element round-trip at `k = 28, 30, 32` (`errs = 0`), `orbit_gpu_test` (`CRT5-NTT` + real `d = 60, 120` E2E solves + `k = 24` CRT5 NTT dropped from `28.98 ms` on 80GB to **`16.53 ms`** on 40GB!), and `multi_gpu_ntt verify-dist` (`P = 2, 4, 8`) with fused `ext_tw`.
+  - **Projected `8× A100-SXM4-80GB` (`k = 35`, scaling `local` by `1.25×` HBM BW ratio `1718/1374` and removing the fused `61.5 ms` `tw` pass):** `~234 ms` `local+tw` + `118.1 ms` `RING-DMA` + `~45–72 ms` `radP` ≈ **`~397–424 ms` (`8.1–8.7e10 e/s`, `~2.0×` faster than `823 ms` — projected `~$150–$160` compute at `t = 0` on `d = 2^34.96`!)**. *(Not yet re-measured on an `8× A100-SXM4-80GB` node.)*
