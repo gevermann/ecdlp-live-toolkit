@@ -4,19 +4,34 @@ Clean-room MIT, zero-dependency polynomial selector and verifier for the unbroke
 
 ## Generated & Verified Polynomial Families (`python3 solvers/ss384/polyselect_ss384.py`)
 
-All three avoid trivial multiples (`d_1 < d_0`) and hit Minkowski's theoretical limit within `0–1` bit:
+| Family | Base Ring | `f_0(x)` | `||f_1||_∞` / skewed | Symmetry | Tool Compatibility |
+|---|---|---|---:|---|---|
+| **`Even(4, 2)` Conj** *(recommended)* | `Q[x]` | `3x^4 + 6x^2 + 10` (`4b`) | **`191b` / `188.6b`** (`imag=True`, `unit_rank_g=0`) | **`C_2`: `x -> -x`** (`autom2.1g`) | 2D `CADO-NFS` / `cp3_240` ([`ss384_conj42_even.poly`](ss384_conj42_even.poly)) |
+| **`autom2.2g` Conj(4, 2)** | `Q[x]` | `4x^4 - 7x^3 - 4x^2 + 7x + 4` | `192b` / `191.4b` | `C_2`: `x -> -1/x` (`autom2.2g`) | 2D `CADO-NFS` / `cp3_240` ([`ss384_conj42_a22g.poly`](ss384_conj42_a22g.poly)) |
+| **`StdJL(4, 3)`** *(baseline)* | `Q[x]` | `x^4 + x^2 + 3` (`2b`) | `193b` (deg 3) | None | 2D `CADO-NFS` ([`ss384_stdjl43.poly`](ss384_stdjl43.poly)) |
+| **`TowerJL(3, 2)`** | `Q[t]/(t^2+1)[x]` | `x^3 + x + 4` (`3b`) | `128b` | — | 4D tower lattice sieve |
+| **`TowerJL(4, 3)`** | `Q[t]/(t^2+1)[x]` | `x^4 - 2` (`2b`) | `96b` | — | 4D tower lattice sieve (`~2^55.6` Dickman toy-model est.) |
 
-| Family | Base Ring | `f_0(x)` | `||f_1||_∞` | Minkowski Limit | Tool Compatibility |
-|---|---|---|---:|---:|---|
-| **`StdJL(4, 3)`** | `Q[x]` | `x^4 + x^2 + 3` (`2b`) | **`193b`** | `192b` | 2D `CADO-NFS` (exported: [`ss384_stdjl43.poly`](ss384_stdjl43.poly)) |
-| **`TowerJL(3, 2)`** | `Q[t]/(t^2+1)[x]` | `x^3 + x + 4` (`3b`) | **`128b`** | **`128b`** | 4D tower lattice sieve |
-| **`TowerJL(4, 3)`** | `Q[t]/(t^2+1)[x]` | `x^4 - 2` (`2b`) | **`96b`** | **`96b`** | 4D tower lattice sieve (`~2^55.6` Dickman toy-model est.) |
+Every pair is verified to share an exact common root `m ∈ F_{p^2} \ F_p` (`f_0(m) = f_1(m) = 0`), and `Even(4, 2)` satisfies `Res(g_0, g_1) == 1 * P` and `f_0(±m) = f_1(±m) = 0`.
 
-Every pair is verified to share an exact common root `m ∈ F_{p^2} \ F_p` (`f_0(m) = f_1(m) = 0`).
+## Measured Head-to-Head Sieve Yield (`las_cpu --verify`, `q=[8M, 8.02M)`, `I=12`, `sqside=0`, `lim=4M/2M`, `lpb=32/30`, `mfb=96/90`)
+
+| Polynomial | Galois | `sqs` | Pts | Survivors | Verified Rels | Core-s / rel |
+|---|---|---:|---:|---:|---:|---:|
+| `StdJL(4, 3)` | `none` | `1,289` | `6.33B` | `8,263` | `1` | `77.98` |
+| `autom2.2g Conj(4, 2)` | `autom2.2g` | `643` | `3.18B` | `91,824` | `36` | **`1.15`** |
+| **`Even(4, 2)` Conj** | **`autom2.1g`** | `634` | `3.14B` | **`99,980`** | **`37`** | **`1.15`** |
+
+*Note:* Small `q` window (`1` rel on `StdJL(4,3)` has wide Poisson uncertainty); survivor rate per point is **`24.4×` higher** (`99,980 / 3.14B` vs `8,263 / 6.33B`), plus `C_2` folds the factor base by `2×` (`4×` faster LA) and `Even(4, 2)` with `imag=True` needs only `1` odd Schirokauer map total (`0` on `g`).
 
 ## Usage
 ```bash
-python3 solvers/ss384/polyselect_ss384.py --export-cado solvers/ss384/ss384_stdjl43.poly
+python3 solvers/ss384/polyselect_ss384.py \
+  --export-cado solvers/ss384/ss384_stdjl43.poly \
+  --export-even42 solvers/ss384/ss384_conj42_even.poly \
+  --export-autom22g solvers/ss384/ss384_conj42_a22g.poly
+./solvers/cp3_240/las_cpu --poly solvers/ss384/ss384_conj42_even.poly --sqside 0 --galois autom2.1g \
+  --q0 8000000 --q1 8020000 -I 12 --lim0 4000000 --lim1 2000000 --lpb0 32 --lpb1 30 --mfb0 96 --mfb1 90 --verify
 ```
 
-*Note:* `ss384_stdjl43.poly` is ready for `CADO-NFS` poly/sieve experiments. Full solve remains a multi-GPU cluster campaign (large filtered sparse matrix for `solvers/bwc_gfr/`).
+*Note:* Full solve remains a multi-node CPU or GPU cluster campaign (scaling `cp3_240` with `j`-slabbing + `>127b` cofactorizer and widening `solvers/bwc_gfr/` to 382-bit `GF(n)`).

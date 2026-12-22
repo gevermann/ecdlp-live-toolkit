@@ -1,7 +1,7 @@
 // Clean-room MIT shared header for 2D Conjugation NFS special-q lattice sieving (CPU + CUDA).
 // Compatible bit-for-bit with CADO-NFS .poly inputs (poly0/poly1 and classic Y0..Yd/c0..cd up to
 // degree 8, 320-bit exact homogeneous norms covering CP3-240, SS-384, SS-512 up to I=18) and
-// CADO-NFS .rels output format (CP3-240 autom3.2g, SS-384 autom2.2g, or galois=none).
+// CADO-NFS .rels output format (CP3-240 autom3.2g, SS-384 autom2.2g / autom2.1g, or galois=none).
 #pragma once
 
 #include <algorithm>
@@ -2297,7 +2297,7 @@ inline PolyValleys compute_poly_valleys(const double *cd, int deg, const QBasis 
     return pv;
 }
 
-enum class GaloisMode { NONE = 0, AUTOM3_2G = 1, AUTOM2_2G = 2 };
+enum class GaloisMode { NONE = 0, AUTOM3_2G = 1, AUTOM2_2G = 2, AUTOM2_1G = 3 };
 
 struct PolyPair {
     int deg[2] = {0, 0};
@@ -2529,6 +2529,11 @@ inline std::vector<u64> filter_galois_roots(const std::vector<u64> &roots, u64 q
         } else if (mode == GaloisMode::AUTOM2_2G) {
             if (r == 0) { out.push_back(r); continue; }
             u64 r1 = submod64(0, invmod64(r, q), q);
+            if (r <= r1) out.push_back(r);
+        } else if (mode == GaloisMode::AUTOM2_1G) {
+            // Order-2 automorphism x -> -x: canonical representative is min(r, q - r) (0 maps to 0).
+            if (r == 0) { out.push_back(r); continue; }
+            u64 r1 = q - r;
             if (r <= r1) out.push_back(r);
         }
     }

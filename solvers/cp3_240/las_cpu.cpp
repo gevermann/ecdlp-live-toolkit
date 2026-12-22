@@ -1,5 +1,5 @@
 // Clean-room MIT 2D Conjugation NFS Special-q Lattice Siever (High-Speed CPU Engine).
-// Supports CADO-NFS .poly inputs (CP3-240 autom3.2g, SS-384 autom2.2g, general 2D NFS),
+// Supports CADO-NFS .poly inputs (CP3-240 autom3.2g, SS-384 autom2.2g / autom2.1g, general 2D NFS),
 // 4-wide Montgomery batch-inverted transform + Franke-Kleinjung 2D streaming flat buckets,
 // 32 KB L1-blocked slice-hint sieving with NEON/SSE2 scan & zero-trialdiv resieving,
 // Hensel exact division, dead-zone pruning, and 64/128-bit P-1 + P+1 + Suyama-ECM + SQUFOF64.
@@ -1556,6 +1556,13 @@ static int run_self_test() {
             fprintf(stderr, "FAIL: autom2.2g root filter expected 1 of 2, got %zu\n", frs.size());
             return 1;
         }
+        // Verify autom2.1g (x -> -x) root filtering for Even(4,2) Conjugation
+        std::vector<u64> orb_neg = {0ULL, 12345ULL, 1000003ULL - 12345ULL};
+        auto f_neg = filter_galois_roots(orb_neg, 1000003ULL, GaloisMode::AUTOM2_1G);
+        if (f_neg.size() != 2 || f_neg[0] != 0ULL || f_neg[1] != 12345ULL) {
+            fprintf(stderr, "FAIL: autom2.1g root filter did not collapse {r, q-r} to min(r, q-r)!\n");
+            return 1;
+        }
         // Verify cofac_split_u128 NEVER emits a composite <= lpb_lim even if min_p > cur!
         CofacOut co_chk;
         u64 comp_val = 2053ULL * 2063ULL; // composite < 2^31 and < (10M)^2
@@ -1606,7 +1613,7 @@ static void print_usage(const char *prog) {
             "  --mfb0 N --mfb1 N     Cofactor max bit bounds (default: 93, 96)\n"
             "  --lambda0 F --lambda1 F Threshold multipliers (default: 2.85, 2.90)\n"
             "  --ncurves0 N --ncurves1 N ECM curve counts (default: 12, 14)\n"
-            "  --galois none|autom3.2g|autom2.2g  Galois orbit filter (default: autom3.2g)\n"
+            "  --galois none|autom3.2g|autom2.2g|autom2.1g  Galois orbit filter (default: autom3.2g)\n"
             "  -t N                  Worker threads (default: hardware concurrency)\n"
             "  --verify              Verify every emitted relation algebraically\n"
             "  --quiet               Suppress progress summary\n"
@@ -1650,6 +1657,7 @@ int main(int argc, char **argv) {
                 if (g == "none") cfg.galois = GaloisMode::NONE;
                 else if (g == "autom3.2g") cfg.galois = GaloisMode::AUTOM3_2G;
                 else if (g == "autom2.2g") cfg.galois = GaloisMode::AUTOM2_2G;
+                else if (g == "autom2.1g") cfg.galois = GaloisMode::AUTOM2_1G;
                 else { fprintf(stderr, "Unknown galois mode: %s\n", g.c_str()); return 1; }
             } else if (a == "-t" || a == "--threads") cfg.threads = std::stoi(need("-t"));
             else if (a == "--verify") cfg.verify_all = true;

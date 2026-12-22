@@ -17,5 +17,12 @@ Clean-room MIT algebraic foundation and empirical 6D norm sampler for the unbrok
   - `H = 64` (`box ~2^38.5`, `n=1969`): `Ng` med `272b` (`p10 = 265b`) | `Nf(Z^4 + 1)` med **`77b`** (`p10 = 69b`).
   - `H = 96` (`box ~2^42.0`, `n=1963`): `Ng` med `276b` (`p10 = 268b`) | `Nf(Z^4 + 1)` med **`84b`** (`p10 = 76b`).
 
+## `C_6` Linear-Algebra Folding (`ePrint 2026/560` Alignment)
+- **Order-6 Frobenius eigenvalue in `F_R`:** `R % 6 == 1` (`6 | (R - 1)`), with `omega_6 = p mod R = -M (mod R)` where `M = 2|x|` is **80-bit** and `M^2 + M + 1 ≡ 0 (mod R)`.
+- **Zero-mul 2-bucket `Phi_6` SpMV design:** Every `omega_6^j` (`j = 0..5`) reduces to `c_0 + c_1 * M` with `c_0, c_1 ∈ {-1, 0, +1}`, so `bwc_gfr` (widened from `U128` to `U192`) can accumulate `(acc0, acc1)` using pure add/sub per nonzero and run **one** `80b × 158b` multiply (`acc0 + M * acc1 mod R`) per row (`5–6×` less CSR bandwidth than full `U192` weights).
+- **Exact `omega_6`-eigenspace Schirokauer projection:** `Pi_6(v_0, v_1, v_2) = (v_1 + M * v_2) mod R` yields **3 dense SM columns total** (`1` on `K_g` `Z^1`, `2` on `K_f` `Z^1, Z^3`; `Z^0, Z^2` vanish).
+- **`Z^4 + 1` ideal mapping note:** Replaces `mnt6-124`'s ramified prime `17` with `2` (`2` is already inert in `K_3`); `ell % 8 == 5` is fixed by `Z -> -Z` (free), while `ell % 8 in (3, 7)` yields non-free degree-2 orbits.
+- **Scale & literature note:** `C_6` folding reduces matrix dimension by `6×` (`36×` faster sparse LA, already used in `mnt6-124`; [Al Aswad–Pierrot–Thomé, CRYPTO 2026 / ePrint 2026/560](https://eprint.iacr.org/2026/560) generalizes Galois-compatible Schirokauer maps to `k=6, 12` — companion repo `hal-aswad/tnfs-galois-automorphisms`).
+
 ## Status
-Algebraic core verified locally (zero-spend). Full solve requires scaling `solvers/mnt6_124/` 6D GPU sieve + `solvers/bwc_gfr/` LA (`~208×` sieve work / `~17M` pre-filter FB vs `mnt6-124`).
+Algebraic core verified locally (zero-spend). Next step: add `pi6_proj` / `Z^4 + 1` ideal mapping to `mnt6_159_algebra.py`, widen `solvers/bwc_gfr/` to `U192` with 2-bucket `Phi_6` SpMV, and scale `solvers/mnt6_124/`'s 6D GPU sieve (`~208×` sieve work / `~17M` pre-filter FB vs `mnt6-124`).
