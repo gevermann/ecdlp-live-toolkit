@@ -9,6 +9,7 @@
 //   nvcc -O3 -std=c++17 -arch=sm_120 -Xcompiler "-Wall -Wextra -fPIC" -c sieve6d_sq_159.cu -o sieve6d_sq_159.o
 //   c++ -O3 -std=c++20 -pthread -DUSE_CUDA cofac_bench_159.cpp sieve6d_sq_159.o
 //       -lgmp -L/usr/local/cuda/lib64 -lcudart -o cofac_bench_159_gpu
+#include "mnt6_159_bucket6d.h"
 #include "mnt6_159_sieve6d.h"
 
 #include <gmp.h>
@@ -31,6 +32,16 @@
 #ifdef USE_CUDA
 extern "C" int mnt6_159_cuda_sieve6d_sq_available(void);
 extern "C" int mnt6_159_cuda_sieve6d_sq(
+    const int64_t V_flat[36],
+    const mnt6_159::ProjIdeal6D_159* pg, int n_pg,
+    const mnt6_159::ProjIdeal6D_159* pf, int n_pf,
+    const mnt6_159::Slice4_159* slices, int n_slices,
+    int H0, int H1,
+    int thresh_g, int thresh_f,
+    int max_out, int64_t* out_ab
+);
+extern "C" int mnt6_159_cuda_bucket6d_available(void);
+extern "C" int mnt6_159_cuda_bucket6d_sq(
     const int64_t V_flat[36],
     const mnt6_159::ProjIdeal6D_159* pg, int n_pg,
     const mnt6_159::ProjIdeal6D_159* pf, int n_pf,
@@ -589,6 +600,7 @@ static int cmd_bench(int argc, char** argv) {
     uint32_t td_lim = 2048u;
     uint32_t rho_steps = 8000u;
     bool use_cuda = false;
+    bool use_bucket = false;
 
     for (int i = 2; i < argc; ++i) {
         std::string a(argv[i]);
@@ -614,10 +626,20 @@ static int cmd_bench(int argc, char** argv) {
         else if (a == "--td-lim") td_lim = static_cast<uint32_t>(std::stoul(need("--td-lim")));
         else if (a == "--rho-steps") rho_steps = static_cast<uint32_t>(std::stoul(need("--rho-steps")));
         else if (a == "--cuda") use_cuda = true;
+        else if (a == "--bucket") use_bucket = true;
         else { fprintf(stderr, "Unknown arg: %s\n", a.c_str()); return 2; }
     }
-    if (n_sq <= 0 || H0 <= 0 || 2 * H0 > M159_MAX_L0 || H1 <= 0 || n_slices <= 0 || max_out <= 0 || threads <= 0) {
+    if (n_sq <= 0 || H0 <= 0 || H1 <= 0 || n_slices <= 0 || max_out <= 0 || threads <= 0) {
         fprintf(stderr, "Invalid benchmark bounds\n");
+        return 2;
+    }
+    if (!use_bucket && 2 * H0 > M159_MAX_L0) {
+        fprintf(stderr, "Invalid H0=%d for register sieve (2*H0 > %d; pass --bucket)\n", H0, M159_MAX_L0);
+        return 2;
+    }
+    if (use_bucket && (H0 > M159_B6_MAX_H0 || H1 > M159_B6_MAX_H1)) {
+        fprintf(stderr, "Invalid H0/H1 for bucket sieve (require H0 <= %d, H1 <= %d)\n",
+                M159_B6_MAX_H0, M159_B6_MAX_H1);
         return 2;
     }
     if (lpb_g <= 0 || lpb_g >= 63 || lpb_f <= 0 || lpb_f >= 63 || max_lp_g <= 0 || max_lp_f <= 0) {
@@ -703,19 +725,36 @@ static int cmd_bench(int argc, char** argv) {
         int nc = 0;
 #ifdef USE_CUDA
         if (use_cuda) {
-            if (!mnt6_159_cuda_sieve6d_sq_available()) {
-                fprintf(stderr, "ERROR: --cuda requested but CUDA device is unavailable\n");
-                return 1;
-            }
-            cands_ab.resize(static_cast<size_t>(max_out) * 6u);
-            nc = mnt6_159_cuda_sieve6d_sq(
-                V, pg.data(), static_cast<int>(pg.size()),
-                pf.data(), static_cast<int>(pf.size()),
-                slices.data(), static_cast<int>(slices.size()),
-                H0, H1, tg, tf, max_out, cands_ab.data());
-            if (nc < 0) {
-                fprintf(stderr, "ERROR: mnt6_159_cuda_sieve6d_sq failed (%d)\n", nc);
-                return 1;
+            if (use_bucket) {
+                if (!mnt6_159_cuda_bucket6d_available()) {
+                    fprintf(stderr, "ERROR: --cuda --bucket requested but CUDA device is unavailable\n");
+                    return 1;
+                }
+                cands_ab.resize(static_cast<size_t>(max_out) * 6u);
+                nc = mnt6_159_cuda_bucket6d_sq(
+                    V, pg.data(), static_cast<int>(pg.size()),
+                    pf.data(), static_cast<int>(pf.size()),
+                    slices.data(), static_cast<int>(slices.size()),
+                    H0, H1, tg, tf, max_out, cands_ab.data());
+                if (nc < 0) {
+                    fprintf(stderr, "ERROR: mnt6_159_cuda_bucket6d_sq failed (%d)\n", nc);
+                    return 1;
+                }
+            } else {
+                if (!mnt6_159_cuda_sieve6d_sq_available()) {
+                    fprintf(stderr, "ERROR: --cuda requested but CUDA device is unavailable\n");
+                    return 1;
+                }
+                cands_ab.resize(static_cast<size_t>(max_out) * 6u);
+                nc = mnt6_159_cuda_sieve6d_sq(
+                    V, pg.data(), static_cast<int>(pg.size()),
+                    pf.data(), static_cast<int>(pf.size()),
+                    slices.data(), static_cast<int>(slices.size()),
+                    H0, H1, tg, tf, max_out, cands_ab.data());
+                if (nc < 0) {
+                    fprintf(stderr, "ERROR: mnt6_159_cuda_sieve6d_sq failed (%d)\n", nc);
+                    return 1;
+                }
             }
         } else
 #else
@@ -725,8 +764,11 @@ static int cmd_bench(int argc, char** argv) {
         }
 #endif
         {
-            auto cc = sieve6d_sq_159_cpu_emu(V, pg, pf, slices, H0, H1,
-                                              static_cast<uint32_t>(tg), static_cast<uint32_t>(tf), max_out);
+            auto cc = use_bucket
+                ? sieve6d_bucket_159_cpu_emu(V, pg, pf, slices, H0, H1,
+                                             static_cast<uint32_t>(tg), static_cast<uint32_t>(tf), max_out)
+                : sieve6d_sq_159_cpu_emu(V, pg, pf, slices, H0, H1,
+                                         static_cast<uint32_t>(tg), static_cast<uint32_t>(tf), max_out);
             nc = static_cast<int>(cc.size());
             cands_ab.resize(static_cast<size_t>(nc) * 6u);
             for (int i = 0; i < nc; ++i) {
@@ -775,13 +817,14 @@ static int cmd_bench(int argc, char** argv) {
     }
 
     const double wall_s = total_sieve_s + total_cofac_s;
-    printf("[BENCH mnt6_159] sqs=%llu mode=%s slices=%zu H0=%d H1=%d Bg=%u Bf=%u lpb=(%d,%d) max_lp=(%d,%d) td=%u\n",
+    printf("[BENCH mnt6_159] sqs=%llu mode=%s%s slices=%zu H0=%d H1=%d Bg=%u Bf=%u lpb=(%d,%d) max_lp=(%d,%d) td=%u\n",
            static_cast<unsigned long long>(active_sqs),
 #ifdef USE_CUDA
            use_cuda ? "CUDA" : "CPU",
 #else
            "CPU",
 #endif
+           use_bucket ? "+bucket" : "",
            slices.size(), H0, H1, bg, bf, lpb_g, lpb_f, max_lp_g, max_lp_f, td_lim);
     printf("  pts=%.2fM sieve=%.3fs (%.2f Bpts/s) cofac=%.3fs (%.0f cands/s) total=%.3fs\n",
            total_pts / 1e6, total_sieve_s,

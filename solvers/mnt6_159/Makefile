@@ -30,27 +30,34 @@ CUDA_LIB  := $(if $(wildcard $(CUDA_HOME)/lib64/libcudart.*),$(CUDA_HOME)/lib64,
 
 .PHONY: all test gpu cofac cofac-gpu clean
 
-all: test_sieve6d_159
+all: test_sieve6d_159 test_bucket6d_159
 
 test_sieve6d_159: test_sieve6d_159.cpp mnt6_159_sieve6d.h
 	$(CXX) $(CXXFLAGS) test_sieve6d_159.cpp -o test_sieve6d_159
 
+test_bucket6d_159: test_bucket6d_159.cpp mnt6_159_bucket6d.h mnt6_159_sieve6d.h
+	$(CXX) $(CXXFLAGS) test_bucket6d_159.cpp -o test_bucket6d_159
+
 sieve6d_sq_159.o: sieve6d_sq_159.cu mnt6_159_sieve6d.h
 	$(NVCC) $(NVCCFLAGS) -c sieve6d_sq_159.cu -o sieve6d_sq_159.o
 
-cofac_bench_159: cofac_bench_159.cpp mnt6_159_sieve6d.h
+sieve6d_bucket_159.o: sieve6d_bucket_159.cu mnt6_159_bucket6d.h mnt6_159_sieve6d.h
+	$(NVCC) $(NVCCFLAGS) -c sieve6d_bucket_159.cu -o sieve6d_bucket_159.o
+
+cofac_bench_159: cofac_bench_159.cpp mnt6_159_sieve6d.h mnt6_159_bucket6d.h
 	$(CXX) $(CXXFLAGS) -pthread cofac_bench_159.cpp $(GMP_FLAGS) -o cofac_bench_159
 
-cofac_bench_159_gpu: cofac_bench_159.cpp sieve6d_sq_159.o mnt6_159_sieve6d.h
-	$(CXX) $(CXXFLAGS) -pthread -DUSE_CUDA cofac_bench_159.cpp sieve6d_sq_159.o $(GMP_FLAGS) -L$(CUDA_LIB) -lcudart -o cofac_bench_159_gpu
+cofac_bench_159_gpu: cofac_bench_159.cpp sieve6d_sq_159.o sieve6d_bucket_159.o mnt6_159_sieve6d.h mnt6_159_bucket6d.h
+	$(CXX) $(CXXFLAGS) -pthread -DUSE_CUDA cofac_bench_159.cpp sieve6d_sq_159.o sieve6d_bucket_159.o $(GMP_FLAGS) -L$(CUDA_LIB) -lcudart -o cofac_bench_159_gpu
 
 cofac: cofac_bench_159
 cofac-gpu: cofac_bench_159_gpu
-gpu: sieve6d_sq_159.o
+gpu: sieve6d_sq_159.o sieve6d_bucket_159.o
 
-test: test_sieve6d_159
+test: test_sieve6d_159 test_bucket6d_159
 	./test_sieve6d_159
+	./test_bucket6d_159
 	python3 mnt6_159_algebra.py
 
 clean:
-	rm -f test_sieve6d_159 sieve6d_sq_159.o cofac_bench_159 cofac_bench_159_gpu
+	rm -f test_sieve6d_159 test_bucket6d_159 sieve6d_sq_159.o sieve6d_bucket_159.o cofac_bench_159 cofac_bench_159_gpu
