@@ -657,10 +657,27 @@ static void test_u192_u384_phi6_and_batch() {
         }
     }
     double s_ex = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
+    std::vector<U192> xb4(static_cast<size_t>(nb) * 4u), yb4(static_cast<size_t>(nb) * 4u);
+    for (uint32_t i = 0; i < nb; ++i) {
+        for (uint32_t w = 0; w < 4u; ++w) xb4[static_cast<size_t>(i) * 4u + w] = xb[i];
+    }
+    constexpr int iters_b4 = 20;
+    auto tb4 = std::chrono::steady_clock::now();
+    for (int it = 0; it < iters_b4; ++it) {
+        spmv_phi6_branchless_batch_sm<3, 4u>(f192, pbb, nullptr, m_mont, xb4.data(), yb4.data());
+    }
+    double s_b4 = std::chrono::duration<double>(std::chrono::steady_clock::now() - tb4).count();
+    double eff_b4 = (s_b4 > 0.0) ? (static_cast<double>(pb.nnz()) * 4.0 * iters_b4) / s_b4 / 1e9 : 0.0;
     for (uint32_t i = 0; i < nb; ++i) {
         CHECK(yb1[i].eq(yb2[i]), "bench 2-bucket == explicit");
         CHECK(yb3[i].eq(yb2[i]), "bench branchless 4-bucket == explicit");
+        for (uint32_t w = 0u; w < 4u; ++w) {
+            CHECK(yb4[static_cast<size_t>(i) * 4u + w].eq(yb2[i]), "bench batch4 lane == explicit");
+        }
     }
+    printf("  [bench] Phi_6 U192 batch W=4 (n=%u, eff_nnz=%zu): %.4fs -> %.3f eff-Gnz/s (vs 1-lane %.3f Gnz/s)\n",
+           nb, pb.nnz() * 4u, s_b4, eff_b4,
+           s_4b > 0.0 ? (static_cast<double>(pb.nnz()) * iters) / s_4b / 1e9 : 0.0);
     // Edge-case coverage: mod.w[0]==1, pow(x,0), to_mont(2^192-1) on mnt6-159 R, mac_i32 INT32_MIN/MAX,
     // and Phi_6 SpMV with v in {0, INT32_MIN} + manual ov_j_exp >= 6.
     {
@@ -807,11 +824,11 @@ static void test_u192_u384_phi6_and_batch() {
                     for (uint32_t k = 0; k < 5u; ++k) {
                         psm.cols.push_back(static_cast<uint32_t>(rng()) % NSP);
                         psm.j_exp.push_back(static_cast<uint8_t>(rng() % 3u));
-                        psm.vals.push_back((rng() & 1u) ? 1 : -1);
+                        psm.vals.push_back((k == 0 && (r & 7u) == 0u) ? 3 : ((rng() & 1u) ? 1 : -1));
                     }
                     for (uint32_t s = 0; s < NSM; ++s) {
                         sm_sq.data[static_cast<size_t>(r) * NSM + s] =
-                            f192.from_mont(rand_elem_mont_n(f192, rng));
+                            (r == 1u && s == 1u) ? U192::zero() : f192.from_mont(rand_elem_mont_n(f192, rng));
                     }
                 }
                 psm.row_ptr.push_back(static_cast<uint32_t>(psm.cols.size()));
@@ -823,6 +840,22 @@ static void test_u192_u384_phi6_and_batch() {
             spmv_phi6_2bucket_sm(f192, psm, sm_mont, m_mont, xfull.data(), y2_sm.data());
             spmv_phi6_branchless_sm(f192, psm_bkt, sm_mont, m_mont, xfull.data(), y4_sm.data());
             for (uint32_t i = 0; i < np; ++i) CHECK(y2_sm[i].eq(y4_sm[i]), "2b+SM == 4b+SM");
+            // Batched W=4 AoS branchless Phi_6+3SM parity vs 4 independent scalar calls
+            std::vector<U192> x4(static_cast<size_t>(np) * 4u), y4b(static_cast<size_t>(np) * 4u);
+            for (size_t i = 0; i < x4.size(); ++i) x4[i] = rand_elem_mont_n(f192, rng);
+            spmv_phi6_branchless_batch_sm<3, 4u>(f192, psm_bkt, &sm_mont, m_mont, x4.data(), y4b.data());
+            for (uint32_t w = 0; w < 4u; ++w) {
+                std::vector<U192> xw(np), yw(np);
+                for (uint32_t c = 0; c < np; ++c) xw[c] = x4[static_cast<size_t>(c) * 4u + w];
+                spmv_phi6_branchless_sm(f192, psm_bkt, sm_mont, m_mont, xw.data(), yw.data());
+                for (uint32_t r = 0; r < np; ++r) {
+                    CHECK(y4b[static_cast<size_t>(r) * 4u + w].eq(yw[r]), "batched W=4 Phi_6+3SM parity");
+                }
+            }
+            DenseSmMatrix<3> sm_bad; sm_bad.nrows = np + 1u; sm_bad.nsm = 0u; sm_bad.mod = mnt_r;
+            CHECK(throws_exception([&] {
+                spmv_phi6_branchless_batch_sm<3, 4u>(f192, psm_bkt, &sm_bad, m_mont, x4.data(), y4b.data());
+            }), "batch_sm rejects mismatched nrows even with nsm==0");
             bool ok_sm = wiedemann_solve_gfr_n(
                 f192, np,
                 [&](const U192* ix, U192* oy) {
