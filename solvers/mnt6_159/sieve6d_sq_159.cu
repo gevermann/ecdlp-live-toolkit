@@ -60,7 +60,6 @@ __global__ void sieve6d_sq_159_kernel(
 
     __shared__ u32 sg[M159_MAX_L0];
     __shared__ u32 sf[M159_MAX_L0];
-    __shared__ u32 any_hit;
 
     u32 ell_g[M159_MAX_G], s1_g[M159_MAX_G], idx_g[M159_MAX_G], lg_g[M159_MAX_G];
     u32 ng = 0u;
@@ -85,9 +84,9 @@ __global__ void sieve6d_sq_159_kernel(
     }
 
     const u32 L0 = static_cast<u32>(P.L0);
+    int c1_last_f = c1_start;
     for (int c1 = c1_start; c1 < P.H1; ++c1) {
         for (u32 pos = tid; pos < L0; pos += 256u) sg[pos] = 0u;
-        if (tid == 0u) any_hit = 0u;
         __syncthreads();
 
         for (u32 m = 0u; m < ng; ++m) {
@@ -99,32 +98,39 @@ __global__ void sieve6d_sq_159_kernel(
         }
         __syncthreads();
 
+        // Warp/block ballot replaces per-element atomicExch + extra __syncthreads() barrier.
+        int local_hit = 0;
         for (u32 pos = tid; pos < L0; pos += 256u) {
-            if (sg[pos] >= P.thresh_g) atomicExch(&any_hit, 1u);
-        }
-        __syncthreads();
-
-        const bool hit = (any_hit != 0u);
-        if (P.eff_pf > 0u) {
-            if (hit) {
-                for (u32 pos = tid; pos < L0; pos += 256u) sf[pos] = 0u;
-                __syncthreads();
-                for (u32 m = 0u; m < nf; ++m) {
-                    const u32 ell = ell_f[m], idx = idx_f[m], lg = lg_f[m];
-                    for (u32 pos = idx; pos < L0; pos += ell) atomicAdd(&sf[pos], lg);
-                    u32 nr = idx + s1_f[m];
-                    if (nr >= ell) nr -= ell;
-                    idx_f[m] = nr;
-                }
-                __syncthreads();
-            } else {
-                for (u32 m = 0u; m < nf; ++m) {
-                    const u32 ell = ell_f[m];
-                    u32 nr = idx_f[m] + s1_f[m];
-                    if (nr >= ell) nr -= ell;
-                    idx_f[m] = nr;
-                }
+            if (sg[pos] >= P.thresh_g) {
+                local_hit = 1;
+                break;
             }
+        }
+        const bool hit = (__syncthreads_or(local_hit) != 0);
+
+        // Lazy f-side stepping: skip touching idx_f entirely on non-hitting c1 lines.
+        if (P.eff_pf > 0u && hit) {
+            for (u32 pos = tid; pos < L0; pos += 256u) sf[pos] = 0u;
+            __syncthreads();
+            const u32 delta_f = static_cast<u32>(c1) - static_cast<u32>(c1_last_f);
+            for (u32 m = 0u; m < nf; ++m) {
+                const u32 ell = ell_f[m];
+                u32 idx = idx_f[m];
+                if (delta_f == 1u) {
+                    idx += s1_f[m];
+                    if (idx >= ell) idx -= ell;
+                } else if (delta_f > 1u) {
+                    idx = static_cast<u32>(
+                        (static_cast<uint64_t>(idx) +
+                         static_cast<uint64_t>(delta_f) * static_cast<uint64_t>(s1_f[m])) %
+                        static_cast<uint64_t>(ell));
+                }
+                const u32 lg = lg_f[m];
+                for (u32 pos = idx; pos < L0; pos += ell) atomicAdd(&sf[pos], lg);
+                idx_f[m] = idx;
+            }
+            c1_last_f = c1;
+            __syncthreads();
         }
 
         if (hit) {

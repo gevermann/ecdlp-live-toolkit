@@ -39,6 +39,11 @@ Every pair is verified to share an exact common root `m ∈ F_{p^2} \ F_p` (`f_0
 | `14` | `[32M, 32.01M)` | `16M / 8M` | `34 / 32` | `102 / 127` | `3.0 / 3.8` | `271` | `2.82` | `3,051,133` | `765` | `0.44` |
 | `14` | `[32M, 32.01M)` | `16M / 8M` | `34 / 32` | `102 / 160` | `3.0 / 4.5` | `271` | `2.82` | `3,051,133` | `765` | `0.45` |
 | `14` | `[32M, 32.01M)` | `16M / 8M` | `34 / 32` | `127 / 108` | `3.8 / 3.4` | `271` | **`6.78`** | `45,858,766` | **`1,838`** | `1.78` |
+| **`15`** | **`[64M, 64.002M)`** | **`32M / 16M`** | **`35 / 33`** | **`94 / 112`** | **`2.8 / 3.4`** | **`54`** | **`11.02`** | **`1,319,484`** | **`595`** | **`0.30`** |
+| `15` | `[64M, 64.002M)` | `32M / 16M` | `35 / 33` | `98 / 112` | `2.9 / 3.4` | `54` | `13.74` | `2,060,776` | `742` | **`0.30`** |
+| `15` | `[64M, 64.002M)` | `32M / 16M` | `35 / 33` | `102 / 112` | `3.0 / 3.4` | `54` | `14.67` | `3,196,582` | `792` | `0.39` |
+
+*Note on `I=15`:* `mfb0=94, lambda0=2.8` hit **`0.30 core-s/rel`** (`1,117.5M pts/s`, `fill=36%`, `cofac=33%`, `tier1=13%`, `tier2=6%`, `resieve=6%`, `transform=4%`, `scan=1%`) — **`1.27×` faster** than `I=14` (`0.38`) and **`82.3×` faster** than `StdJL(4,3)` at `I=12` (`24.68`). Because `lpb=35/33` increases the factor base and resulting LA matrix size vs `lpb=34/32`, choosing `I=14` vs `I=15` for a full solve should balance sieve savings against LA cost (and duplicate/yield rate across the full `q` range).
 
 *Heavy-side (`side 0 = Y`) `mfb0 / lambda0` Pareto sweep (`I=14`, `q=[32M, 32.002M)`, `58` sqs, `4,811.5M` pts, `lim=16M/8M`, `lpb=34/32`, `mfb1=108, lambda1=3.4`, `--profile`):*
 

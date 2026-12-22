@@ -776,6 +776,93 @@ inline void spmv_phi6_branchless_sm(const MontCtxN<N>& f, const Phi6BucketCsr& m
     }
 }
 
+// Batched W-lane AoS branchless 4-bucket Phi_6 + fused dense SM SpMV:
+//   Reuses each 4-byte column index load across W independent Krylov lanes
+//   (splitwidth=1 block layout: x[col * W + w], y[row * W + w]).
+template <size_t N, uint32_t W>
+inline void spmv_phi6_branchless_batch_sm(const MontCtxN<N>& f, const Phi6BucketCsr& m,
+                                          const DenseSmMatrix<N>* sm_mont,
+                                          const UIntN<N>& m_mont,
+                                          const UIntN<N>* x, UIntN<N>* y) {
+    static_assert(W >= 1u, "spmv_phi6_branchless_batch_sm requires W >= 1");
+    using Uint = UIntN<N>;
+    const size_t expected_rp = static_cast<size_t>(m.nrows) + 1u;
+    for (int b = 0; b < 4; ++b) {
+        if (m.row_ptr[b].size() != expected_rp) {
+            throw std::invalid_argument("spmv_phi6_branchless_batch_sm: bucket row_ptr size mismatch");
+        }
+    }
+    if (m.ov_row_ptr.size() != expected_rp ||
+        m.ov_j_exp.size() != m.ov_cols.size() ||
+        m.ov_vals.size() != m.ov_cols.size()) {
+        throw std::invalid_argument("spmv_phi6_branchless_batch_sm: overflow array size mismatch");
+    }
+    const uint32_t nsm = sm_mont ? sm_mont->nsm : 0u;
+    if (sm_mont && sm_mont->nrows != m.nrows) {
+        throw std::invalid_argument("spmv_phi6_branchless_batch_sm: nrows mismatch");
+    }
+    if (nsm > 0u) {
+        if (!sm_mont->mod.eq(f.mod)) {
+            throw std::invalid_argument("spmv_phi6_branchless_batch_sm: modulus mismatch");
+        }
+        if (sm_mont->data.size() != static_cast<size_t>(sm_mont->nrows) * static_cast<size_t>(nsm)) {
+            throw std::invalid_argument("spmv_phi6_branchless_batch_sm: data size mismatch");
+        }
+    }
+    for (uint32_t r = 0; r < m.nrows; ++r) {
+        Uint a0p[W], a0n[W], a1p[W], a1n[W];
+        for (uint32_t w = 0; w < W; ++w) {
+            a0p[w] = Uint::zero(); a0n[w] = Uint::zero();
+            a1p[w] = Uint::zero(); a1n[w] = Uint::zero();
+        }
+        for (uint32_t q = m.row_ptr[0][r]; q < m.row_ptr[0][r + 1]; ++q) {
+            const Uint* xc = x + static_cast<size_t>(m.cols[0][q]) * W;
+            for (uint32_t w = 0; w < W; ++w) a0p[w] = f.add(a0p[w], xc[w]);
+        }
+        for (uint32_t q = m.row_ptr[1][r]; q < m.row_ptr[1][r + 1]; ++q) {
+            const Uint* xc = x + static_cast<size_t>(m.cols[1][q]) * W;
+            for (uint32_t w = 0; w < W; ++w) a0n[w] = f.add(a0n[w], xc[w]);
+        }
+        for (uint32_t q = m.row_ptr[2][r]; q < m.row_ptr[2][r + 1]; ++q) {
+            const Uint* xc = x + static_cast<size_t>(m.cols[2][q]) * W;
+            for (uint32_t w = 0; w < W; ++w) a1p[w] = f.add(a1p[w], xc[w]);
+        }
+        for (uint32_t q = m.row_ptr[3][r]; q < m.row_ptr[3][r + 1]; ++q) {
+            const Uint* xc = x + static_cast<size_t>(m.cols[3][q]) * W;
+            for (uint32_t w = 0; w < W; ++w) a1n[w] = f.add(a1n[w], xc[w]);
+        }
+        Uint a0[W], a1[W];
+        for (uint32_t w = 0; w < W; ++w) {
+            a0[w] = f.sub(a0p[w], a0n[w]);
+            a1[w] = f.sub(a1p[w], a1n[w]);
+        }
+        for (uint32_t q = m.ov_row_ptr[r]; q < m.ov_row_ptr[r + 1]; ++q) {
+            int8_t k0 = 0, k1 = 0;
+            phi6_c0c1(m.ov_j_exp[q], k0, k1);
+            const int32_t v = m.ov_vals[q];
+            const Uint* xc = x + static_cast<size_t>(m.ov_cols[q]) * W;
+            for (uint32_t w = 0; w < W; ++w) {
+                a0[w] = mac_signed_i32(f, a0[w], k0, v, xc[w]);
+                a1[w] = mac_signed_i32(f, a1[w], k1, v, xc[w]);
+            }
+        }
+        Uint* yr = y + static_cast<size_t>(r) * W;
+        for (uint32_t w = 0; w < W; ++w) {
+            yr[w] = a1[w].is_zero() ? a0[w] : f.add(a0[w], f.mul(m_mont, a1[w]));
+        }
+        if (nsm > 0u) {
+            const Uint* x_sm = x + static_cast<size_t>(m.ncols) * W;
+            const size_t base = static_cast<size_t>(r) * nsm;
+            for (uint32_t s = 0u; s < nsm; ++s) {
+                const Uint& sv = sm_mont->data[base + s];
+                if (sv.is_zero()) continue;
+                const Uint* xs = x_sm + static_cast<size_t>(s) * W;
+                for (uint32_t w = 0; w < W; ++w) yr[w] = f.add(yr[w], f.mul(sv, xs[w]));
+            }
+        }
+    }
+}
+
 // Generic N-limb Berlekamp-Massey over GF(r) (values in Montgomery form).
 template <size_t N>
 inline std::vector<UIntN<N>> berlekamp_massey_gfr_n(const MontCtxN<N>& f,

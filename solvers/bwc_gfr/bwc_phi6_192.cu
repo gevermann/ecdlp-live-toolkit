@@ -108,9 +108,11 @@ struct DevicePhi6Bucket {
             m.ov_vals.size() != m.ov_cols.size()) {
             throw std::invalid_argument("DevicePhi6Bucket::upload: overflow array size mismatch");
         }
+        if (sm_mont && sm_mont->nrows != m.nrows) {
+            throw std::invalid_argument("DevicePhi6Bucket::upload: SM nrows mismatch");
+        }
         if (sm_mont && sm_mont->nsm > 0u) {
-            if (sm_mont->nrows != m.nrows ||
-                sm_mont->data.size() != static_cast<size_t>(sm_mont->nrows) * static_cast<size_t>(sm_mont->nsm)) {
+            if (sm_mont->data.size() != static_cast<size_t>(sm_mont->nrows) * static_cast<size_t>(sm_mont->nsm)) {
                 throw std::invalid_argument("DevicePhi6Bucket::upload: SM matrix size mismatch");
             }
         }
@@ -216,6 +218,156 @@ __global__ void k_spmv_phi6_branchless_192(
     y[r] = acc;
 }
 
+__device__ __forceinline__ U192 warp_reduce_u192(const MontCtx192& f, U192 acc) {
+    for (int off = 16; off > 0; off >>= 1) {
+        U192 o;
+        o.w[0] = __shfl_down_sync(0xffffffffu, acc.w[0], off);
+        o.w[1] = __shfl_down_sync(0xffffffffu, acc.w[1], off);
+        o.w[2] = __shfl_down_sync(0xffffffffu, acc.w[2], off);
+        acc = f.add(acc, o);
+    }
+    return acc;
+}
+
+// 1 warp (32 lanes) per row: coalesces skewed/dense power-law rows without thread divergence.
+__global__ void k_spmv_phi6_branchless_warp_192(
+    MontCtx192 f,
+    U192 m_mont,
+    uint32_t nrows,
+    uint32_t ncols,
+    uint32_t nsm,
+    const uint32_t* __restrict__ rp0, const uint32_t* __restrict__ c0,
+    const uint32_t* __restrict__ rp1, const uint32_t* __restrict__ c1,
+    const uint32_t* __restrict__ rp2, const uint32_t* __restrict__ c2,
+    const uint32_t* __restrict__ rp3, const uint32_t* __restrict__ c3,
+    const uint32_t* __restrict__ ov_rp,
+    const uint32_t* __restrict__ ov_cols,
+    const uint8_t* __restrict__ ov_j,
+    const int32_t* __restrict__ ov_vals,
+    const U192* __restrict__ sm_mont,
+    const U192* __restrict__ x,
+    U192* __restrict__ y)
+{
+    const uint32_t global_warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const uint32_t lane = threadIdx.x & 31u;
+    if (global_warp >= nrows) return;
+    const uint32_t r = global_warp;
+
+    U192 a0p = U192::zero(), a0n = U192::zero();
+    U192 a1p = U192::zero(), a1n = U192::zero();
+    for (uint64_t q = static_cast<uint64_t>(rp0[r]) + lane; q < rp0[r + 1]; q += 32u) a0p = f.add(a0p, x[c0[q]]);
+    for (uint64_t q = static_cast<uint64_t>(rp1[r]) + lane; q < rp1[r + 1]; q += 32u) a0n = f.add(a0n, x[c1[q]]);
+    for (uint64_t q = static_cast<uint64_t>(rp2[r]) + lane; q < rp2[r + 1]; q += 32u) a1p = f.add(a1p, x[c2[q]]);
+    for (uint64_t q = static_cast<uint64_t>(rp3[r]) + lane; q < rp3[r + 1]; q += 32u) a1n = f.add(a1n, x[c3[q]]);
+
+    U192 a0 = f.sub(a0p, a0n);
+    U192 a1 = f.sub(a1p, a1n);
+    for (uint64_t q = static_cast<uint64_t>(ov_rp[r]) + lane; q < ov_rp[r + 1]; q += 32u) {
+        int8_t k0 = 0, k1 = 0;
+        phi6_c0c1(ov_j[q], k0, k1);
+        const int32_t v = ov_vals[q];
+        const U192 xj = x[ov_cols[q]];
+        a0 = mac_signed_i32(f, a0, k0, v, xj);
+        a1 = mac_signed_i32(f, a1, k1, v, xj);
+    }
+
+    a0 = warp_reduce_u192(f, a0);
+    a1 = warp_reduce_u192(f, a1);
+    if (lane == 0u) {
+        U192 acc = a1.is_zero() ? a0 : f.add(a0, f.mul(m_mont, a1));
+        if (nsm > 0u && sm_mont != nullptr) {
+            const U192* x_sm = x + ncols;
+            const size_t base = static_cast<size_t>(r) * nsm;
+            for (uint32_t s = 0u; s < nsm; ++s) {
+                const U192 sv = sm_mont[base + s];
+                if (!sv.is_zero()) acc = f.add(acc, f.mul(sv, x_sm[s]));
+            }
+        }
+        y[r] = acc;
+    }
+}
+
+// Batched W=4 AoS kernel (1 thread per row): reuses each 4-byte col index across 4 Krylov lanes.
+static constexpr uint32_t BATCH_W = 4u;
+__global__ void k_spmv_phi6_branchless_batch4_192(
+    MontCtx192 f,
+    U192 m_mont,
+    uint32_t nrows,
+    uint32_t ncols,
+    uint32_t nsm,
+    const uint32_t* __restrict__ rp0, const uint32_t* __restrict__ c0,
+    const uint32_t* __restrict__ rp1, const uint32_t* __restrict__ c1,
+    const uint32_t* __restrict__ rp2, const uint32_t* __restrict__ c2,
+    const uint32_t* __restrict__ rp3, const uint32_t* __restrict__ c3,
+    const uint32_t* __restrict__ ov_rp,
+    const uint32_t* __restrict__ ov_cols,
+    const uint8_t* __restrict__ ov_j,
+    const int32_t* __restrict__ ov_vals,
+    const U192* __restrict__ sm_mont,
+    const U192* __restrict__ x,
+    U192* __restrict__ y)
+{
+    const uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= nrows) return;
+
+    // Accumulate directly into 2 arrays (48 regs instead of 96) and write yr[w] once.
+    U192 a0[BATCH_W], a1[BATCH_W];
+    #pragma unroll
+    for (uint32_t w = 0u; w < BATCH_W; ++w) {
+        a0[w] = U192::zero();
+        a1[w] = U192::zero();
+    }
+    for (uint32_t q = rp0[r]; q < rp0[r + 1]; ++q) {
+        const U192* xc = x + static_cast<size_t>(c0[q]) * BATCH_W;
+        #pragma unroll
+        for (uint32_t w = 0u; w < BATCH_W; ++w) a0[w] = f.add(a0[w], xc[w]);
+    }
+    for (uint32_t q = rp1[r]; q < rp1[r + 1]; ++q) {
+        const U192* xc = x + static_cast<size_t>(c1[q]) * BATCH_W;
+        #pragma unroll
+        for (uint32_t w = 0u; w < BATCH_W; ++w) a0[w] = f.sub(a0[w], xc[w]);
+    }
+    for (uint32_t q = rp2[r]; q < rp2[r + 1]; ++q) {
+        const U192* xc = x + static_cast<size_t>(c2[q]) * BATCH_W;
+        #pragma unroll
+        for (uint32_t w = 0u; w < BATCH_W; ++w) a1[w] = f.add(a1[w], xc[w]);
+    }
+    for (uint32_t q = rp3[r]; q < rp3[r + 1]; ++q) {
+        const U192* xc = x + static_cast<size_t>(c3[q]) * BATCH_W;
+        #pragma unroll
+        for (uint32_t w = 0u; w < BATCH_W; ++w) a1[w] = f.sub(a1[w], xc[w]);
+    }
+    for (uint32_t q = ov_rp[r]; q < ov_rp[r + 1]; ++q) {
+        int8_t k0 = 0, k1 = 0;
+        phi6_c0c1(ov_j[q], k0, k1);
+        const int32_t v = ov_vals[q];
+        const U192* xc = x + static_cast<size_t>(ov_cols[q]) * BATCH_W;
+        #pragma unroll
+        for (uint32_t w = 0u; w < BATCH_W; ++w) {
+            a0[w] = mac_signed_i32(f, a0[w], k0, v, xc[w]);
+            a1[w] = mac_signed_i32(f, a1[w], k1, v, xc[w]);
+        }
+    }
+    #pragma unroll
+    for (uint32_t w = 0u; w < BATCH_W; ++w) {
+        if (!a1[w].is_zero()) a0[w] = f.add(a0[w], f.mul(m_mont, a1[w]));
+    }
+    if (nsm > 0u && sm_mont != nullptr) {
+        const U192* x_sm = x + static_cast<size_t>(ncols) * BATCH_W;
+        const size_t base = static_cast<size_t>(r) * nsm;
+        for (uint32_t s = 0u; s < nsm; ++s) {
+            const U192 sv = sm_mont[base + s];
+            if (sv.is_zero()) continue;
+            const U192* xs = x_sm + static_cast<size_t>(s) * BATCH_W;
+            #pragma unroll
+            for (uint32_t w = 0u; w < BATCH_W; ++w) a0[w] = f.add(a0[w], f.mul(sv, xs[w]));
+        }
+    }
+    U192* yr = y + static_cast<size_t>(r) * BATCH_W;
+    #pragma unroll
+    for (uint32_t w = 0u; w < BATCH_W; ++w) yr[w] = a0[w];
+}
+
 __global__ void k_dot_partial_192(
     MontCtx192 f, const U192* __restrict__ u, const U192* __restrict__ v,
     uint32_t n, U192* __restrict__ partials)
@@ -281,6 +433,35 @@ static void launch_spmv(const MontCtx192& f, const U192& m_mont,
         dm.d_sm_mont, d_x, d_y);
 }
 
+static void launch_spmv_warp(const MontCtx192& f, const U192& m_mont,
+                             const DevicePhi6Bucket& dm, const U192* d_x, U192* d_y) {
+    if (dm.nrows == 0u) return;
+    static constexpr uint32_t WARPS_PER_BLOCK = BLOCK_SIZE / 32u; // 8
+    const uint32_t grid = 1u + (dm.nrows - 1u) / WARPS_PER_BLOCK;
+    k_spmv_phi6_branchless_warp_192<<<grid, BLOCK_SIZE>>>(
+        f, m_mont, dm.nrows, dm.ncols, dm.nsm,
+        dm.d_row_ptr[0], dm.d_cols[0],
+        dm.d_row_ptr[1], dm.d_cols[1],
+        dm.d_row_ptr[2], dm.d_cols[2],
+        dm.d_row_ptr[3], dm.d_cols[3],
+        dm.d_ov_row_ptr, dm.d_ov_cols, dm.d_ov_j_exp, dm.d_ov_vals,
+        dm.d_sm_mont, d_x, d_y);
+}
+
+static void launch_spmv_batch4(const MontCtx192& f, const U192& m_mont,
+                               const DevicePhi6Bucket& dm, const U192* d_x, U192* d_y) {
+    if (dm.nrows == 0u) return;
+    const uint32_t grid = 1u + (dm.nrows - 1u) / BLOCK_SIZE;
+    k_spmv_phi6_branchless_batch4_192<<<grid, BLOCK_SIZE>>>(
+        f, m_mont, dm.nrows, dm.ncols, dm.nsm,
+        dm.d_row_ptr[0], dm.d_cols[0],
+        dm.d_row_ptr[1], dm.d_cols[1],
+        dm.d_row_ptr[2], dm.d_cols[2],
+        dm.d_row_ptr[3], dm.d_cols[3],
+        dm.d_ov_row_ptr, dm.d_ov_cols, dm.d_ov_j_exp, dm.d_ov_vals,
+        dm.d_sm_mont, d_x, d_y);
+}
+
 static uint32_t parse_pos_u32(const char* s, const char* name) {
     std::string tok(s ? s : "");
     uint64_t v = Phi6CsrMatrix::parse_u64_strict_(tok, name, "bwc_phi6_192");
@@ -297,8 +478,8 @@ static int cmd_selftest() {
     const U192 m_mont = f.to_mont(mnt_m);
     std::mt19937_64 rng(0x1596DULL);
 
-    // Build singular square [Phi_6 (61 cols) | 3 dense SM cols] (64x64) over mnt6-159 R
-    constexpr uint32_t N = 64u, NSM = 3u, NSPARSE = N - NSM;
+    // Build singular square [Phi_6 (60 cols) | 3 dense SM cols] (63x63, non-multiple of 8 warps) over mnt6-159 R
+    constexpr uint32_t N = 63u, NSM = 3u, NSPARSE = N - NSM;
     Phi6CsrMatrix phi;
     phi.nrows = N; phi.ncols = NSPARSE; phi.row_ptr.push_back(0u);
     DenseSmMatrix<3> sm;
@@ -344,7 +525,36 @@ static int cmd_selftest() {
     CUDA_CHECK(cudaMemcpy(hy_gpu.data(), d_y.ptr, N * sizeof(U192), cudaMemcpyDeviceToHost));
     for (uint32_t i = 0; i < N; ++i) {
         if (!hy_cpu[i].eq(hy_gpu[i])) {
-            fprintf(stderr, "FAIL: GPU != CPU Phi_6+SM mismatch at row %u\n", i);
+            fprintf(stderr, "FAIL: GPU scalar != CPU Phi_6+SM mismatch at row %u\n", i);
+            return 1;
+        }
+    }
+
+    // Verify warp-per-row kernel parity against CPU reference
+    CUDA_CHECK(cudaMemset(d_y.ptr, 0, N * sizeof(U192)));
+    launch_spmv_warp(f, m_mont, dm, d_x.ptr, d_y.ptr);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpy(hy_gpu.data(), d_y.ptr, N * sizeof(U192), cudaMemcpyDeviceToHost));
+    for (uint32_t i = 0; i < N; ++i) {
+        if (!hy_cpu[i].eq(hy_gpu[i])) {
+            fprintf(stderr, "FAIL: GPU warp != CPU Phi_6+SM mismatch at row %u\n", i);
+            return 1;
+        }
+    }
+
+    // Verify batched W=4 AoS kernel parity against CPU reference
+    const size_t x4_len = static_cast<size_t>(N) * BATCH_W;
+    CudaBuf<U192> d_x4(x4_len), d_y4(x4_len);
+    std::vector<U192> hx4(x4_len), hy4_cpu(x4_len), hy4_gpu(x4_len);
+    for (size_t i = 0; i < x4_len; ++i) hx4[i] = rand_elem_mont_n(f, rng);
+    spmv_phi6_branchless_batch_sm<3, BATCH_W>(f, bkt, &sm_mont, m_mont, hx4.data(), hy4_cpu.data());
+    CUDA_CHECK(cudaMemcpy(d_x4.ptr, hx4.data(), x4_len * sizeof(U192), cudaMemcpyHostToDevice));
+    launch_spmv_batch4(f, m_mont, dm, d_x4.ptr, d_y4.ptr);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpy(hy4_gpu.data(), d_y4.ptr, x4_len * sizeof(U192), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < x4_len; ++i) {
+        if (!hy4_cpu[i].eq(hy4_gpu[i])) {
+            fprintf(stderr, "FAIL: GPU batch4 != CPU Phi_6+SM mismatch at idx %zu\n", i);
             return 1;
         }
     }
@@ -377,7 +587,7 @@ static int cmd_selftest() {
             return 1;
         }
     }
-    printf("[PASS] bwc_phi6_192 GPU selftest: 64x(61+3SM) exact parity + Wiedemann nullspace mod mnt6-159 R\n");
+    printf("[PASS] bwc_phi6_192 GPU selftest: 63x(60+3SM) scalar/warp/batch4 exact parity + Wiedemann nullspace mod mnt6-159 R\n");
     return 0;
 }
 
@@ -442,8 +652,70 @@ static int cmd_bench(uint32_t n, uint32_t deg, uint32_t iters) {
     CUDA_CHECK(cudaDeviceSynchronize());
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     double gnz = (static_cast<double>(phi.nnz()) * iters) / sec / 1e9;
-    printf("[bench] bwc_phi6_192 GPU (n=%u, deg=%u, nnz=%zu, +3SM, iters=%u): %.4fs -> %.3f Gnz/s\n",
+    printf("[bench] bwc_phi6_192 GPU scalar krylov (n=%u, deg=%u, nnz=%zu, +3SM, iters=%u): %.4fs -> %.3f Gnz/s\n",
            n, deg, phi.nnz(), iters, sec, gnz);
+
+    // Warp-per-row benchmark (full Krylov step)
+    CUDA_CHECK(cudaMemcpy(d_x.ptr, hx.data(), xlen * sizeof(U192), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_y.ptr, 0, xlen * sizeof(U192)));
+    px = d_x.ptr; py = d_y.ptr;
+    launch_spmv_warp(f, m_mont, dm, px, py);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto tw0 = std::chrono::steady_clock::now();
+    for (uint32_t k = 0u; k < iters; ++k) {
+        launch_spmv_warp(f, m_mont, dm, px, py);
+        k_dot_partial_192<<<dot_blocks, BLOCK_SIZE>>>(f, d_u.ptr, py, n, d_partials.ptr);
+        k_dot_finalize_192<<<1, 1>>>(f, d_partials.ptr, dot_blocks, d_seq.ptr, k);
+        std::swap(px, py);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    double sec_w = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
+    printf("[bench] bwc_phi6_192 GPU warp   krylov (n=%u, deg=%u, nnz=%zu, +3SM, iters=%u): %.4fs -> %.3f Gnz/s\n",
+           n, deg, phi.nnz(), iters, sec_w, (static_cast<double>(phi.nnz()) * iters) / sec_w / 1e9);
+
+    // SpMV-only apples-to-apples comparison: warp vs batch4
+    CUDA_CHECK(cudaMemcpy(d_x.ptr, hx.data(), xlen * sizeof(U192), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_y.ptr, 0, xlen * sizeof(U192)));
+    px = d_x.ptr; py = d_y.ptr;
+    launch_spmv_warp(f, m_mont, dm, px, py);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto tws0 = std::chrono::steady_clock::now();
+    for (uint32_t k = 0u; k < iters; ++k) {
+        launch_spmv_warp(f, m_mont, dm, px, py);
+        std::swap(px, py);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    double sec_ws = std::chrono::duration<double>(std::chrono::steady_clock::now() - tws0).count();
+    printf("[bench] bwc_phi6_192 GPU warp   spmv   (n=%u, deg=%u, nnz=%zu, +3SM, iters=%u): %.4fs -> %.3f Gnz/s\n",
+           n, deg, phi.nnz(), iters, sec_ws, (static_cast<double>(phi.nnz()) * iters) / sec_ws / 1e9);
+
+    // Batched W=4 AoS SpMV-only benchmark (effective Gnz/s = W * nnz * iters / sec)
+    const size_t x4_len = xlen * BATCH_W;
+    CudaBuf<U192> d_x4(x4_len), d_y4(x4_len);
+    std::vector<U192> hx4(x4_len);
+    for (size_t i = 0; i < x4_len; ++i) hx4[i] = rand_elem_mont_n(f, rng);
+    CUDA_CHECK(cudaMemcpy(d_x4.ptr, hx4.data(), x4_len * sizeof(U192), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_y4.ptr, 0, x4_len * sizeof(U192)));
+    U192* p4x = d_x4.ptr;
+    U192* p4y = d_y4.ptr;
+    launch_spmv_batch4(f, m_mont, dm, p4x, p4y);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    auto tb0 = std::chrono::steady_clock::now();
+    for (uint32_t k = 0u; k < iters; ++k) {
+        launch_spmv_batch4(f, m_mont, dm, p4x, p4y);
+        std::swap(p4x, p4y);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    double sec_b4 = std::chrono::duration<double>(std::chrono::steady_clock::now() - tb0).count();
+    printf("[bench] bwc_phi6_192 GPU batch4 spmv   (n=%u, deg=%u, W=%u, eff_nnz=%zu, +3SM, iters=%u): %.4fs -> %.3f eff-Gnz/s\n",
+           n, deg, BATCH_W, phi.nnz() * BATCH_W, iters, sec_b4,
+           (static_cast<double>(phi.nnz()) * BATCH_W * iters) / sec_b4 / 1e9);
     return 0;
 }
 
