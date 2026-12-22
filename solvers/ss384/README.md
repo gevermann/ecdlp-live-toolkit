@@ -82,6 +82,20 @@ Every pair is verified to share an exact common root `m ∈ F_{p^2} \ F_p` (`f_0
 - Measured `q`-range yield decay at `I=16, mfb0=98`: `66.25 rel/sq` (`q=128M`) → `57.21` (`q=256M`) → `48.41` (`q=512M`).
 - *Tradeoff (`I=15` vs `I=16`):* `I=16` (`lpb=36/34`) cuts GPU sieve time by `~21%` vs `I=15` (`lpb=35/33`) at matching `mfb0=98`, but doubles the upper prime-bound space (`2×` larger factor base, raising purge/merge and `U384` LA matrix dimension). Choose `I=15` vs `I=16` after measuring actual active-column count post-filtering (and note `las_gpu` handles `mfb0=98 <= 127b` without needing `u192` GPU cofactorization).
 
+## Measured Relation Sample & `0.502` Special-Q Density (`las_gpu` v4, `autom2-neg`, RTX 5090)
+
+Exact `C_2`-folded `(side, p, min(r, p-r))` ideal-orbit analysis across `60,938` collected relations:
+
+| Config | `q` range | `sqs` | Raw rels | `rel / sq` | Rate | `dups` | Unique `C_2` ideals (`s0 / s1`) | Avg ideals/rel | Singletons |
+|---|---|---:|---:|---:|---:|---:|---|---:|---:|
+| `I=14 (34/32)` | `[32M, 32.35M)` | `10,159` | `23,975` | `2.36` | `239.3 rel/s` (`7.90 Bpts/s`) | `35` (`0.15%`) | `220,064` (`150k / 70k`) | `20.60` | `85.5%` |
+| **`I=16 (36/34)`** | **`[128M, 128.02M)`** | **`552`** | **`36,963`** | **`66.96`** | **`517.9 rel/s` (`9.52 Bpts/s`)** | **`0` (`0.00%`)** | **`340,325` (`223k / 117k`)** | **`20.53`** | **`89.9%`** |
+
+- **`autom2-neg` special-Q folding (`0.502` sqs/prime):** `[32M, 32.35M)` yielded `10,159` side-0 special-Qs vs `~20,247` primes (`0.502`, NOT `1.0`). Because `I=14` must scan `2×` farther in `q`, **this flips the optimal parameter set from `I=14` to `I=16`**:
+  - `I=14 (34/32)`: reaching `R_uniq=100M` (`2-core ~2.6M`) pushes `q_max` to `4,238M` (`132×` span, just below `2^32`, and past `2^32` at `R_uniq=150M` / `7,305M` or with `20%` dups at `100M` / `5,715M`) at **`233.3 GPU-h`** (optimistic, ignoring late-`q` special-Q singletons).
+  - **`I=16 (36/34)` (`estimate_ss384.py`):** `R_uniq=200M–300M` (`2-core ~2.2M–8.8M`, `q_max=252M–321M`, `2.0×–2.5×` span) totals **`115.7–191.1 GPU-h`** pre-dup/skew (`114.8–177.0h` sieve + `0.9–14.1h` LA at `bwc_u384 = 44.45 eff-Gnz/s`, `merge_shrink=0.35, merge_deg=80`). Across `dup=10%–30%` and `1.5×–3×` skewed-matrix LA overhead, `estimate_ss384.py` spans **`129.8–303.2 GPU-h`** (`~16–38h` on `8× RTX 5090s`; midpoint `dup=20%, 2×` LA is **`147.4–253.6 GPU-h`**).
+- *Caveat:* The 2-core survival curve is Molloy-Reed modeled from the measured top-8-octave hit counts; full-span duplicate rate and post-merge `N_merge` remain to be verified by purging a full `200M+`-relation dataset.
+
 ## Usage
 ```bash
 # Sweep Even(4, 2) candidates (--w0 0.6 ranks 3x^4+6x^2+4 first by heuristic eff;
@@ -93,4 +107,4 @@ python3 solvers/ss384/polyselect_ss384.py --max-a2 8 --even-bound 24 --w0 0.6 \
   --q0 8000000 --q1 8200000 -I 12 --lim0 4000000 --lim1 2000000 --lpb0 32 --lpb1 30 --mfb0 96 --mfb1 90 --verify
 ```
 
-*Note:* `solvers/bwc_gfr/gfr_field_n.hpp` provides `U384` / `MontCtx384` and batched `W=4` Wiedemann verified on SS-384's 382-bit `N`, [`solvers/bwc_gfr/bwc_u384.cu`](../bwc_gfr/bwc_u384.cu) provides the CUDA `U384` signed 2-bucket + 2-SM SpMV kernel (**measured `44.452 eff-Gnz/s` `batch4` at `n=262k, deg=24` on RTX 5090**, compile-gated in `cuda-compile.yml`), [`estimate_ss384.py`](estimate_ss384.py) combines measured `las_gpu` `rel/s` + `q`-decay (`alpha_sq=0.226, alpha_rate=0.185`) integrated dynamically to `q_max` with `bwc_u384` LA projections (at `44.45 eff-Gnz/s`, `I=14 (34/32)` totals **`34.8 / 107.0 / 262.2` GPU-h** for `af = 0.2% / 0.5% / 1.0%` at `raw_mult=25, merge_deg=80`, pending real post-filter `active_frac` and `raw_mult` measurement), and `solvers/cp3_240/cofac_u192.hpp` extends `las_cpu` cofactorization from `127b` up to `191b`. Full solve requires completing the relation collection, dedup/filter (to lock down `active_frac`), and real-matrix `U384` LA run.
+*Note:* `solvers/bwc_gfr/gfr_field_n.hpp` provides `U384` / `MontCtx384` and batched `W=4` Wiedemann verified on SS-384's 382-bit `N`, [`solvers/bwc_gfr/bwc_u384.cu`](../bwc_gfr/bwc_u384.cu) provides the CUDA `U384` signed 2-bucket + 2-SM SpMV kernel (**measured `44.452 eff-Gnz/s` `batch4` at `n=262k, deg=24` on RTX 5090**, compile-gated in `cuda-compile.yml`), [`estimate_ss384.py`](estimate_ss384.py) runs the measured-density 2-core estimator (supports `--dup-frac` and `--la-overhead` sensitivity sweeps), and `solvers/cp3_240/cofac_u192.hpp` extends `las_cpu` cofactorization from `127b` up to `191b`. Full solve requires completing the `I=16` relation collection (`q=[128M, 252M–321M]`), dedup/filter/merge, and real-matrix `U384` LA run.
