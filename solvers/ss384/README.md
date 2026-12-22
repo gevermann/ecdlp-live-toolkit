@@ -35,13 +35,27 @@ Every pair is verified to share an exact common root `m ∈ F_{p^2} \ F_p` (`f_0
 |---:|---|---|---|---:|---|---:|---:|---:|---:|---:|
 | `12` | `[8M, 8.2M)` | `4M / 2M` | `32 / 30` | `96 / 90` | default (`2.85 / 2.90`) | `6,278` | `0.076` | `1,049,674` | `475` | `0.73` |
 | `13` | `[16M, 16.05M)` | `8M / 4M` | `33 / 31` | `99 / 124` | `3.0 / 3.8` | `1,492` | `0.46` | `2,155,606` | `680` | `0.48` |
-| **`14`** | **`[32M, 32.01M)`** | **`16M / 8M`** | **`34 / 32`** | **`102 / 127`** | **`3.0 / 3.8`** | **`271`** | **`2.82`** | **`3,051,133`** | **`765`** | **`0.44`** |
+| **`14`** | **`[32M, 32.01M)`** | **`16M / 8M`** | **`34 / 32`** | **`94 / 108`** | **`2.8 / 3.4`** | **`271`** | **`2.44`** | **`1,203,414`** | **`661`** | **`0.38`** |
+| `14` | `[32M, 32.01M)` | `16M / 8M` | `34 / 32` | `102 / 127` | `3.0 / 3.8` | `271` | `2.82` | `3,051,133` | `765` | `0.44` |
 | `14` | `[32M, 32.01M)` | `16M / 8M` | `34 / 32` | `102 / 160` | `3.0 / 4.5` | `271` | `2.82` | `3,051,133` | `765` | `0.45` |
 | `14` | `[32M, 32.01M)` | `16M / 8M` | `34 / 32` | `127 / 108` | `3.8 / 3.4` | `271` | **`6.78`** | `45,858,766` | **`1,838`** | `1.78` |
 
+*Heavy-side (`side 0 = Y`) `mfb0 / lambda0` Pareto sweep (`I=14`, `q=[32M, 32.002M)`, `58` sqs, `4,811.5M` pts, `lim=16M/8M`, `lpb=34/32`, `mfb1=108, lambda1=3.4`, `--profile`):*
+
+| `mfb0 / lambda0` | Surv | Rels (`rel/sq`) | `cofac` share | `core-s / rel` | `pts/s` |
+|---:|---:|---:|---:|---:|---:|
+| `88 / 2.6` | `134,001` | `87` (`1.50`) | `9%` | `0.64` | `1,044.4M` |
+| **`94 / 2.8`** | **`274,551`** | **`149` (`2.57`)** | **`22%`** | **`0.38`** | **`1,015.3M`** |
+| `98 / 2.9` | `439,570` | `161` (`2.78`) | `32%` | `0.42` | `853.7M` |
+| `102 / 3.0` | `697,297` | `170` (`2.93`) | `45%` | `0.48` | `707.5M` |
+| `106 / 3.1` | `1,027,472` | `172` (`2.97`) | `58%` | `0.61` | `552.4M` |
+| `110 / 3.25` | `1,716,502` | `190` (`3.28`) | `69%` | `0.77` | `396.3M` |
+| `116 / 3.4` | `3,168,323` | `257` (`4.43`) | `82%` | `0.98` | `229.3M` |
+
 *Takeaway for GPU porting & cofactor tuning:*
+- **Optimal CPU point (`mfb0=94, lambda0=2.8`):** On the full `271`-sq window (`1,000.3M pts/s`), **`0.38 core-s/rel`** beats `mfb0=102` (`0.44`) by **`1.16×`** and `StdJL(4,3)` at `I=12` (`24.68`) by **`64.9×`**, with `fill=42%`, `cofac=23%`, `tier1=14%`, `transform=10%`, `tier2=6%`, `resieve=5%`, `scan=1%`.
 - **Light `c` side (`side 1`):** Raising `mfb1` from `127 -> 160` (`lambda1` `3.8 -> 4.5`) recovered `0` extra rels (`765` vs `765`, identical `3,051,133` surv; on `q=[32M, 32.0005M)`, `surv` rose from `19,537` at `mfb1=64` → `78,186` at `90` → `101,809` at `100` → `107,920` at `105` → plateaued at `108,032` from `mfb1=110..160`), because `side 1`'s entire norm is only `~110b` at `I=14`.
-- **Heavy `Y` side (`side 0`):** Raising `mfb0` from `102 -> 127` (`lambda0` `3.0 -> 3.8`) increased yield **`2.40×`** (`2.82 -> 6.78 rel/sq`) but blew up survivors `15.0×` (`3.05M -> 45.86M`), making CPU cofactorization **`4.0×` slower per rel (`0.44 -> 1.78 core-s/rel`)**. An `mfb0=160, lambda0=4.5` run on the same `271` sqs did not finish after `>50 min` and was canceled. So `u192` (`>127b`) cofactorization on `side 0` remains **untested to completion** and is only worth porting to `las_gpu.cu` alongside faster multi-stage cofactor filtering (and `mfb0 ~ 102` wins on CPU throughput today).
+- **Heavy `Y` side (`side 0`):** Raising `mfb0` from `102 -> 127` (`lambda0` `3.0 -> 3.8`) increased yield **`2.40×`** (`2.82 -> 6.78 rel/sq`) but blew up survivors `15.0×` (`3.05M -> 45.86M`), making CPU cofactorization **`4.0×` slower per rel (`0.44 -> 1.78 core-s/rel`)**. An `mfb0=160, lambda0=4.5` run on the same `271` sqs did not finish after `>50 min` and was canceled. So `u192` (`>127b`) cofactorization on `side 0` remains **untested to completion** and is only worth porting to `las_gpu.cu` alongside faster multi-stage cofactor filtering (and `mfb0=94, lambda0=2.8` wins on CPU throughput today).
 
 ## Usage
 ```bash

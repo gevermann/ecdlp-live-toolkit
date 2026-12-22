@@ -312,22 +312,23 @@ struct Phi6CsrMatrix {
     //   # comment lines allowed
     //   nrows ncols nnz
     //   row_len col:j_exp:val ...
-    static uint64_t parse_u64_strict_(const std::string& tok, const char* what) {
-        if (tok.empty()) throw std::runtime_error(std::string("load_phi6_text: empty ") + what);
+    static uint64_t parse_u64_strict_(const std::string& tok, const char* what,
+                                      const char* prefix = "load_phi6_text") {
+        if (tok.empty()) throw std::runtime_error(std::string(prefix) + ": empty " + what);
         for (char c : tok) {
             if (c < '0' || c > '9') {
-                throw std::runtime_error(std::string("load_phi6_text: invalid ") + what);
+                throw std::runtime_error(std::string(prefix) + ": invalid " + what);
             }
         }
         try {
             size_t pos = 0;
             unsigned long long v = std::stoull(tok, &pos, 10);
             if (pos != tok.size()) {
-                throw std::runtime_error(std::string("load_phi6_text: out-of-range ") + what);
+                throw std::runtime_error(std::string(prefix) + ": out-of-range " + what);
             }
             return static_cast<uint64_t>(v);
         } catch (const std::out_of_range&) {
-            throw std::runtime_error(std::string("load_phi6_text: out-of-range ") + what);
+            throw std::runtime_error(std::string(prefix) + ": out-of-range " + what);
         }
     }
 
@@ -468,6 +469,17 @@ struct Phi6CsrMatrix {
     }
 };
 
+BWC_HD void phi6_c0c1(uint8_t j, int8_t& c0, int8_t& c1) {
+    switch (j % 6u) {
+        case 0: c0 =  1; c1 =  0; break;
+        case 1: c0 =  0; c1 = -1; break;
+        case 2: c0 = -1; c1 = -1; break;
+        case 3: c0 = -1; c1 =  0; break;
+        case 4: c0 =  0; c1 =  1; break;
+        default: c0 = 1; c1 =  1; break;
+    }
+}
+
 template <size_t N>
 BWC_HD UIntN<N> mac_signed_i32(const MontCtxN<N>& f, const UIntN<N>& acc,
                                int8_t sgn, int32_t v, const UIntN<N>& x) {
@@ -569,6 +581,198 @@ inline void spmv_phi6_branchless(const MontCtxN<N>& f, const Phi6BucketCsr& m,
             a1 = mac_signed_i32(f, a1, C1[j], v, xj);
         }
         y[r] = a1.is_zero() ? a0 : f.add(a0, f.mul(m_mont, a1));
+    }
+}
+
+// Dense Schirokauer-map sidecar matrix [nrows x nsm] over GF(r) (values stored in Montgomery
+// form inside runtime arrays, plain hex in [0, mod) in text files).
+//   File format (.sm):
+//     # comment lines allowed
+//     nrows nsm mod_hex
+//     v_0_hex v_1_hex ... v_{nsm-1}_hex   (one row per line, matching .phi6 row order)
+template <size_t N>
+struct DenseSmMatrix {
+    using Uint = UIntN<N>;
+    uint32_t nrows = 0;
+    uint32_t nsm = 0;
+    Uint mod = Uint::zero();
+    std::vector<Uint> data; // row-major: data[r * nsm + s]
+
+    static DenseSmMatrix load_sm_text(const std::string& path) {
+        std::ifstream in(path);
+        if (!in) throw std::runtime_error("load_sm_text: cannot open " + path);
+        std::string line;
+        bool got_hdr = false;
+        DenseSmMatrix sm;
+        uint32_t rows_read = 0;
+        while (std::getline(in, line)) {
+            size_t s = line.find_first_not_of(" \t\r\n");
+            if (s == std::string::npos || line[s] == '#') continue;
+            std::istringstream iss(line.substr(s));
+            if (!got_hdr) {
+                std::string t_nr, t_ns, t_mod, extra;
+                if (!(iss >> t_nr >> t_ns >> t_mod) || (iss >> extra)) {
+                    throw std::runtime_error("load_sm_text: bad header");
+                }
+                const uint64_t nr = Phi6CsrMatrix::parse_u64_strict_(t_nr, "nrows", "load_sm_text");
+                const uint64_t ns = Phi6CsrMatrix::parse_u64_strict_(t_ns, "nsm", "load_sm_text");
+                if (nr > (1ULL << 28) || ns > 64ULL) {
+                    throw std::runtime_error("load_sm_text: header exceeds safety cap");
+                }
+                if (nr > 0 && ns == 0) {
+                    throw std::runtime_error("load_sm_text: nsm == 0 with nrows > 0");
+                }
+                if (nr > 0 && ns > 0 && nr > (1ULL << 28) / ns) {
+                    throw std::runtime_error("load_sm_text: dense SM buffer exceeds safety cap");
+                }
+                try {
+                    sm.mod = Uint::from_hex(t_mod);
+                } catch (const std::exception& e) {
+                    throw std::runtime_error(std::string("load_sm_text: bad modulus: ") + e.what());
+                }
+                if (sm.mod.is_zero() || (sm.mod.w[0] & 1ULL) == 0ULL ||
+                    (sm.mod.w[0] < 3ULL && [&]() {
+                        for (size_t i = 1; i < N; ++i) if (sm.mod.w[i] != 0ULL) return false;
+                        return true;
+                    }())) {
+                    throw std::runtime_error("load_sm_text: modulus must be odd and >= 3");
+                }
+                sm.nrows = static_cast<uint32_t>(nr);
+                sm.nsm = static_cast<uint32_t>(ns);
+                const size_t total = static_cast<size_t>(sm.nrows) * static_cast<size_t>(sm.nsm);
+                sm.data.reserve(std::min<size_t>(total, 1u << 20));
+                got_hdr = true;
+            } else {
+                if (rows_read >= sm.nrows) throw std::runtime_error("load_sm_text: extra rows");
+                for (uint32_t c = 0; c < sm.nsm; ++c) {
+                    std::string tok;
+                    if (!(iss >> tok)) throw std::runtime_error("load_sm_text: truncated row");
+                    Uint v;
+                    try {
+                        v = Uint::from_hex(tok);
+                    } catch (const std::exception& e) {
+                        throw std::runtime_error(std::string("load_sm_text: bad hex entry: ") + e.what());
+                    }
+                    if (Uint::cmp(v, sm.mod) >= 0) {
+                        throw std::runtime_error("load_sm_text: entry >= modulus");
+                    }
+                    sm.data.push_back(v);
+                }
+                std::string extra;
+                if (iss >> extra) throw std::runtime_error("load_sm_text: unexpected trailing token");
+                ++rows_read;
+            }
+        }
+        if (in.bad()) throw std::runtime_error("load_sm_text: I/O error reading " + path);
+        if (!got_hdr || rows_read != sm.nrows) {
+            throw std::runtime_error("load_sm_text: row count mismatch");
+        }
+        return sm;
+    }
+
+    void save_sm_text(const std::string& path) const {
+        if (nrows > (1u << 28) || nsm > 64u) {
+            throw std::invalid_argument("save_sm_text: header exceeds safety cap");
+        }
+        if (nrows > 0u && nsm == 0u) {
+            throw std::invalid_argument("save_sm_text: nsm == 0 with nrows > 0");
+        }
+        if (nrows > 0u && nsm > 0u && nrows > (1u << 28) / nsm) {
+            throw std::invalid_argument("save_sm_text: dense SM buffer exceeds safety cap");
+        }
+        if (mod.is_zero() || (mod.w[0] & 1ULL) == 0ULL ||
+            (mod.w[0] < 3ULL && [&]() {
+                for (size_t i = 1; i < N; ++i) if (mod.w[i] != 0ULL) return false;
+                return true;
+            }())) {
+            throw std::invalid_argument("save_sm_text: modulus must be odd and >= 3");
+        }
+        if (data.size() != static_cast<size_t>(nrows) * static_cast<size_t>(nsm)) {
+            throw std::invalid_argument("save_sm_text: data size mismatch");
+        }
+        for (const auto& v : data) {
+            if (Uint::cmp(v, mod) >= 0) {
+                throw std::invalid_argument("save_sm_text: entry >= modulus");
+            }
+        }
+        std::ofstream out(path);
+        if (!out) throw std::runtime_error("save_sm_text: cannot open " + path);
+        out << "# Dense SM columns mod r\n";
+        out << nrows << " " << nsm << " " << mod.to_hex() << "\n";
+        for (uint32_t r = 0; r < nrows; ++r) {
+            for (uint32_t c = 0; c < nsm; ++c) {
+                if (c > 0) out << " ";
+                out << data[static_cast<size_t>(r) * nsm + c].to_hex();
+            }
+            out << "\n";
+        }
+        out.flush();
+        if (!out.good()) throw std::runtime_error("save_sm_text: write failed for " + path);
+    }
+
+    DenseSmMatrix to_mont_copy(const MontCtxN<N>& f) const {
+        if (!mod.eq(f.mod)) throw std::invalid_argument("DenseSmMatrix::to_mont_copy: modulus mismatch");
+        DenseSmMatrix out;
+        out.nrows = nrows;
+        out.nsm = nsm;
+        out.mod = mod;
+        out.data.resize(data.size());
+        for (size_t i = 0; i < data.size(); ++i) out.data[i] = f.to_mont(data[i]);
+        return out;
+    }
+};
+
+// Fused [Phi_6 sparse | dense SM] SpMV:
+//   y[r] = Phi_6(x[0..ncols)) + sum_{s=0}^{nsm-1} sm_mont[r * nsm + s] * x[ncols + s] (mod r).
+template <size_t N>
+inline void spmv_phi6_2bucket_sm(const MontCtxN<N>& f, const Phi6CsrMatrix& m,
+                                 const DenseSmMatrix<N>& sm_mont,
+                                 const UIntN<N>& m_mont,
+                                 const UIntN<N>* x, UIntN<N>* y) {
+    if (sm_mont.nrows != m.nrows) throw std::invalid_argument("spmv_phi6_2bucket_sm: nrows mismatch");
+    if (sm_mont.nsm > 0) {
+        if (!sm_mont.mod.eq(f.mod)) throw std::invalid_argument("spmv_phi6_2bucket_sm: modulus mismatch");
+        if (sm_mont.data.size() != static_cast<size_t>(sm_mont.nrows) * static_cast<size_t>(sm_mont.nsm)) {
+            throw std::invalid_argument("spmv_phi6_2bucket_sm: data size mismatch");
+        }
+    }
+    spmv_phi6_2bucket(f, m, m_mont, x, y);
+    if (sm_mont.nsm == 0) return;
+    const UIntN<N>* x_sm = x + m.ncols;
+    for (uint32_t r = 0; r < m.nrows; ++r) {
+        UIntN<N> acc = y[r];
+        const size_t base = static_cast<size_t>(r) * sm_mont.nsm;
+        for (uint32_t s = 0; s < sm_mont.nsm; ++s) {
+            const UIntN<N>& sv = sm_mont.data[base + s];
+            if (!sv.is_zero()) acc = f.add(acc, f.mul(sv, x_sm[s]));
+        }
+        y[r] = acc;
+    }
+}
+
+template <size_t N>
+inline void spmv_phi6_branchless_sm(const MontCtxN<N>& f, const Phi6BucketCsr& m,
+                                    const DenseSmMatrix<N>& sm_mont,
+                                    const UIntN<N>& m_mont,
+                                    const UIntN<N>* x, UIntN<N>* y) {
+    if (sm_mont.nrows != m.nrows) throw std::invalid_argument("spmv_phi6_branchless_sm: nrows mismatch");
+    if (sm_mont.nsm > 0) {
+        if (!sm_mont.mod.eq(f.mod)) throw std::invalid_argument("spmv_phi6_branchless_sm: modulus mismatch");
+        if (sm_mont.data.size() != static_cast<size_t>(sm_mont.nrows) * static_cast<size_t>(sm_mont.nsm)) {
+            throw std::invalid_argument("spmv_phi6_branchless_sm: data size mismatch");
+        }
+    }
+    spmv_phi6_branchless(f, m, m_mont, x, y);
+    if (sm_mont.nsm == 0) return;
+    const UIntN<N>* x_sm = x + m.ncols;
+    for (uint32_t r = 0; r < m.nrows; ++r) {
+        UIntN<N> acc = y[r];
+        const size_t base = static_cast<size_t>(r) * sm_mont.nsm;
+        for (uint32_t s = 0; s < sm_mont.nsm; ++s) {
+            const UIntN<N>& sv = sm_mont.data[base + s];
+            if (!sv.is_zero()) acc = f.add(acc, f.mul(sv, x_sm[s]));
+        }
+        y[r] = acc;
     }
 }
 
