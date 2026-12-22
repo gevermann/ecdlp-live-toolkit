@@ -16,7 +16,8 @@
 namespace bls12_184 {
 
 // -----------------------------------------------------------------------------
-// Runtime CRTContext (Initialized from Any CurveParams with p < 2^{191})
+// Runtime CRTContext (Initialized from Any CurveParams satisfying d*(p-1)^2 < (15/16)*Q ~= 2^405.9;
+// for d <= 2^35, p < 2^185.4. fp_mont_mul_raw supports p < 2^191.)
 // -----------------------------------------------------------------------------
 
 struct CRTContext {
@@ -116,10 +117,12 @@ struct CRTContext {
 // Fast Branchless Reduction a mod q_i for Canonical Fp < 2^{192}
 // -----------------------------------------------------------------------------
 
+// Requires each q_i close to 2^58 so that ((2^58 - q_i) * 63) < q_i, giving a_i < 2*q_i
+// (enforced by verify_prime_constants in ntt62.hpp).
 inline uint64_t fp_mod_qi(const Fp& a, const NTTPrime& q, uint64_t r3) {
-    const uint64_t a0 = a.v[0] - (a.v[0] >> 62) * q.q;
-    const uint64_t a1 = a.v[1] - (a.v[1] >> 62) * q.q;
-    const uint64_t a2 = a.v[2] - (a.v[2] >> 62) * q.q;
+    const uint64_t a0 = a.v[0] - (a.v[0] >> 58) * q.q;
+    const uint64_t a1 = a.v[1] - (a.v[1] >> 58) * q.q;
+    const uint64_t a2 = a.v[2] - (a.v[2] >> 58) * q.q;
     const uint64_t t1 = mont_mul_lazy(a1, q.r2, q);
     const uint64_t t2 = mont_mul_lazy(a2, r3, q);
     const uint64_t s = mont_add_lazy(a0, mont_add_lazy(t1, t2, q), q);

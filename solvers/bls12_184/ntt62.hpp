@@ -19,12 +19,14 @@
 namespace bls12_184 {
 
 // -----------------------------------------------------------------------------
-// Seven 62-bit NTT primes: q_i = k_i * 2^40 + 1 < 2^62.
-// Product Q = prod q_i > 2^433, covering d * (p - 1)^2 < 2^403 for d <= 2^35.
+// Seven 58-bit NTT primes: q_i = k_i * 2^40 + 1 < 2^58.
+// Product Q = prod q_i > 2^405.99, covering d * (p - 1)^2 < 2^403 for d <= 2^35,
+// while leaving 32*q_i < 2^63 signed int64_t headroom for reduction-free lazy
+// Barrett Stockham butterflies across all m <= 17 layers (inspired by ePrint 2026/3450).
 // -----------------------------------------------------------------------------
 struct NTTPrime {
-    uint64_t q;              // Prime modulus (< 2^62)
-    uint64_t q2;             // 2 * q (< 2^63)
+    uint64_t q;              // Prime modulus (< 2^58)
+    uint64_t q2;             // 2 * q (< 2^59)
     uint64_t q_inv;          // -q^{-1} mod 2^64
     uint64_t one_mont;       // 2^64 mod q
     uint64_t r2;             // 2^128 mod q
@@ -37,81 +39,81 @@ inline constexpr size_t NUM_NTT_PRIMES = 7;
 
 inline constexpr std::array<NTTPrime, NUM_NTT_PRIMES> NTT_PRIMES = {{
     {
-        0x3fffc00000000001ULL,
-        0x7fff800000000002ULL,
-        0x3fffbfffffffffffULL,
-        0x0000fffffffffffcULL,
-        0x3ff8bffbfffc000dULL,
+        0x03ffee0000000001ULL,
+        0x07ffdc0000000002ULL,
+        0x03ffedffffffffffULL,
+        0x00047fffffffffc0ULL,
+        0x00f554efe937a97bULL,
+        3ULL,
+        0x023f146965e0f4ecULL,
+        0x02a662a431a5a48eULL,
+    },
+    {
+        0x03ffc70000000001ULL,
+        0x07ff8e0000000002ULL,
+        0x03ffc6ffffffffffULL,
+        0x000e3fffffffffc0ULL,
+        0x01a501392c6ec92cULL,
         11ULL,
-        0x39838af561bd7783ULL,
-        0x37a96e1b6725891eULL,
+        0x0194fa1f21cf3874ULL,
+        0x0337242c29e73839ULL,
     },
     {
-        0x3fffbe0000000001ULL,
-        0x7fff7c0000000002ULL,
-        0x3fffbdffffffffffULL,
-        0x000107fffffffffcULL,
-        0x2180d7fbbefb9d04ULL,
+        0x03ffc60000000001ULL,
+        0x07ff8c0000000002ULL,
+        0x03ffc5ffffffffffULL,
+        0x000e7fffffffffc0ULL,
+        0x011a936d05ace24cULL,
+        7ULL,
+        0x0026b9fb7edbb582ULL,
+        0x0158aab62563bda9ULL,
+    },
+    {
+        0x03ffbe0000000001ULL,
+        0x07ff7c0000000002ULL,
+        0x03ffbdffffffffffULL,
+        0x00107fffffffffc0ULL,
+        0x023813eb9cafa954ULL,
         3ULL,
-        0x040bfd1a25aad193ULL,
-        0x18fc6ce5e411cce7ULL,
+        0x03375ad6ca9a7dc5ULL,
+        0x03840b1bada9405dULL,
     },
     {
-        0x3fff840000000001ULL,
-        0x7fff080000000002ULL,
-        0x3fff83ffffffffffULL,
-        0x0001effffffffffcULL,
-        0x178c9ff0fbe2e818ULL,
-        19ULL,
-        0x05d6ae89b783be26ULL,
-        0x114e209901997a82ULL,
+        0x03ffb40000000001ULL,
+        0x07ff680000000002ULL,
+        0x03ffb3ffffffffffULL,
+        0x0012ffffffffffc0ULL,
+        0x018fe5b94cc0c250ULL,
+        14ULL,
+        0x00d4d7b3cd161e30ULL,
+        0x015957c115cd1246ULL,
     },
     {
-        0x3fff810000000001ULL,
-        0x7fff020000000002ULL,
-        0x3fff80ffffffffffULL,
-        0x0001fbfffffffffcULL,
-        0x018ce2f03fa0be53ULL,
-        5ULL,
-        0x2fd4758f138e2044ULL,
-        0x1e71bc1a5b43cc0eULL,
-    },
-    {
-        0x3fff6d0000000001ULL,
-        0x7ffeda0000000002ULL,
-        0x3fff6cffffffffffULL,
-        0x00024bfffffffffcULL,
-        0x15406deae58f8756ULL,
+        0x03ffac0000000001ULL,
+        0x07ff580000000002ULL,
+        0x03ffabffffffffffULL,
+        0x0014ffffffffffc0ULL,
+        0x0020cdb6f402142dULL,
         3ULL,
-        0x352994c42355a0c1ULL,
-        0x1e561f7d09f8afe7ULL,
+        0x02c76146c0396348ULL,
+        0x00c3a25ec76d8a29ULL,
     },
     {
-        0x3fff540000000001ULL,
-        0x7ffea80000000002ULL,
-        0x3fff53ffffffffffULL,
-        0x0002affffffffffcULL,
-        0x2b273fe31bb25a80ULL,
-        5ULL,
-        0x14e40d2d58ec2587ULL,
-        0x08ec02b4b3150b2eULL,
-    },
-    {
-        0x3fff450000000001ULL,
-        0x7ffe8a0000000002ULL,
-        0x3fff44ffffffffffULL,
-        0x0002ebfffffffffcULL,
-        0x23a8a1ddd95c372aULL,
-        10ULL,
-        0x0c46b203c30da561ULL,
-        0x3441d4750fff753cULL,
+        0x03ff7f0000000001ULL,
+        0x07fefe0000000002ULL,
+        0x03ff7effffffffffULL,
+        0x00203fffffffffc0ULL,
+        0x00951cdb3a5e2a5fULL,
+        3ULL,
+        0x01dd0ecd3b599e54ULL,
+        0x00e7ec850b5b1958ULL,
     },
 }};
 
 // -----------------------------------------------------------------------------
 // Harvey Lazy Montgomery Arithmetic (R = 2^64, [0, 2q) lazy invariant)
-// Since q < 2^62, 4q < 2^64. For a, b in [0, 2q) (or a < 4q, b < q):
-// prod = a * b < 4q^2 < 2^64 * q, and t = prod + (uint64_t)(prod * q_inv) * q < 2 * 2^64 * q < 2^127.
+// For q < 2^58, up to 46q < 2^64. For a, b in [0, 2q) (or a < 46q, b < q):
+// prod = a * b < 46q^2 < 2^64 * q, and t = prod + (uint64_t)(prod * q_inv) * q < 1.72 * 2^64 * q < 2^123.
 // Hence (t >> 64) < 2q with zero overflow and no branches.
 // -----------------------------------------------------------------------------
 inline constexpr uint64_t reduce2q(uint64_t a, const NTTPrime& p) {
@@ -133,13 +135,61 @@ inline constexpr uint64_t mont_mul(uint64_t a, uint64_t b, const NTTPrime& p) {
     return reduce1q(mont_mul_lazy(a, b, p), p);
 }
 
-// Precompute Harvey/Shoup multiplier: floor(w * 2^64 / q) for w in [0, q).
+// -----------------------------------------------------------------------------
+// Signed 58-bit Lazy Barrett Arithmetic (inspired by ePrint 2026/3450)
+// For q < 2^58, 32*q < 2^63. Storing only Omega_ceil = ceil(w * 2^64 / q) for
+// centered w in (-q/2, q/2) lets us recover w = mulhi_s64(Omega_ceil, q) EXACTLY
+// (since 0 <= eps*q/2^64 < 1/64 < 1). Butterflies compute x +/- (y*w - t*q) with
+// zero conditional reduction across up to m = 17 layers (B_0 <= 2q => B_17 < 22q < 32q).
+// -----------------------------------------------------------------------------
+inline constexpr int64_t mulhi_s64(int64_t a, int64_t b) {
+    return static_cast<int64_t>((static_cast<__int128>(a) * static_cast<__int128>(b)) >> 64);
+}
+
+inline constexpr int64_t to_signed_centered(uint64_t w_canon, uint64_t q) {
+    return (w_canon > (q >> 1)) ? (static_cast<int64_t>(w_canon) - static_cast<int64_t>(q))
+                                : static_cast<int64_t>(w_canon);
+}
+
+inline constexpr int64_t barrett_ceil_s64(int64_t w, uint64_t q) {
+    const __int128 num = static_cast<__int128>(w) * (static_cast<__int128>(1) << 64);
+    const __int128 den = static_cast<__int128>(q);
+    __int128 quo = num / den;
+    if (num % den > 0) quo += 1;  // ceil toward +inf
+    return static_cast<int64_t>(quo);
+}
+
+inline constexpr int64_t barrett_round_s64(int64_t w, uint64_t q) {
+    const __int128 num = static_cast<__int128>(w) * (static_cast<__int128>(1) << 64);
+    const __int128 den = static_cast<__int128>(q);
+    if (num >= 0) return static_cast<int64_t>((num + den / 2) / den);
+    return -static_cast<int64_t>((-num + den / 2) / den);
+}
+
+inline constexpr int64_t barrett_mul_s64(int64_t a, int64_t w, int64_t om, int64_t q) {
+    const int64_t t = mulhi_s64(a, om);
+    return static_cast<int64_t>(static_cast<uint64_t>(a) * static_cast<uint64_t>(w) -
+                                static_cast<uint64_t>(t) * static_cast<uint64_t>(q));
+}
+
+inline constexpr int64_t barrett_invq_s64(uint64_t q) {
+    return static_cast<int64_t>((static_cast<__uint128_t>(1) << 64) / q);
+}
+
+// Exact reduction of x in [-32q, 32q] to canonical [0, q) for q < 2^58.
+inline constexpr uint64_t reduce_signed_canon(int64_t x, int64_t q, int64_t invq_s64) {
+    const int64_t t = mulhi_s64(x, invq_s64);
+    int64_t r = static_cast<int64_t>(static_cast<uint64_t>(x) -
+                                     static_cast<uint64_t>(t) * static_cast<uint64_t>(q));
+    if (r >= q) r -= q;
+    if (r < 0) r += q;
+    return static_cast<uint64_t>(r);
+}
+
 inline constexpr uint64_t shoup_precomp(uint64_t w, uint64_t q) {
     return static_cast<uint64_t>((static_cast<__uint128_t>(w) << 64) / q);
 }
 
-// Harvey/Shoup lazy modular multiplication: for any a in [0, 2^64) and w in [0, q),
-// returns r in [0, 2q) with r == a * w (mod q). Uses 1 mulhi + 2 64-bit imuls, no carry chain.
 inline constexpr uint64_t shoup_mul_lazy(uint64_t a, uint64_t w, uint64_t w_shoup, uint64_t q) {
     uint64_t t = static_cast<uint64_t>((static_cast<__uint128_t>(a) * w_shoup) >> 64);
     return a * w - t * q;
@@ -202,7 +252,9 @@ inline constexpr uint64_t inv_mod(uint64_t a_canon, const NTTPrime& p) {
 // Compile-time verification of prime constants
 namespace detail {
 inline constexpr bool verify_prime_constants(const NTTPrime& p) {
-    if (p.q >= (1ULL << 62)) return false;
+    if (p.q >= (1ULL << 58)) return false;
+    // Enforce fp_mod_qi precondition: a.v[i] - (a.v[i] >> 58) * q < 2*q
+    if (((1ULL << 58) - p.q) * 63ULL >= p.q) return false;
     if (p.q2 != 2ULL * p.q) return false;
     if (((p.q - 1ULL) & ((1ULL << 40) - 1ULL)) != 0ULL) return false;
     if (p.q * p.q_inv != ~0ULL) return false;
@@ -219,6 +271,32 @@ inline constexpr bool verify_prime_constants(const NTTPrime& p) {
     if (to_mont(p.omega_2_40, p) != p.omega_2_40_mont) return false;
     if (pow_mod_mont(p.omega_2_40_mont, 1ULL << 39, p) != p.q - p.one_mont) return false;
     if (pow_mod_mont(p.omega_2_40_mont, 1ULL << 40, p) != p.one_mont) return false;
+    // Compile-time signed 58-bit Barrett boundary checks
+    const int64_t qs = static_cast<int64_t>(p.q);
+    const int64_t half_q = static_cast<int64_t>((p.q - 1ULL) >> 1);
+    const int64_t invq = barrett_invq_s64(p.q);
+    if (static_cast<__uint128_t>(32) * p.q >= (static_cast<__uint128_t>(1) << 63)) return false;
+    const int64_t test_ws[5] = {0, 1, -1, half_q, -half_q};
+    for (int64_t w : test_ws) {
+        const int64_t oc = barrett_ceil_s64(w, p.q);
+        if (mulhi_s64(oc, qs) != w) return false;
+        const int64_t ornd = barrett_round_s64(w, p.q);
+        const int64_t a_hi = 22 * qs;
+        const int64_t r1 = barrett_mul_s64(a_hi, w, oc, qs);
+        const int64_t r2 = barrett_mul_s64(-a_hi, w, ornd, qs);
+        if (reduce_signed_canon(r1, qs, invq) != 0ULL) return false;
+        if (reduce_signed_canon(r2, qs, invq) != 0ULL) return false;
+    }
+    const int64_t test_xs[6] = {
+        -32 * qs, -22 * qs - 1, -1, 0, 22 * qs + 1, 32 * qs
+    };
+    for (int64_t x : test_xs) {
+        const uint64_t c = reduce_signed_canon(x, qs, invq);
+        if (c >= p.q) return false;
+        int64_t rem = x % qs;
+        if (rem < 0) rem += qs;
+        if (c != static_cast<uint64_t>(rem)) return false;
+    }
     return true;
 }
 
@@ -447,65 +525,59 @@ private:
     bool used_mmap_ = false;
 };
 
-// Build packed Stockham twiddle tables of size R = 2^k for k >= 1:
-// `tw` holds canonical roots w in [0, q), `tw_shoup` holds floor(w * 2^64 / q).
-// Stage s (0 <= s < k) reads twiddles at offset (1ULL << s) of length (1ULL << s).
-inline void build_stockham_twiddles(
-    uint64_t* tw, uint64_t* tw_shoup, size_t k, uint64_t root_mont, const NTTPrime& p) {
+// Build packed single-table Stockham twiddle multipliers Omega_ceil = ceil(w * 2^64 / q)
+// for centered w in (-q/2, q/2), size R = 2^k (k >= 1).
+// Exact w is recovered via mulhi_s64(Omega_ceil, q) with zero extra table storage.
+inline void build_stockham_twiddles_s58(
+    int64_t* tw_om_ceil, size_t k, uint64_t root_mont, const NTTPrime& p) {
     const size_t R = size_t(1) << k;
     if (k == 0) return;
-    tw[0] = 1ULL;
-    tw_shoup[0] = shoup_precomp(1ULL, p.q);
+    tw_om_ceil[0] = barrett_ceil_s64(1, p.q);
     const size_t half = R >> 1;
-    uint64_t* top = tw + half;
-    uint64_t* top_s = tw_shoup + half;
+    int64_t* top = tw_om_ceil + half;
     if (half >= 8) {
         uint64_t cur_mont = p.one_mont;
         uint64_t lane_mont[8];
         for (size_t lane = 0; lane < 8; ++lane) {
             lane_mont[lane] = cur_mont;
-            const uint64_t w_canon = from_mont(cur_mont, p);
-            top[lane] = w_canon;
-            top_s[lane] = shoup_precomp(w_canon, p.q);
+            const int64_t w_s = to_signed_centered(from_mont(cur_mont, p), p.q);
+            top[lane] = barrett_ceil_s64(w_s, p.q);
             cur_mont = mont_mul(cur_mont, root_mont, p);
         }
         const uint64_t step8 = cur_mont;
         for (size_t i = 8; i < half; i += 8) {
             for (size_t lane = 0; lane < 8; ++lane) {
                 lane_mont[lane] = mont_mul(lane_mont[lane], step8, p);
-                const uint64_t w_canon = from_mont(lane_mont[lane], p);
-                top[i + lane] = w_canon;
-                top_s[i + lane] = shoup_precomp(w_canon, p.q);
+                const int64_t w_s = to_signed_centered(from_mont(lane_mont[lane], p), p.q);
+                top[i + lane] = barrett_ceil_s64(w_s, p.q);
             }
         }
     } else {
         uint64_t cur_mont = p.one_mont;
         for (size_t i = 0; i < half; ++i) {
-            const uint64_t w_canon = from_mont(cur_mont, p);
-            top[i] = w_canon;
-            top_s[i] = shoup_precomp(w_canon, p.q);
+            const int64_t w_s = to_signed_centered(from_mont(cur_mont, p), p.q);
+            top[i] = barrett_ceil_s64(w_s, p.q);
             cur_mont = mont_mul(cur_mont, root_mont, p);
         }
     }
     for (size_t s = k - 1; s > 0; --s) {
         const size_t m = size_t(1) << (s - 1);
-        const uint64_t* next_tw = tw + (m << 1);
-        const uint64_t* next_s = tw_shoup + (m << 1);
-        uint64_t* cur_tw = tw + m;
-        uint64_t* cur_s = tw_shoup + m;
+        const int64_t* next_tw = tw_om_ceil + (m << 1);
+        int64_t* cur_tw = tw_om_ceil + m;
         for (size_t u = 0; u < m; ++u) {
             cur_tw[u] = next_tw[u << 1];
-            cur_s[u] = next_s[u << 1];
         }
     }
 }
 
-// Single-threaded Stockham NTT on length R = 2^k (1 <= k <= 12).
-// Input in [0, 2q), output in [0, 2q) (or [0, q) if canon_out is true) multiplied by out_scale_mont.
+// Single-threaded Stockham NTT on length R = 2^k (0 <= k <= 12) using single-table
+// signed 58-bit lazy Barrett butterflies (zero conditional reduction on add/sub).
 inline void stockham_small(
     uint64_t* a, size_t k, const PrimeContext& ctx, bool inverse,
     uint64_t out_scale_mont, bool canon_out) {
     const NTTPrime& p = ctx.prime;
+    const int64_t q = static_cast<int64_t>(p.q);
+    const int64_t invq_s64 = barrett_invq_s64(p.q);
     const size_t n = size_t(1) << k;
     if (k == 0) {
         uint64_t v = a[0];
@@ -516,99 +588,107 @@ inline void stockham_small(
         return;
     }
 
-    std::array<uint64_t, 4096> scratch{};
-    std::array<uint64_t, 4096> tw{};
-    std::array<uint64_t, 4096> tw_shoup{};
+    std::array<int64_t, 4096> scratch{};
+    std::array<int64_t, 4096> tw_om_ceil{};
     const uint64_t root_mont = inverse ? ctx.roots_inv_mont[k] : ctx.roots_fwd_mont[k];
-    build_stockham_twiddles(tw.data(), tw_shoup.data(), k, root_mont, p);
+    build_stockham_twiddles_s58(tw_om_ceil.data(), k, root_mont, p);
 
     const bool apply_scale = (out_scale_mont != p.one_mont);
+    const int64_t scale_w = apply_scale ? to_signed_centered(from_mont(out_scale_mont, p), p.q) : 0;
+    const int64_t scale_om = apply_scale ? barrett_round_s64(scale_w, p.q) : 0;
+    int64_t* a_s = reinterpret_cast<int64_t*>(a);
 
     for (size_t s = 0; s < k; ++s) {
         const size_t m = size_t(1) << s;
         const size_t L = n >> (s + 1);
-        const uint64_t* tw_s = tw.data() + m;
-        const uint64_t* tw_sh = tw_shoup.data() + m;
-        const uint64_t* src = (s & 1) ? scratch.data() : a;
-        uint64_t* dst = (s & 1) ? a : scratch.data();
+        const int64_t* tw_os = tw_om_ceil.data() + m;
+        const int64_t* src = (s & 1) ? scratch.data() : a_s;
+        int64_t* dst = (s & 1) ? a_s : scratch.data();
 
         if (s + 1 == k && (k & 1) == 0 && (apply_scale || canon_out)) {
-            // Final stage writes directly to `a`; fuse scaling & canonical reduction
             for (size_t u0 = 0; u0 < m; ++u0) {
-                const uint64_t w = tw_s[u0];
-                const uint64_t ws = tw_sh[u0];
-                const uint64_t x = src[2 * u0];
-                const uint64_t y = src[2 * u0 + 1];
-                const uint64_t t = shoup_mul_lazy(y, w, ws, p.q);
-                uint64_t v0 = mont_add_lazy(x, t, p);
-                uint64_t v1 = mont_sub_lazy(x, t, p);
+                const int64_t om = tw_os[u0];
+                const int64_t w = mulhi_s64(om, q);
+                const int64_t x = src[2 * u0];
+                const int64_t y = src[2 * u0 + 1];
+                const int64_t wy = barrett_mul_s64(y, w, om, q);
+                int64_t v0 = static_cast<int64_t>(static_cast<uint64_t>(x) + static_cast<uint64_t>(wy));
+                int64_t v1 = static_cast<int64_t>(static_cast<uint64_t>(x) - static_cast<uint64_t>(wy));
                 if (apply_scale) {
-                    v0 = mont_mul_lazy(v0, out_scale_mont, p);
-                    v1 = mont_mul_lazy(v1, out_scale_mont, p);
+                    v0 = barrett_mul_s64(v0, scale_w, scale_om, q);
+                    v1 = barrett_mul_s64(v1, scale_w, scale_om, q);
                 }
-                dst[u0] = canon_out ? reduce1q(v0, p) : v0;
-                dst[u0 + m] = canon_out ? reduce1q(v1, p) : v1;
+                dst[u0] = canon_out ? static_cast<int64_t>(reduce_signed_canon(v0, q, invq_s64)) : v0;
+                dst[u0 + m] = canon_out ? static_cast<int64_t>(reduce_signed_canon(v1, q, invq_s64)) : v1;
             }
         } else if (L == 1) {
             for (size_t u0 = 0; u0 < m; ++u0) {
-                const uint64_t w = tw_s[u0];
-                const uint64_t ws = tw_sh[u0];
-                const uint64_t x = src[2 * u0];
-                const uint64_t y = src[2 * u0 + 1];
-                const uint64_t t = shoup_mul_lazy(y, w, ws, p.q);
-                dst[u0] = mont_add_lazy(x, t, p);
-                dst[u0 + m] = mont_sub_lazy(x, t, p);
+                const int64_t om = tw_os[u0];
+                const int64_t w = mulhi_s64(om, q);
+                const int64_t x = src[2 * u0];
+                const int64_t y = src[2 * u0 + 1];
+                const int64_t wy = barrett_mul_s64(y, w, om, q);
+                dst[u0] = static_cast<int64_t>(static_cast<uint64_t>(x) + static_cast<uint64_t>(wy));
+                dst[u0 + m] = static_cast<int64_t>(static_cast<uint64_t>(x) - static_cast<uint64_t>(wy));
             }
         } else {
             for (size_t u0 = 0; u0 < m; ++u0) {
-                const uint64_t w = tw_s[u0];
-                const uint64_t ws = tw_sh[u0];
-                const uint64_t* in0 = src + u0 * (2 * L);
-                const uint64_t* in1 = in0 + L;
-                uint64_t* out0 = dst + u0 * L;
-                uint64_t* out1 = out0 + (n >> 1);
+                const int64_t om = tw_os[u0];
+                const int64_t w = mulhi_s64(om, q);
+                const int64_t* in0 = src + u0 * (2 * L);
+                const int64_t* in1 = in0 + L;
+                int64_t* out0 = dst + u0 * L;
+                int64_t* out1 = out0 + (n >> 1);
                 for (size_t r = 0; r < L; ++r) {
-                    const uint64_t x = in0[r];
-                    const uint64_t y = in1[r];
-                    const uint64_t t = shoup_mul_lazy(y, w, ws, p.q);
-                    out0[r] = mont_add_lazy(x, t, p);
-                    out1[r] = mont_sub_lazy(x, t, p);
+                    const int64_t x = in0[r];
+                    const int64_t y = in1[r];
+                    const int64_t wy = barrett_mul_s64(y, w, om, q);
+                    out0[r] = static_cast<int64_t>(static_cast<uint64_t>(x) + static_cast<uint64_t>(wy));
+                    out1[r] = static_cast<int64_t>(static_cast<uint64_t>(x) - static_cast<uint64_t>(wy));
                 }
             }
         }
     }
 
     if ((k & 1) != 0) {
-        // Result is currently in scratch[0..n-1]
         if (apply_scale && canon_out) {
             for (size_t i = 0; i < n; ++i) {
-                a[i] = reduce1q(mont_mul_lazy(scratch[i], out_scale_mont, p), p);
+                a[i] = reduce_signed_canon(barrett_mul_s64(scratch[i], scale_w, scale_om, q), q, invq_s64);
             }
         } else if (apply_scale) {
             for (size_t i = 0; i < n; ++i) {
-                a[i] = mont_mul_lazy(scratch[i], out_scale_mont, p);
+                int64_t v = barrett_mul_s64(scratch[i], scale_w, scale_om, q);
+                a[i] = static_cast<uint64_t>(v < 0 ? v + q : v);
             }
         } else if (canon_out) {
             for (size_t i = 0; i < n; ++i) {
-                a[i] = reduce1q(scratch[i], p);
+                a[i] = reduce_signed_canon(scratch[i], q, invq_s64);
             }
         } else {
             std::memcpy(a, scratch.data(), n * sizeof(uint64_t));
         }
+    } else if (!canon_out && apply_scale) {
+        for (size_t i = 0; i < n; ++i) {
+            int64_t v = a_s[i];
+            a[i] = static_cast<uint64_t>(v < 0 ? v + q : v);
+        }
     }
 }
 
-// Row Stockham NTT of length R = 2^m (m >= 6, R >= 64) using a single R-element buffer `scratch`.
-// Optionally fuses post-twiddle multiplication omega^0, omega^1, ..., omega^(R-1) (when apply_tw = true)
-// and/or a constant post-scale `const_scale_mont` (when const_scale_mont != p.one_mont),
-// and optionally reduces output to [0, q) (`canon_out`).
+// Row Stockham NTT of length R = 2^m (6 <= m <= 17) using single-table signed 58-bit
+// lazy Barrett butterflies (zero conditional add/sub reduction across all m layers).
+// Optionally fuses post-twiddle multiplication omega^0..omega^(R-1) (apply_tw = true)
+// and/or a constant post-scale `const_scale_mont`, and optionally reduces output to [0, q).
+// When apply_tw == true and canon_out == false, output is in [0, 1.72q) subset [0, 2q)
+// (safe for Step 4 and mont_mul_lazy). When apply_tw == false and canon_out == true,
+// output is canonical [0, q).
 inline void row_stockham_ntt(
-    uint64_t* row,
-    uint64_t* scratch,
+    uint64_t* row_u,
+    uint64_t* scratch_u,
     size_t m,
-    const uint64_t* tw,
-    const uint64_t* tw_shoup,
+    const int64_t* tw_om_ceil,
     const NTTPrime& p,
+    int64_t invq_s64,
     bool apply_tw,
     uint64_t tw_base_mont,
     uint64_t tw_half_mont,
@@ -616,56 +696,57 @@ inline void row_stockham_ntt(
     bool canon_out) {
     const size_t R = size_t(1) << m;
     const size_t half = R >> 1;
+    const int64_t q = static_cast<int64_t>(p.q);
     const bool apply_scale = (const_scale_mont != p.one_mont);
+    int64_t* row = reinterpret_cast<int64_t*>(row_u);
+    int64_t* scratch = reinterpret_cast<int64_t*>(scratch_u);
 
     for (size_t s = 0; s < m; ++s) {
         const size_t blk = size_t(1) << s;
         const size_t L = R >> (s + 1);
-        const uint64_t* tw_s = tw + blk;
-        const uint64_t* tw_sh = tw_shoup + blk;
-        const uint64_t* src = (s & 1) ? scratch : row;
-        uint64_t* dst = (s & 1) ? row : scratch;
+        const int64_t* tw_os = tw_om_ceil + blk;
+        const int64_t* src = (s & 1) ? scratch : row;
+        int64_t* dst = (s & 1) ? row : scratch;
 
         if (L >= 8) {
             for (size_t u0 = 0; u0 < blk; ++u0) {
-                const uint64_t w = tw_s[u0];
-                const uint64_t ws = tw_sh[u0];
-                const uint64_t* in0 = src + u0 * (2 * L);
-                const uint64_t* in1 = in0 + L;
-                uint64_t* out0 = dst + u0 * L;
-                uint64_t* out1 = out0 + half;
+                const int64_t om = tw_os[u0];
+                const int64_t w = mulhi_s64(om, q);
+                const int64_t* in0 = src + u0 * (2 * L);
+                const int64_t* in1 = in0 + L;
+                int64_t* out0 = dst + u0 * L;
+                int64_t* out1 = out0 + half;
                 for (size_t r = 0; r < L; r += 8) {
                     for (size_t lane = 0; lane < 8; ++lane) {
-                        const uint64_t x = in0[r + lane];
-                        const uint64_t y = in1[r + lane];
-                        const uint64_t t = shoup_mul_lazy(y, w, ws, p.q);
-                        out0[r + lane] = mont_add_lazy(x, t, p);
-                        out1[r + lane] = mont_sub_lazy(x, t, p);
+                        const int64_t x = in0[r + lane];
+                        const int64_t y = in1[r + lane];
+                        const int64_t wy = barrett_mul_s64(y, w, om, q);
+                        out0[r + lane] = static_cast<int64_t>(static_cast<uint64_t>(x) + static_cast<uint64_t>(wy));
+                        out1[r + lane] = static_cast<int64_t>(static_cast<uint64_t>(x) - static_cast<uint64_t>(wy));
                     }
                 }
             }
         } else if (L > 1) {
             for (size_t u0 = 0; u0 < blk; ++u0) {
-                const uint64_t w = tw_s[u0];
-                const uint64_t ws = tw_sh[u0];
-                const uint64_t* in0 = src + u0 * (2 * L);
-                const uint64_t* in1 = in0 + L;
-                uint64_t* out0 = dst + u0 * L;
-                uint64_t* out1 = out0 + half;
+                const int64_t om = tw_os[u0];
+                const int64_t w = mulhi_s64(om, q);
+                const int64_t* in0 = src + u0 * (2 * L);
+                const int64_t* in1 = in0 + L;
+                int64_t* out0 = dst + u0 * L;
+                int64_t* out1 = out0 + half;
                 for (size_t r = 0; r < L; ++r) {
-                    const uint64_t x = in0[r];
-                    const uint64_t y = in1[r];
-                    const uint64_t t = shoup_mul_lazy(y, w, ws, p.q);
-                    out0[r] = mont_add_lazy(x, t, p);
-                    out1[r] = mont_sub_lazy(x, t, p);
+                    const int64_t x = in0[r];
+                    const int64_t y = in1[r];
+                    const int64_t wy = barrett_mul_s64(y, w, om, q);
+                    out0[r] = static_cast<int64_t>(static_cast<uint64_t>(x) + static_cast<uint64_t>(wy));
+                    out1[r] = static_cast<int64_t>(static_cast<uint64_t>(x) - static_cast<uint64_t>(wy));
                 }
             }
         } else {
             // Final stage (L == 1, blk == half >= 32, divisible by 8)
             if ((m & 1) == 0 && apply_tw) {
-                // Fuse geometric twiddle multiplication directly into final write to `row`
-                uint64_t w_lo[8];
-                uint64_t w_hi[8];
+                const uint64_t bias = 24ULL * p.q;  // shifts [-22q, 22q] into [2q, 46q] < 2^64
+                uint64_t w_lo[8], w_hi[8];
                 uint64_t cur = p.one_mont;
                 for (size_t lane = 0; lane < 8; ++lane) {
                     w_lo[lane] = cur;
@@ -676,49 +757,57 @@ inline void row_stockham_ntt(
                 for (size_t u0 = 0; u0 < half; u0 += 8) {
                     for (size_t lane = 0; lane < 8; ++lane) {
                         const size_t idx = u0 + lane;
-                        const uint64_t x = src[2 * idx];
-                        const uint64_t y = src[2 * idx + 1];
-                        const uint64_t t = shoup_mul_lazy(y, tw_s[idx], tw_sh[idx], p.q);
-                        const uint64_t v0 = mont_add_lazy(x, t, p);
-                        const uint64_t v1 = mont_sub_lazy(x, t, p);
+                        const int64_t om = tw_os[idx];
+                        const int64_t w = mulhi_s64(om, q);
+                        const int64_t x = src[2 * idx];
+                        const int64_t y = src[2 * idx + 1];
+                        const int64_t wy = barrett_mul_s64(y, w, om, q);
+                        const uint64_t v0 = static_cast<uint64_t>(x) + static_cast<uint64_t>(wy) + bias;
+                        const uint64_t v1 = static_cast<uint64_t>(x) - static_cast<uint64_t>(wy) + bias;
                         uint64_t z0 = mont_mul_lazy(v0, w_lo[lane], p);
                         uint64_t z1 = mont_mul_lazy(v1, w_hi[lane], p);
                         if (apply_scale) {
                             z0 = mont_mul_lazy(z0, const_scale_mont, p);
                             z1 = mont_mul_lazy(z1, const_scale_mont, p);
                         }
-                        dst[idx] = canon_out ? reduce1q(z0, p) : z0;
-                        dst[idx + half] = canon_out ? reduce1q(z1, p) : z1;
+                        dst[idx] = static_cast<int64_t>(canon_out ? reduce1q(z0, p) : z0);
+                        dst[idx + half] = static_cast<int64_t>(canon_out ? reduce1q(z1, p) : z1);
                         w_lo[lane] = mont_mul(w_lo[lane], step8, p);
                         w_hi[lane] = mont_mul(w_hi[lane], step8, p);
                     }
                 }
             } else if ((m & 1) == 0 && (apply_scale || canon_out)) {
+                const int64_t scale_w = apply_scale ? to_signed_centered(from_mont(const_scale_mont, p), p.q) : 0;
+                const int64_t scale_om = apply_scale ? barrett_round_s64(scale_w, p.q) : 0;
                 for (size_t u0 = 0; u0 < half; u0 += 8) {
                     for (size_t lane = 0; lane < 8; ++lane) {
                         const size_t idx = u0 + lane;
-                        const uint64_t x = src[2 * idx];
-                        const uint64_t y = src[2 * idx + 1];
-                        const uint64_t t = shoup_mul_lazy(y, tw_s[idx], tw_sh[idx], p.q);
-                        uint64_t v0 = mont_add_lazy(x, t, p);
-                        uint64_t v1 = mont_sub_lazy(x, t, p);
+                        const int64_t om = tw_os[idx];
+                        const int64_t w = mulhi_s64(om, q);
+                        const int64_t x = src[2 * idx];
+                        const int64_t y = src[2 * idx + 1];
+                        const int64_t wy = barrett_mul_s64(y, w, om, q);
+                        int64_t v0 = static_cast<int64_t>(static_cast<uint64_t>(x) + static_cast<uint64_t>(wy));
+                        int64_t v1 = static_cast<int64_t>(static_cast<uint64_t>(x) - static_cast<uint64_t>(wy));
                         if (apply_scale) {
-                            v0 = mont_mul_lazy(v0, const_scale_mont, p);
-                            v1 = mont_mul_lazy(v1, const_scale_mont, p);
+                            v0 = barrett_mul_s64(v0, scale_w, scale_om, q);
+                            v1 = barrett_mul_s64(v1, scale_w, scale_om, q);
                         }
-                        dst[idx] = canon_out ? reduce1q(v0, p) : v0;
-                        dst[idx + half] = canon_out ? reduce1q(v1, p) : v1;
+                        dst[idx] = canon_out ? static_cast<int64_t>(reduce_signed_canon(v0, q, invq_s64)) : v0;
+                        dst[idx + half] = canon_out ? static_cast<int64_t>(reduce_signed_canon(v1, q, invq_s64)) : v1;
                     }
                 }
             } else {
                 for (size_t u0 = 0; u0 < half; u0 += 8) {
                     for (size_t lane = 0; lane < 8; ++lane) {
                         const size_t idx = u0 + lane;
-                        const uint64_t x = src[2 * idx];
-                        const uint64_t y = src[2 * idx + 1];
-                        const uint64_t t = shoup_mul_lazy(y, tw_s[idx], tw_sh[idx], p.q);
-                        dst[idx] = mont_add_lazy(x, t, p);
-                        dst[idx + half] = mont_sub_lazy(x, t, p);
+                        const int64_t om = tw_os[idx];
+                        const int64_t w = mulhi_s64(om, q);
+                        const int64_t x = src[2 * idx];
+                        const int64_t y = src[2 * idx + 1];
+                        const int64_t wy = barrett_mul_s64(y, w, om, q);
+                        dst[idx] = static_cast<int64_t>(static_cast<uint64_t>(x) + static_cast<uint64_t>(wy));
+                        dst[idx + half] = static_cast<int64_t>(static_cast<uint64_t>(x) - static_cast<uint64_t>(wy));
                     }
                 }
             }
@@ -726,8 +815,9 @@ inline void row_stockham_ntt(
     }
 
     if ((m & 1) != 0) {
-        // Odd m: result is in `scratch[0..R-1]`; copy back to `row` fusing twiddle/scale/reduce
+        // Odd m: result is in `scratch[0..R-1]`; copy back fusing twiddle/scale/reduce
         if (apply_tw) {
+            const uint64_t bias = 24ULL * p.q;
             uint64_t w[8];
             uint64_t cur = p.one_mont;
             for (size_t lane = 0; lane < 8; ++lane) {
@@ -737,46 +827,33 @@ inline void row_stockham_ntt(
             const uint64_t step8 = cur;
             for (size_t c = 0; c < R; c += 8) {
                 for (size_t lane = 0; lane < 8; ++lane) {
-                    uint64_t v = mont_mul_lazy(scratch[c + lane], w[lane], p);
+                    uint64_t v = mont_mul_lazy(static_cast<uint64_t>(scratch[c + lane]) + bias, w[lane], p);
                     if (apply_scale) {
                         v = mont_mul_lazy(v, const_scale_mont, p);
                     }
-                    row[c + lane] = canon_out ? reduce1q(v, p) : v;
+                    row[c + lane] = static_cast<int64_t>(canon_out ? reduce1q(v, p) : v);
                     w[lane] = mont_mul(w[lane], step8, p);
                 }
             }
         } else if (apply_scale && canon_out) {
+            const int64_t scale_w = to_signed_centered(from_mont(const_scale_mont, p), p.q);
+            const int64_t scale_om = barrett_round_s64(scale_w, p.q);
             for (size_t c = 0; c < R; ++c) {
-                row[c] = reduce1q(mont_mul_lazy(scratch[c], const_scale_mont, p), p);
+                row[c] = static_cast<int64_t>(
+                    reduce_signed_canon(barrett_mul_s64(scratch[c], scale_w, scale_om, q), q, invq_s64));
             }
         } else if (apply_scale) {
+            const int64_t scale_w = to_signed_centered(from_mont(const_scale_mont, p), p.q);
+            const int64_t scale_om = barrett_round_s64(scale_w, p.q);
             for (size_t c = 0; c < R; ++c) {
-                row[c] = mont_mul_lazy(scratch[c], const_scale_mont, p);
+                row[c] = barrett_mul_s64(scratch[c], scale_w, scale_om, q);
             }
         } else if (canon_out) {
             for (size_t c = 0; c < R; ++c) {
-                row[c] = reduce1q(scratch[c], p);
+                row[c] = static_cast<int64_t>(reduce_signed_canon(scratch[c], q, invq_s64));
             }
         } else {
             std::memcpy(row, scratch, R * sizeof(uint64_t));
-        }
-    }
-}
-
-// Multiply row[0..R-1] in-place by geometric twiddles tw_base_mont^c (R >= 64, multiple of 8).
-inline void row_mul_twiddles_8x(
-    uint64_t* row, size_t R, uint64_t tw_base_mont, const NTTPrime& p) {
-    uint64_t w[8];
-    uint64_t cur = p.one_mont;
-    for (size_t lane = 0; lane < 8; ++lane) {
-        w[lane] = cur;
-        cur = mont_mul(cur, tw_base_mont, p);
-    }
-    const uint64_t step8 = cur;
-    for (size_t c = 0; c < R; c += 8) {
-        for (size_t lane = 0; lane < 8; ++lane) {
-            row[c + lane] = mont_mul_lazy(row[c + lane], w[lane], p);
-            w[lane] = mont_mul(w[lane], step8, p);
         }
     }
 }
@@ -888,9 +965,9 @@ inline void ntt_fwd_4step_even(
     const uint64_t w_N = ctx.roots_fwd_mont[k];
     const uint64_t w_2R = ctx.roots_fwd_mont[m + 1];
 
-    std::vector<uint64_t> tw(R);
-    std::vector<uint64_t> tw_shoup(R);
-    build_stockham_twiddles(tw.data(), tw_shoup.data(), m, ctx.roots_fwd_mont[m], p);
+    const int64_t invq_s64 = barrett_invq_s64(p.q);
+    std::vector<int64_t> tw_om_ceil(R);
+    build_stockham_twiddles_s58(tw_om_ceil.data(), m, ctx.roots_fwd_mont[m], p);
 
     // Pre-allocate per-worker R-element scratch reused across Steps 2 and 4
     const size_t workers = std::min<size_t>(resolve_threads(threads), R);
@@ -906,7 +983,7 @@ inline void ntt_fwd_4step_even(
         uint64_t tw_half = pow_mod_mont(w_2R, r_begin, p);
         for (size_t r = r_begin; r < r_end; ++r) {
             row_stockham_ntt(
-                a + r * R, buf, m, tw.data(), tw_shoup.data(), p,
+                a + r * R, buf, m, tw_om_ceil.data(), p, invq_s64,
                 /*apply_tw=*/true, tw_base, tw_half, p.one_mont, /*canon_out=*/false);
             tw_base = mont_mul(tw_base, w_N, p);
             tw_half = mont_mul(tw_half, w_2R, p);
@@ -921,7 +998,7 @@ inline void ntt_fwd_4step_even(
         uint64_t* buf = worker_bufs[tid].data();
         for (size_t r = r_begin; r < r_end; ++r) {
             row_stockham_ntt(
-                a + r * R, buf, m, tw.data(), tw_shoup.data(), p,
+                a + r * R, buf, m, tw_om_ceil.data(), p, invq_s64,
                 /*apply_tw=*/false, 0ULL, 0ULL, p.one_mont, canon_out);
         }
     });
@@ -938,10 +1015,10 @@ inline void ntt_inv_4step_even(
     const uint64_t w_N_inv = ctx.roots_inv_mont[k];
     const uint64_t w_2R_inv = ctx.roots_inv_mont[m + 1];
     const uint64_t total_scale_mont = mont_mul(ctx.inv_pow2_mont[k], extra_scale_mont, p);
+    const int64_t invq_s64 = barrett_invq_s64(p.q);
 
-    std::vector<uint64_t> tw(R);
-    std::vector<uint64_t> tw_shoup(R);
-    build_stockham_twiddles(tw.data(), tw_shoup.data(), m, ctx.roots_inv_mont[m], p);
+    std::vector<int64_t> tw_om_ceil(R);
+    build_stockham_twiddles_s58(tw_om_ceil.data(), m, ctx.roots_inv_mont[m], p);
 
     const size_t workers = std::min<size_t>(resolve_threads(threads), R);
     std::vector<std::vector<uint64_t>> worker_bufs(workers, std::vector<uint64_t>(R));
@@ -953,7 +1030,7 @@ inline void ntt_inv_4step_even(
         uint64_t tw_half = pow_mod_mont(w_2R_inv, r_begin, p);
         for (size_t r = r_begin; r < r_end; ++r) {
             row_stockham_ntt(
-                a + r * R, buf, m, tw.data(), tw_shoup.data(), p,
+                a + r * R, buf, m, tw_om_ceil.data(), p, invq_s64,
                 /*apply_tw=*/true, tw_base, tw_half, p.one_mont, /*canon_out=*/false);
             tw_base = mont_mul(tw_base, w_N_inv, p);
             tw_half = mont_mul(tw_half, w_2R_inv, p);
@@ -968,7 +1045,7 @@ inline void ntt_inv_4step_even(
         uint64_t* buf = worker_bufs[tid].data();
         for (size_t r = r_begin; r < r_end; ++r) {
             row_stockham_ntt(
-                a + r * R, buf, m, tw.data(), tw_shoup.data(), p,
+                a + r * R, buf, m, tw_om_ceil.data(), p, invq_s64,
                 /*apply_tw=*/false, 0ULL, 0ULL, total_scale_mont, canon_out);
         }
     });
@@ -1091,8 +1168,8 @@ inline void ntt_inv_scaled(
         detail::ntt_inv_4step_even(a, k, ctx, extra_scale_mont, threads, /*canon_out=*/true);
     } else {
         const size_t H = n >> 1;
-        detail::ntt_inv_4step_even(a, k - 1, ctx, ctx.prime.one_mont, threads, /*canon_out=*/false);
-        detail::ntt_inv_4step_even(a + H, k - 1, ctx, ctx.prime.one_mont, threads, /*canon_out=*/false);
+        detail::ntt_inv_4step_even(a, k - 1, ctx, ctx.prime.one_mont, threads, /*canon_out=*/true);
+        detail::ntt_inv_4step_even(a + H, k - 1, ctx, ctx.prime.one_mont, threads, /*canon_out=*/true);
         const uint64_t half_scale = mont_mul(ctx.inv_2_mont, extra_scale_mont, ctx.prime);
         detail::odd_dit_pass(a, H, ctx.roots_inv_mont[k], half_scale, ctx.prime, threads, /*canon_out=*/true);
     }
@@ -1205,7 +1282,7 @@ inline size_t ntt_scratch_bytes(size_t n, unsigned threads = 0) {
     const size_t k_sq = (k & 1) ? (k - 1) : k;
     const size_t R = size_t(1) << (k_sq >> 1);
     const size_t workers = std::min<size_t>(detail::resolve_threads(threads), R);
-    const size_t tw_bytes = size_t(2) * R * sizeof(uint64_t);  // tw + tw_shoup
+    const size_t tw_bytes = R * sizeof(int64_t);  // single-table tw_om_ceil
     const size_t row_scratch = workers * R * sizeof(uint64_t);
     const size_t tile_scratch = workers * size_t(2) * 64 * 65 * sizeof(uint64_t);
     return tw_bytes + std::max(row_scratch, tile_scratch);

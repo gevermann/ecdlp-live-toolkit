@@ -1,4 +1,4 @@
-# Self-contained C++20 BLS12-184 orbit-batch solver & 4-step 62-bit NTT benchmark
+# Self-contained C++20 BLS12-184 orbit-batch solver & 4-step 58-bit NTT benchmark
 UNAME_M := $(shell uname -m)
 CXX ?= c++
 

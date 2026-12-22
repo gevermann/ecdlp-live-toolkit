@@ -1,6 +1,6 @@
-# `bls12_184` — Orbit-Batch & 4-Step 62-Bit NTT Solver
+# `bls12_184` — Orbit-Batch & 4-Step 58-Bit NTT Solver
 
-Self-contained C++20 implementation for `bls12-184` pairing-field arithmetic (`fp184.hpp`, `pairing184.hpp`), 7-prime 62-bit 4-step Stockham/Shoup NTT (`ntt62.hpp`, `poly_crt.hpp`), Frobenius BSGS / orbit solver (`frob_bsgs.hpp`, `orbit_solver.hpp`), and disk-backed collision bucket sorting (`bucket_sort.hpp`).
+Self-contained C++20 implementation for `bls12-184` pairing-field arithmetic (`fp184.hpp`, `pairing184.hpp`), 7-prime 58-bit signed lazy Barrett 4-step Stockham NTT (`ntt62.hpp`, `poly_crt.hpp`), Frobenius BSGS / orbit solver (`frob_bsgs.hpp`, `orbit_solver.hpp`), and disk-backed collision bucket sorting (`bucket_sort.hpp`).
 
 ## Build & Test
 ```bash
