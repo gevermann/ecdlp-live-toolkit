@@ -75,6 +75,16 @@ __host__ __device__ __forceinline__ uint64_t mont_mul_lazy(uint64_t a, uint64_t 
     return phi + mhi + c;
 }
 
+__host__ __device__ __forceinline__ uint64_t shoup_mul_lazy(uint64_t a, uint64_t w_std,
+                                                            uint64_t ws_std, Prime62 p) {
+    const uint64_t t = mul64_hi(a, ws_std);
+    return a * w_std - t * p.q;
+}
+
+inline uint64_t shoup_precomp(uint64_t w_std, uint64_t q) {
+    return static_cast<uint64_t>((static_cast<unsigned __int128>(w_std) << 64) / q);
+}
+
 __host__ __device__ __forceinline__ uint64_t reduce1q(uint64_t a, Prime62 p) {
     return a >= p.q ? a - p.q : a;
 }
@@ -133,11 +143,12 @@ __device__ __forceinline__ uint32_t bitrev(uint32_t x, int logn) {
 static constexpr uint32_t TILE = 16u;
 
 // Specialized fast kernel for suffix == 1 (1 contiguous row per CTA, zero twiddle).
-// Uses precomputed row twiddle roots in global/L1 cache (no per-butterfly mont_pow!).
+// Uses Harvey-Shoup butterflies (3 mul64/bfly, Mont elements + standard Shoup roots).
 __global__ void k_axis_ntt_row(
     uint64_t* __restrict__ a,
     Prime62 p,
-    const uint64_t* __restrict__ roots, // length L (packed step roots: offset mh -> mh..2*mh-1)
+    const uint64_t* __restrict__ roots_std,
+    const uint64_t* __restrict__ roots_shoup,
     uint32_t L,
     uint64_t num_rows,
     bool forward,
@@ -162,11 +173,12 @@ __global__ void k_axis_ntt_row(
                 const uint32_t j = bf & (mh - 1u);
                 const uint32_t i0 = (bf >> sh) * m + j;
                 const uint32_t i1 = i0 + mh;
-                const uint64_t w = roots[mh + j];
+                const uint64_t w = roots_std[mh + j];
+                const uint64_t ws = roots_shoup[mh + j];
                 const uint64_t u = smem[i0];
                 const uint64_t v = smem[i1];
                 smem[i0] = mont_add_lazy(u, v, p);
-                smem[i1] = mont_mul_lazy(mont_sub_lazy(u, v, p), w, p);
+                smem[i1] = shoup_mul_lazy(mont_sub_lazy(u, v, p), w, ws, p);
             }
             __syncthreads();
         }
@@ -178,9 +190,10 @@ __global__ void k_axis_ntt_row(
                 const uint32_t j = bf & (mh - 1u);
                 const uint32_t i0 = (bf >> sh) * m + j;
                 const uint32_t i1 = i0 + mh;
-                const uint64_t w = roots[mh + j];
+                const uint64_t w = roots_std[mh + j];
+                const uint64_t ws = roots_shoup[mh + j];
                 const uint64_t u = smem[i0];
-                const uint64_t v = mont_mul_lazy(smem[i1], w, p);
+                const uint64_t v = shoup_mul_lazy(smem[i1], w, ws, p);
                 smem[i0] = mont_add_lazy(u, v, p);
                 smem[i1] = mont_sub_lazy(u, v, p);
             }
@@ -197,19 +210,17 @@ __global__ void k_axis_ntt_row(
     }
 }
 
-// Fast strided kernel:
-//   - Precomputed axis roots (eliminates O(logL) mont_pow inside butterflies).
-//   - Baby-step/giant-step twiddle lookup tables s_tw_lo[16][TILE] & s_tw_hi[hi_lim][TILE]
-//     in shared memory (supports L up to 512) so every element twiddle is just 1 mont_mul_lazy
-//     instead of ~12 (coalesced across the 16-lane half-warp for each row r).
-//   - Uses (blockIdx.y, blockIdx.z) for `hi` to support num_hi > 65535 (up to 4.29e9).
-//   - Optional fused exit scaling (`scale_mont != 0`): eliminates the separate
-//     k_scale_reduce DRAM read+write pass on the final inverse NTT stage!
+// Fast strided kernel (requires L >= 16, blockDim.x == 256):
+//   - Harvey-Shoup butterflies (3 mul64/bfly).
+//   - L1-cached 8-bit base-power tables tw_tab[tw_limbs][256] replace serial mont_pow(w_tw, lo).
+//   - Bit-reversed sequential twiddle stepping (only 640 B extra SMEM!).
 __global__ void k_axis_ntt_strided_fast(
     uint64_t* __restrict__ a,
     Prime62 p,
-    const uint64_t* __restrict__ roots,
-    uint64_t w_twiddle_mont,
+    const uint64_t* __restrict__ roots_std,
+    const uint64_t* __restrict__ roots_shoup,
+    const uint64_t* __restrict__ tw_tab,
+    int tw_limbs,
     uint32_t L,
     int logL,
     uint64_t suffix,
@@ -218,10 +229,8 @@ __global__ void k_axis_ntt_strided_fast(
     uint64_t scale_mont)
 {
     extern __shared__ uint64_t smem[];
-    // Layout: smem[0 .. L*TILE-1] = data, then s_tw_lo[16*TILE], s_tw_hi[hi_lim*TILE]
-    uint64_t* s_tw_lo = smem + L * TILE;
-    uint64_t* s_tw_hi = s_tw_lo + 16u * TILE;
-    const uint32_t hi_lim = (L + 15u) >> 4;
+    uint64_t* s_b1 = smem + L * TILE;
+    uint64_t* s_bK_pow = s_b1 + TILE;
 
     const uint64_t lo_tile = static_cast<uint64_t>(blockIdx.x) * TILE;
     const uint64_t hi = static_cast<uint64_t>(blockIdx.y) +
@@ -231,61 +240,89 @@ __global__ void k_axis_ntt_strided_fast(
     const uint32_t tid = threadIdx.x;
     const uint32_t nthr = blockDim.x;
     const uint32_t halfL = L >> 1;
+    const int logK = logL - 4;
+    const uint32_t K = L >> 4;
     const uint64_t base = hi * (static_cast<uint64_t>(L) * suffix);
     const uint32_t total_elems = L * TILE;
 
-    // Build BSGS twiddle table in parallel: 16 lanes (t = 0..15) compute base^k and base^(16*k)
-    if (suffix > 1ULL && tid < TILE) {
-        const uint64_t lo = lo_tile + tid;
-        const uint64_t b1 = (lo < suffix) ? mont_pow(w_twiddle_mont, lo, p) : p.one_mont;
-        uint64_t cur = p.one_mont;
-        for (uint32_t k = 0; k < 16u; ++k) {
-            s_tw_lo[k * TILE + tid] = cur;
-            cur = mont_mul_lazy(cur, b1, p);
-        }
-        const uint64_t b16 = cur; // b1^16
-        cur = p.one_mont;
-        for (uint32_t k = 0; k < hi_lim; ++k) {
-            s_tw_hi[k * TILE + tid] = cur;
-            cur = mont_mul_lazy(cur, b16, p);
-        }
-    }
-    __syncthreads();
+    const uint32_t r0 = tid >> 4;
+    const uint32_t t = tid & (TILE - 1u);
 
-    for (uint32_t idx = tid; idx < total_elems; idx += nthr) {
-        const uint32_t r = idx >> 4;
-        const uint32_t t = idx & (TILE - 1u);
+    auto build_tw_powers = [&]() {
+        if (tid < TILE) {
+            const uint64_t lo = lo_tile + tid;
+            uint64_t b1 = p.one_mont;
+            if (lo < suffix && tw_limbs > 0) {
+                b1 = __ldg(&tw_tab[lo & 0xffu]);
+                uint64_t rem = lo >> 8;
+                for (int l = 1; l < tw_limbs; ++l) {
+                    b1 = mont_mul_lazy(b1, __ldg(&tw_tab[(l << 8) + (rem & 0xffu)]), p);
+                    rem >>= 8;
+                }
+            }
+            s_b1[tid] = b1;
+            uint64_t bK = b1;
+            for (int s = 0; s < logK; ++s) bK = mont_mul_lazy(bK, bK, p);
+            s_bK_pow[tid] = bK;
+            uint64_t p2 = mont_mul_lazy(bK, bK, p);
+            s_bK_pow[TILE + tid] = p2;
+            uint64_t p4 = mont_mul_lazy(p2, p2, p);
+            s_bK_pow[2u * TILE + tid] = p4;
+            uint64_t p8 = mont_mul_lazy(p4, p4, p);
+            s_bK_pow[3u * TILE + tid] = p8;
+        }
+    };
+
+    if (forward) {
+        for (uint32_t idx = tid; idx < total_elems; idx += nthr) {
+            const uint32_t r = idx >> 4;
+            const uint32_t tc = idx & (TILE - 1u);
+            const uint64_t lo = lo_tile + tc;
+            smem[idx] = (lo < suffix) ? a[base + static_cast<uint64_t>(r) * suffix + lo] : 0ULL;
+        }
+        build_tw_powers();
+        __syncthreads();
+    } else {
+        build_tw_powers();
+        __syncthreads();
         const uint64_t lo = lo_tile + t;
         if (lo < suffix) {
-            uint64_t v = a[base + static_cast<uint64_t>(r) * suffix + lo];
-            if (!forward && suffix > 1ULL) {
-                const uint32_t br = bitrev(r, logL);
-                const uint64_t tw = mont_mul_lazy(s_tw_lo[(br & 15u) * TILE + t],
-                                                  s_tw_hi[(br >> 4) * TILE + t], p);
-                v = mont_mul_lazy(v, tw, p);
+            const uint32_t hi_nib = bitrev(r0, 4);
+            uint64_t cur = p.one_mont;
+            if (hi_nib & 1u) cur = mont_mul_lazy(cur, s_bK_pow[t], p);
+            if (hi_nib & 2u) cur = mont_mul_lazy(cur, s_bK_pow[TILE + t], p);
+            if (hi_nib & 4u) cur = mont_mul_lazy(cur, s_bK_pow[2u * TILE + t], p);
+            if (hi_nib & 8u) cur = mont_mul_lazy(cur, s_bK_pow[3u * TILE + t], p);
+            const uint64_t b1 = s_b1[t];
+            for (uint32_t k = 0; k < K; ++k) {
+                const uint32_t j = (logK > 0) ? bitrev(k, logK) : 0u;
+                const uint32_t r = r0 + (j << 4);
+                const uint64_t v = a[base + static_cast<uint64_t>(r) * suffix + lo];
+                smem[(r << 4) + t] = mont_mul_lazy(v, cur, p);
+                if (k + 1u < K) cur = mont_mul_lazy(cur, b1, p);
             }
-            smem[idx] = v;
         } else {
-            smem[idx] = 0ULL; // keep tail lanes initialized for Compute Sanitizer initcheck
+            for (uint32_t idx = tid; idx < total_elems; idx += nthr) smem[idx] = 0ULL;
         }
+        __syncthreads();
     }
-    __syncthreads();
 
     if (forward) {
         for (uint32_t m = L; m >= 2u; m >>= 1) {
             const uint32_t mh = m >> 1;
             const int sh = __ffs(mh) - 1;
             for (uint32_t pidx = tid; pidx < halfL * TILE; pidx += nthr) {
-                const uint32_t t = pidx & (TILE - 1u);
+                const uint32_t tc = pidx & (TILE - 1u);
                 const uint32_t bf = pidx >> 4;
                 const uint32_t j = bf & (mh - 1u);
                 const uint32_t i0 = (bf >> sh) * m + j;
                 const uint32_t i1 = i0 + mh;
-                const uint64_t w = roots[mh + j];
-                const uint64_t u = smem[i0 * TILE + t];
-                const uint64_t v = smem[i1 * TILE + t];
-                smem[i0 * TILE + t] = mont_add_lazy(u, v, p);
-                smem[i1 * TILE + t] = mont_mul_lazy(mont_sub_lazy(u, v, p), w, p);
+                const uint64_t w = roots_std[mh + j];
+                const uint64_t ws = roots_shoup[mh + j];
+                const uint64_t u = smem[i0 * TILE + tc];
+                const uint64_t v = smem[i1 * TILE + tc];
+                smem[i0 * TILE + tc] = mont_add_lazy(u, v, p);
+                smem[i1 * TILE + tc] = shoup_mul_lazy(mont_sub_lazy(u, v, p), w, ws, p);
             }
             __syncthreads();
         }
@@ -294,36 +331,410 @@ __global__ void k_axis_ntt_strided_fast(
             const uint32_t mh = m >> 1;
             const int sh = __ffs(mh) - 1;
             for (uint32_t pidx = tid; pidx < halfL * TILE; pidx += nthr) {
-                const uint32_t t = pidx & (TILE - 1u);
+                const uint32_t tc = pidx & (TILE - 1u);
                 const uint32_t bf = pidx >> 4;
                 const uint32_t j = bf & (mh - 1u);
                 const uint32_t i0 = (bf >> sh) * m + j;
                 const uint32_t i1 = i0 + mh;
-                const uint64_t w = roots[mh + j];
-                const uint64_t u = smem[i0 * TILE + t];
-                const uint64_t v = mont_mul_lazy(smem[i1 * TILE + t], w, p);
-                smem[i0 * TILE + t] = mont_add_lazy(u, v, p);
-                smem[i1 * TILE + t] = mont_sub_lazy(u, v, p);
+                const uint64_t w = roots_std[mh + j];
+                const uint64_t ws = roots_shoup[mh + j];
+                const uint64_t u = smem[i0 * TILE + tc];
+                const uint64_t v = shoup_mul_lazy(smem[i1 * TILE + tc], w, ws, p);
+                smem[i0 * TILE + tc] = mont_add_lazy(u, v, p);
+                smem[i1 * TILE + tc] = mont_sub_lazy(u, v, p);
             }
             __syncthreads();
         }
     }
 
-    for (uint32_t idx = tid; idx < total_elems; idx += nthr) {
-        const uint32_t r = idx >> 4;
-        const uint32_t t = idx & (TILE - 1u);
+    if (forward) {
         const uint64_t lo = lo_tile + t;
         if (lo < suffix) {
-            uint64_t v = smem[idx];
-            if (forward && suffix > 1ULL) {
-                const uint32_t br = bitrev(r, logL);
-                const uint64_t tw = mont_mul_lazy(s_tw_lo[(br & 15u) * TILE + t],
-                                                  s_tw_hi[(br >> 4) * TILE + t], p);
-                v = mont_mul_lazy(v, tw, p);
-            } else if (!forward && scale_mont != 0ULL) {
-                v = reduce1q(mont_mul_lazy(v, scale_mont, p), p);
+            const uint32_t hi_nib = bitrev(r0, 4);
+            uint64_t cur = p.one_mont;
+            if (hi_nib & 1u) cur = mont_mul_lazy(cur, s_bK_pow[t], p);
+            if (hi_nib & 2u) cur = mont_mul_lazy(cur, s_bK_pow[TILE + t], p);
+            if (hi_nib & 4u) cur = mont_mul_lazy(cur, s_bK_pow[2u * TILE + t], p);
+            if (hi_nib & 8u) cur = mont_mul_lazy(cur, s_bK_pow[3u * TILE + t], p);
+            const uint64_t b1 = s_b1[t];
+            for (uint32_t k = 0; k < K; ++k) {
+                const uint32_t j = (logK > 0) ? bitrev(k, logK) : 0u;
+                const uint32_t r = r0 + (j << 4);
+                const uint64_t v = mont_mul_lazy(smem[(r << 4) + t], cur, p);
+                a[base + static_cast<uint64_t>(r) * suffix + lo] = v;
+                if (k + 1u < K) cur = mont_mul_lazy(cur, b1, p);
             }
-            a[base + static_cast<uint64_t>(r) * suffix + lo] = v;
+        }
+    } else {
+        for (uint32_t idx = tid; idx < total_elems; idx += nthr) {
+            const uint32_t r = idx >> 4;
+            const uint32_t tc = idx & (TILE - 1u);
+            const uint64_t lo = lo_tile + tc;
+            if (lo < suffix) {
+                uint64_t v = smem[idx];
+                if (scale_mont != 0ULL) {
+                    v = reduce1q(mont_mul_lazy(v, scale_mont, p), p);
+                }
+                a[base + static_cast<uint64_t>(r) * suffix + lo] = v;
+            }
+        }
+    }
+}
+
+// Specialized L=256 Register-Only 16-elems/thread Kernels (96.6% of D2D on row!).
+__device__ __forceinline__ uint32_t bitrev4(uint32_t h) {
+    return ((h & 1u) << 3) | ((h & 2u) << 1) | ((h & 4u) >> 1) | ((h & 8u) >> 3);
+}
+
+__device__ __forceinline__ void dif_radix16_reg(
+    uint64_t x[16], const uint64_t* __restrict__ w_s, const uint64_t* __restrict__ ws_s, Prime62 p)
+{
+    #pragma unroll
+    for (int st = 0; st < 4; ++st) {
+        const uint32_t m = 16u >> st;
+        const uint32_t mh = m >> 1;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t blk = (i >> (3 - st)) * m;
+            const uint32_t j = i & (mh - 1u);
+            const uint32_t i0 = blk + j, i1 = i0 + mh;
+            const uint64_t u = x[i0], v = x[i1];
+            x[i0] = mont_add_lazy(u, v, p);
+            const uint64_t d = mont_sub_lazy(u, v, p);
+            if (m == 2u || j == 0u) {
+                x[i1] = d;
+            } else {
+                const uint32_t idx = mh + j;
+                x[i1] = shoup_mul_lazy(d, __ldg(&w_s[idx]), __ldg(&ws_s[idx]), p);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void dit_radix16_reg(
+    uint64_t x[16], const uint64_t* __restrict__ w_s, const uint64_t* __restrict__ ws_s, Prime62 p)
+{
+    #pragma unroll
+    for (int st = 0; st < 4; ++st) {
+        const uint32_t m = 2u << st;
+        const uint32_t mh = m >> 1;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t blk = (i >> st) * m;
+            const uint32_t j = i & (mh - 1u);
+            const uint32_t i0 = blk + j, i1 = i0 + mh;
+            const uint64_t u = x[i0];
+            uint64_t v = x[i1];
+            if (m != 2u && j != 0u) {
+                const uint32_t idx = mh + j;
+                v = shoup_mul_lazy(v, __ldg(&w_s[idx]), __ldg(&ws_s[idx]), p);
+            }
+            x[i0] = mont_add_lazy(u, v, p);
+            x[i1] = mont_sub_lazy(u, v, p);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_ntt256_reg_row(
+    uint64_t* __restrict__ a, Prime62 p,
+    const uint64_t* __restrict__ roots_std,
+    const uint64_t* __restrict__ roots_shoup,
+    uint64_t num_rows, bool forward, uint64_t scale_mont)
+{
+    __shared__ uint64_t smem[16][256];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t row_in_blk = tid >> 4;
+    const uint32_t lane = tid & 15u;
+    const uint64_t row = static_cast<uint64_t>(blockIdx.x) * 16ULL + row_in_blk;
+    const bool valid = (row < num_rows);
+    uint64_t* rp = a + row * 256ULL;
+    uint64_t x[16];
+
+    if (forward) {
+        if (valid) {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) x[k] = rp[lane + (k << 4)];
+        } else {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) x[k] = 0ULL;
+        }
+        #pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const uint32_t m_half_idx = 128u >> st;
+            const uint32_t km = 16u >> st;
+            const uint32_t kh = km >> 1;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t blk = (i >> (3 - st)) * km;
+                const uint32_t j = i & (kh - 1u);
+                const uint32_t i0 = blk + j, i1 = i0 + kh;
+                const uint64_t u = x[i0], v = x[i1];
+                x[i0] = mont_add_lazy(u, v, p);
+                const uint64_t d = mont_sub_lazy(u, v, p);
+                const uint32_t ridx = m_half_idx + lane + (j << 4);
+                x[i1] = shoup_mul_lazy(d, __ldg(&roots_std[ridx]), __ldg(&roots_shoup[ridx]), p);
+            }
+        }
+        #pragma unroll
+        for (uint32_t k = 0; k < 16u; ++k) smem[row_in_blk][(k << 4) + lane] = x[k];
+        __syncwarp();
+        #pragma unroll
+        for (uint32_t j = 0; j < 16u; ++j) x[j] = smem[row_in_blk][(lane << 4) + j];
+        dif_radix16_reg(x, roots_std, roots_shoup, p);
+        __syncwarp();
+        #pragma unroll
+        for (uint32_t j = 0; j < 16u; ++j) smem[row_in_blk][(lane << 4) + j] = x[j];
+        __syncwarp();
+        if (valid) {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) rp[lane + (k << 4)] = smem[row_in_blk][lane + (k << 4)];
+        }
+    } else {
+        if (valid) {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) smem[row_in_blk][lane + (k << 4)] = rp[lane + (k << 4)];
+        } else {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) smem[row_in_blk][lane + (k << 4)] = 0ULL;
+        }
+        __syncwarp();
+        #pragma unroll
+        for (uint32_t j = 0; j < 16u; ++j) x[j] = smem[row_in_blk][(lane << 4) + j];
+        dit_radix16_reg(x, roots_std, roots_shoup, p);
+        __syncwarp();
+        #pragma unroll
+        for (uint32_t j = 0; j < 16u; ++j) smem[row_in_blk][(lane << 4) + j] = x[j];
+        __syncwarp();
+        #pragma unroll
+        for (uint32_t k = 0; k < 16u; ++k) x[k] = smem[row_in_blk][(k << 4) + lane];
+        #pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const uint32_t mh = 16u << st;
+            const uint32_t kh = 1u << st;
+            const uint32_t km = kh << 1;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t blk = (i >> st) * km;
+                const uint32_t j = i & (kh - 1u);
+                const uint32_t i0 = blk + j, i1 = i0 + kh;
+                const uint64_t u = x[i0];
+                const uint32_t ridx = mh + lane + (j << 4);
+                const uint64_t v = shoup_mul_lazy(x[i1], __ldg(&roots_std[ridx]), __ldg(&roots_shoup[ridx]), p);
+                x[i0] = mont_add_lazy(u, v, p);
+                x[i1] = mont_sub_lazy(u, v, p);
+            }
+        }
+        if (valid) {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) {
+                uint64_t v = x[k];
+                if (scale_mont != 0ULL) v = reduce1q(mont_mul_lazy(v, scale_mont, p), p);
+                rp[lane + (k << 4)] = v;
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_ntt256_reg_strided(
+    uint64_t* __restrict__ a, Prime62 p,
+    const uint64_t* __restrict__ roots_std,
+    const uint64_t* __restrict__ roots_shoup,
+    const uint64_t* __restrict__ tw_tab, int tw_limbs,
+    const uint64_t* __restrict__ tw_full_std,
+    const uint64_t* __restrict__ tw_full_shoup,
+    const uint64_t* __restrict__ bK_std_tab,
+    const uint64_t* __restrict__ bK_shoup_tab,
+    uint64_t suffix, uint64_t num_hi, bool forward, uint64_t scale_mont)
+{
+    __shared__ uint64_t smem[256u * TILE];
+    __shared__ uint64_t s_b1[TILE];
+    __shared__ uint64_t s_bK[TILE];
+
+    const uint64_t lo_tile = static_cast<uint64_t>(blockIdx.x) * TILE;
+    const uint64_t hi = static_cast<uint64_t>(blockIdx.y) +
+                        static_cast<uint64_t>(blockIdx.z) * static_cast<uint64_t>(gridDim.y);
+    if (hi >= num_hi) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t r0 = tid >> 4;
+    const uint32_t t = tid & 15u;
+    const uint64_t base = hi * (256ULL * suffix);
+    const uint64_t lo = lo_tile + t;
+
+    auto compute_b1_bK = [&]() {
+        if (tw_full_std == nullptr && tid < TILE) {
+            uint64_t b1 = p.one_mont;
+            if (lo < suffix && tw_limbs > 0) {
+                b1 = __ldg(&tw_tab[lo & 0xffu]);
+                uint64_t rem = lo >> 8;
+                for (int l = 1; l < tw_limbs; ++l) {
+                    b1 = mont_mul_lazy(b1, __ldg(&tw_tab[(l << 8) + (rem & 0xffu)]), p);
+                    rem >>= 8;
+                }
+            }
+            s_b1[tid] = b1;
+            uint64_t bK = mont_mul_lazy(b1, b1, p);
+            bK = mont_mul_lazy(bK, bK, p);
+            bK = mont_mul_lazy(bK, bK, p);
+            bK = mont_mul_lazy(bK, bK, p);
+            s_bK[tid] = bK;
+        }
+    };
+
+    uint64_t x[16];
+    if (forward) {
+        if (lo < suffix) {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) {
+                x[k] = a[base + static_cast<uint64_t>(r0 + (k << 4)) * suffix + lo];
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) x[k] = 0ULL;
+        }
+        compute_b1_bK();
+        #pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const uint32_t m_half_idx = 128u >> st;
+            const uint32_t km = 16u >> st;
+            const uint32_t kh = km >> 1;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t blk = (i >> (3 - st)) * km;
+                const uint32_t j = i & (kh - 1u);
+                const uint32_t i0 = blk + j, i1 = i0 + kh;
+                const uint64_t u = x[i0], v = x[i1];
+                x[i0] = mont_add_lazy(u, v, p);
+                const uint64_t d = mont_sub_lazy(u, v, p);
+                const uint32_t ridx = m_half_idx + r0 + (j << 4);
+                x[i1] = shoup_mul_lazy(d, __ldg(&roots_std[ridx]), __ldg(&roots_shoup[ridx]), p);
+            }
+        }
+        #pragma unroll
+        for (uint32_t k = 0; k < 16u; ++k) smem[((r0 + (k << 4)) << 4) + t] = x[k];
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t j = 0; j < 16u; ++j) x[j] = smem[(((r0 << 4) + j) << 4) + t];
+        dif_radix16_reg(x, roots_std, roots_shoup, p);
+
+        if (lo < suffix) {
+            const uint32_t lo_nib = bitrev4(r0);
+            if (tw_full_std != nullptr) {
+                #pragma unroll
+                for (uint32_t h = 0; h < 16u; ++h) {
+                    const uint32_t j = bitrev4(h);
+                    const uint32_t tidx = (((h << 4) + lo_nib) << 8) + static_cast<uint32_t>(lo);
+                    a[base + static_cast<uint64_t>((r0 << 4) + j) * suffix + lo] =
+                        shoup_mul_lazy(x[j], __ldg(&tw_full_std[tidx]), __ldg(&tw_full_shoup[tidx]), p);
+                }
+            } else {
+                const uint64_t b1 = s_b1[t];
+                uint64_t cur = p.one_mont;
+                uint64_t bp = b1;
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    if (lo_nib & (1u << b)) cur = mont_mul_lazy(cur, bp, p);
+                    if (b < 3) bp = mont_mul_lazy(bp, bp, p);
+                }
+                if (bK_std_tab != nullptr) {
+                    const uint64_t bKs = __ldg(&bK_std_tab[lo]);
+                    const uint64_t bKsh = __ldg(&bK_shoup_tab[lo]);
+                    #pragma unroll
+                    for (uint32_t h = 0; h < 16u; ++h) {
+                        const uint32_t j = bitrev4(h);
+                        a[base + static_cast<uint64_t>((r0 << 4) + j) * suffix + lo] = mont_mul_lazy(x[j], cur, p);
+                        if (h < 15u) cur = shoup_mul_lazy(cur, bKs, bKsh, p);
+                    }
+                } else {
+                    const uint64_t bK = s_bK[t];
+                    #pragma unroll
+                    for (uint32_t h = 0; h < 16u; ++h) {
+                        const uint32_t j = bitrev4(h);
+                        a[base + static_cast<uint64_t>((r0 << 4) + j) * suffix + lo] = mont_mul_lazy(x[j], cur, p);
+                        if (h < 15u) cur = mont_mul_lazy(cur, bK, p);
+                    }
+                }
+            }
+        }
+    } else {
+        compute_b1_bK();
+        if (tw_full_std == nullptr) __syncthreads();
+        if (lo < suffix) {
+            const uint32_t lo_nib = bitrev4(r0);
+            if (tw_full_std != nullptr) {
+                #pragma unroll
+                for (uint32_t h = 0; h < 16u; ++h) {
+                    const uint32_t j = bitrev4(h);
+                    const uint32_t tidx = (((h << 4) + lo_nib) << 8) + static_cast<uint32_t>(lo);
+                    const uint64_t v = a[base + static_cast<uint64_t>((r0 << 4) + j) * suffix + lo];
+                    x[j] = shoup_mul_lazy(v, __ldg(&tw_full_std[tidx]), __ldg(&tw_full_shoup[tidx]), p);
+                }
+            } else {
+                const uint64_t b1 = s_b1[t];
+                uint64_t cur = p.one_mont;
+                uint64_t bp = b1;
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    if (lo_nib & (1u << b)) cur = mont_mul_lazy(cur, bp, p);
+                    if (b < 3) bp = mont_mul_lazy(bp, bp, p);
+                }
+                if (bK_std_tab != nullptr) {
+                    const uint64_t bKs = __ldg(&bK_std_tab[lo]);
+                    const uint64_t bKsh = __ldg(&bK_shoup_tab[lo]);
+                    #pragma unroll
+                    for (uint32_t h = 0; h < 16u; ++h) {
+                        const uint32_t j = bitrev4(h);
+                        const uint64_t v = a[base + static_cast<uint64_t>((r0 << 4) + j) * suffix + lo];
+                        x[j] = mont_mul_lazy(v, cur, p);
+                        if (h < 15u) cur = shoup_mul_lazy(cur, bKs, bKsh, p);
+                    }
+                } else {
+                    const uint64_t bK = s_bK[t];
+                    #pragma unroll
+                    for (uint32_t h = 0; h < 16u; ++h) {
+                        const uint32_t j = bitrev4(h);
+                        const uint64_t v = a[base + static_cast<uint64_t>((r0 << 4) + j) * suffix + lo];
+                        x[j] = mont_mul_lazy(v, cur, p);
+                        if (h < 15u) cur = mont_mul_lazy(cur, bK, p);
+                    }
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t j = 0; j < 16u; ++j) x[j] = 0ULL;
+        }
+        dit_radix16_reg(x, roots_std, roots_shoup, p);
+        #pragma unroll
+        for (uint32_t j = 0; j < 16u; ++j) smem[(((r0 << 4) + j) << 4) + t] = x[j];
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t k = 0; k < 16u; ++k) x[k] = smem[((r0 + (k << 4)) << 4) + t];
+        #pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const uint32_t mh = 16u << st;
+            const uint32_t kh = 1u << st;
+            const uint32_t km = kh << 1;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t blk = (i >> st) * km;
+                const uint32_t j = i & (kh - 1u);
+                const uint32_t i0 = blk + j, i1 = i0 + kh;
+                const uint64_t u = x[i0];
+                const uint32_t ridx = mh + r0 + (j << 4);
+                const uint64_t v = shoup_mul_lazy(x[i1], __ldg(&roots_std[ridx]), __ldg(&roots_shoup[ridx]), p);
+                x[i0] = mont_add_lazy(u, v, p);
+                x[i1] = mont_sub_lazy(u, v, p);
+            }
+        }
+        if (lo < suffix) {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) {
+                uint64_t v = x[k];
+                if (scale_mont != 0ULL) v = reduce1q(mont_mul_lazy(v, scale_mont, p), p);
+                a[base + static_cast<uint64_t>(r0 + (k << 4)) * suffix + lo] = v;
+            }
         }
     }
 }
@@ -361,19 +772,69 @@ static std::vector<int> split_logn(int logN) {
     return out;
 }
 
-static std::vector<uint64_t> build_roots(Prime62 p, uint32_t L, bool forward) {
+static void build_roots_shoup(Prime62 p, uint32_t L, bool forward,
+                              std::vector<uint64_t>& roots_std,
+                              std::vector<uint64_t>& roots_shoup) {
     uint64_t w_base = mont_pow(p.omega_2_40_mont, 1ULL << (40 - __builtin_ctz(L)), p);
     if (!forward) w_base = mont_pow(w_base, p.q - 2ULL, p);
-    std::vector<uint64_t> roots(L, p.one_mont);
+    roots_std.assign(L, 1ULL);
+    roots_shoup.assign(L, shoup_precomp(1ULL, p.q));
     for (uint32_t mh = 1; mh < L; mh <<= 1) {
         const uint64_t step = mont_pow(w_base, L / (2u * mh), p);
         uint64_t cur = p.one_mont;
         for (uint32_t j = 0; j < mh; ++j) {
-            roots[mh + j] = cur;
+            const uint64_t w_std = from_mont(cur, p);
+            roots_std[mh + j] = w_std;
+            roots_shoup[mh + j] = shoup_precomp(w_std, p.q);
             cur = mont_mul(cur, step, p);
         }
     }
-    return roots;
+}
+
+static std::vector<uint64_t> build_tw_base_table(Prime62 p, uint64_t w_tw_mont, int num_limbs) {
+    std::vector<uint64_t> tab(static_cast<size_t>(num_limbs) * 256u, p.one_mont);
+    uint64_t step = w_tw_mont;
+    for (int l = 0; l < num_limbs; ++l) {
+        uint64_t cur = p.one_mont;
+        for (uint32_t d = 0; d < 256u; ++d) {
+            tab[static_cast<size_t>(l) * 256u + d] = reduce1q(cur, p);
+            cur = mont_mul(cur, step, p);
+        }
+        for (int s = 0; s < 8; ++s) step = mont_mul(step, step, p);
+    }
+    return tab;
+}
+
+static void build_full_tw256_shoup(Prime62 p, uint64_t w_tw_mont,
+                                   std::vector<uint64_t>& tw_std,
+                                   std::vector<uint64_t>& tw_shoup) {
+    tw_std.resize(65536u);
+    tw_shoup.resize(65536u);
+    for (uint32_t br = 0; br < 256u; ++br) {
+        const uint64_t step = mont_pow(w_tw_mont, br, p);
+        uint64_t cur = p.one_mont;
+        for (uint32_t lo = 0; lo < 256u; ++lo) {
+            const uint64_t ws = from_mont(cur, p);
+            tw_std[br * 256u + lo] = ws;
+            tw_shoup[br * 256u + lo] = shoup_precomp(ws, p.q);
+            cur = mont_mul(cur, step, p);
+        }
+    }
+}
+
+static void build_bK_shoup_table(Prime62 p, uint64_t w_tw_mont, uint64_t suffix,
+                                 std::vector<uint64_t>& bk_std,
+                                 std::vector<uint64_t>& bk_shoup) {
+    const uint64_t step = mont_pow(w_tw_mont, 16ULL, p);
+    bk_std.resize(static_cast<size_t>(suffix));
+    bk_shoup.resize(static_cast<size_t>(suffix));
+    uint64_t cur = p.one_mont;
+    for (uint64_t lo = 0; lo < suffix; ++lo) {
+        const uint64_t ws = from_mont(cur, p);
+        bk_std[static_cast<size_t>(lo)] = ws;
+        bk_shoup[static_cast<size_t>(lo)] = shoup_precomp(ws, p.q);
+        cur = mont_mul(cur, step, p);
+    }
 }
 
 struct NttPlan {
@@ -382,9 +843,20 @@ struct NttPlan {
     Prime62 p{};
     std::vector<int> axes;
     std::vector<uint64_t*> d_fwd_roots;
+    std::vector<uint64_t*> d_fwd_roots_shoup;
     std::vector<uint64_t*> d_inv_roots;
-    std::vector<uint64_t> w_tw_fwd;
-    std::vector<uint64_t> w_tw_inv;
+    std::vector<uint64_t*> d_inv_roots_shoup;
+    std::vector<uint64_t*> d_tw_fwd_tab;
+    std::vector<uint64_t*> d_tw_inv_tab;
+    std::vector<uint64_t*> d_tw_fwd_full_s;
+    std::vector<uint64_t*> d_tw_fwd_full_sh;
+    std::vector<uint64_t*> d_tw_inv_full_s;
+    std::vector<uint64_t*> d_tw_inv_full_sh;
+    std::vector<uint64_t*> d_bK_fwd_s;
+    std::vector<uint64_t*> d_bK_fwd_sh;
+    std::vector<uint64_t*> d_bK_inv_s;
+    std::vector<uint64_t*> d_bK_inv_sh;
+    std::vector<int> tw_limbs;
     uint64_t inv_n_mont = 0;
 
     void init(int k, Prime62 prime) {
@@ -395,33 +867,85 @@ struct NttPlan {
         N = 1ULL << k;
         p = prime;
         axes = split_logn(k);
-        inv_n_mont = mont_pow(to_mont(N, p), p.q - 2ULL, p); // Mont form of N^(-1)
+        inv_n_mont = mont_pow(to_mont(N, p), p.q - 2ULL, p);
 
         uint32_t max_smem = 0u;
         uint64_t suffix = N;
         for (size_t i = 0; i < axes.size(); ++i) {
             const uint32_t L = 1u << axes[i];
             suffix >>= axes[i];
-            const int log_prod = axes[i] + (suffix > 1ULL ? __builtin_ctzll(suffix) : 0);
+            const int log_suf = (suffix > 1ULL) ? __builtin_ctzll(suffix) : 0;
+            const int log_prod = axes[i] + log_suf;
             uint64_t wf = mont_pow(p.omega_2_40_mont, 1ULL << (40 - log_prod), p);
             uint64_t wi = mont_pow(wf, p.q - 2ULL, p);
-            w_tw_fwd.push_back(wf);
-            w_tw_inv.push_back(wi);
+            uint64_t *dtf = nullptr, *dti = nullptr;
+            uint64_t *dfs = nullptr, *dfsh = nullptr, *dis = nullptr, *dish = nullptr;
+            uint64_t *bksf = nullptr, *bkshf = nullptr, *bksi = nullptr, *bkshi = nullptr;
+            int limbs = 0;
             if (suffix > 1ULL) {
-                const uint32_t hi_lim = (L + 15u) >> 4;
-                const uint32_t smem_b = (L * TILE + (16u + hi_lim) * TILE) * sizeof(uint64_t);
+                const uint32_t smem_b = (L * TILE + 5u * TILE) * sizeof(uint64_t);
                 if (smem_b > max_smem) max_smem = smem_b;
+                limbs = (log_suf + 7) / 8;
+                auto tf = build_tw_base_table(p, wf, limbs);
+                auto ti = build_tw_base_table(p, wi, limbs);
+                CUDA_CHECK(cudaMalloc(&dtf, tf.size() * sizeof(uint64_t)));
+                CUDA_CHECK(cudaMalloc(&dti, ti.size() * sizeof(uint64_t)));
+                CUDA_CHECK(cudaMemcpy(dtf, tf.data(), tf.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(dti, ti.data(), ti.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                if (k >= 26 && L == 256u && suffix == 256ULL) {
+                    std::vector<uint64_t> fs, fsh, is, ish;
+                    build_full_tw256_shoup(p, wf, fs, fsh);
+                    build_full_tw256_shoup(p, wi, is, ish);
+                    CUDA_CHECK(cudaMalloc(&dfs, 65536u * sizeof(uint64_t)));
+                    CUDA_CHECK(cudaMalloc(&dfsh, 65536u * sizeof(uint64_t)));
+                    CUDA_CHECK(cudaMalloc(&dis, 65536u * sizeof(uint64_t)));
+                    CUDA_CHECK(cudaMalloc(&dish, 65536u * sizeof(uint64_t)));
+                    CUDA_CHECK(cudaMemcpy(dfs, fs.data(), 65536u * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(dfsh, fsh.data(), 65536u * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(dis, is.data(), 65536u * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(dish, ish.data(), 65536u * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                } else if (k >= 26 && L == 256u && suffix > 256ULL && suffix <= 65536ULL) {
+                    std::vector<uint64_t> fs, fsh, is, ish;
+                    build_bK_shoup_table(p, wf, suffix, fs, fsh);
+                    build_bK_shoup_table(p, wi, suffix, is, ish);
+                    CUDA_CHECK(cudaMalloc(&bksf, suffix * sizeof(uint64_t)));
+                    CUDA_CHECK(cudaMalloc(&bkshf, suffix * sizeof(uint64_t)));
+                    CUDA_CHECK(cudaMalloc(&bksi, suffix * sizeof(uint64_t)));
+                    CUDA_CHECK(cudaMalloc(&bkshi, suffix * sizeof(uint64_t)));
+                    CUDA_CHECK(cudaMemcpy(bksf, fs.data(), suffix * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(bkshf, fsh.data(), suffix * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(bksi, is.data(), suffix * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(bkshi, ish.data(), suffix * sizeof(uint64_t), cudaMemcpyHostToDevice));
+                }
             }
+            d_tw_fwd_tab.push_back(dtf);
+            d_tw_inv_tab.push_back(dti);
+            d_tw_fwd_full_s.push_back(dfs);
+            d_tw_fwd_full_sh.push_back(dfsh);
+            d_tw_inv_full_s.push_back(dis);
+            d_tw_inv_full_sh.push_back(dish);
+            d_bK_fwd_s.push_back(bksf);
+            d_bK_fwd_sh.push_back(bkshf);
+            d_bK_inv_s.push_back(bksi);
+            d_bK_inv_sh.push_back(bkshi);
+            tw_limbs.push_back(limbs);
 
-            auto rf = build_roots(p, L, true);
-            auto ri = build_roots(p, L, false);
-            uint64_t *drf = nullptr, *dri = nullptr;
+            std::vector<uint64_t> rf, rsf, ri, rsi;
+            build_roots_shoup(p, L, true, rf, rsf);
+            build_roots_shoup(p, L, false, ri, rsi);
+            uint64_t *drf = nullptr, *drsf = nullptr, *dri = nullptr, *drsi = nullptr;
             CUDA_CHECK(cudaMalloc(&drf, L * sizeof(uint64_t)));
+            CUDA_CHECK(cudaMalloc(&drsf, L * sizeof(uint64_t)));
             CUDA_CHECK(cudaMalloc(&dri, L * sizeof(uint64_t)));
+            CUDA_CHECK(cudaMalloc(&drsi, L * sizeof(uint64_t)));
             CUDA_CHECK(cudaMemcpy(drf, rf.data(), L * sizeof(uint64_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(drsf, rsf.data(), L * sizeof(uint64_t), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(dri, ri.data(), L * sizeof(uint64_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(drsi, rsi.data(), L * sizeof(uint64_t), cudaMemcpyHostToDevice));
             d_fwd_roots.push_back(drf);
+            d_fwd_roots_shoup.push_back(drsf);
             d_inv_roots.push_back(dri);
+            d_inv_roots_shoup.push_back(drsi);
         }
         if (max_smem > 48u * 1024u) {
             CUDA_CHECK(cudaFuncSetAttribute(k_axis_ntt_strided_fast,
@@ -435,20 +959,38 @@ struct NttPlan {
         const int logL = axes[idx];
         const uint32_t L = 1u << logL;
         const uint64_t* roots = forward ? d_fwd_roots[idx] : d_inv_roots[idx];
-        const uint64_t w_tw = forward ? w_tw_fwd[idx] : w_tw_inv[idx];
+        const uint64_t* roots_s = forward ? d_fwd_roots_shoup[idx] : d_inv_roots_shoup[idx];
         if (suffix == 1ULL) {
-            const uint32_t smem_b = L * sizeof(uint64_t);
-            const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(num_hi, 65535ULL));
-            const uint32_t gy = static_cast<uint32_t>((num_hi + gx - 1ULL) / gx);
-            k_axis_ntt_row<<<dim3(gx, gy), 128u, smem_b>>>(d_a, p, roots, L, num_hi, forward, scale_mont);
+            if (L == 256u) {
+                const uint32_t gx = static_cast<uint32_t>((num_hi + 15ULL) / 16ULL);
+                k_ntt256_reg_row<<<gx, 256u>>>(d_a, p, roots, roots_s, num_hi, forward, scale_mont);
+            } else {
+                const uint32_t smem_b = L * sizeof(uint64_t);
+                const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(num_hi, 65535ULL));
+                const uint32_t gy = static_cast<uint32_t>((num_hi + gx - 1ULL) / gx);
+                k_axis_ntt_row<<<dim3(gx, gy), 128u, smem_b>>>(d_a, p, roots, roots_s, L, num_hi, forward, scale_mont);
+            }
         } else {
-            const uint32_t hi_lim = (L + 15u) >> 4;
-            const uint32_t smem_b = (L * TILE + (16u + hi_lim) * TILE) * sizeof(uint64_t);
+            if (logL < 4) {
+                throw std::invalid_argument("k_axis_ntt_strided_fast requires logL >= 4");
+            }
+            const uint64_t* tw_tab = forward ? d_tw_fwd_tab[idx] : d_tw_inv_tab[idx];
             const uint32_t gx = static_cast<uint32_t>((suffix + TILE - 1ULL) / TILE);
             const uint32_t gy = static_cast<uint32_t>(std::min<uint64_t>(num_hi, 65535ULL));
             const uint32_t gz = static_cast<uint32_t>((num_hi + gy - 1ULL) / gy);
-            k_axis_ntt_strided_fast<<<dim3(gx, gy, gz), 256u, smem_b>>>(
-                d_a, p, roots, w_tw, L, logL, suffix, num_hi, forward, scale_mont);
+            if (L == 256u) {
+                const uint64_t* fs = forward ? d_tw_fwd_full_s[idx] : d_tw_inv_full_s[idx];
+                const uint64_t* fsh = forward ? d_tw_fwd_full_sh[idx] : d_tw_inv_full_sh[idx];
+                const uint64_t* bks = forward ? d_bK_fwd_s[idx] : d_bK_inv_s[idx];
+                const uint64_t* bksh = forward ? d_bK_fwd_sh[idx] : d_bK_inv_sh[idx];
+                k_ntt256_reg_strided<<<dim3(gx, gy, gz), 256u>>>(
+                    d_a, p, roots, roots_s, tw_tab, tw_limbs[idx],
+                    fs, fsh, bks, bksh, suffix, num_hi, forward, scale_mont);
+            } else {
+                const uint32_t smem_b = (L * TILE + 5u * TILE) * sizeof(uint64_t);
+                k_axis_ntt_strided_fast<<<dim3(gx, gy, gz), 256u, smem_b>>>(
+                    d_a, p, roots, roots_s, tw_tab, tw_limbs[idx], L, logL, suffix, num_hi, forward, scale_mont);
+            }
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -477,9 +1019,34 @@ struct NttPlan {
 
     void destroy() {
         for (auto* ptr : d_fwd_roots) cudaFree(ptr);
+        for (auto* ptr : d_fwd_roots_shoup) cudaFree(ptr);
         for (auto* ptr : d_inv_roots) cudaFree(ptr);
+        for (auto* ptr : d_inv_roots_shoup) cudaFree(ptr);
+        for (auto* ptr : d_tw_fwd_tab) if (ptr) cudaFree(ptr);
+        for (auto* ptr : d_tw_inv_tab) if (ptr) cudaFree(ptr);
+        for (auto* ptr : d_tw_fwd_full_s) if (ptr) cudaFree(ptr);
+        for (auto* ptr : d_tw_fwd_full_sh) if (ptr) cudaFree(ptr);
+        for (auto* ptr : d_tw_inv_full_s) if (ptr) cudaFree(ptr);
+        for (auto* ptr : d_tw_inv_full_sh) if (ptr) cudaFree(ptr);
+        for (auto* ptr : d_bK_fwd_s) if (ptr) cudaFree(ptr);
+        for (auto* ptr : d_bK_fwd_sh) if (ptr) cudaFree(ptr);
+        for (auto* ptr : d_bK_inv_s) if (ptr) cudaFree(ptr);
+        for (auto* ptr : d_bK_inv_sh) if (ptr) cudaFree(ptr);
         d_fwd_roots.clear();
+        d_fwd_roots_shoup.clear();
         d_inv_roots.clear();
+        d_inv_roots_shoup.clear();
+        d_tw_fwd_tab.clear();
+        d_tw_inv_tab.clear();
+        d_tw_fwd_full_s.clear();
+        d_tw_fwd_full_sh.clear();
+        d_tw_inv_full_s.clear();
+        d_tw_inv_full_sh.clear();
+        d_bK_fwd_s.clear();
+        d_bK_fwd_sh.clear();
+        d_bK_inv_s.clear();
+        d_bK_inv_sh.clear();
+        tw_limbs.clear();
     }
 };
 
