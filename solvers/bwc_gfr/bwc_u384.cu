@@ -1,6 +1,6 @@
 // Clean-room MIT CUDA signed 2-bucket U384 + fused dense SM SpMV kernels
 // targeting SS-384's 382-bit prime order N, with device-resident Krylov benchmark
-// and host-driven Wiedemann selftest.
+// and device-resident Wiedemann selftest/solve driver.
 //
 // Zero-multiply inner loop for unit-weight (+-1) entries: pre-splits sparse
 // entries into positive (+1) and negative (-1) column lists, keeping rare |v| > 1
@@ -385,12 +385,19 @@ __global__ void k_dot_partial_384(
 
 __global__ void k_dot_finalize_384(
     MontCtx384 f, const U384* __restrict__ partials, uint32_t nblocks,
-    U384* __restrict__ seq_out, uint32_t idx)
+    U384* __restrict__ seq_out, size_t idx)
 {
     if (threadIdx.x != 0u || blockIdx.x != 0u) return;
     U384 sum = U384::zero();
     for (uint32_t i = 0u; i < nblocks; ++i) sum = f.add(sum, partials[i]);
     seq_out[idx] = sum;
+}
+
+__global__ void k_axpy_384(
+    MontCtx384 f, U384 coef, const U384* __restrict__ x, uint32_t n, U384* __restrict__ y)
+{
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = f.add(y[i], f.mul(coef, x[i]));
 }
 
 static void launch_spmv(const MontCtx384& f, const DeviceSignedBucket& dm,
@@ -411,6 +418,99 @@ static void launch_spmv_batch4(const MontCtx384& f, const DeviceSignedBucket& dm
         f, dm.nrows, dm.ncols, dm.nsm,
         dm.d_pos_rp, dm.d_pos_cols, dm.d_neg_rp, dm.d_neg_cols,
         dm.d_ov_rp, dm.d_ov_cols, dm.d_ov_vals, dm.d_sm_mont, d_x, d_y);
+}
+
+// Fully device-resident Wiedemann right-nullspace solver (M * x == 0 mod N, x != 0):
+//   1. Runs the entire 2*dim Krylov sequence in VRAM with zero per-step PCIe transfers.
+//   2. Downloads d_seq once and runs exact Berlekamp-Massey on host.
+//   3. Accumulates w = sum_{j=d}^L C[L-j] * M^{j-d} * v in VRAM via k_axpy_384.
+static bool wiedemann_solve_device_384(
+    const MontCtx384& f, const DeviceSignedBucket& dm,
+    std::vector<U384>& out_x, uint64_t seed = 0x384ULL, int max_trials = 8)
+{
+    const uint32_t dim = dm.nrows;
+    if (dim == 0u || static_cast<uint64_t>(dm.ncols) + static_cast<uint64_t>(dm.nsm) != static_cast<uint64_t>(dim)) {
+        throw std::invalid_argument("wiedemann_solve_device_384: requires non-empty square [M | SM]");
+    }
+    if (dim > UINT32_MAX / 2u) {
+        throw std::overflow_error("wiedemann_solve_device_384: dim exceeds sequence limit");
+    }
+    const uint32_t dot_blocks = std::min(DOT_MAX_BLOCKS, 1u + (dim - 1u) / BLOCK_SIZE);
+    const uint32_t axpy_blocks = 1u + (dim - 1u) / BLOCK_SIZE;
+    const size_t seq_len = 2u * static_cast<size_t>(dim);
+
+    CudaBuf<U384> d_u(dim), d_v(dim), d_cur(dim), d_nxt(dim), d_w(dim);
+    CudaBuf<U384> d_partials(dot_blocks), d_seq(seq_len);
+    std::vector<U384> hu(dim), hv(dim), h_seq(seq_len), hw(dim);
+    std::mt19937_64 rng(seed);
+
+    auto vec_nz = [&](const std::vector<U384>& vec) {
+        for (uint32_t i = 0u; i < dim; ++i) if (!vec[i].is_zero()) return true;
+        return false;
+    };
+
+    for (int trial = 0; trial < max_trials; ++trial) {
+        for (uint32_t i = 0u; i < dim; ++i) {
+            hu[i] = rand_elem_mont_n(f, rng);
+            hv[i] = rand_elem_mont_n(f, rng);
+        }
+        CUDA_CHECK(cudaMemcpy(d_u.ptr, hu.data(), static_cast<size_t>(dim) * sizeof(U384), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_v.ptr, hv.data(), static_cast<size_t>(dim) * sizeof(U384), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_cur.ptr, d_v.ptr, static_cast<size_t>(dim) * sizeof(U384), cudaMemcpyDeviceToDevice));
+
+        U384* p_cur = d_cur.ptr;
+        U384* p_nxt = d_nxt.ptr;
+        for (size_t k = 0u; k < seq_len; ++k) {
+            k_dot_partial_384<<<dot_blocks, BLOCK_SIZE>>>(f, d_u.ptr, p_cur, dim, d_partials.ptr);
+            k_dot_finalize_384<<<1, 1>>>(f, d_partials.ptr, dot_blocks, d_seq.ptr, k);
+            if (k + 1u < seq_len) {
+                launch_spmv(f, dm, p_cur, p_nxt);
+                std::swap(p_cur, p_nxt);
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpy(h_seq.data(), d_seq.ptr, seq_len * sizeof(U384), cudaMemcpyDeviceToHost));
+
+        const std::vector<U384> C = berlekamp_massey_gfr_n(f, h_seq);
+        const size_t L = C.size() - 1u;
+        if (L == 0u) continue;
+        size_t d = 0u;
+        while (d <= L && C[L - d].is_zero()) ++d;
+        if (d > L) continue;
+
+        CUDA_CHECK(cudaMemset(d_w.ptr, 0, static_cast<size_t>(dim) * sizeof(U384)));
+        CUDA_CHECK(cudaMemcpy(d_cur.ptr, d_v.ptr, static_cast<size_t>(dim) * sizeof(U384), cudaMemcpyDeviceToDevice));
+        p_cur = d_cur.ptr;
+        p_nxt = d_nxt.ptr;
+        for (size_t j = d; j <= L; ++j) {
+            const U384 coef = C[L - j];
+            if (!coef.is_zero()) {
+                k_axpy_384<<<axpy_blocks, BLOCK_SIZE>>>(f, coef, p_cur, dim, d_w.ptr);
+            }
+            if (j < L) {
+                launch_spmv(f, dm, p_cur, p_nxt);
+                std::swap(p_cur, p_nxt);
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpy(hw.data(), d_w.ptr, static_cast<size_t>(dim) * sizeof(U384), cudaMemcpyDeviceToHost));
+        if (!vec_nz(hw)) continue;
+
+        U384* p_w = d_w.ptr;
+        U384* p_tmp = d_nxt.ptr;
+        for (size_t step = 0u; step <= d; ++step) {
+            launch_spmv(f, dm, p_w, p_tmp);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaMemcpy(hv.data(), p_tmp, static_cast<size_t>(dim) * sizeof(U384), cudaMemcpyDeviceToHost));
+            if (!vec_nz(hv)) {
+                out_x.resize(dim);
+                CUDA_CHECK(cudaMemcpy(out_x.data(), p_w, static_cast<size_t>(dim) * sizeof(U384), cudaMemcpyDeviceToHost));
+                return true;
+            }
+            std::swap(p_w, p_tmp);
+        }
+    }
+    return false;
 }
 
 static uint32_t parse_pos_u32(const char* s, const char* name) {
@@ -487,18 +587,10 @@ static int cmd_selftest() {
         }
     }
 
-    std::vector<U384> sol;
-    bool ok = wiedemann_solve_gfr_n(
-        f, N,
-        [&](const U384* ix, U384* oy) {
-            CUDA_CHECK(cudaMemcpy(d_x.ptr, ix, N * sizeof(U384), cudaMemcpyHostToDevice));
-            launch_spmv(f, dm, d_x.ptr, d_y.ptr);
-            CUDA_CHECK(cudaGetLastError());
-            CUDA_CHECK(cudaMemcpy(oy, d_y.ptr, N * sizeof(U384), cudaMemcpyDeviceToHost));
-        },
-        sol, 0x384ULL);
+    std::vector<U384> sol(N);
+    bool ok = wiedemann_solve_device_384(f, dm, sol, 0x384ULL);
     if (!ok || sol.size() != N) {
-        fprintf(stderr, "FAIL: GPU Wiedemann failed on singular U384+2SM matrix\n");
+        fprintf(stderr, "FAIL: GPU device-resident Wiedemann failed on singular U384+2SM matrix\n");
         return 1;
     }
     bool nz = false;
@@ -762,18 +854,9 @@ static int cmd_solve(const std::string& mat_path, const std::string& sm_path,
     dm.upload(m, &sm_mont);
 
     const uint32_t dim = m.nrows;
-    CudaBuf<U384> d_x(dim), d_y(dim);
-    std::vector<U384> sol;
+    std::vector<U384> sol(dim);
     auto t0 = std::chrono::steady_clock::now();
-    bool ok = wiedemann_solve_gfr_n(
-        f, dim,
-        [&](const U384* ix, U384* oy) {
-            CUDA_CHECK(cudaMemcpy(d_x.ptr, ix, static_cast<size_t>(dim) * sizeof(U384), cudaMemcpyHostToDevice));
-            launch_spmv(f, dm, d_x.ptr, d_y.ptr);
-            CUDA_CHECK(cudaGetLastError());
-            CUDA_CHECK(cudaMemcpy(oy, d_y.ptr, static_cast<size_t>(dim) * sizeof(U384), cudaMemcpyDeviceToHost));
-        },
-        sol, seed);
+    bool ok = wiedemann_solve_device_384(f, dm, sol, seed);
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!ok || sol.size() != dim) {
         fprintf(stderr, "ERROR: Wiedemann failed to find a nontrivial nullspace vector\n");
