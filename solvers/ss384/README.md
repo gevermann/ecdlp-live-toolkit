@@ -27,7 +27,7 @@ Every pair is verified to share an exact common root `m ∈ F_{p^2} \ F_p` (`f_0
 
 *Note:* From a `7,145`-quadratic sweep (`a2 <= 8, |a1|, |a0| <= 24`), `3x^4 + 3x^2 + 16` (`alpha0=-0.75, alpha1=-0.84, skew=0.723, sqrt|uv|=189.21b, max_bits(f1)=190b`) beat `StdJL(4,3)` by **`26.2×` survivors/pt**, **`36.2×` verified rels/pt**, and **`33.8×` core-s/rel**, and beat the earlier `3x^4 + 6x^2 + 4` (`12`-bound winner) by **`+29.5%` rels/pt (`475` vs `365`)**. `C_2` also folds the factor base by `2×` (`4×` faster LA). With `imag=False` (`unit_rank_g=1`), `Even(4, 2)` carries `2` odd Schirokauer maps (`1` on each side).
 
-## Measured `I=12 -> I=14` Scaling (`Even(4, 2)` `3x^4 + 3x^2 + 16`, `las_cpu --verify`, `sqside=0`, `autom2-neg`, 12 threads)
+## Measured `I=12 -> I=15` Scaling (`Even(4, 2)` `3x^4 + 3x^2 + 16`, `las_cpu --verify`, `sqside=0`, `autom2-neg`, 12 threads)
 
 *Side numbering note:* In CADO-NFS / `cp3_240` (`las_common.h` and `ss384_conj42_even.poly`), **`side 0` is the heavy `~218b` (post-`/q`) quadratic `Y` polynomial** (`sqside=0`), and **`side 1` is the light `~110b` degree-4 `c` polynomial (`3x^4 + 3x^2 + 16`)** (inverted relative to `f_0`/`f_1` in `polyselect_ss384.py`).
 
@@ -64,6 +64,24 @@ Every pair is verified to share an exact common root `m ∈ F_{p^2} \ F_p` (`f_0
 - **Light `c` side (`side 1`):** Raising `mfb1` from `127 -> 160` (`lambda1` `3.8 -> 4.5`) recovered `0` extra rels (`765` vs `765`, identical `3,051,133` surv; on `q=[32M, 32.0005M)`, `surv` rose from `19,537` at `mfb1=64` → `78,186` at `90` → `101,809` at `100` → `107,920` at `105` → plateaued at `108,032` from `mfb1=110..160`), because `side 1`'s entire norm is only `~110b` at `I=14`.
 - **Heavy `Y` side (`side 0`):** Raising `mfb0` from `102 -> 127` (`lambda0` `3.0 -> 3.8`) increased yield **`2.40×`** (`2.82 -> 6.78 rel/sq`) but blew up survivors `15.0×` (`3.05M -> 45.86M`), making CPU cofactorization **`4.0×` slower per rel (`0.44 -> 1.78 core-s/rel`)**. An `mfb0=160, lambda0=4.5` run on the same `271` sqs did not finish after `>50 min` and was canceled. So `u192` (`>127b`) cofactorization on `side 0` remains **untested to completion** and is only worth porting to `las_gpu.cu` alongside faster multi-stage cofactor filtering (and `mfb0=94, lambda0=2.8` wins on CPU throughput today).
 
+## Measured RTX 5090 (`sm_120`, CUDA 12.8) Sieve Benchmarks (`las_gpu` v4, `Even(4, 2)` `3x^4 + 3x^2 + 16`, `sqside=0`, `autom2-neg`)
+
+| `I` | `q` range | `mfb0 / lambda0` | `sqs` | `rel / sq` | Throughput | Rel Rate | `100M / 200M / 300M` rels (`1×` RTX 5090) |
+|---:|---|---|---:|---:|---:|---:|---|
+| `14` | `[32M, 32.01M)` | `94 / 2.8` | `271` | `2.52` | `7.96 Bpts/s` | `258.7 rel/s` (`0.00387 gpu-s/rel`) | `107.4h / 214.7h / 322.1h` |
+| `15` | `[64M, 64.02M)` | `94 / 2.8` | `547` | `11.78` | `9.45 Bpts/s` | `348.8 rel/s` (`0.00287 gpu-s/rel`) | `79.6h / 159.3h / 238.9h` |
+| `15` | `[64M, 64.01M)` | `98 / 2.9` | `267` | `14.18` | `8.80 Bpts/s` | `399.1 rel/s` (`0.00251 gpu-s/rel`) | `69.6h / 139.2h / 208.8h` |
+| `16` | `[128M, 128.005M)` | `94 / 2.8` | `146` | `50.55` | **`10.48 Bpts/s`** | `440.1 rel/s` (`0.00227 gpu-s/rel`) | `63.1h / 126.2h / 189.4h` |
+| **`16`** | **`[128M, 128.005M)`** | **`98 / 2.9`** | **`146`** | **`66.25`** | **`9.18 Bpts/s`** | **`505.6 rel/s` (`0.00198 gpu-s/rel`)** | **`54.9h / 109.9h / 164.8h`** |
+| `16` | `[128M, 128.005M)` | `102 / 3.0` | `146` | `75.52` | `6.76 Bpts/s` | `424.2 rel/s` (`0.00236 gpu-s/rel`) | `65.5h / 131.0h / 196.4h` |
+| `16` | `[256M, 256.005M)` | `98 / 2.9` | `136` | `57.21` | `9.18 Bpts/s` | `436.9 rel/s` (`0.00229 gpu-s/rel`) | `63.6h / 127.2h / 190.7h` |
+| `16` | `[512M, 512.005M)` | `98 / 2.9` | `130` | `48.41` | `9.09 Bpts/s` | `391.4 rel/s` (`0.00256 gpu-s/rel`) | `71.0h / 142.0h / 212.9h` |
+
+- `I=16` (`mfb0=98, lambda0=2.9`) passed `--verify` on `q=[128M, 128.001M)` (`1,496` rels from `24` sqs, `62.33 rel/sq`, `0` overflows).
+- `mfb0=98, lambda0=2.9` is also the GPU optimum at `I=16` (`mfb0=102` drops `505.6 -> 424.2 rel/s`).
+- Measured `q`-range yield decay at `I=16, mfb0=98`: `66.25 rel/sq` (`q=128M`) → `57.21` (`q=256M`) → `48.41` (`q=512M`).
+- *Tradeoff (`I=15` vs `I=16`):* `I=16` (`lpb=36/34`) cuts GPU sieve time by `~21%` vs `I=15` (`lpb=35/33`) at matching `mfb0=98`, but doubles the upper prime-bound space (`2×` larger factor base, raising purge/merge and `U384` LA matrix dimension). Choose `I=15` vs `I=16` after measuring actual active-column count post-filtering (and note `las_gpu` handles `mfb0=98 <= 127b` without needing `u192` GPU cofactorization).
+
 ## Usage
 ```bash
 # Sweep Even(4, 2) candidates (--w0 0.6 ranks 3x^4+6x^2+4 first by heuristic eff;
@@ -75,4 +93,4 @@ python3 solvers/ss384/polyselect_ss384.py --max-a2 8 --even-bound 24 --w0 0.6 \
   --q0 8000000 --q1 8200000 -I 12 --lim0 4000000 --lim1 2000000 --lpb0 32 --lpb1 30 --mfb0 96 --mfb1 90 --verify
 ```
 
-*Note:* `solvers/bwc_gfr/gfr_field_n.hpp` provides `U384` / `MontCtx384` and batched `W=4` Wiedemann verified on SS-384's 382-bit `N`, and `solvers/cp3_240/cofac_u192.hpp` extends `las_cpu` cofactorization from `127b` up to `191b` (reusing `pm1_stage12`, `pp1_stage12`, and Suyama ECM). Full solve remains a multi-node CPU or GPU cluster campaign (porting `u192` cofactor + `j`-slabbing to `las_gpu.cu`, or building a 4D `TowerJL(4, 3)` siever).
+*Note:* `solvers/bwc_gfr/gfr_field_n.hpp` provides `U384` / `MontCtx384` and batched `W=4` Wiedemann verified on SS-384's 382-bit `N`, [`solvers/bwc_gfr/bwc_u384.cu`](../bwc_gfr/bwc_u384.cu) provides the CUDA `U384` signed 2-bucket + 2-SM SpMV kernel (`scalar` and `batch4`, compile-gated in `cuda-compile.yml`), and `solvers/cp3_240/cofac_u192.hpp` extends `las_cpu` cofactorization from `127b` up to `191b`. Full solve requires completing the `I=15`/`I=16` relation collection, dedup/filter, and `U384` LA benchmark on live GPU hardware.
