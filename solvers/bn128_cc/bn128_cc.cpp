@@ -23,6 +23,7 @@
 #include "bn128_cc_io.hpp"
 #include "bn128_cc_ntt.hpp"
 #include "bn128_cc_simd.hpp"
+#include "bn128_cc_stream.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -285,6 +286,111 @@ static int cmd_selftest() {
                bpe, io_backend_name());
     }
 
+    // 10. Out-of-core Consume-and-Replace Option-A streaming Phase 1-4 bit-exact vs in-memory
+    //     + sharded GCS-87b two-pointer sorted merge-join + hit-tile recompute + BSGS recovery!
+    {
+        const std::string sdir = "/tmp/bn128_cc_selftest_stream";
+        const std::string scratch = sdir + "/scratch";
+        const std::string tiles = sdir + "/tiles_gcs87";
+        ensure_dir(sdir); ensure_dir(scratch); ensure_dir(tiles);
+
+        const SplitPreset& pr = PRESET_BN128_TEST;
+        const uint64_t d_ord = pr.d_ord();
+        const uint64_t n1 = pr.n1(), n2 = pr.n2, n_orb = pr.n_orb();
+        const U128 omega = find_bn128_omega(modr, d_ord);
+        const U128 p_mr = modr.reduce(ctx.fp.m);
+        const U128 al0{10001ULL, 1ULL}, al1{20002ULL, 2ULL}, be0{40004ULL, 4ULL};
+        const uint64_t j1_p = 1234ULL, j2_p = 56789ULL;
+        const U128 h = modr.mul_std(modr.pow_std(omega, U128{4321ULL, 0}), modr.pow_std(p_mr, U128{5ULL, 0}));
+        const U128 a_true = modr.mul_std(
+            modr.sub(modr.mul_std(h, al1), al0),
+            modr.inv_std(modr.sub(modr.mul_std(be0, modr.pow_std(omega, U128{j1_p, 0})),
+                                  modr.mul_std(h, modr.mul_std(be0, modr.pow_std(omega, U128{j2_p, 0}))))));
+        const Fp12 z = ctx.pow12(g, a_true);
+
+        SignedComb128 combZ; combZ.build(ctx, modr, z, 10);
+        std::vector<PrimeSpec> primes(BN128_PRIMES50.begin(), BN128_PRIMES50.end());
+        std::vector<PrimeCorrPlan> plans(primes.size());
+        std::vector<uint64_t> qv;
+        for (size_t s = 0; s < primes.size(); ++s) { plans[s].init(primes[s], pr); qv.push_back(primes[s].q); }
+        ExplicitCRT128 crt; crt.init(ctx.fp, qv, true);
+
+        // In-memory reference tile 0
+        const TileVertex va0 = build_vertex(ctx, modr, combG, plans, omega, n_orb, al0, true);
+        const TileVertex vb0 = build_vertex(ctx, modr, combZ, plans, omega, n_orb, be0, false);
+        const std::vector<U128> ref0 = evaluate_tile_fp(plans, crt, va0, vb0);
+
+        // Out-of-core streaming tile 0 (stripe_cols=16 tests multi-stripe Phase 2!)
+        StreamConfig scfg{};
+        scfg.work_dir = sdir; scfg.nthreads = 4; scfg.num_shards = 16;
+        scfg.stripe_cols = 16; scfg.comb_bits = 10; scfg.quiet = true;
+        stream_eval_tile_all_primes(ctx, modr, combG, combZ, plans, omega, al0, be0, scratch, scfg);
+
+        // Verify ALL 102,120 elements match ref0 BIT-EXACT!
+        const Packed50MatrixSpec spec = Packed50MatrixSpec::make(n1, n2);
+        std::vector<std::vector<uint64_t>> rows(primes.size(), std::vector<uint64_t>(n2));
+        std::vector<uint8_t> raw(spec.row_bytes);
+        uint64_t col[16];
+        size_t mismatches = 0;
+        for (uint32_t r0 = 0; r0 < 12u; ++r0) {
+            std::vector<DirectStripeFile> fO(primes.size());
+            for (size_t s = 0; s < primes.size(); ++s) {
+                CHECK(fO[s].open_file(stream_out_path(scratch, s, r0), false, false), "open stream out");
+            }
+            for (uint64_t i = 0; i < n1; ++i) {
+                for (size_t s = 0; s < primes.size(); ++s) {
+                    CHECK(fO[s].read_all(i * spec.row_bytes, raw.data(), spec.row_bytes), "read stream out");
+                    unpack_row_50(raw.data(), n2, rows[s].data());
+                }
+                for (uint64_t j = 0; j < n2; ++j) {
+                    for (size_t s = 0; s < primes.size(); ++s) col[s] = rows[s][j];
+                    const U128 got = crt.reconstruct(col);
+                    const uint64_t phi = (i * n2 + j + static_cast<uint64_t>(r0) * n_orb) % d_ord;
+                    if (got != ref0[static_cast<size_t>(phi)]) ++mismatches;
+                }
+            }
+            for (size_t s = 0; s < primes.size(); ++s) fO[s].close();
+        }
+        CHECK(mismatches == 0, "out-of-core streaming tile 0 matches in-memory across all 102,120 entries!");
+
+        // Run sharded GCS-87b Phase 4 on tile 0, then tile 1 -> two-pointer merge-join -> recompute -> BSGS!
+        const Phase4Result p4_0 = stream_phase4_crt_and_gcs87(
+            ctx, modr, crt, g, z, omega, d_ord, n1, n2, al0, be0, 0u, 0u, scratch, tiles, scfg);
+        CHECK(!p4_0.hit_zero_sentinel && p4_0.hits.empty(), "tile 0 stored cleanly in 16 GCS-87b shards");
+
+        stream_eval_tile_all_primes(ctx, modr, combG, combZ, plans, omega, al1, be0, scratch, scfg);
+        const Phase4Result p4_1 = stream_phase4_crt_and_gcs87(
+            ctx, modr, crt, g, z, omega, d_ord, n1, n2, al1, be0, 1u, 1u, scratch, tiles, scfg);
+        CHECK(!p4_1.hits.empty(), "sharded two-pointer merge-join detected planted collision");
+        bool recovered = false;
+        for (const StreamHit& hit : p4_1.hits) {
+            const auto j1s = stream_find_indices_for_hash(
+                ctx, modr, combG, combZ, plans, crt, omega, al0, be0, hit.hash, scratch, scfg);
+            const auto j2s = stream_find_indices_for_hash(
+                ctx, modr, combG, combZ, plans, crt, omega, al1, be0, hit.hash, scratch, scfg);
+            for (uint64_t j1 : j1s) {
+                for (uint64_t j2 : j2s) {
+                    const BSGSResult128 br = run_comb_frob_bsgs128(
+                        ctx, modr, combG, combZ, g, z, omega, d_ord, p_mr, al0, be0, j1, al1, be0, j2);
+                    if (br.found && br.secret_a == a_true) recovered = true;
+                }
+            }
+        }
+        CHECK(recovered, "out-of-core sharded GCS-87b streaming recovered EXACT secret a!");
+
+        // Cleanup selftest stream artifacts
+        for (uint32_t t_i = 0; t_i < 2u; ++t_i) {
+            for (uint32_t sh = 0; sh < scfg.num_shards; ++sh) ::unlink(gcs_shard_path(tiles, t_i, sh).c_str());
+            ::rmdir(gcs_tile_subdir(tiles, t_i).c_str());
+        }
+        ::rmdir((scratch + "/stage").c_str());
+        ::rmdir(scratch.c_str());
+        ::rmdir(tiles.c_str());
+        ::rmdir(sdir.c_str());
+        printf("  [ok] Out-of-core Option-A streaming (102,120/102,120 exact, 16-shard GCS-87b %.1f b/e): EXACT a recovered!\n",
+               p4_0.avg_bits_per_entry);
+    }
+
     if (g_fails != 0) {
         fprintf(stderr, "FAILED: %d check(s)\n", g_fails);
         return 1;
@@ -398,9 +504,13 @@ int main(int argc, char** argv) {
             if (arg == "--preset") opt.preset = next();
             else if (arg == "--mode") opt.mode = next();
             else if (arg == "--work-dir") opt.work_dir = next();
+            else if (arg == "--target-file") opt.target_file = next();
             else if (arg == "--threads") opt.threads = static_cast<uint32_t>(std::strtoul(next(), nullptr, 10));
             else if (arg == "--m0") opt.m0 = static_cast<uint32_t>(std::strtoul(next(), nullptr, 10));
             else if (arg == "--max-tiles") opt.max_tiles = static_cast<uint32_t>(std::strtoul(next(), nullptr, 10));
+            else if (arg == "--shards") opt.num_shards = static_cast<uint32_t>(std::strtoul(next(), nullptr, 10));
+            else if (arg == "--stripe-cols") opt.stripe_cols = static_cast<uint64_t>(std::strtoull(next(), nullptr, 10));
+            else if (arg == "--comb-bits") opt.comb_bits = std::atoi(next());
             else if (arg == "--resume") opt.resume = true;
             else if (arg == "--dry-run") opt.dry_run = true;
             else { fprintf(stderr, "Unknown flag: %s\n", arg.c_str()); return 1; }

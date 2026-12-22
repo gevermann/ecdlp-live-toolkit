@@ -67,16 +67,22 @@ New campaign modules in `solvers/bn128_cc/`:
 - `bn128_cc_simd.hpp`: AVX-512 **IFMA52** (`vpmadd52huq`/`vpmadd52luq`) 8-lane 50-bit Harvey-lazy Shoup butterflies (`4q < 2^52`) with bit-exact scalar fallback on ARM64/non-IFMA hosts.
 - `bn128_cc_io.hpp`: `io_uring` + `O_DIRECT` (auto-detected via `pkg-config liburing` on Linux, POSIX `pread`/`pwrite` fallback elsewhere), `GCS-87b` Golomb-Rice codec (FNV-1a checksummed buckets), `FrozenShard10` (`39b` hash + `41b` index), and atomic `campaign_state.json` checkpoints.
 - `bn128_cc_campaign.hpp`: multi-threaded per-prime tile evaluator, disk-backed Option-A scratch files, single-pass `GCS-87b` hit-tile recompute, `--resume` crash recovery, and `--dry-run` preflight.
-- `scripts/setup_nvme_raid.sh` (dry-run by default; `--apply` formats `mdadm` RAID-0 + XFS `reflink=0,rmapbt=0`) and `scripts/run_bn128_campaign.sh` (runs `selftest`, `bench`, disk E2E, `io_bench`, and `--dry-run`).
+- `bn128_cc_stream.hpp`: Out-of-core **Consume-and-Replace Option-A** Phase 1–4 streaming engine (peak = `7.08` prime files = **`58.0 TB`** during Phases 1–3 + `M0 × 7.90 TB` frozen `GCS-87b` tiles — strictly `136.6 TB` max at `M0 = 9`, `112.9 TB` at `M0 = 6`), zero-heap `DFTWorkspace`, sequential reverse-order `A` generation, stripe-by-stripe `DFT_{n1}`, parallel slot-`m` length-`P` AVX-512 IFMA52 convolutions, **bucket-sharded `GCS-87b` two-pointer sorted merge-join** (`4096` shards ≈ `3.8 GB`/shard RAM on `bn-128`), Freeze-and-Stream eviction, hit-tile recompute + BSGS, and `--target-file` loader (`24` × 128-bit hex limbs for `g, z ∈ F_{p^12}`).
+- `scripts/setup_nvme_raid.sh` (dry-run by default; `--apply` formats `mdadm` RAID-0 + XFS `reflink=0,rmapbt=0`) and `scripts/run_bn128_campaign.sh` (runs `selftest`, `bench`, disk E2E, `test-stream`, `io_bench`, and `--dry-run`).
 
 ```bash
-# On a rented Azure L160iaos_v5 or AWS i7ie.48xlarge (inspect lsblk first!):
+# On a rented Azure L160iaos_v5 (138 TB, M0=9) or AWS i7ie.48xlarge (120 TB, M0=6):
 ./solvers/bn128_cc/scripts/setup_nvme_raid.sh
 ./solvers/bn128_cc/scripts/setup_nvme_raid.sh --apply --devs '/dev/nvme1n1 /dev/nvme2n1 ...'
 ./solvers/bn128_cc/scripts/run_bn128_campaign.sh /mnt/nvme0/bn128_cc opta-gcs87 9
+
+# Launch full bn-128 campaign (24 hex limbs: g.c[0..5].(c0,c1), z.c[0..5].(c0,c1)):
+tmux new -s bn128 './solvers/bn128_cc/bn128_cc run --preset full --mode opta-gcs87 --m0 9 \
+  --work-dir /mnt/nvme0/bn128_cc --threads 80 --shards 4096 --comb-bits 20 \
+  --target-file /path/to/bn128_target.hex --resume 2>&1 | tee -a /mnt/nvme0/bn128_cc/campaign.log'
 ```
 
-*Readiness status:* SIMD IFMA52 arithmetic, `io_uring` + `O_DIRECT` layer, `GCS-87b` / `FrozenShard10` codecs, crash-resume checkpointing, and disk-backed multi-threaded E2E (`--preset test`) are verified. Out-of-core **sharded Phase 2–4 streaming** at full `d = 1.31T` (`136.6 TB`) is the remaining engineering step before running `--preset full`.
+*Readiness status:* Full out-of-core **Consume-and-Replace Option-A + sharded `GCS-87b` Phase 1–4 streaming** is implemented, verified **bit-exact across all `102,120/102,120` elements** (`PRESET_BN128_TEST`, `16` shards, multi-stripe `Phase 2`, crash-resume, Freeze-and-Stream eviction, exact `a` recovery), and wired to `--preset full`. Next step is a live bring-up benchmark (`io_bench` + `bench` + AVX-512 IFMA52 + `liburing` check) on a rented `120–138 TB` local-NVMe node before launching the full solve.
 
 ## Measured Verification & Benchmarks
 

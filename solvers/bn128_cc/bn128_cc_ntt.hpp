@@ -252,9 +252,27 @@ struct GenericDFTPlan {
         subs[1].init(q, f1, powmod64(root, (static_cast<uint64_t>(f0) * f0) % M, q));
     }
 
+    // Zero-heap recursive workspace for Good-Thomas 2D DFT (L2-resident per thread!).
+    struct Workspace {
+        std::vector<uint64_t> buf;
+        std::vector<uint64_t> row_in;
+        std::vector<uint64_t> row_out;
+        std::vector<Workspace> sub_ws;
+
+        void init_for(const GenericDFTPlan& plan) {
+            if (plan.use_table) return;
+            buf.resize(plan.M);
+            row_in.resize(std::max(plan.f0, plan.f1));
+            row_out.resize(std::max(plan.f0, plan.f1));
+            sub_ws.resize(2);
+            sub_ws[0].init_for(plan.subs[0]);
+            sub_ws[1].init_for(plan.subs[1]);
+        }
+    };
+
     // Evaluates X[k] = sum_{j=0}^{M-1} x[j] * (inv ? inv_root : root)^{j*k} mod q.
-    // When inv == true, scales by 1/M.
-    void apply(const uint64_t* in, uint64_t* out, bool inv) const {
+    // When inv == true, scales by 1/M. Zero heap allocations when using Workspace!
+    void apply_ws(const uint64_t* in, uint64_t* out, bool inv, Workspace& ws) const noexcept {
         if (use_table) {
             const uint64_t* tbl = inv ? tbl_inv.data() : tbl_fwd.data();
             for (uint32_t k = 0; k < M; ++k) {
@@ -270,18 +288,21 @@ struct GenericDFTPlan {
             }
             return;
         }
-        // Good-Thomas 2D transform: X[(k0*f1 + k1*f0)%M] = DFT_{f0} x DFT_{f1} (in[(i0*f1 + i1*f0)%M]).
-        std::vector<uint64_t> buf(M), tmp(M);
-        std::vector<uint64_t> row_in(std::max(f0, f1)), row_out(std::max(f0, f1));
         for (uint32_t i0 = 0; i0 < f0; ++i0) {
-            for (uint32_t i1 = 0; i1 < f1; ++i1) row_in[i1] = in[map_idx[i0 * f1 + i1]];
-            subs[1].apply(row_in.data(), buf.data() + static_cast<size_t>(i0) * f1, inv);
+            for (uint32_t i1 = 0; i1 < f1; ++i1) ws.row_in[i1] = in[map_idx[i0 * f1 + i1]];
+            subs[1].apply_ws(ws.row_in.data(), ws.buf.data() + static_cast<size_t>(i0) * f1, inv, ws.sub_ws[1]);
         }
         for (uint32_t k1 = 0; k1 < f1; ++k1) {
-            for (uint32_t i0 = 0; i0 < f0; ++i0) row_in[i0] = buf[static_cast<size_t>(i0) * f1 + k1];
-            subs[0].apply(row_in.data(), row_out.data(), inv);
-            for (uint32_t k0 = 0; k0 < f0; ++k0) out[map_idx[k0 * f1 + k1]] = row_out[k0];
+            for (uint32_t i0 = 0; i0 < f0; ++i0) ws.row_in[i0] = ws.buf[static_cast<size_t>(i0) * f1 + k1];
+            subs[0].apply_ws(ws.row_in.data(), ws.row_out.data(), inv, ws.sub_ws[0]);
+            for (uint32_t k0 = 0; k0 < f0; ++k0) out[map_idx[k0 * f1 + k1]] = ws.row_out[k0];
         }
+    }
+
+    void apply(const uint64_t* in, uint64_t* out, bool inv) const {
+        Workspace ws;
+        ws.init_for(*this);
+        apply_ws(in, out, inv, ws);
     }
 };
 
