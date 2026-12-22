@@ -20,6 +20,7 @@
 #include "bn128_cc_io.hpp"
 #include "bn128_cc_ntt.hpp"
 #include "bn128_cc_simd.hpp"
+#include "bn128_cc_stream.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -37,12 +38,16 @@
 namespace bn128_cc {
 
 struct CampaignOptions {
-    std::string preset = "full";       // "full" or "test"
+    std::string preset = "full";       // "full", "test", or "test-stream"
     std::string mode = "opta-gcs87";   // "opta-gcs87" | "opta-fz10" | "2vtx-gcs87" | "2vtx-fz10"
     std::string work_dir = "/mnt/nvme0/bn128_cc";
+    std::string target_file;           // optional 24 x 128-bit hex F_{p^12} (g, z)
     uint32_t threads = 0;              // 0 => hardware_concurrency()
     uint32_t m0 = 0;                   // 0 => mode default
     uint32_t max_tiles = 0;            // 0 => until solved
+    uint32_t num_shards = 0;           // 0 => auto (16 test, 4096 full)
+    uint64_t stripe_cols = 4096;       // columns per Phase 2 DFT_{n1} stripe
+    int comb_bits = 0;                 // 0 => auto (10 test, 20 full)
     bool resume = false;
     bool dry_run = false;
     bool quiet = false;
@@ -476,21 +481,74 @@ inline int cmd_run(const CampaignOptions& opt_in) {
         return 1;
     }
 
+    if (opt.preset == "test-stream") {
+        const Fp12Ctx ctx = Fp12Ctx::make(BN128_P, BN128_XI0);
+        const Mod128 modr = Mod128::make(BN128_R);
+        Fp12 g = bn128_gt_generator(ctx, modr, 1ULL);
+        Fp12 z = ctx.pow12(g, U128{0x123456789abcdefULL, 42ULL});
+        if (!opt.target_file.empty() && !load_fp12_target_file(opt.target_file, ctx, g, z)) {
+            fprintf(stderr, "FAIL: invalid --target-file %s\n", opt.target_file.c_str());
+            return 1;
+        }
+        StreamConfig scfg{};
+        scfg.work_dir = opt.work_dir;
+        scfg.nthreads = nthreads;
+        scfg.num_shards = opt.num_shards == 0 ? 16u : opt.num_shards;
+        scfg.stripe_cols = opt.stripe_cols;
+        scfg.comb_bits = opt.comb_bits == 0 ? 10 : opt.comb_bits;
+        scfg.quiet = opt.quiet;
+        const std::vector<PrimeSpec> primes(BN128_PRIMES50.begin(), BN128_PRIMES50.end());
+        const uint32_t mt = opt.max_tiles == 0 ? 2u : opt.max_tiles;
+        const SolveCCResult sres = run_streaming_campaign(
+            ctx, modr, PRESET_BN128_TEST, primes, g, z, opt.m0, mt, opt.resume, scfg);
+        printf("  [ok] test-stream finished %u tile(s) (solved=%s, gcs=%.2f b/e, shards=%u)\n",
+               sres.tiles_evaluated, sres.found ? "yes" : "no",
+               sres.avg_bits_per_entry, scfg.num_shards);
+        return 0;
+    }
+
     // Safety guard for full 1.31T campaign
     if (free_tb < req_tb) {
         fprintf(stderr,
                 "ERROR: --preset full (%s, M0=%u) requires %.1f TB free on %s, found %.2f TB.\n"
                 "Mount a 138 TB NVMe RAID-0 (Azure Standard_L160iaos_v5, M0=9) or 120 TB (AWS i7ie.48xlarge, M0=6),\n"
-                "or run with --preset test or --dry-run.\n",
+                "or run with --preset test / --preset test-stream / --dry-run.\n",
                 opt.mode.c_str(), opt.m0, req_tb, opt.work_dir.c_str(), free_tb);
         return 2;
     }
-    fprintf(stderr,
-            "NOTE: Full 1.31T sharded Phase 2-4 streaming across %.1f TB is not yet wired to disk;\n"
-            "      disk-backed checkpoint/GCS-87b/Option-A E2E is currently verified on --preset test.\n"
-            "      Use --dry-run / io_bench / bench on the rented host to validate throughput before scaling up.\n",
-            req_tb);
-    return 2;
+
+    // Launch full out-of-core Consume-and-Replace Option-A + GCS-87b campaign!
+    const Fp12Ctx ctx = Fp12Ctx::make(BN128_P, BN128_XI0);
+    const Mod128 modr = Mod128::make(BN128_R);
+    Fp12 g = bn128_gt_generator(ctx, modr, 1ULL);
+    Fp12 z{};
+    if (opt.target_file.empty()) {
+        fprintf(stderr, "ERROR: --preset full requires --target-file <path-with-24-hex-Fp12-limbs>\n");
+        return 1;
+    }
+    if (!load_fp12_target_file(opt.target_file, ctx, g, z)) {
+        fprintf(stderr, "ERROR: failed to parse --target-file %s\n", opt.target_file.c_str());
+        return 1;
+    }
+    StreamConfig scfg{};
+    scfg.work_dir = opt.work_dir;
+    scfg.nthreads = nthreads;
+    scfg.num_shards = opt.num_shards == 0 ? 4096u : opt.num_shards;
+    scfg.stripe_cols = opt.stripe_cols;
+    scfg.comb_bits = opt.comb_bits == 0 ? 20 : opt.comb_bits;
+    scfg.quiet = opt.quiet;
+    const std::vector<PrimeSpec> primes(BN128_PRIMES50.begin(), BN128_PRIMES50.end());
+    const SolveCCResult sres = run_streaming_campaign(
+        ctx, modr, PRESET_BN128_FULL, primes, g, z, opt.m0, opt.max_tiles, opt.resume, scfg);
+    if (sres.found) {
+        printf("SOLVED bn-128! a=%s (tiles=%u, bsgs=%llu, zero_sentinel=%s)\n",
+               u128_to_hex(sres.secret_a).c_str(), sres.tiles_evaluated,
+               static_cast<unsigned long long>(sres.bsgs_checks),
+               sres.hit_zero_sentinel ? "yes" : "no");
+        return 0;
+    }
+    printf("Stopped after %u tile(s); rerun with --resume to continue.\n", sres.tiles_evaluated);
+    return 0;
 }
 
 } // namespace bn128_cc

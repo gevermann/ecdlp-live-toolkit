@@ -26,7 +26,7 @@ NVCCFLAGS ?= -O3 -std=c++17 -arch=sm_$(SM) -Xcompiler "-Wall -Wextra"
 
 HDRS := bn128_cc_field.hpp bn128_cc_config.hpp bn128_cc_comb.hpp \
         bn128_cc_simd.hpp bn128_cc_ntt.hpp bn128_cc_io.hpp \
-        bn128_cc_engine.hpp bn128_cc_campaign.hpp
+        bn128_cc_engine.hpp bn128_cc_stream.hpp bn128_cc_campaign.hpp
 
 .PHONY: all test bench plan io_bench gpu clean
 
