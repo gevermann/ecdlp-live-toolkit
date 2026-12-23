@@ -1,11 +1,16 @@
 // Clean-room MIT opt-in Half-GCD Berlekamp-Massey over GF(r) (any odd prime r < 2^(64*N)).
 // Pure C++20/C++17 header using bwc_gfr::MontCtxN<N> (zero external dependencies).
 //
-// Replaces O(L^2) scalar berlekamp_massey_gfr_n for large Wiedemann Krylov sequences:
-//   - Polynomial multiplication: basecase (<=32) + Karatsuba (O(n^1.585))
-//   - Extended GCD / Half-GCD over F_r[x]: O(M(n) log n)
-//   - Matches berlekamp_massey_gfr_n's exact normalized convention: C[0] == 1, deg(C) == L,
-//     sum_{i=0}^L C[i] * s[k - i] == 0 for all L <= k < s.size().
+// Polynomial multiplication uses:
+//   - Schoolbook basecase (min(na, nb) <= 32)
+//   - Karatsuba (min(na, nb) < 128, or N > 6 / length > 2^23)
+//   - Exact multi-prime 60-bit NTT + Garner CRT (O(n log n), 14 primes = 840 bits
+//     for U384 up to 2^22 terms, 2^24-smooth roots, zero external libs!)
+//
+// Matches berlekamp_massey_gfr_n's exact normalized convention:
+//   C[0] == 1, length L + 1 (preserving trailing zeros when C[L] == 0, critical for
+//   singular-matrix Wiedemann Jordan blocks M^d * w == 0!), such that
+//   sum_{i=0}^L C[i] * s[k - i] == 0 for all L <= k < s.size().
 #pragma once
 
 #include "gfr_field_n.hpp"
@@ -17,6 +22,263 @@
 #include <vector>
 
 namespace bwc_gfr {
+
+namespace detail_ntt {
+
+struct NttPrime {
+    uint64_t p;
+    uint64_t g;
+};
+
+// 14 distinct 60-bit primes p = k * 2^24 + 1 (total product = 840.00 bits > 2*384 + 24 = 792 bits).
+// Sorted descending with p_0 < 2 * p_13 for branchless Garner reduction.
+static constexpr size_t MAX_NTT_PRIMES = 14u;
+static constexpr NttPrime NTT_PRIMES[MAX_NTT_PRIMES] = {
+    {1152921504556515329ULL, 3ULL},
+    {1152921504204193793ULL, 3ULL},
+    {1152921503952535553ULL, 3ULL},
+    {1152921503432441857ULL, 5ULL},
+    {1152921503080120321ULL, 17ULL},
+    {1152921502744576001ULL, 3ULL},
+    {1152921501620502529ULL, 7ULL},
+    {1152921501268180993ULL, 10ULL},
+    {1152921501234626561ULL, 6ULL},
+    {1152921501033299969ULL, 3ULL},
+    {1152921500680978433ULL, 3ULL},
+    {1152921499909226497ULL, 5ULL},
+    {1152921499724677121ULL, 3ULL},
+    {1152921499271692289ULL, 3ULL},
+};
+
+static_assert(NTT_PRIMES[0].p < (1ULL << 60), "NTT primes must be < 2^60");
+static_assert(NTT_PRIMES[0].p < 2ULL * NTT_PRIMES[MAX_NTT_PRIMES - 1].p,
+              "NTT primes must satisfy p_0 < 2 * p_last");
+
+inline uint64_t mulmod64(uint64_t a, uint64_t b, uint64_t p) {
+    return static_cast<uint64_t>((static_cast<unsigned __int128>(a) * b) % p);
+}
+
+inline uint64_t powmod64(uint64_t a, uint64_t e, uint64_t p) {
+    uint64_t r = 1ULL;
+    a %= p;
+    while (e) {
+        if (e & 1ULL) r = mulmod64(r, a, p);
+        a = mulmod64(a, a, p);
+        e >>= 1;
+    }
+    return r;
+}
+
+// Division-free 64-bit Montgomery context for p < 2^60 (R = 2^64).
+// All hot-loop arithmetic uses only 128-bit multiplies & shifts (zero hardware division).
+struct NttMont64 {
+    uint64_t p;
+    uint64_t inv; // -p^(-1) mod 2^64
+    uint64_t r1;  // 2^64 mod p
+    uint64_t r2;  // 2^128 mod p
+
+    static NttMont64 make(uint64_t p) {
+        uint64_t x = 1ULL;
+        for (int i = 0; i < 6; ++i) x *= (2ULL - p * x);
+        const uint64_t inv = 0ULL - x;
+        const uint64_t r1 = static_cast<uint64_t>((static_cast<unsigned __int128>(1) << 64) % p);
+        const uint64_t r2 = mulmod64(r1, r1, p);
+        return {p, inv, r1, r2};
+    }
+
+    // Valid for any a < 2^64, b < p < 2^60: t + m*p < 2^125 < 2^128, output in [0, p).
+    inline uint64_t mont_mul(uint64_t a, uint64_t b) const {
+        const unsigned __int128 t = static_cast<unsigned __int128>(a) * b;
+        const uint64_t m = static_cast<uint64_t>(t) * inv;
+        const unsigned __int128 u = t + static_cast<unsigned __int128>(m) * p;
+        const uint64_t r = static_cast<uint64_t>(u >> 64);
+        return (r >= p) ? (r - p) : r;
+    }
+
+    inline uint64_t to_mont(uint64_t a) const { return mont_mul(a, r2); }
+};
+
+inline void ntt_inplace_mont(std::vector<uint64_t>& a, bool invert,
+                             const NttMont64& m, uint64_t g) {
+    const size_t n = a.size();
+    const uint64_t p = m.p;
+    for (size_t i = 1, j = 0; i < n; ++i) {
+        size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) std::swap(a[i], a[j]);
+    }
+    for (size_t len = 2; len <= n; len <<= 1) {
+        uint64_t wlen = powmod64(g, (p - 1ULL) / static_cast<uint64_t>(len), p);
+        if (invert) wlen = powmod64(wlen, p - 2ULL, p);
+        const uint64_t wlen_m = m.to_mont(wlen);
+        const size_t half = len >> 1;
+        for (size_t i = 0; i < n; i += len) {
+            uint64_t w = m.r1;
+            for (size_t j = 0; j < half; ++j) {
+                const uint64_t u = a[i + j];
+                const uint64_t v = m.mont_mul(a[i + j + half], w);
+                const uint64_t s = u + v;
+                a[i + j] = (s >= p) ? (s - p) : s;
+                a[i + j + half] = (u >= v) ? (u - v) : (u + p - v);
+                w = m.mont_mul(w, wlen_m);
+            }
+        }
+    }
+    if (invert) {
+        // Multiplying Mont-form output by STANDARD-form inv_n cancels R and exits Mont form!
+        const uint64_t inv_n = powmod64(static_cast<uint64_t>(n), p - 2ULL, p);
+        for (uint64_t& x : a) x = m.mont_mul(x, inv_n);
+    }
+}
+
+template <size_t N>
+inline uint64_t uintn_to_mont_p(const UIntN<N>& x, const NttMont64& m, const uint64_t* pow64_r2) {
+    uint64_t acc = 0ULL;
+    for (size_t i = 0; i < N; ++i) {
+        if (x.w[i] != 0ULL) {
+            const uint64_t term = m.mont_mul(x.w[i], pow64_r2[i]);
+            acc += term;
+            if (acc >= m.p) acc -= m.p;
+        }
+    }
+    return acc;
+}
+
+template <size_t N>
+inline size_t uintn_bitlen(const UIntN<N>& x) {
+    for (size_t i = N; i-- > 0;) {
+        if (x.w[i] != 0ULL) {
+            return i * 64u + static_cast<size_t>(64 - __builtin_clzll(x.w[i]));
+        }
+    }
+    return 0u;
+}
+
+template <size_t N>
+inline UIntN<N> uintn_from_u64_mod(const MontCtxN<N>& f, uint64_t v) {
+    // If any upper limb of f.mod is nonzero, f.mod >= 2^64 > v.
+    for (size_t i = 1; i < N; ++i) {
+        if (f.mod.w[i] != 0ULL) return UIntN<N>::from_u64(v);
+    }
+    return UIntN<N>::from_u64(v % f.mod.w[0]);
+}
+
+template <size_t N>
+inline std::vector<UIntN<N>> poly_mul_ntt_crt(
+    const MontCtxN<N>& f,
+    const UIntN<N>* a, size_t na,
+    const UIntN<N>* b, size_t nb)
+{
+    if (na == 0 || nb == 0) return {};
+    constexpr size_t MAX_NTT_LEN = size_t{1} << 24;
+    if (na > MAX_NTT_LEN || nb > MAX_NTT_LEN || na - 1u > MAX_NTT_LEN - nb) {
+        throw std::invalid_argument("poly_mul_ntt_crt: output length exceeds 2^24 NTT limit");
+    }
+    const size_t out_len = na + nb - 1u;
+    size_t ntt_n = 1;
+    while (ntt_n < out_len) ntt_n <<= 1;
+
+    // Select exact minimum number of ~60-bit primes covering min(na,nb) * (mod-1)^2.
+    // Every NTT_PRIMES[k].p > 1.1529e18 > 2^59.999, so K primes strictly exceed 2^(59.9*K).
+    const size_t mod_bits = uintn_bitlen(f.mod);
+    const size_t min_ab = std::min(na, nb);
+    size_t log_min = 0u;
+    for (size_t t = min_ab; t > 0u; t >>= 1) ++log_min;
+    const size_t need_bits = 2u * mod_bits + log_min + 2u;
+    size_t K = (need_bits + 58u) / 59u;
+    if (K == 0u) K = 1u;
+    if (K > MAX_NTT_PRIMES) {
+        throw std::invalid_argument("poly_mul_ntt_crt: modulus/length exceeds 840-bit CRT capacity");
+    }
+
+    // Precompute standard (non-Montgomery) inputs once.
+    std::vector<UIntN<N>> a_std(na), b_std(nb);
+    for (size_t i = 0; i < na; ++i) a_std[i] = f.from_mont(a[i]);
+    for (size_t i = 0; i < nb; ++i) b_std[i] = f.from_mont(b[i]);
+
+    // Precompute 64-bit Montgomery contexts & run K independent division-free NTTs.
+    NttMont64 mctx[MAX_NTT_PRIMES];
+    std::vector<std::vector<uint64_t>> res_mod(K);
+    std::vector<uint64_t> fa(ntt_n), fb(ntt_n);
+    for (size_t k = 0; k < K; ++k) {
+        const uint64_t p = NTT_PRIMES[k].p;
+        const uint64_t g = NTT_PRIMES[k].g;
+        mctx[k] = NttMont64::make(p);
+        uint64_t pow64_r2[N];
+        pow64_r2[0] = mctx[k].r2; // mont(2^64 * 2^0)
+        for (size_t l = 1; l < N; ++l) {
+            pow64_r2[l] = mctx[k].mont_mul(pow64_r2[l - 1], mctx[k].r2); // * 2^64
+        }
+        std::fill(fa.begin(), fa.end(), 0ULL);
+        std::fill(fb.begin(), fb.end(), 0ULL);
+        for (size_t i = 0; i < na; ++i) fa[i] = uintn_to_mont_p(a_std[i], mctx[k], pow64_r2);
+        for (size_t i = 0; i < nb; ++i) fb[i] = uintn_to_mont_p(b_std[i], mctx[k], pow64_r2);
+        ntt_inplace_mont(fa, false, mctx[k], g);
+        ntt_inplace_mont(fb, false, mctx[k], g);
+        for (size_t i = 0; i < ntt_n; ++i) fa[i] = mctx[k].mont_mul(fa[i], fb[i]);
+        ntt_inplace_mont(fa, true, mctx[k], g); // exits Mont form -> standard [0, p)
+        res_mod[k].assign(fa.begin(), fa.begin() + static_cast<std::ptrdiff_t>(out_len));
+    }
+
+    // Precompute Mont-form Garner inverses and prefix products prod_mont[k] = prod_{j<k} p_j * R mod r.
+    uint64_t inv_p_mont[MAX_NTT_PRIMES][MAX_NTT_PRIMES] = {};
+    UIntN<N> prod_mont[MAX_NTT_PRIMES];
+    UIntN<N> cur_prod = f.one;
+    for (size_t k = 0; k < K; ++k) {
+        prod_mont[k] = cur_prod;
+        const uint64_t pk = NTT_PRIMES[k].p;
+        for (size_t j = 0; j < k; ++j) {
+            inv_p_mont[k][j] = mctx[k].to_mont(powmod64(NTT_PRIMES[j].p % pk, pk - 2ULL, pk));
+        }
+        const UIntN<N> pk_mont = f.to_mont(uintn_from_u64_mod(f, pk));
+        cur_prod = f.mul(cur_prod, pk_mont);
+    }
+
+    // Division-free Garner CRT into (N+1)-limb accumulator (sum < 14*2^60*2^(64*N) < 2^(64*(N+1))),
+    // reduced with ONLY 2 Montgomery multiplications per output coefficient!
+    std::vector<UIntN<N>> out(out_len, UIntN<N>::zero());
+    uint64_t d[MAX_NTT_PRIMES];
+    for (size_t i = 0; i < out_len; ++i) {
+        uint64_t acc[N + 1];
+        for (size_t l = 0; l <= N; ++l) acc[l] = 0ULL;
+        for (size_t k = 0; k < K; ++k) {
+            const uint64_t pk = NTT_PRIMES[k].p;
+            const NttMont64& mk = mctx[k];
+            uint64_t t = res_mod[k][i];
+            for (size_t j = 0; j < k; ++j) {
+                const uint64_t dj = (d[j] >= pk) ? (d[j] - pk) : d[j];
+                t = (t >= dj) ? (t - dj) : (t + pk - dj);
+                t = mk.mont_mul(t, inv_p_mont[k][j]); // standard * mont -> standard [0, pk)
+            }
+            d[k] = t;
+            if (t != 0ULL) {
+                uint64_t carry = 0ULL;
+                const UIntN<N>& pm = prod_mont[k];
+                for (size_t l = 0; l < N; ++l) {
+                    const unsigned __int128 cur =
+                        static_cast<unsigned __int128>(t) * pm.w[l] + acc[l] + carry;
+                    acc[l] = static_cast<uint64_t>(cur);
+                    carry = static_cast<uint64_t>(cur >> 64);
+                }
+                acc[N] += carry;
+            }
+        }
+        // acc = acc_lo + acc_hi * 2^(64*N) == (sum d_k prod_k) * R (mod f.mod)
+        // Contract: MontCtxN<N>::mul(x, y) is exact for any x < 2^(64*N) when y < f.mod (here y = f.one).
+        UIntN<N> acc_lo{};
+        for (size_t l = 0; l < N; ++l) acc_lo.w[l] = acc[l];
+        UIntN<N> r_lo = f.mul(acc_lo, f.one); // acc_lo * R * R^-1 = acc_lo mod f.mod
+        if (acc[N] != 0ULL) {
+            const UIntN<N> r_hi = f.mul(uintn_from_u64_mod(f, acc[N]), f.r2); // acc_hi * R mod f.mod
+            r_lo = f.add(r_lo, r_hi);
+        }
+        out[i] = r_lo;
+    }
+    return out;
+}
+
+} // namespace detail_ntt
 
 template <size_t N>
 struct PolyN {
@@ -59,15 +321,6 @@ inline PolyN<N> poly_sub(const MontCtxN<N>& f, const PolyN<N>& a, const PolyN<N>
 }
 
 template <size_t N>
-inline PolyN<N> poly_shift_up(const PolyN<N>& a, size_t k) {
-    if (a.is_zero() || k == 0) return a;
-    PolyN<N> r;
-    r.c.assign(k + a.c.size(), UIntN<N>::zero());
-    for (size_t i = 0; i < a.c.size(); ++i) r.c[i + k] = a.c[i];
-    return r;
-}
-
-template <size_t N>
 inline PolyN<N> poly_shift_down(const PolyN<N>& a, size_t k) {
     if (k >= a.c.size()) return {};
     PolyN<N> r;
@@ -81,7 +334,8 @@ inline PolyN<N> poly_mul_raw(const MontCtxN<N>& f, const UIntN<N>* a, size_t na,
                              const UIntN<N>* b, size_t nb) {
     PolyN<N> r;
     if (na == 0 || nb == 0) return r;
-    if (std::min(na, nb) <= 32) {
+    const size_t min_n = std::min(na, nb);
+    if (min_n <= 32) {
         r.c.assign(na + nb - 1, UIntN<N>::zero());
         for (size_t i = 0; i < na; ++i) {
             if (a[i].is_zero()) continue;
@@ -93,7 +347,13 @@ inline PolyN<N> poly_mul_raw(const MontCtxN<N>& f, const UIntN<N>* a, size_t na,
         r.trim();
         return r;
     }
-    // Balanced Karatsuba split
+    // Use exact O(n log n) multi-prime NTT + Garner CRT when large enough and within 2^23 limit.
+    if (N <= 6u && min_n >= 128u && (na + nb - 1u) <= (1u << 23)) {
+        r.c = detail_ntt::poly_mul_ntt_crt(f, a, na, b, nb);
+        r.trim();
+        return r;
+    }
+    // Balanced Karatsuba fallback
     const size_t m = std::max(na, nb) / 2;
     const size_t na0 = std::min(na, m), nb0 = std::min(nb, m);
     const size_t na1 = na - na0, nb1 = nb - nb0;
@@ -148,7 +408,6 @@ inline PolyN<N> poly_rev(const PolyN<N>& a, size_t len) {
     return r;
 }
 
-// Compute a^{-1} mod x^n via Newton iteration (requires a[0] != 0).
 template <size_t N>
 inline PolyN<N> poly_inv_mod_xn(const MontCtxN<N>& f, const PolyN<N>& a, size_t n) {
     PolyN<N> g;
@@ -166,8 +425,6 @@ inline PolyN<N> poly_inv_mod_xn(const MontCtxN<N>& f, const PolyN<N>& a, size_t 
     return g;
 }
 
-// Polynomial division with remainder: a = q * b + r, deg(r) < deg(b).
-// Uses schoolbook for small quotients and Newton reversal for large ones.
 template <size_t N>
 inline void poly_divmod(const MontCtxN<N>& f, const PolyN<N>& a, const PolyN<N>& b,
                         PolyN<N>& q_out, PolyN<N>& r_out) {
@@ -189,7 +446,8 @@ inline void poly_divmod(const MontCtxN<N>& f, const PolyN<N>& a, const PolyN<N>&
             const auto coef = f.mul(rem.c[hi], inv_lc);
             q_out.c[static_cast<size_t>(i)] = coef;
             for (int j = 0; j <= db; ++j) {
-                rem.c[static_cast<size_t>(i + j)] = f.sub(rem.c[static_cast<size_t>(i + j)], f.mul(coef, b.c[static_cast<size_t>(j)]));
+                rem.c[static_cast<size_t>(i + j)] =
+                    f.sub(rem.c[static_cast<size_t>(i + j)], f.mul(coef, b.c[static_cast<size_t>(j)]));
             }
         }
         q_out.trim();
@@ -235,9 +493,6 @@ inline void mat_apply(const MontCtxN<N>& f, const Mat2x2<N>& M,
     b = std::move(nb);
 }
 
-// Standard Half-GCD: given deg(a) > deg(b), returns M such that applying M to (a, b)
-// yields (a', b') with deg(a') >= m_deg and deg(b') < m_deg (where m_deg = deg(a)/2).
-// Actually follows Thull-Yap / Moenck textbook HGCD with strict degree termination.
 template <size_t N>
 inline Mat2x2<N> poly_hgcd(const MontCtxN<N>& f, PolyN<N> a, PolyN<N> b) {
     const int da = a.deg();
@@ -248,7 +503,6 @@ inline Mat2x2<N> poly_hgcd(const MontCtxN<N>& f, PolyN<N> a, PolyN<N> b) {
         while (b.deg() >= m) {
             PolyN<N> q, r;
             poly_divmod(f, a, b, q, r);
-            // Update M := [[0, 1], [1, -q]] * M
             Mat2x2<N> nm;
             nm.m00 = M.m10;
             nm.m01 = M.m11;
@@ -269,7 +523,6 @@ inline Mat2x2<N> poly_hgcd(const MontCtxN<N>& f, PolyN<N> a, PolyN<N> b) {
 
     PolyN<N> q, r;
     poly_divmod(f, a, b, q, r);
-    // Q = [[0, 1], [1, -q]]
     Mat2x2<N> Q;
     Q.m01.c = {f.one};
     Q.m10.c = {f.one};
@@ -280,29 +533,19 @@ inline Mat2x2<N> poly_hgcd(const MontCtxN<N>& f, PolyN<N> a, PolyN<N> b) {
     if (b.deg() < m) return M12;
 
     const int k = 2 * m - a.deg();
-    if (k <= 0) {
-        return M12;
-    }
+    if (k <= 0) return M12;
     PolyN<N> a2 = poly_shift_down(a, static_cast<size_t>(k));
     PolyN<N> b2 = poly_shift_down(b, static_cast<size_t>(k));
     Mat2x2<N> M2 = poly_hgcd(f, a2, b2);
     return mat_mul(f, M2, M12);
 }
 
-// Subquadratic Half-GCD Berlekamp-Massey matching berlekamp_massey_gfr_n's exact convention:
-// Returns C with C[0] == 1, length L + 1 (preserving trailing zeros when C[L] == 0,
-// required for singular-matrix Wiedemann Jordan blocks M^d * w == 0!), such that
-// sum_{i=0}^L C[i] * s[k - i] == 0 for all L <= k < s.size().
-//
-// Note: Uses Karatsuba multiplication (no external NTT/FLINT deps), so currently slower than
-// scalar berlekamp_massey_gfr_n up to L <= 4096. Kept opt-in until paired with NTT/FLINT.
 template <size_t N>
 inline std::vector<UIntN<N>> bm_hgcd_gfr_n(const MontCtxN<N>& f, const std::vector<UIntN<N>>& s) {
     const size_t n2 = s.size();
     if (n2 == 0) return {f.one};
     if (n2 <= 128) return berlekamp_massey_gfr_n(f, s);
 
-    // Form R0 = x^{n2}, R1 = sum_{i=0}^{n2-1} s[i] * x^i (Padé / Euclidean BM dual)
     PolyN<N> r0, r1;
     r0.c.assign(n2 + 1, UIntN<N>::zero());
     r0.c[n2] = f.one;
@@ -330,9 +573,6 @@ inline std::vector<UIntN<N>> bm_hgcd_gfr_n(const MontCtxN<N>& f, const std::vect
         r0 = std::move(r1);
         r1 = std::move(r);
     }
-    // Exact Padé invariant: T.m11(x) * S(x) ≡ r1(x) (mod x^{n2}).
-    // Therefore C(x) * S(x) has zero coeffs for all deg in [L, n2 - 1] iff L = max(deg(C), deg(r1) + 1)!
-    // Preserving trailing zeros up to length L + 1 is critical for singular Wiedemann (C[L] == 0).
     PolyN<N> C = T.m11;
     C.trim();
     if (C.is_zero() || C.c[0].is_zero()) {

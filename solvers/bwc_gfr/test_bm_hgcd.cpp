@@ -42,6 +42,21 @@ static void check_exact(const MontCtx384& f, const std::vector<U384>& seq, const
     }
 }
 
+template <size_t N>
+static void verify_ntt_mul(const MontCtxN<N>& fm, std::mt19937_64& rng,
+                           size_t na, size_t nb, const char* lbl) {
+    std::vector<UIntN<N>> a(na), b(nb);
+    for (size_t i = 0; i < na; ++i) a[i] = rand_elem_mont_n(fm, rng);
+    for (size_t i = 0; i < nb; ++i) b[i] = rand_elem_mont_n(fm, rng);
+    auto got = detail_ntt::poly_mul_ntt_crt(fm, a.data(), na, b.data(), nb);
+    check(got.size() == na + nb - 1, lbl);
+    std::vector<UIntN<N>> ref(na + nb - 1, UIntN<N>::zero());
+    for (size_t i = 0; i < na; ++i) {
+        for (size_t j = 0; j < nb; ++j) ref[i + j] = fm.add(ref[i + j], fm.mul(a[i], b[j]));
+    }
+    for (size_t i = 0; i < ref.size(); ++i) check(got[i].eq(ref[i]), lbl);
+}
+
 int main() {
     const U384 mod = U384::from_hex(SS384_N_HEX);
     const MontCtx384 f = MontCtx384::make(mod);
@@ -132,7 +147,36 @@ int main() {
         check_exact(f, seq, "sparse C[0]==0 fallback", false);
     }
 
-    // 7. Exact L=256 timing sanity check (Karatsuba HGCD stays opt-in until NTT/FLINT multiplier added)
+    // 7. Direct NTT + Garner CRT exactness vs schoolbook across U384, near-max 2^384-317, U192, GF(3)
+    verify_ntt_mul(f, rng, 200u, 200u, "ntt_crt U384 SS384_N");
+    verify_ntt_mul(f, rng, 150u, 310u, "ntt_crt U384 SS384_N asym");
+    verify_ntt_mul(f, rng, 128u, 128u, "ntt_crt U384 crossover=128");
+    verify_ntt_mul(f, rng, 129u, 129u, "ntt_crt U384 crossover=129");
+    {
+        const auto fmax = MontCtx384::make(U384::from_hex(
+            "0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffec3"));
+        verify_ntt_mul(fmax, rng, 200u, 200u, "ntt_crt U384 2^384-317");
+        const U384 m1 = fmax.sub(U384::zero(), fmax.one);
+        std::vector<U384> a(256u, m1), b(256u, m1);
+        auto got = detail_ntt::poly_mul_ntt_crt(fmax, a.data(), a.size(), b.data(), b.size());
+        check(got.size() == 511u, "ntt_crt worst-case len");
+        for (size_t i = 0; i < 511u; ++i) {
+            const uint64_t cnt = static_cast<uint64_t>(std::min(i + 1u, 511u - i));
+            check(got[i].eq(fmax.to_mont(U384::from_u64(cnt))), "ntt_crt worst-case 256*(2^384-318)^2");
+        }
+    }
+    {
+        const auto f192 = MontCtx192::make(U192::from_hex("0x2e64123699b6a35e9d87266586b24c38e04e03f1"));
+        verify_ntt_mul(f192, rng, 200u, 200u, "ntt_crt U192 MNT6-159 R");
+    }
+    {
+        const auto f3 = MontCtxN<1>::make(UIntN<1>::from_u64(3ULL));
+        verify_ntt_mul(f3, rng, 200u, 200u, "ntt_crt GF(3)");
+        const auto f3_384 = MontCtx384::make(U384::from_u64(3ULL));
+        verify_ntt_mul(f3_384, rng, 200u, 200u, "ntt_crt U384 GF(3)");
+    }
+
+    // 8. Exact L=256 timing sanity check (14-prime 60-bit NTT + Garner CRT)
     {
         const size_t L = 256u, n2 = 2u * L;
         std::vector<U384> tc(L + 1), seq(n2, U384::zero());
@@ -153,7 +197,7 @@ int main() {
         double dt_hgcd = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
         check(verify_annihilates(f, seq, c_hgcd) && c_hgcd.size() == c_ref.size(), "L=256 bench");
         for (size_t i = 0; i < c_ref.size(); ++i) check(c_hgcd[i].eq(c_ref[i]), "L=256 bench coeffs");
-        std::printf("[PASS] test_bm_hgcd (all edge cases + singular C[L]==0 + L=256: scalar=%.4fs, hgcd=%.4fs)\n",
+        std::printf("[PASS] test_bm_hgcd (edge cases + singular C[L]==0 + NTT-CRT + L=256: scalar=%.4fs, hgcd=%.4fs)\n",
                     dt_ref, dt_hgcd);
     }
     return 0;

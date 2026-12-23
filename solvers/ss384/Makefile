@@ -33,6 +33,8 @@ test: filter_ss384
 	./filter_ss384 selftest
 	python3 filter_ss384.py selftest
 	python3 verify_ss384_dlog.py selftest
+	python3 shard_ss384.py selftest
+	python3 descend_ss384.py selftest
 
 clean:
 	rm -f filter_ss384
