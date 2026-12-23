@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -434,6 +435,11 @@ static int cmd_build(int argc, char** argv) {
     size_t max_rels = 0;
     size_t max_weight = 80;
     bool do_merge = true;
+    bool do_markowitz = false;
+    bool has_max_deg = false;
+    bool has_cull_frac = false;
+    size_t max_deg = 24;
+    double cull_frac = 0.0;
     bool do_trim = true;
     int threads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
 
@@ -448,6 +454,25 @@ static int cmd_build(int argc, char** argv) {
         }
         if (pos != s.size()) throw std::invalid_argument(std::string("invalid ") + name + ": " + s);
         return static_cast<size_t>(v);
+    };
+    auto parse_double_strict = [](const char* raw, const char* name) -> double {
+        std::string s(raw ? raw : "");
+        if (s.empty() || !(s[0] >= '0' && s[0] <= '9')) {
+            throw std::invalid_argument(std::string("invalid ") + name + " (expected decimal in [0, 1)): " + s);
+        }
+        bool seen_dot = false;
+        for (char c : s) {
+            if (c >= '0' && c <= '9') continue;
+            if (c == '.' && !seen_dot) { seen_dot = true; continue; }
+            throw std::invalid_argument(std::string("invalid ") + name + " (expected decimal in [0, 1)): " + s);
+        }
+        errno = 0;
+        char* end = nullptr;
+        double v = std::strtod(s.c_str(), &end);
+        if (errno == ERANGE || !end || *end != '\0' || !(v >= 0.0 && v < 1.0)) {
+            throw std::invalid_argument(std::string("invalid ") + name + " (expected [0, 1)): " + s);
+        }
+        return v;
     };
 
     for (int i = 2; i < argc; ++i) {
@@ -465,6 +490,16 @@ static int cmd_build(int argc, char** argv) {
         }
         else if (a == "--max-rels") max_rels = parse_size_strict(need("--max-rels"), "--max-rels");
         else if (a == "--max-weight") max_weight = parse_size_strict(need("--max-weight"), "--max-weight");
+        else if (a == "--markowitz") do_markowitz = true;
+        else if (a == "--max-deg") {
+            max_deg = parse_size_strict(need("--max-deg"), "--max-deg");
+            if (max_deg < 2 || max_deg > 64) throw std::invalid_argument("--max-deg must be in 2..64");
+            has_max_deg = true;
+        }
+        else if (a == "--cull-frac") {
+            cull_frac = parse_double_strict(need("--cull-frac"), "--cull-frac");
+            has_cull_frac = true;
+        }
         else if (a == "--threads") {
             size_t tv = parse_size_strict(need("--threads"), "--threads");
             if (tv == 0 || tv > 1024) throw std::invalid_argument("--threads must be in 1..1024");
@@ -476,8 +511,11 @@ static int cmd_build(int argc, char** argv) {
         else { fprintf(stderr, "Unknown arg: %s\n", a.c_str()); return 2; }
     }
     if (inputs.empty() || mat_out.empty() || sm_out.empty() || threads <= 0) {
-        fprintf(stderr, "Usage: %s build <rels...> --mat-out <m> --sm-out <s> [--col-map-out <c>] [--max-rels N] [--max-weight W] [--threads T] [--no-merge] [--no-trim]\n", argv[0]);
+        fprintf(stderr, "Usage: %s build <rels...> --mat-out <m> --sm-out <s> [--col-map-out <c>] [--max-rels N] [--max-weight W] [--markowitz] [--max-deg D] [--cull-frac F] [--threads T] [--no-merge] [--no-trim]\n", argv[0]);
         return 2;
+    }
+    if ((has_max_deg || has_cull_frac) && (!do_markowitz || !do_merge || max_weight == 0)) {
+        throw std::invalid_argument("--max-deg and --cull-frac require --markowitz with merge enabled (--max-weight > 0)");
     }
 
     // 1. Load, C_2-dedup, and fold into compact flat CSR (avoids per-row/per-col heap overhead at 300M rels).
@@ -625,9 +663,297 @@ static int cmd_build(int argc, char** argv) {
     }
     if (err_flag.load()) throw std::runtime_error(err_msg);
 
-    // 4. Optional single-pass unit-weight degree-2 merge
+    // 4. Optional merge: default single-pass deg-2 (bit-for-bit parity with filter_ss384.py),
+    //    or --markowitz multi-pass unit-weight Markowitz merge (deg 2..max_deg) + excess-safe heavy-row cull.
     std::vector<uint8_t> r_alive(srows.size(), 1u);
-    if (do_merge && max_weight > 0) {
+    if (do_merge && max_weight > 0 && do_markowitz) {
+        // Compact surviving columns to dense [0..m_ncols) for fast vector-indexed Markowitz.
+        std::vector<uint32_t> m_active;
+        {
+            std::unordered_set<uint32_t> seen;
+            seen.reserve(srows.size() * 2u);
+            for (const auto& r : srows) for (const auto& e : r) seen.insert(e.col);
+            m_active.assign(seen.begin(), seen.end());
+            std::sort(m_active.begin(), m_active.end());
+        }
+        const uint32_t m_ncols = static_cast<uint32_t>(m_active.size());
+        std::unordered_map<uint32_t, uint32_t> m_map;
+        m_map.reserve(m_ncols);
+        for (uint32_t i = 0; i < m_ncols; ++i) m_map[m_active[i]] = i;
+        if (keep_col_keys) {
+            std::vector<ColKey> next_keys;
+            next_keys.reserve(m_ncols);
+            for (uint32_t old_c : m_active) next_keys.push_back(col_keys[old_c]);
+            col_keys.swap(next_keys);
+        }
+        std::vector<uint32_t>().swap(m_active);
+
+        std::vector<uint32_t> mdeg(m_ncols, 0u);
+        for (uint32_t i = 0; i < static_cast<uint32_t>(srows.size()); ++i) {
+            auto& r = srows[i];
+            for (auto& e : r) {
+                e.col = m_map[e.col];
+                ++mdeg[e.col];
+            }
+            std::sort(r.begin(), r.end(), [](const auto& x, const auto& y) { return x.col < y.col; });
+        }
+        std::unordered_map<uint32_t, uint32_t>().swap(m_map);
+
+        // Track incidence lists ONLY for columns with mdeg <= max_deg (bounds RAM strictly to O(max_deg * m_ncols)).
+        std::vector<uint8_t> col_heavy(m_ncols, 0u);
+        std::vector<std::vector<uint32_t>> col_rows(m_ncols);
+        for (uint32_t c = 0; c < m_ncols; ++c) {
+            if (mdeg[c] > max_deg) col_heavy[c] = 1u;
+            else col_rows[c].reserve(mdeg[c]);
+        }
+        for (uint32_t i = 0; i < static_cast<uint32_t>(srows.size()); ++i) {
+            for (const auto& e : srows[i]) {
+                if (!col_heavy[e.col]) col_rows[e.col].push_back(i);
+            }
+        }
+
+        // Optional excess-preserving heavy-row cull before Markowitz (keeps all col degrees >= 2).
+        size_t live_rows = srows.size();
+        size_t live_cols = 0;
+        for (uint32_t c = 0; c < m_ncols; ++c) if (mdeg[c] > 0u) ++live_cols;
+        if (cull_frac > 0.0 && live_rows > live_cols + SS384_NSM) {
+            const size_t init_excess = live_rows - (live_cols + SS384_NSM);
+            const size_t drop_budget = static_cast<size_t>(static_cast<double>(init_excess) * cull_frac);
+            std::vector<uint32_t> order(srows.size());
+            for (uint32_t i = 0; i < static_cast<uint32_t>(srows.size()); ++i) order[i] = i;
+            std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+                return srows[a].size() > srows[b].size();
+            });
+            size_t dropped_cull = 0;
+            for (uint32_t ri : order) {
+                if (dropped_cull >= drop_budget) break;
+                if (!r_alive[ri]) continue;
+                bool safe = true;
+                for (const auto& e : srows[ri]) {
+                    if (mdeg[e.col] < 3u) { safe = false; break; }
+                }
+                if (!safe) continue;
+                r_alive[ri] = 0u;
+                for (const auto& e : srows[ri]) --mdeg[e.col];
+                std::vector<SparseEntry>().swap(srows[ri]);
+                --live_rows;
+                ++dropped_cull;
+            }
+            printf("[filter_ss384.cpp] cull_excess: dropped=%zu of budget=%zu (init_excess=%zu, rows=%zu, cols=%zu)\n",
+                   dropped_cull, drop_budget, init_excess, live_rows, live_cols);
+        }
+
+        // Helpers: exact binary search on sorted row, lazy live-row gather, incremental singleton purge.
+        auto find_entry = [](const std::vector<SparseEntry>& r, uint32_t col) -> int32_t {
+            size_t lo = 0, hi = r.size();
+            while (lo < hi) {
+                size_t mid = lo + ((hi - lo) >> 1);
+                if (r[mid].col < col) lo = mid + 1;
+                else if (r[mid].col > col) hi = mid;
+                else return r[mid].val;
+            }
+            return 0;
+        };
+        std::vector<uint32_t> live_buf;
+        std::vector<uint32_t> seen_mark(srows.size(), 0u);
+        uint32_t mark_gen = 0u;
+        auto gather_live = [&](uint32_t c) {
+            live_buf.clear();
+            if (col_heavy[c]) return;
+            if (++mark_gen == 0u) {
+                std::fill(seen_mark.begin(), seen_mark.end(), 0u);
+                mark_gen = 1u;
+            }
+            auto& cr = col_rows[c];
+            size_t write = 0;
+            for (size_t idx = 0; idx < cr.size(); ++idx) {
+                uint32_t ri = cr[idx];
+                if (!r_alive[ri] || seen_mark[ri] == mark_gen) continue;
+                if (find_entry(srows[ri], c) == 0) continue;
+                seen_mark[ri] = mark_gen;
+                cr[write++] = ri;
+                live_buf.push_back(ri);
+            }
+            cr.resize(write);
+        };
+        std::vector<uint32_t> singleton_stk;
+        auto purge_singletons = [&]() -> size_t {
+            size_t purged = 0;
+            while (!singleton_stk.empty()) {
+                uint32_t c = singleton_stk.back(); singleton_stk.pop_back();
+                if (col_heavy[c] || mdeg[c] != 1u) continue;
+                gather_live(c);
+                if (live_buf.size() != 1u) continue;
+                uint32_t ri = live_buf[0];
+                if (!r_alive[ri]) continue;
+                r_alive[ri] = 0u;
+                for (const auto& e : srows[ri]) {
+                    if (mdeg[e.col] > 0u) {
+                        --mdeg[e.col];
+                        if (!col_heavy[e.col] && mdeg[e.col] == 1u) singleton_stk.push_back(e.col);
+                    }
+                }
+                std::vector<SparseEntry>().swap(srows[ri]);
+                ++purged;
+            }
+            return purged;
+        };
+
+        auto merge_rows_scaled = [](const std::vector<SparseEntry>& r,
+                                    const std::vector<SparseEntry>& piv,
+                                    int64_t scale,
+                                    std::vector<SparseEntry>& out) -> bool {
+            out.clear();
+            if (out.capacity() < r.size() + piv.size()) out.reserve(r.size() + piv.size());
+            size_t i = 0, j = 0;
+            while (i < r.size() && j < piv.size()) {
+                if (r[i].col < piv[j].col) {
+                    if (r[i].val < -1000 || r[i].val > 1000) return false;
+                    out.push_back(r[i++]);
+                } else if (piv[j].col < r[i].col) {
+                    int64_t nv = -scale * static_cast<int64_t>(piv[j].val);
+                    if (nv < -1000 || nv > 1000) return false;
+                    out.push_back({piv[j].col, static_cast<int32_t>(nv)});
+                    ++j;
+                } else {
+                    int64_t nv = static_cast<int64_t>(r[i].val) - scale * static_cast<int64_t>(piv[j].val);
+                    if (nv < -1000 || nv > 1000) return false;
+                    if (nv != 0) out.push_back({r[i].col, static_cast<int32_t>(nv)});
+                    ++i; ++j;
+                }
+            }
+            while (i < r.size()) {
+                if (r[i].val < -1000 || r[i].val > 1000) return false;
+                out.push_back(r[i++]);
+            }
+            while (j < piv.size()) {
+                int64_t nv = -scale * static_cast<int64_t>(piv[j].val);
+                if (nv < -1000 || nv > 1000) return false;
+                out.push_back({piv[j].col, static_cast<int32_t>(nv)});
+                ++j;
+            }
+            return true;
+        };
+
+        // Markowitz sweep: monotonic d_cap = 2 .. max_deg with incremental low-degree cascade queue
+        // (avoids O(waves * max_deg * m_ncols) full rescans on multi-million-row matrices).
+        size_t total_elims = 0;
+        Mpz tmp_sm;
+        std::vector<std::vector<SparseEntry>> cand_rows;
+        std::vector<int64_t> cand_scales;
+        std::vector<uint32_t> others;
+        std::vector<uint32_t> cascade_q;
+        std::vector<uint8_t> in_cascade(m_ncols, 0u);
+
+        auto try_eliminate_col = [&](uint32_t k, size_t d_cap) -> bool {
+            if (col_heavy[k] || mdeg[k] < 2u || mdeg[k] > d_cap) return false;
+            gather_live(k);
+            const size_t d = live_buf.size();
+            if (d < 2u || d > d_cap) return false;
+
+            // Pick lightest unit-weight (|w0| == 1) pivot row in column k to minimize fill-in.
+            size_t best_pos = d;
+            size_t best_w = SIZE_MAX;
+            int32_t w0 = 0;
+            for (size_t p = 0; p < d; ++p) {
+                int32_t w = find_entry(srows[live_buf[p]], k);
+                if (w == 1 || w == -1) {
+                    size_t rw = srows[live_buf[p]].size();
+                    if (rw < best_w) { best_w = rw; best_pos = p; w0 = w; }
+                }
+            }
+            if (best_pos == d) return false;
+            const uint32_t piv_ri = live_buf[best_pos];
+            const auto& piv_row = srows[piv_ri];
+
+            // Pre-check all (d - 1) eliminations atomically before mutating matrix or SMs.
+            if (cand_rows.size() < d - 1u) cand_rows.resize(d - 1u);
+            cand_scales.resize(d - 1u);
+            others.clear();
+            if (others.capacity() < d - 1u) others.reserve(d - 1u);
+            size_t ci = 0;
+            for (size_t p = 0; p < d; ++p) {
+                if (p == best_pos) continue;
+                const uint32_t ri = live_buf[p];
+                const int32_t wr = find_entry(srows[ri], k);
+                if (wr == 0 || wr < -16 || wr > 16) return false;
+                const int64_t scale = static_cast<int64_t>(w0) * static_cast<int64_t>(wr);
+                if (!merge_rows_scaled(srows[ri], piv_row, scale, cand_rows[ci])) return false;
+                if (cand_rows[ci].empty() || cand_rows[ci].size() > max_weight) return false;
+                others.push_back(ri);
+                cand_scales[ci] = scale;
+                ++ci;
+            }
+
+            // Commit pivot elimination: r' = r - scale * piv_row (exact mod N on SMs!).
+            auto dec_col = [&](uint32_t c) {
+                if (mdeg[c] > 0u) --mdeg[c];
+                if (col_heavy[c]) return;
+                if (mdeg[c] == 1u) singleton_stk.push_back(c);
+                else if (mdeg[c] >= 2u && mdeg[c] <= d_cap && !in_cascade[c]) {
+                    in_cascade[c] = 1u;
+                    cascade_q.push_back(c);
+                }
+            };
+            auto inc_col = [&](uint32_t c, uint32_t ri) {
+                ++mdeg[c];
+                if (col_heavy[c]) return;
+                if (mdeg[c] > max_deg) {
+                    col_heavy[c] = 1u;
+                    std::vector<uint32_t>().swap(col_rows[c]);
+                } else {
+                    col_rows[c].push_back(ri);
+                }
+            };
+            for (size_t idx = 0; idx < others.size(); ++idx) {
+                const uint32_t ri = others[idx];
+                const int64_t scale = cand_scales[idx];
+                for (int s = 0; s < SS384_NSM; ++s) {
+                    mpz_mul_si(tmp_sm.v, sms[piv_ri].v[s].v, static_cast<long>(scale));
+                    mpz_sub(sms[ri].v[s].v, sms[ri].v[s].v, tmp_sm.v);
+                    mpz_mod(sms[ri].v[s].v, sms[ri].v[s].v, ctx.N.v);
+                }
+                const auto& old_r = srows[ri];
+                const auto& new_r = cand_rows[idx];
+                size_t oi = 0, ni = 0;
+                while (oi < old_r.size() && ni < new_r.size()) {
+                    if (old_r[oi].col < new_r[ni].col) {
+                        dec_col(old_r[oi++].col);
+                    } else if (new_r[ni].col < old_r[oi].col) {
+                        inc_col(new_r[ni++].col, ri);
+                    } else {
+                        ++oi; ++ni;
+                    }
+                }
+                while (oi < old_r.size()) dec_col(old_r[oi++].col);
+                while (ni < new_r.size()) inc_col(new_r[ni++].col, ri);
+                // Copy into srows[ri] (reusing its capacity only as needed, avoiding 2*max_weight ratchet).
+                srows[ri].assign(new_r.begin(), new_r.end());
+            }
+            for (const auto& e : piv_row) dec_col(e.col);
+            r_alive[piv_ri] = 0u;
+            std::vector<SparseEntry>().swap(srows[piv_ri]);
+            std::vector<uint32_t>().swap(col_rows[k]);
+            ++total_elims;
+            return true;
+        };
+
+        for (size_t d_cap = 2u; d_cap <= max_deg; ++d_cap) {
+            for (uint32_t k = 0; k < m_ncols; ++k) {
+                if (try_eliminate_col(k, d_cap)) {
+                    purge_singletons();
+                    while (!cascade_q.empty()) {
+                        uint32_t ck = cascade_q.back();
+                        cascade_q.pop_back();
+                        in_cascade[ck] = 0u;
+                        if (try_eliminate_col(ck, d_cap)) purge_singletons();
+                    }
+                }
+            }
+        }
+        printf("[filter_ss384.cpp] markowitz: elims=%zu (max_deg=%zu, max_weight=%zu)\n",
+               total_elims, max_deg, max_weight);
+    } else if (do_merge && max_weight > 0) {
         std::unordered_map<uint32_t, std::unordered_set<uint32_t>> mcol;
         for (uint32_t i = 0; i < static_cast<uint32_t>(srows.size()); ++i) {
             for (const auto& e : srows[i]) mcol[e.col].insert(i);
@@ -681,7 +1007,7 @@ static int cmd_build(int argc, char** argv) {
 
     std::vector<size_t> keep;
     for (size_t i = 0; i < srows.size(); ++i) if (r_alive[i] && !srows[i].empty()) keep.push_back(i);
-    if (do_merge) printf("[filter_ss384.cpp] after_merge=%zu (max_weight=%zu)\n", keep.size(), max_weight);
+    if (do_merge && max_weight > 0) printf("[filter_ss384.cpp] after_merge=%zu (max_weight=%zu)\n", keep.size(), max_weight);
 
     // 5. Safe degree-preserving square trim + column compaction
     std::unordered_map<uint32_t, uint32_t> cdeg;
