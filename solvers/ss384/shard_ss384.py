@@ -10,11 +10,14 @@ Zero external dependencies (pure Python 3.9+ stdlib).
 from __future__ import annotations
 
 import argparse
+import gzip
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import List, Tuple
 
@@ -80,6 +83,31 @@ def cmd_plan(args: argparse.Namespace) -> int:
     return 0
 
 
+def compress_file_atomic(src: Path, dst: Path, pid: int, compresslevel: int = 6) -> None:
+    """Compress src into dst via a PID-scoped temporary file in dst's directory."""
+    tmp_gz = dst.with_name(f"{dst.name}.{pid}.tmp")
+    try:
+        with src.open("rb") as fi, gzip.open(tmp_gz, "wb", compresslevel=compresslevel) as fo:
+            shutil.copyfileobj(fi, fo, length=1 << 20)
+        tmp_gz.replace(dst)
+    finally:
+        tmp_gz.unlink(missing_ok=True)
+
+
+def shard_is_done(out_dir: Path, sid: int, ql: int, qh: int) -> bool:
+    """Return True iff .done exists and its recorded artifact (.rels or .rels.gz) exists."""
+    done_path = out_dir / f"ss384_i16_s{sid:04d}_{ql}_{qh}.done"
+    if not done_path.exists():
+        return False
+    meta = {}
+    for tok in done_path.read_text(encoding="utf-8").strip().split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            meta[k] = v
+    ext = ".rels.gz" if meta.get("gzip") == "1" else ".rels"
+    return (out_dir / f"ss384_i16_s{sid:04d}_{ql}_{qh}{ext}").exists()
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     shards = plan_shards(args.q_start, args.q_end, args.shard_size)
     mine = [s for s in shards if s[0] % args.num_shards == args.shard_idx]
@@ -87,32 +115,29 @@ def cmd_run(args: argparse.Namespace) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     las_bin = Path(args.las_bin)
     poly = Path(args.poly)
+    ext = ".rels.gz" if args.gzip else ".rels"
+    alt_ext = ".rels" if args.gzip else ".rels.gz"
 
     total_rels = 0
     total_wall = 0.0
     ran = 0
     skipped = 0
     pid = os.getpid()
-    pending = sum(
-        1 for sid, ql, qh in mine
-        if not (
-            (out_dir / f"ss384_i16_s{sid:04d}_{ql}_{qh}.done").exists()
-            and (out_dir / f"ss384_i16_s{sid:04d}_{ql}_{qh}.rels").exists()
-        )
-    )
+    pending = sum(1 for sid, ql, qh in mine if not shard_is_done(out_dir, sid, ql, qh))
     for sid, ql, qh in mine:
-        rels_path = out_dir / f"ss384_i16_s{sid:04d}_{ql}_{qh}.rels"
+        rels_path = out_dir / f"ss384_i16_s{sid:04d}_{ql}_{qh}{ext}"
+        alt_path = out_dir / f"ss384_i16_s{sid:04d}_{ql}_{qh}{alt_ext}"
         done_path = out_dir / f"ss384_i16_s{sid:04d}_{ql}_{qh}.done"
-        if done_path.exists() and rels_path.exists():
+        if shard_is_done(out_dir, sid, ql, qh):
             skipped += 1
             continue
-        tmp_rels = rels_path.with_name(f"{rels_path.name}.{pid}.tmp")
+        tmp_rels = out_dir / f"ss384_i16_s{sid:04d}_{ql}_{qh}.rels.{pid}.tmp"
         tmp_done = done_path.with_name(f"{done_path.name}.{pid}.tmp")
         cmd = build_las_cmd(las_bin, poly, ql, qh, tmp_rels, device=args.device)
         t0 = time.monotonic()
         if args.dry_run:
             cmd_show = build_las_cmd(las_bin, poly, ql, qh, rels_path, device=args.device)
-            print(f"[DRY-RUN] shard {sid:04d}: {' '.join(cmd_show)}")
+            print(f"[DRY-RUN] shard {sid:04d}: {' '.join(cmd_show)}" + (" (gzip)" if args.gzip else ""))
             ran += 1
             continue
         try:
@@ -136,13 +161,18 @@ def cmd_run(args: argparse.Namespace) -> int:
                 return 1
             n_rels = int(m.group(1))
             shard_rate = n_rels / max(dt, 1e-9)
-            tmp_rels.replace(rels_path)
+            if args.gzip:
+                compress_file_atomic(tmp_rels, rels_path, pid)
+                tmp_rels.unlink(missing_ok=True)
+            else:
+                tmp_rels.replace(rels_path)
             tmp_done.write_text(
                 f"rels={n_rels} wall_s={dt:.3f} rel_per_s={shard_rate:.2f} "
-                f"q_lo={ql} q_hi={qh} warnings={len(warn_lines)}\n",
+                f"q_lo={ql} q_hi={qh} warnings={len(warn_lines)} gzip={1 if args.gzip else 0}\n",
                 encoding="utf-8",
             )
             tmp_done.replace(done_path)
+            alt_path.unlink(missing_ok=True)
         finally:
             tmp_rels.unlink(missing_ok=True)
             tmp_done.unlink(missing_ok=True)
@@ -185,7 +215,25 @@ def cmd_selftest() -> int:
             raise AssertionError(f"expected ValueError for {bad}")
         except ValueError:
             pass
-    print("[PASS] shard_ss384 selftest: deterministic disjoint 8-worker partitioning & las_gpu cmd verified!")
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        src = tdir / "s.rels"
+        dst = tdir / "s.rels.gz"
+        payload = b"17,5:7,5:b\n" * 50
+        src.write_bytes(payload)
+        compress_file_atomic(src, dst, os.getpid())
+        assert gzip.decompress(dst.read_bytes()) == payload
+        assert not list(tdir.glob("*.tmp"))
+        # Verify shard_is_done honors recorded gzip= metadata
+        (tdir / "ss384_i16_s0000_128000000_128020000.done").write_text(
+            "rels=10 wall_s=1.0 rel_per_s=10.0 q_lo=128000000 q_hi=128020000 warnings=0 gzip=1\n",
+            encoding="utf-8",
+        )
+        (tdir / "ss384_i16_s0000_128000000_128020000.rels").write_bytes(b"stale")
+        assert not shard_is_done(tdir, 0, 128000000, 128020000)
+        (tdir / "ss384_i16_s0000_128000000_128020000.rels.gz").write_bytes(dst.read_bytes())
+        assert shard_is_done(tdir, 0, 128000000, 128020000)
+    print("[PASS] shard_ss384 selftest: deterministic disjoint 8-worker partitioning, gzip commit & las_gpu cmd verified!")
     return 0
 
 
@@ -206,6 +254,7 @@ def main() -> int:
             sp.add_argument("--poly", default="solvers/ss384/ss384_conj42_even.poly")
             sp.add_argument("--out-dir", default="data/ss384_i16")
             sp.add_argument("--device", type=int, default=None)
+            sp.add_argument("--gzip", action="store_true", help="Compress completed shards to .rels.gz atomically")
             sp.add_argument("--dry-run", action="store_true")
 
     args = ap.parse_args()

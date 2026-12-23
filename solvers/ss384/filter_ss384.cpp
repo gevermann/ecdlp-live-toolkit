@@ -429,7 +429,8 @@ static int cmd_selftest() {
 
 static int cmd_build(int argc, char** argv) {
     std::vector<std::string> inputs;
-    std::string mat_out, sm_out;
+    std::string mat_out, sm_out, col_map_out;
+    bool has_col_map_out = false;
     size_t max_rels = 0;
     size_t max_weight = 80;
     bool do_merge = true;
@@ -457,6 +458,11 @@ static int cmd_build(int argc, char** argv) {
         };
         if (a == "--mat-out") mat_out = need("--mat-out");
         else if (a == "--sm-out") sm_out = need("--sm-out");
+        else if (a == "--col-map-out") {
+            col_map_out = need("--col-map-out");
+            if (col_map_out.empty()) throw std::invalid_argument("--col-map-out must not be empty");
+            has_col_map_out = true;
+        }
         else if (a == "--max-rels") max_rels = parse_size_strict(need("--max-rels"), "--max-rels");
         else if (a == "--max-weight") max_weight = parse_size_strict(need("--max-weight"), "--max-weight");
         else if (a == "--threads") {
@@ -470,17 +476,21 @@ static int cmd_build(int argc, char** argv) {
         else { fprintf(stderr, "Unknown arg: %s\n", a.c_str()); return 2; }
     }
     if (inputs.empty() || mat_out.empty() || sm_out.empty() || threads <= 0) {
-        fprintf(stderr, "Usage: %s build <rels...> --mat-out <m> --sm-out <s> [--max-rels N] [--max-weight W] [--threads T] [--no-merge] [--no-trim]\n", argv[0]);
+        fprintf(stderr, "Usage: %s build <rels...> --mat-out <m> --sm-out <s> [--col-map-out <c>] [--max-rels N] [--max-weight W] [--threads T] [--no-merge] [--no-trim]\n", argv[0]);
         return 2;
     }
 
-    // 1. Load, C_2-dedup, and fold into compact integer column IDs.
+    // 1. Load, C_2-dedup, and fold into compact flat CSR (avoids per-row/per-col heap overhead at 300M rels).
     std::unordered_set<PairKey, PairKeyHash> seen_ab;
     std::unordered_map<ColKey, uint32_t, ColKeyHash> col_id;
+    std::vector<ColKey> col_keys;
     std::vector<int64_t> rel_a, rel_b;
-    std::vector<std::vector<SparseEntry>> rel_rows;
+    std::vector<uint64_t> row_ptr;
+    std::vector<SparseEntry> entries;
+    row_ptr.push_back(0ULL);
     std::vector<uint64_t> p0, p1;
     uint64_t raw_cnt = 0, dup_cnt = 0;
+    const bool keep_col_keys = has_col_map_out;
 
     std::string line;
     for (const auto& path : inputs) {
@@ -494,8 +504,7 @@ static int cmd_build(int argc, char** argv) {
             if (!seen_ab.insert(pk).second) { ++dup_cnt; continue; }
             auto folded = fold_relation_c2_signed(a, b, p0, p1);
             if (folded.empty()) continue;
-            std::vector<SparseEntry> row;
-            row.reserve(folded.size());
+            if (rel_a.size() >= UINT32_MAX) throw std::overflow_error("relation count exceeds uint32");
             for (const auto& kv : folded) {
                 auto it = col_id.find(kv.first);
                 uint32_t id = 0;
@@ -503,33 +512,42 @@ static int cmd_build(int argc, char** argv) {
                     if (col_id.size() >= UINT32_MAX) throw std::overflow_error("column count exceeds uint32");
                     id = static_cast<uint32_t>(col_id.size());
                     col_id.emplace(kv.first, id);
+                    if (keep_col_keys) col_keys.push_back(kv.first);
                 } else {
                     id = it->second;
                 }
-                row.push_back({id, kv.second});
+                entries.push_back({id, kv.second});
             }
             rel_a.push_back(a);
             rel_b.push_back(b);
-            rel_rows.push_back(std::move(row));
-            if (max_rels > 0 && rel_rows.size() >= max_rels) break;
+            row_ptr.push_back(static_cast<uint64_t>(entries.size()));
+            if (max_rels > 0 && rel_a.size() >= max_rels) break;
         }
-        if (max_rels > 0 && rel_rows.size() >= max_rels) break;
+        if (in.bad()) throw std::runtime_error("I/O error reading input: " + path);
+        if (max_rels > 0 && rel_a.size() >= max_rels) break;
     }
+    const uint32_t max_col = static_cast<uint32_t>(col_id.size());
     seen_ab.clear();
+    std::unordered_set<PairKey, PairKeyHash>().swap(seen_ab);
     col_id.clear();
+    std::unordered_map<ColKey, uint32_t, ColKeyHash>().swap(col_id);
 
-    // 2. Flat iterative 2-core singleton purge
-    const size_t n_rels = rel_rows.size();
+    // 2. Flat CSR iterative 2-core singleton purge (uint64_t offsets handle >4B edges cleanly)
+    const size_t n_rels = rel_a.size();
     std::vector<uint8_t> alive(n_rels, 1u);
-    uint32_t max_col = 0;
-    for (const auto& r : rel_rows) for (const auto& e : r) if (e.col + 1u > max_col) max_col = e.col + 1u;
     std::vector<uint32_t> deg(max_col, 0u);
-    for (const auto& r : rel_rows) for (const auto& e : r) ++deg[e.col];
-    std::vector<std::vector<uint32_t>> by_col(max_col);
-    for (uint32_t c = 0; c < max_col; ++c) by_col[c].reserve(deg[c]);
+    for (const auto& e : entries) ++deg[e.col];
+    std::vector<uint64_t> col_ptr(static_cast<size_t>(max_col) + 1u, 0ULL);
+    for (uint32_t c = 0; c < max_col; ++c) col_ptr[static_cast<size_t>(c) + 1u] = col_ptr[c] + deg[c];
+    std::vector<uint32_t> col_rows(entries.size());
+    std::vector<uint64_t> cur = col_ptr;
     for (size_t i = 0; i < n_rels; ++i) {
-        for (const auto& e : rel_rows[i]) by_col[e.col].push_back(static_cast<uint32_t>(i));
+        const uint32_t ri = static_cast<uint32_t>(i);
+        for (uint64_t p = row_ptr[i]; p < row_ptr[i + 1u]; ++p) {
+            col_rows[cur[entries[p].col]++] = ri;
+        }
     }
+    std::vector<uint64_t>().swap(cur);
     std::vector<uint32_t> stack;
     std::vector<uint8_t> in_stack(max_col, 0u);
     for (uint32_t c = 0; c < max_col; ++c) {
@@ -538,24 +556,41 @@ static int cmd_build(int argc, char** argv) {
     while (!stack.empty()) {
         uint32_t c = stack.back(); stack.pop_back();
         if (deg[c] != 1u) continue;
-        for (uint32_t ri : by_col[c]) {
+        for (uint64_t cp = col_ptr[c]; cp < col_ptr[static_cast<size_t>(c) + 1u]; ++cp) {
+            const uint32_t ri = col_rows[cp];
             if (!alive[ri]) continue;
             alive[ri] = 0u;
-            for (const auto& e : rel_rows[ri]) {
-                if (deg[e.col] > 0u) --deg[e.col];
-                if (deg[e.col] == 1u && !in_stack[e.col]) {
-                    in_stack[e.col] = 1u;
-                    stack.push_back(e.col);
+            for (uint64_t rp = row_ptr[ri]; rp < row_ptr[static_cast<size_t>(ri) + 1u]; ++rp) {
+                const uint32_t ec = entries[rp].col;
+                if (deg[ec] > 0u) --deg[ec];
+                if (deg[ec] == 1u && !in_stack[ec]) {
+                    in_stack[ec] = 1u;
+                    stack.push_back(ec);
                 }
             }
         }
     }
+    std::vector<uint32_t>().swap(col_rows);
+    std::vector<uint64_t>().swap(col_ptr);
+    std::vector<uint32_t>().swap(deg);
+    std::vector<uint8_t>().swap(in_stack);
+    std::vector<uint32_t>().swap(stack);
+
     std::vector<int64_t> sa, sb;
     std::vector<std::vector<SparseEntry>> srows;
     for (size_t i = 0; i < n_rels; ++i) {
         if (!alive[i]) continue;
-        sa.push_back(rel_a[i]); sb.push_back(rel_b[i]); srows.push_back(std::move(rel_rows[i]));
+        sa.push_back(rel_a[i]);
+        sb.push_back(rel_b[i]);
+        const uint64_t beg = row_ptr[i], end = row_ptr[i + 1u];
+        srows.emplace_back(entries.begin() + static_cast<std::ptrdiff_t>(beg),
+                           entries.begin() + static_cast<std::ptrdiff_t>(end));
     }
+    std::vector<SparseEntry>().swap(entries);
+    std::vector<uint64_t>().swap(row_ptr);
+    std::vector<int64_t>().swap(rel_a);
+    std::vector<int64_t>().swap(rel_b);
+    std::vector<uint8_t>().swap(alive);
     printf("[filter_ss384.cpp] raw=%llu dups=%llu uniq=%zu after_purge=%zu\n",
            static_cast<unsigned long long>(raw_cnt), static_cast<unsigned long long>(dup_cnt),
            n_rels, srows.size());
@@ -735,9 +770,23 @@ static int cmd_build(int argc, char** argv) {
     }
     fs.flush();
     if (!fs.good()) throw std::runtime_error("I/O error writing " + sm_out);
-    printf("[filter_ss384.cpp] exported nrows=%zu ncols=%u nsm=%d nnz=%llu -> %s, %s\n",
+    if (keep_col_keys) {
+        const auto d_cm = std::filesystem::path(col_map_out).parent_path();
+        if (!d_cm.empty()) std::filesystem::create_directories(d_cm);
+        std::ofstream fc(col_map_out);
+        if (!fc) throw std::runtime_error("cannot write " + col_map_out);
+        fc << "# col_idx side p r (canonical C_2-folded orbit)\n";
+        for (uint32_t i = 0; i < static_cast<uint32_t>(active_cols.size()); ++i) {
+            const ColKey& k = col_keys[active_cols[i]];
+            fc << i << " " << static_cast<unsigned>(k.side) << " " << k.p << " " << k.r << "\n";
+        }
+        fc.flush();
+        if (!fc.good()) throw std::runtime_error("I/O error writing " + col_map_out);
+    }
+    printf("[filter_ss384.cpp] exported nrows=%zu ncols=%u nsm=%d nnz=%llu -> %s, %s%s\n",
            keep.size(), ncols, SS384_NSM, static_cast<unsigned long long>(nnz),
-           mat_out.c_str(), sm_out.c_str());
+           mat_out.c_str(), sm_out.c_str(),
+           keep_col_keys ? (", " + col_map_out).c_str() : "");
     return 0;
 }
 
@@ -747,7 +796,7 @@ int main(int argc, char** argv) {
     try {
         if (argc < 2 || std::string(argv[1]) == "selftest") return cmd_selftest();
         if (std::string(argv[1]) == "build") return cmd_build(argc, argv);
-        fprintf(stderr, "Usage: %s [selftest | build <rels...> --mat-out <m> --sm-out <s>]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [selftest | build <rels...> --mat-out <m> --sm-out <s> [--col-map-out <c>]]\n", argv[0]);
         return 2;
     } catch (const std::exception& e) {
         fprintf(stderr, "ERROR: %s\n", e.what());

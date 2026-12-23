@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Asymptotic C_2-folded factor-base, 2-core relation, RTX 5090 sieve, and U384 LA estimator for ss-384.
 
-Grounded in measured RTX 5090 (sm_120, CUDA 12.8) las_gpu v4 rates and 60,938 collected
-relations on ss384_conj42_even.poly (Even(4,2) 3x^4 + 3x^2 + 16, sqside=0, autom2-neg),
-plus measured bwc_u384.cu eff-Gnz/s (uniform deg=24 synthetic benchmark; expect ~1.5x-3x
-overhead on skewed post-merge matrices).
+Grounded in measured RTX 5090 (sm_120, CUDA 12.8) las_gpu v4 rates and 97,073 collected
+relations (23,975 at I=14 + 73,098 at I=16 in [128M, 128.04M)) on ss384_conj42_even.poly
+(Even(4,2) 3x^4 + 3x^2 + 16, sqside=0, autom2-neg), plus measured bwc_u384.cu eff-Gnz/s
+(uniform deg=24 synthetic benchmark; expect ~1.5x-3x overhead on skewed post-merge matrices).
 
 Key empirical update (autom2-neg special-Q folding):
   q=[32M, 32.35M) yielded 10,159 side-0 special-Qs vs ~20,247 primes -> 0.502 sqs/prime
@@ -27,9 +27,14 @@ MEASURED_SIEVE = {
     15: {"lpb0": 35, "lpb1": 33, "lim0": 32_000_000, "lim1": 16_000_000,
          "q_ref": 64e6, "rel_per_sq": 14.18, "rel_per_s": 399.1, "gpu_s_per_rel": 0.00251},
     16: {"lpb0": 36, "lpb1": 34, "lim0": 64_000_000, "lim1": 32_000_000,
-         "q_ref": 128e6, "rel_per_sq": 66.96, "rel_per_s": 517.9, "gpu_s_per_rel": 0.00193,
-         "sample_sqs": 552, "sample_rels": 36_963, "sample_uniq": 36_963, "sample_dups": 0,
-         "decay_pts": [(128e6, 66.25, 505.6), (256e6, 57.21, 436.9), (512e6, 48.41, 391.4)]},
+         "q_ref": 128e6, "rel_per_sq": 67.25, "rel_per_s": 490.8, "gpu_s_per_rel": 0.00204,
+         "sample_sqs": 1_087, "sample_rels": 73_098, "sample_uniq": 73_097, "sample_dups": 1,
+         "decay_pts": [
+             (128e6, 67.25, 490.8),
+             (200e6, 63.09, 450.2),
+             (286e6, 55.97, 421.9),
+             (512e6, 50.06, 376.8),
+         ]},
 }
 
 # Measured C_2-folded top-octave hit counts per unique relation (exact autom2-neg orbits):
@@ -41,6 +46,7 @@ MEASURED_OCTAVE_HITS = {
         "s1": {25: 4490 / 23940, 26: 4470 / 23940, 27: 4600 / 23940, 28: 4625 / 23940,
                29: 4820 / 23940, 30: 4776 / 23940, 31: 4996 / 23940, 32: 5010 / 23940},
     },
+    # I=16 octave hits measured from initial 36,963-rel [128M, 128.02M) sample (within ~1% of 73k sample).
     16: {
         "min_b0": 29, "min_b1": 27,
         "s0": {29: 10235 / 36963, 30: 10219 / 36963, 31: 10101 / 36963, 32: 9819 / 36963,
