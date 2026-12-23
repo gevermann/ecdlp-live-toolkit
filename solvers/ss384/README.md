@@ -96,7 +96,7 @@ Exact `C_2`-folded `(side, p, min(r, p-r))` ideal-orbit analysis across `60,938`
 ## Full `I=16` Checkpoint A & Empirical Joint-Tuple Percolation (Replaces Earlier Poisson Estimate)
 
 A full `785`-shard disjoint collection (`shard_ss384.py --shard-size 200000 --gzip`) on `Even(4, 2)` `I=16` (`lpb=36/34`, `lim=64M/32M`, `mfb=98/112`, `lambda=2.9/3.4`, `sqside=0`, `autom2-neg`) across `q=[128,000,000, 285,000,000)` produced:
-- **`253,361,590` raw / `227,236,195` unique relations** (`26,125,395` dups = **`10.31%`**), `warnings=0`, `~18 GB` gzipped (`~73 B/rel` gz, `~144 B/rel` raw).
+- **`253,361,590` raw / `227,236,195` unique relations** (`26,125,395` dups = **`10.31%`**), `warnings=0`, `~18 GB` gzipped (`~73 B/rel` gz, `~144 B/rel` raw). Published as a community head-start dataset at [`gevermann/ss384-i16-checkpoint-a`](https://huggingface.co/datasets/gevermann/ss384-i16-checkpoint-a) (`785` shards + `SHA256SUMS`; continue at `--q0 285000000`).
 - **`filter_ss384 --markowitz --max-deg 24 --max-weight 185`:** **`after_purge=0`** (`~100 GiB` peak RAM, `~470 B/uniq rel`).
 - **Sieve decay calibration check:** `estimate_ss384.py`'s `integrate_sieve_time_s` predicted `raw=253.36M -> q_max=287.0M` (actual `285.0M`, `0.7%` error, `~156 GPU-h` on RTX 5090).
 
