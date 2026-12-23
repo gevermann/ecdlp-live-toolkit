@@ -91,10 +91,38 @@ Exact `C_2`-folded `(side, p, min(r, p-r))` ideal-orbit analysis across `60,938`
 | `I=14 (34/32)` | `[32M, 32.35M)` | `10,159` | `23,975` | `2.36` | `239.3 rel/s` (`7.90 Bpts/s`) | `35` (`0.15%`) | `220,064` (`150k / 70k`) | `20.60` | `85.5%` |
 | **`I=16 (36/34)`** | **`[128M, 128.02M)`** | **`552`** | **`36,963`** | **`66.96`** | **`517.9 rel/s` (`9.52 Bpts/s`)** | **`0` (`0.00%`)** | **`340,325` (`223k / 117k`)** | **`20.53`** | **`89.9%`** |
 
-- **`autom2-neg` special-Q folding (`0.502` sqs/prime):** `[32M, 32.35M)` yielded `10,159` side-0 special-Qs vs `~20,247` primes (`0.502`, NOT `1.0`). Because `I=14` must scan `2×` farther in `q`, **this flips the optimal parameter set from `I=14` to `I=16`**:
-  - `I=14 (34/32)`: reaching `R_uniq=100M` (`2-core ~2.6M`) pushes `q_max` to `4,238M` (`132×` span, just below `2^32`, and past `2^32` at `R_uniq=150M` / `7,305M` or with `20%` dups at `100M` / `5,715M`) at **`233.3 GPU-h`** (optimistic, ignoring late-`q` special-Q singletons).
-  - **`I=16 (36/34)` (`estimate_ss384.py`):** `R_uniq=200M–300M` (`2-core ~2.2M–8.8M`, `q_max=252M–321M`, `2.0×–2.5×` span) totals **`115.7–191.1 GPU-h`** pre-dup/skew (`114.8–177.0h` sieve + `0.9–14.1h` LA at `bwc_u384 = 44.45 eff-Gnz/s`, `merge_shrink=0.35, merge_deg=80`). Across `dup=10%–30%` and `1.5×–3×` skewed-matrix LA overhead, `estimate_ss384.py` spans **`129.8–303.2 GPU-h`** (`~16–38h` on `8× RTX 5090s`; midpoint `dup=20%, 2×` LA is **`147.4–253.6 GPU-h`**).
-- *Caveat:* The 2-core survival curve is Molloy-Reed modeled from the measured top-8-octave hit counts; full-span duplicate rate and post-merge `N_merge` remain to be verified by purging a full `200M+`-relation dataset.
+- **`autom2-neg` special-Q folding (`0.502` sqs/prime):** `[32M, 32.35M)` yielded `10,159` side-0 special-Qs vs `~20,247` primes (`0.502`, NOT `1.0`), making `I=16` faster than `I=14` per raw relation (`I=14` pushes `q_max` past `2^32`).
+
+## Full `I=16` Checkpoint A & Empirical Joint-Tuple Percolation (Replaces Earlier Poisson Estimate)
+
+A full `785`-shard disjoint collection (`shard_ss384.py --shard-size 200000 --gzip`) on `Even(4, 2)` `I=16` (`lpb=36/34`, `lim=64M/32M`, `mfb=98/112`, `lambda=2.9/3.4`, `sqside=0`, `autom2-neg`) across `q=[128,000,000, 285,000,000)` produced:
+- **`253,361,590` raw / `227,236,195` unique relations** (`26,125,395` dups = **`10.31%`**), `warnings=0`, `~18 GB` gzipped (`~73 B/rel` gz, `~144 B/rel` raw). Published as a community head-start dataset at [`gevermann/ss384-i16-checkpoint-a`](https://huggingface.co/datasets/gevermann/ss384-i16-checkpoint-a) (`785` shards + `SHA256SUMS`; continue at `--q0 285000000`).
+- **`filter_ss384 --markowitz --max-deg 24 --max-weight 185`:** **`after_purge=0`** (`~100 GiB` peak RAM, `~470 B/uniq rel`).
+- **Sieve decay calibration check:** `estimate_ss384.py`'s `integrate_sieve_time_s` predicted `raw=253.36M -> q_max=287.0M` (actual `285.0M`, `0.7%` error, `~156 GPU-h` on RTX 5090).
+
+### Why the Earlier Poisson 2-Core Estimate Failed
+With fixed-norm `mfb0=98, mfb1=112` cofactorization, large primes within a relation are strongly anti-correlated. Across `995,225` sampled real relations from `[128M, 285M)`:
+- `P(#non-q odd primes >= 2^30 == 0)` is **`3.24%`**, vs **`10.03%`** independent Poisson (`3.1×` lower).
+- `P(max_non_q <= 2^28)` is **`0.43%`**, vs **`3.90%`** Poisson (`9.1×` lower).
+- `P(max_non_q <= 2^26)` is **`0.09%`**, vs **`0.58%`** Poisson (`6.5×` lower).
+
+Solving the **exact empirical joint-tuple 2-core fixed point** (`estimate_ss384.py --rels ...`) on real relation tuples (`323k` sample for `(36,34)`, `32,950` for sub-LPB sweep) reveals a sharp **first-order phase transition** — NOT a smooth ramp:
+- `R_uniq = 227M..1,000M`: **`0.000%` surviving** (collapses straight to `0`).
+- **`R_uniq ~ 1.02B–1.10B`**: jumps discontinuously to **`14%–30%` surviving** (`147M–328M` rows).
+
+| Sub-LPB `B0/B1` | Keep% | `R_keep` @ `227M` | `C_2` FB Ideals | Cliff `R_uniq` | `surv_r / surv_c` @ cliff | `s` @ `227M` |
+|---:|---:|---:|---:|---:|---|---:|
+| `36/34` | `100.0%` | `227.2M` | `1,793.6M` | `1,020M` | `146.9M / 99.3M` (`+47.6M`) | `0.00%` |
+| `35/33` | `63.0%` | `143.1M` | `923.9M` | `983M` | `125.2M / 91.1M` (`+34.1M`) | `0.00%` |
+| `34/32` | `36.3%` | `82.4M` | `476.3M` | `979M` | `92.9M / 73.0M` (`+19.9M`) | `0.00%` |
+| **`33/31`** | **`19.4%`** | `44.0M` | `245.8M` | `1,020M` | **`37.1M / 32.6M`** (`+4.5M`) | `0.00%` |
+| `31/31` | `7.4%` | `16.8M` | `101.9M` | `1,161M` | `34.6M / 33.0M` (`+1.5M`) | `0.00%` |
+
+*Key engineering takeaways:*
+- **Sub-LPB `(33,31)` shrinks the 2-core `2×–3×`** (`99.3M → 32.6M–48.7M` columns right above the cliff edge) at the same `R_uniq ~ 1.02B` cliff (`q_max ~ 1.10B–1.26B` for `dup=15%–25%`, `~726–864` remaining RTX 5090 GPU-h after Checkpoint A, `~450–500 GiB` peak filter RAM). Additional excess past the bare cliff is required for aggressive Markowitz compression before `bwc_u384` LA (`N_m = 10M–14M` at `deg=80`, `22.23 eff-Gnz/s`: `300–588` GPU-h; `N_m = 30M`: `2,700` GPU-h).
+- **Reusing the `82.4M` `(34,32)`-smooth subset in `I=14` is worse:** `q_max` blows past `2^32` (`~19.7B`, `~1,009` remaining GPU-h).
+- **Why `4D TowerJL` / `EX-TNFS` does not beat `2D Even(4, 2)` at `F_{p^2}` (`768b`):** With `q ~ 2^27` special-Q lattice scaling (`q^{1/4}` basis growth in 4D), `TowerJL(3,2)..(6,5)` norms hit `368b–418b` (`log2(rho) = -29.1 to -34.6`) vs `2D Even(4,2)`'s `326b` (`-22.3`). Even without special-Q at volume `2^40`, `TowerJL(5,4)` gives `320b` (`-23.3`) while losing `C_2` folding (`2×` larger FB, `4×` slower LA) and `2D` sieve speed; `TowerEven(6,4)/(8,6)` hit `518b–568b`. Reaching a hobbyist-scale `ss-384` solve therefore requires a new structural relation breakthrough rather than tuning `2D Even(4,2)`.
+- *(Earlier `115.7–191.1 GPU-h` / `147.4–253.6 GPU-h` estimates from the deprecated Poisson model are superseded by the table above.)*
 
 ## Usage
 ```bash
@@ -107,4 +135,4 @@ python3 solvers/ss384/polyselect_ss384.py --max-a2 8 --even-bound 24 --w0 0.6 \
   --q0 8000000 --q1 8200000 -I 12 --lim0 4000000 --lim1 2000000 --lpb0 32 --lpb1 30 --mfb0 96 --mfb1 90 --verify
 ```
 
-*Note:* `solvers/bwc_gfr/gfr_field_n.hpp` provides `U384` / `MontCtx384` and batched `W=4` Wiedemann verified on SS-384's 382-bit `N`, [`solvers/bwc_gfr/bm_hgcd.hpp`](../bwc_gfr/bm_hgcd.hpp) provides an opt-in Karatsuba Half-GCD Berlekamp–Massey (`test_bm_hgcd` verified across singular `C[L]==0` Jordan blocks, impulses, leading zeros, and random sequences; slower than scalar BM up to `L <= 4096` until paired with NTT/FLINT), [`solvers/bwc_gfr/bwc_u384.cu`](../bwc_gfr/bwc_u384.cu) provides the CUDA `U384` signed 2-bucket + dense-SM SpMV kernel and **device-resident** `solve --mat <m> --sm <s> [--out <x>] [--seed <k>]` driver (**measured `44.452 eff-Gnz/s` `batch4` at `n=262k, deg=24` on RTX 5090**; live E2E **`filter_ss384` → `bwc_u384 solve` → [`verify_ss384_dlog.py`](verify_ss384_dlog.py) verified** at `dim=6 (3+3SM)` in `0.001s` and `dim=1024 (1021+3SM, deg=24, nnz=24,576)` in **`0.249s`** mod `N`), [`filter_ss384.py`](filter_ss384.py) and multi-threaded GMP [`filter_ss384.cpp`](filter_ss384.cpp) (uncompressed `.rels` only) perform exact `C_2`-signed folding, iterative singleton purge, unit-weight degree-2 merge, `3` odd Schirokauer maps (`side 0: x; side 1: x, x^3`), and `.mat`/`.sm` export, [`estimate_ss384.py`](estimate_ss384.py) runs the measured-density 2-core estimator, and `solvers/cp3_240/cofac_u192.hpp` extends `las_cpu` cofactorization from `127b` up to `191b`. Full solve requires completing the `I=16` relation collection (`q=[128M, 252M–321M]`), running `filter_ss384` → `bwc_u384 solve` (with NTT/FLINT half-GCD BM for `dim ~ 0.8M–3M`), and executing the individual-log descent feeding `verify_ss384_dlog.py`.
+*Note:* `solvers/bwc_gfr/gfr_field_n.hpp` provides `U384` / `MontCtx384` and batched `W=4` Wiedemann verified on SS-384's 382-bit `N`, [`solvers/bwc_gfr/bm_hgcd.hpp`](../bwc_gfr/bm_hgcd.hpp) provides an opt-in Karatsuba Half-GCD Berlekamp–Massey (`test_bm_hgcd` verified across singular `C[L]==0` Jordan blocks, impulses, leading zeros, and random sequences; slower than scalar BM up to `L <= 4096` until paired with NTT/FLINT), [`solvers/bwc_gfr/bwc_u384.cu`](../bwc_gfr/bwc_u384.cu) provides the CUDA `U384` signed 2-bucket + dense-SM SpMV kernel and **device-resident** `solve --mat <m> --sm <s> [--out <x>] [--seed <k>]` driver (**measured `44.452 eff-Gnz/s` `batch4` at `n=262k, deg=24` on RTX 5090**; live E2E **`filter_ss384` → `bwc_u384 solve` → [`verify_ss384_dlog.py`](verify_ss384_dlog.py) verified** at `dim=6 (3+3SM)` in `0.001s` and `dim=1024 (1021+3SM, deg=24, nnz=24,576)` in **`0.249s`** mod `N`), [`filter_ss384.py`](filter_ss384.py) and multi-threaded GMP [`filter_ss384.cpp`](filter_ss384.cpp) (uncompressed `.rels` only) perform exact `C_2`-signed folding, iterative singleton purge, unit-weight degree-2 merge, `3` odd Schirokauer maps (`side 0: x; side 1: x, x^3`), and `.mat`/`.sm` export, [`estimate_ss384.py`](estimate_ss384.py) runs the measured-density 2-core estimator, and `solvers/cp3_240/cofac_u192.hpp` extends `las_cpu` cofactorization from `127b` up to `191b`. Full solve requires completing the `I=16` relation collection past the `~1.02B–1.10B` unique percolation cliff (`q_max ~ 1.10B–1.37B`, ideally with sub-LPB `(33,31)` filtering and excess for Markowitz compression), running `filter_ss384` → `bwc_u384 solve` (with NTT/FLINT half-GCD BM), and executing the individual-log descent feeding `verify_ss384_dlog.py`.
