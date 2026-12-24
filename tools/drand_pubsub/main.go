@@ -17,7 +17,9 @@ import (
 	bls "github.com/consensys/gnark-crypto/ecc/bls12-381"
 	libp2p "github.com/libp2p/go-libp2p"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 	ma "github.com/multiformats/go-multiaddr"
 	"google.golang.org/protobuf/encoding/protowire"
 )
@@ -176,6 +178,17 @@ type beaconOut struct {
 	OffsetMs   float64 `json:"offset_ms"`
 }
 
+// newHost creates a client-only libp2p host restricted to TCP so unused
+// outbound transports (WebRTC/DTLS/STUN, QUIC, WebSocket, WebTransport) are
+// disabled.
+func newHost() (host.Host, error) {
+	return libp2p.New(
+		libp2p.NoListenAddrs,
+		libp2p.NoTransports,
+		libp2p.Transport(tcp.NewTCPTransport),
+	)
+}
+
 func main() {
 	targetRound := flag.Uint64("round", 0, "exit immediately after emitting this specific round (0 = stream)")
 	count := flag.Int("count", 0, "stop after emitting N beacons (0 = unlimited)")
@@ -206,7 +219,7 @@ func main() {
 	}
 	defer cancel()
 
-	h, err := libp2p.New(libp2p.NoListenAddrs)
+	h, err := newHost()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[pubsub] libp2p.New: %v\n", err)
 		os.Exit(1)
