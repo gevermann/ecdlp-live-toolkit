@@ -1001,13 +1001,90 @@ int main(int argc, char** argv) {
         if (!end || *end != '\0' || v == 0ul || v > 0x7fffffffUL) return -1;
         return static_cast<int>(v);
     };
+    int run_dev = 0;
+    if (cmd == "run") {
+        for (int i = 2; i < argc - 1; ++i) {
+            if (std::strcmp(argv[i], "--device") == 0) run_dev = std::atoi(argv[i + 1]);
+        }
+        CUDA_CHECK(cudaSetDevice(run_dev));
+    }
+    const int steps_i = (cmd != "run" && argc > 2) ? parse_pos_int(argv[2]) : 1024;
+    const int blocks_i = (cmd != "run" && argc > 3) ? parse_pos_int(argv[3]) : 340;
+    if (steps_i <= 0 || (steps_i & 1) != 0 || blocks_i <= 0) {
+        std::fprintf(stderr, "Usage: %s [all|fieldtest|selftest|dptest|bench|run] [even_steps>0] [blocks>0]\n", argv[0]);
+        return 2;
+    }
+    const uint32_t steps = uint32_t(steps_i);
+    const uint32_t blocks = uint32_t(blocks_i);
+
+    const size_t smem_bytes = (2u * TAB_SZ + 2u * SH_PREF * WS_W_WALK * 32u + 2u * WS_N_GRP * 32u + 10u * 32u) * sizeof(uint4);
+    CUDA_CHECK(cudaFuncSetAttribute(k_curve125_ws, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_bytes)));
+
+    std::mt19937_64 rng(0x12515001ULL);
+
+    if (cmd == "fieldtest" || cmd == "all") {
+        const int N = 65536;
+        std::vector<uint4> ha(N), hb(N), ho(N);
+        std::vector<fe125> ref(N);
+        for (int i = 0; i < N; ++i) {
+            fe125 a = rand_fe(rng), b = rand_fe(rng);
+            if (i == 0) { a = {{P0 - 1u, P1, P2, P3}}; b = a; }
+            else if (i == 1) { a = {{0xffffffffu, 0xffffffffu, 0xffffffffu, 0x1ffffffeu}}; b = a; }
+            else if (i == 2) { a = {{0u, 0u, 0u, 0x10000000u}}; b = {{P0 - 1u, P1, P2, P3}}; }
+            else if (i == 3) { a = {{1u, 0u, 0u, 0u}}; b = {{P0 - 1u, P1, P2, P3}}; }
+            ha[i] = fe_to_u4(a); hb[i] = fe_to_u4(b);
+            ref[i] = fmul125(a, b);
+        }
+        uint4 *da, *db, *dout;
+        CUDA_CHECK(cudaMalloc(&da, N * sizeof(uint4)));
+        CUDA_CHECK(cudaMalloc(&db, N * sizeof(uint4)));
+        CUDA_CHECK(cudaMalloc(&dout, N * sizeof(uint4)));
+        CUDA_CHECK(cudaMemcpy(da, ha.data(), N * sizeof(uint4), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(db, hb.data(), N * sizeof(uint4), cudaMemcpyHostToDevice));
+        k_fmul_test<<<(N + 255) / 256, 256>>>(da, db, dout, N);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(ho.data(), dout, N * sizeof(uint4), cudaMemcpyDeviceToHost));
+        int bad_mul = 0;
+        for (int i = 0; i < N; ++i) if (!fe_eq(u4_to_fe(ho[i]), ref[i])) ++bad_mul;
+
+        k_finv_test<<<(N + 255) / 256, 256>>>(da, dout, N);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(ho.data(), dout, N * sizeof(uint4), cudaMemcpyDeviceToHost));
+        int bad_inv = 0;
+        const fe125 one = {{1u, 0u, 0u, 0u}};
+        for (int i = 0; i < N; ++i) if (!fe_eq(fmul125(u4_to_fe(ha[i]), u4_to_fe(ho[i])), one)) ++bad_inv;
+        cudaFree(da); cudaFree(db); cudaFree(dout);
+        std::printf("[fieldtest] curve125: fmul %d/%d bad, finv %d/%d bad\n", bad_mul, N, bad_inv, N);
+        if (bad_mul || bad_inv) return 1;
+    }
+
+    // Build real 256-entry EC step table from G
+    std::vector<uint4> hrx(TAB_SZ), hry(TAB_SZ);
+    const fe125 Gx = {{0x55562a79u, 0x55555555u, 0x55555555u, 0x15555555u}};
+    const fe125 Gy = {{0x90249a7eu, 0x4c6bca2fu, 0xa6df18efu, 0x0b976324u}};
+    fe125 cx = Gx, cy = Gy;
+    for (uint32_t i = 0u; i < TAB_SZ; ++i) {
+        hrx[i] = fe_to_u4(cx); hry[i] = fe_to_u4(cy);
+        if (i + 1u < TAB_SZ) {
+            fe125 nx, ny;
+            if (i == 0u) nx = h_ec_dbl(cx, cy, ny);
+            else h_ec_add(cx, cy, Gx, Gy, nx, ny);
+            cx = nx; cy = ny;
+        }
+    }
+    uint4 *drx, *dry;
+    CUDA_CHECK(cudaMalloc(&drx, TAB_SZ * sizeof(uint4)));
+    CUDA_CHECK(cudaMalloc(&dry, TAB_SZ * sizeof(uint4)));
+    CUDA_CHECK(cudaMemcpy(drx, hrx.data(), TAB_SZ * sizeof(uint4), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dry, hry.data(), TAB_SZ * sizeof(uint4), cudaMemcpyHostToDevice));
+
     if (cmd == "run") {
         // Production DP-drain runner: ./curve125_ws run --out <file.dpbin> [--dp-bits 20]
         //   [--steps 2048] [--blocks 170] [--batches 1] [--seed-base 1000] [--device 0] [--dp-cap 65536]
         std::string out_path;
         uint32_t dp_bits = 12u, r_steps = 2048u, r_blocks = 170u, batches = 1u, dp_cap = 65536u;
         uint64_t seed_base = 1000000ULL;
-        int dev = 0;
+        int dev = run_dev;
         for (int i = 2; i < argc; ++i) {
             std::string a = argv[i];
             if (a == "--out" && i + 1 < argc) out_path = argv[++i];
@@ -1029,7 +1106,6 @@ int main(int argc, char** argv) {
                                  "[--blocks >0] [--batches >0] [--seed-base S] [--device D] [--dp-cap >0]\n", argv[0]);
             return 2;
         }
-        CUDA_CHECK(cudaSetDevice(dev));
         const size_t nw = size_t(r_blocks) * WS_W_WALK * 32u * 2u * B_BANK;
         const uint32_t dp_mask = (1u << dp_bits) - 1u;
         // Default demo target Q = 0x0314159265358979_3238462643383279 * G (matches curve125_replay.cpp)
@@ -1111,76 +1187,6 @@ int main(int argc, char** argv) {
         cudaFree(drx); cudaFree(dry);
         return 0;
     }
-
-    const int steps_i = (argc > 2) ? parse_pos_int(argv[2]) : 1024;
-    const int blocks_i = (argc > 3) ? parse_pos_int(argv[3]) : 340;
-    if (steps_i <= 0 || (steps_i & 1) != 0 || blocks_i <= 0) {
-        std::fprintf(stderr, "Usage: %s [all|fieldtest|selftest|dptest|bench] [even_steps>0] [blocks>0]\n", argv[0]);
-        return 2;
-    }
-    const uint32_t steps = uint32_t(steps_i);
-    const uint32_t blocks = uint32_t(blocks_i);
-
-    const size_t smem_bytes = (2u * TAB_SZ + 2u * SH_PREF * WS_W_WALK * 32u + 2u * WS_N_GRP * 32u + 10u * 32u) * sizeof(uint4);
-    CUDA_CHECK(cudaFuncSetAttribute(k_curve125_ws, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_bytes)));
-
-    std::mt19937_64 rng(0x12515001ULL);
-
-    if (cmd == "fieldtest" || cmd == "all") {
-        const int N = 65536;
-        std::vector<uint4> ha(N), hb(N), ho(N);
-        std::vector<fe125> ref(N);
-        for (int i = 0; i < N; ++i) {
-            fe125 a = rand_fe(rng), b = rand_fe(rng);
-            if (i == 0) { a = {{P0 - 1u, P1, P2, P3}}; b = a; }
-            else if (i == 1) { a = {{0xffffffffu, 0xffffffffu, 0xffffffffu, 0x1ffffffeu}}; b = a; }
-            else if (i == 2) { a = {{0u, 0u, 0u, 0x10000000u}}; b = {{P0 - 1u, P1, P2, P3}}; }
-            else if (i == 3) { a = {{1u, 0u, 0u, 0u}}; b = {{P0 - 1u, P1, P2, P3}}; }
-            ha[i] = fe_to_u4(a); hb[i] = fe_to_u4(b);
-            ref[i] = fmul125(a, b);
-        }
-        uint4 *da, *db, *dout;
-        CUDA_CHECK(cudaMalloc(&da, N * sizeof(uint4)));
-        CUDA_CHECK(cudaMalloc(&db, N * sizeof(uint4)));
-        CUDA_CHECK(cudaMalloc(&dout, N * sizeof(uint4)));
-        CUDA_CHECK(cudaMemcpy(da, ha.data(), N * sizeof(uint4), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(db, hb.data(), N * sizeof(uint4), cudaMemcpyHostToDevice));
-        k_fmul_test<<<(N + 255) / 256, 256>>>(da, db, dout, N);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        CUDA_CHECK(cudaMemcpy(ho.data(), dout, N * sizeof(uint4), cudaMemcpyDeviceToHost));
-        int bad_mul = 0;
-        for (int i = 0; i < N; ++i) if (!fe_eq(u4_to_fe(ho[i]), ref[i])) ++bad_mul;
-
-        k_finv_test<<<(N + 255) / 256, 256>>>(da, dout, N);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        CUDA_CHECK(cudaMemcpy(ho.data(), dout, N * sizeof(uint4), cudaMemcpyDeviceToHost));
-        int bad_inv = 0;
-        const fe125 one = {{1u, 0u, 0u, 0u}};
-        for (int i = 0; i < N; ++i) if (!fe_eq(fmul125(u4_to_fe(ha[i]), u4_to_fe(ho[i])), one)) ++bad_inv;
-        cudaFree(da); cudaFree(db); cudaFree(dout);
-        std::printf("[fieldtest] curve125: fmul %d/%d bad, finv %d/%d bad\n", bad_mul, N, bad_inv, N);
-        if (bad_mul || bad_inv) return 1;
-    }
-
-    // Build real 256-entry EC step table from G
-    std::vector<uint4> hrx(TAB_SZ), hry(TAB_SZ);
-    const fe125 Gx = {{0x55562a79u, 0x55555555u, 0x55555555u, 0x15555555u}};
-    const fe125 Gy = {{0x90249a7eu, 0x4c6bca2fu, 0xa6df18efu, 0x0b976324u}};
-    fe125 cx = Gx, cy = Gy;
-    for (uint32_t i = 0u; i < TAB_SZ; ++i) {
-        hrx[i] = fe_to_u4(cx); hry[i] = fe_to_u4(cy);
-        if (i + 1u < TAB_SZ) {
-            fe125 nx, ny;
-            if (i == 0u) nx = h_ec_dbl(cx, cy, ny);
-            else h_ec_add(cx, cy, Gx, Gy, nx, ny);
-            cx = nx; cy = ny;
-        }
-    }
-    uint4 *drx, *dry;
-    CUDA_CHECK(cudaMalloc(&drx, TAB_SZ * sizeof(uint4)));
-    CUDA_CHECK(cudaMalloc(&dry, TAB_SZ * sizeof(uint4)));
-    CUDA_CHECK(cudaMemcpy(drx, hrx.data(), TAB_SZ * sizeof(uint4), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(dry, hry.data(), TAB_SZ * sizeof(uint4), cudaMemcpyHostToDevice));
 
     if (cmd == "selftest" || cmd == "all") {
         const uint32_t b1 = 1u;
