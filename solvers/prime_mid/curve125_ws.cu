@@ -844,6 +844,118 @@ __global__ void k_curve125_escape(
     if (take_snapshot) snap_fp_buf[idx] = fp;
 }
 
+static constexpr uint32_t N0 = 0x9fbba0ebu;
+static constexpr uint32_t N1 = 0x86372349u;
+static constexpr uint32_t N2 = 0xffffffffu;
+static constexpr uint32_t N3 = 0x07ffffffu;
+
+__device__ __host__ __forceinline__ bool fe_ge_n(fe125 a) {
+    if (a.v[3] != N3) return a.v[3] > N3;
+    if (a.v[2] != N2) return a.v[2] > N2;
+    if (a.v[1] != N1) return a.v[1] > N1;
+    return a.v[0] >= N0;
+}
+
+__device__ __host__ __forceinline__ fe125 mod_n_u128(uint64_t lo, uint64_t hi) {
+    fe125 r = {{uint32_t(lo), uint32_t(lo >> 32), uint32_t(hi), uint32_t(hi >> 32)}};
+    // Exact reduction of 128-bit r mod 123-bit N (top 5 bits in r.v[3] >> 27).
+    for (int sh = 5; sh >= 0; --sh) {
+        const uint64_t n0 = N0, n1 = N1, n2 = N2, n3 = N3;
+        const uint64_t s0 = (n0 << sh);
+        const uint64_t s1 = (n1 << sh) | (sh ? (n0 >> (32 - sh)) : 0ULL);
+        const uint64_t s2 = (n2 << sh) | (sh ? (n1 >> (32 - sh)) : 0ULL);
+        const uint64_t s3 = (n3 << sh) | (sh ? (n2 >> (32 - sh)) : 0ULL);
+        const uint32_t w0 = uint32_t(s0), w1 = uint32_t(s1), w2 = uint32_t(s2), w3 = uint32_t(s3);
+        const uint32_t w4 = uint32_t(s3 >> 32);
+        if (w4 == 0u) {
+            bool ge = (r.v[3] != w3) ? (r.v[3] > w3) :
+                      (r.v[2] != w2) ? (r.v[2] > w2) :
+                      (r.v[1] != w1) ? (r.v[1] > w1) : (r.v[0] >= w0);
+            if (ge) {
+                uint64_t b = 0ULL;
+                uint64_t d0 = uint64_t(r.v[0]) - w0; r.v[0] = uint32_t(d0); b = (d0 >> 63) & 1ULL;
+                uint64_t d1 = uint64_t(r.v[1]) - w1 - b; r.v[1] = uint32_t(d1); b = (d1 >> 63) & 1ULL;
+                uint64_t d2 = uint64_t(r.v[2]) - w2 - b; r.v[2] = uint32_t(d2); b = (d2 >> 63) & 1ULL;
+                r.v[3] = r.v[3] - w3 - uint32_t(b);
+            }
+        }
+    }
+    if (fe_ge_n(r)) {
+        uint64_t b = 0ULL;
+        uint64_t d0 = uint64_t(r.v[0]) - N0; r.v[0] = uint32_t(d0); b = (d0 >> 63) & 1ULL;
+        uint64_t d1 = uint64_t(r.v[1]) - N1 - b; r.v[1] = uint32_t(d1); b = (d1 >> 63) & 1ULL;
+        uint64_t d2 = uint64_t(r.v[2]) - N2 - b; r.v[2] = uint32_t(d2); b = (d2 >> 63) & 1ULL;
+        r.v[3] = r.v[3] - N3 - uint32_t(b);
+    }
+    return r;
+}
+
+__device__ __forceinline__ void d_ec_add_aff(fe125 x1, fe125 y1, bool inf1,
+                                             fe125 x2, fe125 y2, bool inf2,
+                                             fe125& ox, fe125& oy, bool& oinf) {
+    if (inf1) { ox = x2; oy = y2; oinf = inf2; return; }
+    if (inf2) { ox = x1; oy = y1; oinf = inf1; return; }
+    fe125 lam;
+    if (fe_eq(x1, x2)) {
+        if (fe_is_zero(fadd125(y1, y2))) { ox = {{0u, 0u, 0u, 0u}}; oy = ox; oinf = true; return; }
+        const fe125 a_c = {{0x41571e0fu, 0x55555553u, 0x55555555u, 0x15555555u}};
+        fe125 x2s = fsqr125(x1);
+        fe125 num = fadd125(fadd125(fadd125(x2s, x2s), x2s), a_c);
+        lam = fmul125(num, finv125(fadd125(y1, y1)));
+    } else {
+        lam = fmul125(fsub125(y2, y1), finv125(fsub125(x2, x1)));
+    }
+    fe125 x3 = fsub125(fsub125(fsqr125(lam), x1), x2);
+    fe125 y3 = fsub125(fmul125(lam, fsub125(x1, x3)), y1);
+    ox = x3; oy = y3; oinf = false;
+}
+
+__device__ __forceinline__ void d_ec_mul_aff(fe125 k, fe125 px, fe125 py,
+                                             fe125& ox, fe125& oy, bool& oinf) {
+    fe125 ax = {{0u, 0u, 0u, 0u}}, ay = ax, bx = px, by = py;
+    bool ainf = true, binf = false;
+    for (int i = 0; i < 123; ++i) {
+        if ((k.v[i >> 5] >> (i & 31)) & 1u) {
+            d_ec_add_aff(ax, ay, ainf, bx, by, binf, ax, ay, ainf);
+        }
+        if (i < 122) {
+            d_ec_add_aff(bx, by, binf, bx, by, binf, bx, by, binf);
+        }
+    }
+    ox = ax; oy = ay; oinf = ainf;
+}
+
+// Deterministic GPU walk initializer matching curve125_replay.cpp derive_start() bit-identically.
+__global__ void k_curve125_init(
+    uint4* __restrict__ wx_buf,
+    uint4* __restrict__ wy_buf,
+    uint8_t* __restrict__ branch_buf,
+    uint64_t* __restrict__ seed_buf,
+    fe125 Gx, fe125 Gy, fe125 Qx, fe125 Qy,
+    uint64_t seed_base, uint32_t total_walks
+) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_walks) return;
+    const uint64_t seed = seed_base + uint64_t(idx);
+    uint64_t s = seed;
+    uint64_t lo = c125_dp::splitmix64(s), hi = c125_dp::splitmix64(s);
+    fe125 a0 = mod_n_u128(lo, hi);
+    lo = c125_dp::splitmix64(s); hi = c125_dp::splitmix64(s);
+    fe125 b0 = mod_n_u128(lo, hi);
+    if (fe_is_zero(b0)) b0 = {{1u, 0u, 0u, 0u}};
+    fe125 ax, ay, bx, by, px, py;
+    bool ainf = true, binf = true, pinf = true;
+    d_ec_mul_aff(a0, Gx, Gy, ax, ay, ainf);
+    d_ec_mul_aff(b0, Qx, Qy, bx, by, binf);
+    d_ec_add_aff(ax, ay, ainf, bx, by, binf, px, py, pinf);
+    if (pinf) d_ec_add_aff(px, py, pinf, Gx, Gy, false, px, py, pinf);
+    if (py.v[0] & 1u) py = fneg125(py);
+    wx_buf[idx] = fe_to_u4(px);
+    wy_buf[idx] = fe_to_u4(py);
+    branch_buf[idx] = uint8_t(px.v[0] & (TAB_SZ - 1u));
+    seed_buf[idx] = seed;
+}
+
 __global__ void k_fmul_test(const uint4* a, const uint4* b, uint4* out, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = fe_to_u4(fmul125(u4_to_fe(a[i]), u4_to_fe(b[i])));
@@ -889,6 +1001,117 @@ int main(int argc, char** argv) {
         if (!end || *end != '\0' || v == 0ul || v > 0x7fffffffUL) return -1;
         return static_cast<int>(v);
     };
+    if (cmd == "run") {
+        // Production DP-drain runner: ./curve125_ws run --out <file.dpbin> [--dp-bits 20]
+        //   [--steps 2048] [--blocks 170] [--batches 1] [--seed-base 1000] [--device 0] [--dp-cap 65536]
+        std::string out_path;
+        uint32_t dp_bits = 12u, r_steps = 2048u, r_blocks = 170u, batches = 1u, dp_cap = 65536u;
+        uint64_t seed_base = 1000000ULL;
+        int dev = 0;
+        for (int i = 2; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--out" && i + 1 < argc) out_path = argv[++i];
+            else if (a == "--dp-bits" && i + 1 < argc) dp_bits = uint32_t(std::strtoul(argv[++i], nullptr, 10));
+            else if (a == "--steps" && i + 1 < argc) r_steps = uint32_t(std::strtoul(argv[++i], nullptr, 10));
+            else if (a == "--blocks" && i + 1 < argc) r_blocks = uint32_t(std::strtoul(argv[++i], nullptr, 10));
+            else if (a == "--batches" && i + 1 < argc) batches = uint32_t(std::strtoul(argv[++i], nullptr, 10));
+            else if (a == "--seed-base" && i + 1 < argc) seed_base = std::strtoull(argv[++i], nullptr, 10);
+            else if (a == "--device" && i + 1 < argc) dev = std::atoi(argv[++i]);
+            else if (a == "--dp-cap" && i + 1 < argc) dp_cap = uint32_t(std::strtoul(argv[++i], nullptr, 10));
+            else {
+                std::fprintf(stderr, "Unknown run option: %s\n", a.c_str());
+                return 2;
+            }
+        }
+        if (out_path.empty() || dp_bits == 0u || dp_bits > 30u || r_steps == 0u || (r_steps & 1u) != 0u ||
+            r_blocks == 0u || batches == 0u || dp_cap == 0u) {
+            std::fprintf(stderr, "Usage: %s run --out <file.dpbin> [--dp-bits 1..30] [--steps even>0] "
+                                 "[--blocks >0] [--batches >0] [--seed-base S] [--device D] [--dp-cap >0]\n", argv[0]);
+            return 2;
+        }
+        CUDA_CHECK(cudaSetDevice(dev));
+        const size_t nw = size_t(r_blocks) * WS_W_WALK * 32u * 2u * B_BANK;
+        const uint32_t dp_mask = (1u << dp_bits) - 1u;
+        // Default demo target Q = 0x0314159265358979_3238462643383279 * G (matches curve125_replay.cpp)
+        fe125 Qx = Gx, Qy = Gy;
+        {
+            unsigned __int128 d = (static_cast<unsigned __int128>(0x0314159265358979ULL) << 64) | 0x3238462643383279ULL;
+            fe125 ax = {{0u, 0u, 0u, 0u}}, ay = ax, bx = Gx, by = Gy;
+            bool ainf = true;
+            for (int i = 0; i < 123; ++i) {
+                if ((d >> i) & 1u) {
+                    if (ainf) { ax = bx; ay = by; ainf = false; }
+                    else h_ec_add(ax, ay, bx, by, ax, ay);
+                }
+                if (i < 122) bx = h_ec_dbl(bx, by, by);
+            }
+            Qx = ax; Qy = ay;
+        }
+        uint4 *dx, *dy; uint8_t* db; uint64_t *dseed, *dsnap; uint32_t* def;
+        unsigned long long *ddps, *desc; c125_dp::DpRec* ddp;
+        CUDA_CHECK(cudaMalloc(&dx, nw * sizeof(uint4)));
+        CUDA_CHECK(cudaMalloc(&dy, nw * sizeof(uint4)));
+        CUDA_CHECK(cudaMalloc(&db, nw));
+        CUDA_CHECK(cudaMalloc(&dseed, nw * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&dsnap, nw * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&def, nw * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&ddps, sizeof(unsigned long long)));
+        CUDA_CHECK(cudaMalloc(&desc, sizeof(unsigned long long)));
+        CUDA_CHECK(cudaMalloc(&ddp, size_t(dp_cap) * sizeof(c125_dp::DpRec)));
+        CUDA_CHECK(cudaMemset(def, 0, nw * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(desc, 0, sizeof(unsigned long long)));
+
+        k_curve125_init<<<(nw + 127u) / 128u, 128u>>>(dx, dy, db, dseed,
+            u4_to_fe(fe_to_u4(Gx)), u4_to_fe(fe_to_u4(Gy)),
+            u4_to_fe(fe_to_u4(Qx)), u4_to_fe(fe_to_u4(Qy)),
+            seed_base, uint32_t(nw));
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<c125_dp::DpRec> all_dps;
+        uint32_t step_off = 0u;
+        unsigned long long total_hits = 0ULL;
+        unsigned long long total_dropped = 0ULL;
+        for (uint32_t bt = 0u; bt < batches; ++bt) {
+            CUDA_CHECK(cudaMemset(ddps, 0, sizeof(unsigned long long)));
+            k_curve125_ws<<<r_blocks, WS_THREADS, smem_bytes>>>(
+                dx, dy, db, drx, dry, r_blocks, r_steps, dp_mask, ddps, ddp, dp_cap, dseed, step_off, def);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaDeviceSynchronize());
+            unsigned long long hits = 0ULL;
+            CUDA_CHECK(cudaMemcpy(&hits, ddps, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+            total_hits += hits;
+            if (hits > dp_cap) total_dropped += (hits - dp_cap);
+            uint32_t n_take = static_cast<uint32_t>(std::min<unsigned long long>(hits, dp_cap));
+            if (n_take) {
+                std::vector<c125_dp::DpRec> chunk(n_take);
+                CUDA_CHECK(cudaMemcpy(chunk.data(), ddp, size_t(n_take) * sizeof(c125_dp::DpRec), cudaMemcpyDeviceToHost));
+                for (auto& r : chunk) { c125_dp::seal_rec(r); all_dps.push_back(r); }
+            }
+            step_off += (r_steps >> 1);
+            // Snapshot between batches (zero hot-loop overhead)
+            k_curve125_escape<<<(nw + 255u) / 256u, 256u>>>(dx, dy, db, dsnap, def, uint32_t(nw), (bt & 1u) == 0u ? 1u : 0u, desc);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        unsigned long long got_esc = 0ULL;
+        CUDA_CHECK(cudaMemcpy(&got_esc, desc, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+        const std::string tmp_path = out_path + ".tmp";
+        c125_dp::write_dp_file(tmp_path, dp_bits, all_dps);
+        if (std::rename(tmp_path.c_str(), out_path.c_str()) != 0) {
+            std::fprintf(stderr, "ERROR: rename %s -> %s failed\n", tmp_path.c_str(), out_path.c_str());
+            return 1;
+        }
+        std::printf("[run] curve125_ws dev=%d walks=%zu batches=%u steps/batch=%u dp_bits=%u "
+                    "hits=%llu saved=%zu dropped=%llu esc=%llu -> %s\n",
+                    dev, nw, batches, r_steps, dp_bits, total_hits, all_dps.size(),
+                    total_dropped, got_esc, out_path.c_str());
+        cudaFree(dx); cudaFree(dy); cudaFree(db); cudaFree(dseed); cudaFree(dsnap);
+        cudaFree(def); cudaFree(ddps); cudaFree(desc); cudaFree(ddp);
+        cudaFree(drx); cudaFree(dry);
+        return 0;
+    }
+
     const int steps_i = (argc > 2) ? parse_pos_int(argv[2]) : 1024;
     const int blocks_i = (argc > 3) ? parse_pos_int(argv[3]) : 340;
     if (steps_i <= 0 || (steps_i & 1) != 0 || blocks_i <= 0) {
