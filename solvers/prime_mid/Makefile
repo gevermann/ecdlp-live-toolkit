@@ -9,7 +9,7 @@ ARCH_FLAGS ?= -march=native
 endif
 CXXFLAGS ?= -O3 $(ARCH_FLAGS) -std=c++20 -Wall -Wextra -Werror
 
-.PHONY: all test gpu clean
+.PHONY: all test gpu curve125-ws clean
 
 all: prime_mid_host
 
@@ -19,8 +19,11 @@ prime_mid_host: prime_mid_host.cpp prime_mid.hpp
 gpu: prime_mid_rho.cu prime_mid.hpp
 	$(NVCC) -O3 -std=c++17 -arch=sm_$(SM) prime_mid_rho.cu -o prime_mid_rho
 
+curve125-ws: curve125_ws.cu
+	$(NVCC) -O3 -std=c++17 -arch=sm_$(SM) curve125_ws.cu -o curve125_ws
+
 test: prime_mid_host
 	./prime_mid_host
 
 clean:
-	rm -f prime_mid_host prime_mid_rho
+	rm -f prime_mid_host prime_mid_rho curve125_ws

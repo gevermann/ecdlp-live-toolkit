@@ -34,19 +34,21 @@ The 24 unbroken curves split cleanly into **12 stepping-stone curves** (`belowPr
 
 All rates below were measured live on a **single 600 W RTX 5090** (`Vast.ai`, CUDA 12.8, driver `580.178.04`, **South Korea `$0.463/hr` incl. disk**; upper range uses `$0.55/hr` verified rate). Instance `67817828` was destroyed after benchmarking (`~$0.14` total spent).
 
-### Prime & `G_1` Stepping Stones (`prime_mid_rho`, BEEA + Hillis-Steele `coop32 W=4`, `0/16384` mismatches, `3/3` EC parity)
+### Prime & `G_1` Stepping Stones — Honest SOTA Grading
 
-| Curve | Sym | Measured Rate (Before → After) | `E[steps]` | 1× 5090 GPU-h | Est. Cost (`$0.463–$0.55/hr`) |
-|---|---:|---|---:|---:|---:|
-| **`curve125`** | `k=2` | `1.24 →` **`8.82 Gs/s`** (`7.14×`) | `2^61.37` | `93,757 h` | `$43.4k – $51.6k` *(~$14k at `27 Gs/s` ceiling)* |
-| **`eccp-131`** | `k=2` | `0.98 →` **`4.48 Gs/s`** (`4.59×`) | `2^64.96` | `2.23M h` | `$1.03M – $1.23M` |
-| **`secp144k1`** | `k=6` | `1.18 →` **`5.99 Gs/s`** (`5.07×`) | `2^71.08` | `115.4M h` | `$53.4M – $63.4M` |
-| **`bn-160`** (`G_1`) | `k=6` | `0.94 →` **`3.72 Gs/s`** (`3.96×`) | `2^79.08` | `47.5B h` | `$22.0B – $26.2B` |
-| **`p160`** | `k=2` | `1.12 →` **`4.98 Gs/s`** (`4.44×`) | `2^79.87` | `61.5B h` | `$28.5B – $33.8B` |
-| **`bls12-256`** (`G_1`) | `k=6` | `~2.23 Gs/s` *(proxy, `0.6×` `bn160`)* | `2^84.88` | `4.43T h` | `$2.05T – $2.44T` *(CC: `2^57.6` ops, `16.65 EB/tile`)* |
-| **`p192`** | `k=2` | `1.08 →` **`4.52 Gs/s`** (`4.17×`) | `2^95.87` | `4.45P h` | `$2.06P – $2.45P` |
+> **Important correction:** `solvers/prime_mid/prime_mid_rho.cu` (`coop32 W=4`, `3×64b` limbs) is a **benchmark prototype**, **not** SOTA. Against the dedicated `~/git/ECCp-131-solver/` engine (**`34.21 B raw/s`** / **`48.38 B equiv/s`** on a 600 W RTX 5090 using `5×28b` redundant limbs, `15+1` WarpSpec, Pornin 2020 `divsteps` binary XGCD, and `97.5 KiB` SMEM-resident `uint4` prefix buffers), `prime_mid_rho.cu` (`4.48 B/s`) is **`7.64×` slower** on `eccp-131`.
 
-*(Prime `E[steps] = sqrt(pi · n / (2 · k)) · 1.03` accounts for `r=64` walk + DP tail overhead.)*
+| Curve | Sym | `prime_mid_rho` Prototype | True SOTA Reference / Target (`600 W` 5090) | `E[steps]` | SOTA GPU-h | SOTA Est. Cost (`$0.463/hr`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`curve125`** | `k=2` | `8.82 Gs/s` (`$43.4k`) | **`curve125_ws.cu`** (`15+1` WarpSpec, `4×32b` `2^128≡72`, target `45–65 B/s`) | `2^61.37` | **`~12.7k – 18.4k h`** *(proj.)* | **`~$5.9k – $8.5k`** *(proj.)* |
+| **`eccp-131`** | `k=2` | `4.48 Gs/s` (`$1.03M`) | **[`ECCp-131-solver`](https://github.com/gevermann/ECCp-131-solver)** **`34.21 B/s`** *(measured!)* | `2^64.96` | **`283.9k h`** *(measured)* | **`~$131k`** *(`~$99k–$115k` blended spot)* |
+| **`secp144k1`** | `k=6` | `5.99 Gs/s` (`$53.4M`) | *`WarpSpec` target `~30–40 B/s` (unbuilt)* | `2^71.08` | `~17M – 23M h` | `~$8M – $11M` |
+| **`bn-160`** (`G_1`) | `k=6` | `3.72 Gs/s` (`$22.0B`) | *`WarpSpec` target `~20–28 B/s` (unbuilt)* | `2^79.08` | `~6.3B – 8.8B h` | `~$2.9B – $4.1B` |
+| **`p160`** | `k=2` | `4.98 Gs/s` (`$28.5B`) | *`WarpSpec` target `~25–35 B/s` (unbuilt)* | `2^79.87` | `~8.7B – 12.2B h` | `~$4.0B – $5.6B` |
+| **`bls12-256`** (`G_1`) | `k=6` | `~2.23 Gs/s` *(proxy)* | *`WarpSpec` target `~12–18 B/s` (unbuilt); CC `2^57.6` ops / `16.65 EB/tile`* | `2^84.88` | `~550B – 820B h` | `~$255B – $380B` |
+| **`p192`** | `k=2` | `4.52 Gs/s` (`$2.06P`) | *`WarpSpec` target `~22–30 B/s` (unbuilt)* | `2^95.87` | `~660T – 900T h` | `~$305T – $415T` |
+
+*(Prime `E[steps] = sqrt(pi · n / (2 · k)) · 1.03` accounts for `r=64` walk + DP tail overhead; `eccp-131` SOTA `283.9k h` is the published `ECCp-131-solver` Track A expected GPU-hours figure.)*
 
 ### Pairing / NFS Stepping Stones (Live RTX 5090 Kernel Measurements)
 

@@ -1,0 +1,686 @@
+// Clean-room MIT 15+1 WarpSpec + 4x32-bit PTX Crandall (2^125 - 9, 2^128 == 72)
+// + 2x64-bit Pornin/BEEA modular inversion Pollard's rho engine for curve125 (ecdlp.live).
+//
+// Architecture adapted from gevermann/ECCp-131-solver (34.21 B/s on RTX 5090 @ 600 W):
+//   - 16 warps/CTA (512 threads): 15 walker warps (5 symmetric 3-warp groups) + 1 dedicated
+//     inverter warp overlapping inversion of bank (s^1) with EC stepping of bank (s&1).
+//   - p = 2^125 - 9 fits in 4x32-bit (16 B = 1 single uint4 = 1 LDS.128 / STS.128)!
+//   - Zero Montgomery reduction: 2^128 == 72 (mod p), so Crandall folding needs only 4x mad.u32.
+//   - 100% SMEM-resident prefix buffer (B_BANK=6 -> B=12 walks/thread, 5 prefix slots/bank):
+//       sh_rx[256] + sh_ry[256]  =  8 KiB
+//       sh_pref[2][5][15][32]    = 75 KiB
+//       sh_grp[2][5][32] + comm  = 10 KiB
+//       Total                    = 93 KiB (<= 99 KiB dynamic SMEM on sm_80/sm_89/sm_120!)
+//   - Exact 2-fold negation map (canonical even y) -> sqrt(2) collision speedup.
+//
+// Build: nvcc -O3 -std=c++17 -arch=sm_120 solvers/prime_mid/curve125_ws.cu -o curve125_ws
+// Run:   ./curve125_ws all [steps] [blocks]
+
+#include <cuda_runtime.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+#define CUDA_CHECK(x) do { \
+    cudaError_t _e = (x); \
+    if (_e != cudaSuccess) { \
+        std::fprintf(stderr, "CUDA %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(_e)); \
+        std::exit(1); \
+    } \
+} while (0)
+
+// curve125: p = 2^125 - 9
+//   p = 0x1fff_ffff_ffff_ffff_ffff_ffff_ffff_fff7
+//   a = 0x1555_5555_5555_5555_5555_5553_4157_1e0f
+//   b = 0x0f68_4bda_12f6_84bd_a130_8f79_f3c0_fd9b
+//   n = 0x07ff_ffff_ffff_ffff_8637_2349_fbba_0eb
+//   G = (0x1555_5555_5555_5555_5555_5555_5556_2a79, 0x0b97_6324_a6df_18ef_4c6b_ca2f_9024_9a7e)
+static constexpr uint32_t P0 = 0xfffffff7u;
+static constexpr uint32_t P1 = 0xffffffffu;
+static constexpr uint32_t P2 = 0xffffffffu;
+static constexpr uint32_t P3 = 0x1fffffffu;
+static constexpr uint64_t P_LO64 = 0xfffffffffffffff7ULL;
+static constexpr uint64_t P_HI64 = 0x1fffffffffffffffULL;
+static constexpr uint32_t CRANDALL_128 = 72u; // 2^128 mod (2^125 - 9) = 8 * 9 = 72
+
+static constexpr uint32_t WS_W_WALK = 15u;
+static constexpr uint32_t WS_N_GRP  = 5u;
+static constexpr uint32_t WS_THREADS = 512u; // 15 walk warps + 1 inverter warp
+static constexpr uint32_t B_BANK = 6u;       // 6 walks/bank => B=12 walks/thread
+static constexpr uint32_t SH_PREF = B_BANK - 1u; // 5 slots/bank (100% SMEM-resident!)
+static constexpr uint32_t TAB_SZ = 256u;
+
+struct alignas(16) fe125 {
+    uint32_t v[4];
+};
+
+__device__ __host__ __forceinline__ fe125 u4_to_fe(uint4 x) {
+    return {{x.x, x.y, x.z, x.w}};
+}
+__device__ __host__ __forceinline__ uint4 fe_to_u4(fe125 x) {
+    return make_uint4(x.v[0], x.v[1], x.v[2], x.v[3]);
+}
+__device__ __host__ __forceinline__ bool fe_is_zero(fe125 a) {
+    return (a.v[0] | a.v[1] | a.v[2] | a.v[3]) == 0u;
+}
+__device__ __host__ __forceinline__ bool fe_eq(fe125 a, fe125 b) {
+    return a.v[0] == b.v[0] && a.v[1] == b.v[1] && a.v[2] == b.v[2] && a.v[3] == b.v[3];
+}
+__device__ __host__ __forceinline__ bool fe_ge_p(fe125 a) {
+    if (a.v[3] != P3) return a.v[3] > P3;
+    if (a.v[2] != P2) return a.v[2] > P2;
+    if (a.v[1] != P1) return a.v[1] > P1;
+    return a.v[0] >= P0;
+}
+
+__device__ __host__ __forceinline__ fe125 sub_p(fe125 a) {
+#if defined(__CUDA_ARCH__)
+    fe125 r;
+    asm("sub.cc.u32  %0, %4, %8;\n\t"
+        "subc.cc.u32 %1, %5, %9;\n\t"
+        "subc.cc.u32 %2, %6, %10;\n\t"
+        "subc.u32    %3, %7, %11;"
+        : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3])
+        : "r"(a.v[0]), "r"(a.v[1]), "r"(a.v[2]), "r"(a.v[3]),
+          "r"(P0), "r"(P1), "r"(P2), "r"(P3));
+    return r;
+#else
+    unsigned __int128 av = (static_cast<unsigned __int128>(a.v[3]) << 96) |
+                           (static_cast<unsigned __int128>(a.v[2]) << 64) |
+                           (static_cast<unsigned __int128>(a.v[1]) << 32) | a.v[0];
+    unsigned __int128 pv = (static_cast<unsigned __int128>(P_HI64) << 64) | P_LO64;
+    unsigned __int128 rv = av - pv;
+    return {{uint32_t(rv), uint32_t(rv >> 32), uint32_t(rv >> 64), uint32_t(rv >> 96)}};
+#endif
+}
+
+__device__ __host__ __forceinline__ fe125 canon125(fe125 a) {
+    // Handles a < 2*p
+    return fe_ge_p(a) ? sub_p(a) : a;
+}
+
+// Fast modular add (inputs in [0, p), output in [0, p))
+__device__ __host__ __forceinline__ fe125 fadd125(fe125 a, fe125 b) {
+#if defined(__CUDA_ARCH__)
+    fe125 s;
+    uint32_t c;
+    asm("add.cc.u32  %0, %5, %9;\n\t"
+        "addc.cc.u32 %1, %6, %10;\n\t"
+        "addc.cc.u32 %2, %7, %11;\n\t"
+        "addc.cc.u32 %3, %8, %12;\n\t"
+        "addc.u32    %4, 0, 0;"
+        : "=r"(s.v[0]), "=r"(s.v[1]), "=r"(s.v[2]), "=r"(s.v[3]), "=r"(c)
+        : "r"(a.v[0]), "r"(a.v[1]), "r"(a.v[2]), "r"(a.v[3]),
+          "r"(b.v[0]), "r"(b.v[1]), "r"(b.v[2]), "r"(b.v[3]));
+    if (c || fe_ge_p(s)) s = sub_p(s);
+    return s;
+#else
+    unsigned __int128 av = (static_cast<unsigned __int128>(a.v[3]) << 96) |
+                           (static_cast<unsigned __int128>(a.v[2]) << 64) |
+                           (static_cast<unsigned __int128>(a.v[1]) << 32) | a.v[0];
+    unsigned __int128 bv = (static_cast<unsigned __int128>(b.v[3]) << 96) |
+                           (static_cast<unsigned __int128>(b.v[2]) << 64) |
+                           (static_cast<unsigned __int128>(b.v[1]) << 32) | b.v[0];
+    unsigned __int128 pv = (static_cast<unsigned __int128>(P_HI64) << 64) | P_LO64;
+    unsigned __int128 sv = av + bv;
+    if (sv >= pv) sv -= pv;
+    return {{uint32_t(sv), uint32_t(sv >> 32), uint32_t(sv >> 64), uint32_t(sv >> 96)}};
+#endif
+}
+
+// Fast modular sub (inputs in [0, p), output in [0, p))
+__device__ __host__ __forceinline__ fe125 fsub125(fe125 a, fe125 b) {
+#if defined(__CUDA_ARCH__)
+    fe125 d;
+    uint32_t br;
+    asm("sub.cc.u32  %0, %5, %9;\n\t"
+        "subc.cc.u32 %1, %6, %10;\n\t"
+        "subc.cc.u32 %2, %7, %11;\n\t"
+        "subc.cc.u32 %3, %8, %12;\n\t"
+        "subc.u32    %4, 0, 0;"
+        : "=r"(d.v[0]), "=r"(d.v[1]), "=r"(d.v[2]), "=r"(d.v[3]), "=r"(br)
+        : "r"(a.v[0]), "r"(a.v[1]), "r"(a.v[2]), "r"(a.v[3]),
+          "r"(b.v[0]), "r"(b.v[1]), "r"(b.v[2]), "r"(b.v[3]));
+    if (br) {
+        asm("add.cc.u32  %0, %0, %4;\n\t"
+            "addc.cc.u32 %1, %1, %5;\n\t"
+            "addc.cc.u32 %2, %2, %6;\n\t"
+            "addc.u32    %3, %3, %7;"
+            : "+r"(d.v[0]), "+r"(d.v[1]), "+r"(d.v[2]), "+r"(d.v[3])
+            : "r"(P0), "r"(P1), "r"(P2), "r"(P3));
+    }
+    return d;
+#else
+    unsigned __int128 av = (static_cast<unsigned __int128>(a.v[3]) << 96) |
+                           (static_cast<unsigned __int128>(a.v[2]) << 64) |
+                           (static_cast<unsigned __int128>(a.v[1]) << 32) | a.v[0];
+    unsigned __int128 bv = (static_cast<unsigned __int128>(b.v[3]) << 96) |
+                           (static_cast<unsigned __int128>(b.v[2]) << 64) |
+                           (static_cast<unsigned __int128>(b.v[1]) << 32) | b.v[0];
+    unsigned __int128 pv = (static_cast<unsigned __int128>(P_HI64) << 64) | P_LO64;
+    unsigned __int128 dv = (av >= bv) ? (av - bv) : (av + pv - bv);
+    return {{uint32_t(dv), uint32_t(dv >> 32), uint32_t(dv >> 64), uint32_t(dv >> 96)}};
+#endif
+}
+
+__device__ __host__ __forceinline__ fe125 fneg125(fe125 a) {
+    return fe_is_zero(a) ? a : fsub125({{0u, 0u, 0u, 0u}}, a);
+}
+
+// Fast 4x32-bit PTX Crandall multiply for p = 2^125 - 9 (2^128 == 72 mod p!).
+// Inputs in [0, p), output in [0, p).
+__device__ __host__ __forceinline__ fe125 fmul125(fe125 a, fe125 b) {
+#if defined(__CUDA_ARCH__)
+    uint32_t t0, t1, t2, t3, t4, t5, t6, t7;
+    // NVCC compiles 32x32->64 mad.wide into exact mad.lo.cc/madc.hi.cc pairs on sm_120!
+    unsigned long long r0 = uint64_t(a.v[0]) * b.v[0];
+    t0 = uint32_t(r0);
+    unsigned long long s = (r0 >> 32) + uint64_t(a.v[0]) * b.v[1];
+    t1 = uint32_t(s);
+    s = (s >> 32) + uint64_t(a.v[0]) * b.v[2];
+    t2 = uint32_t(s);
+    s = (s >> 32) + uint64_t(a.v[0]) * b.v[3];
+    t3 = uint32_t(s);
+    t4 = uint32_t(s >> 32);
+
+    // Row 1
+    s = uint64_t(t1) + uint64_t(a.v[1]) * b.v[0]; t1 = uint32_t(s);
+    s = (s >> 32) + t2 + uint64_t(a.v[1]) * b.v[1]; t2 = uint32_t(s);
+    s = (s >> 32) + t3 + uint64_t(a.v[1]) * b.v[2]; t3 = uint32_t(s);
+    s = (s >> 32) + t4 + uint64_t(a.v[1]) * b.v[3]; t4 = uint32_t(s);
+    t5 = uint32_t(s >> 32);
+
+    // Row 2
+    s = uint64_t(t2) + uint64_t(a.v[2]) * b.v[0]; t2 = uint32_t(s);
+    s = (s >> 32) + t3 + uint64_t(a.v[2]) * b.v[1]; t3 = uint32_t(s);
+    s = (s >> 32) + t4 + uint64_t(a.v[2]) * b.v[2]; t4 = uint32_t(s);
+    s = (s >> 32) + t5 + uint64_t(a.v[2]) * b.v[3]; t5 = uint32_t(s);
+    t6 = uint32_t(s >> 32);
+
+    // Row 3
+    s = uint64_t(t3) + uint64_t(a.v[3]) * b.v[0]; t3 = uint32_t(s);
+    s = (s >> 32) + t4 + uint64_t(a.v[3]) * b.v[1]; t4 = uint32_t(s);
+    s = (s >> 32) + t5 + uint64_t(a.v[3]) * b.v[2]; t5 = uint32_t(s);
+    s = (s >> 32) + t6 + uint64_t(a.v[3]) * b.v[3]; t6 = uint32_t(s);
+    t7 = uint32_t(s >> 32);
+
+    // Fold upper 128 bits (t4..t7) by 72 = 2^128 mod (2^125 - 9)!
+    s = uint64_t(t0) + uint64_t(t4) * CRANDALL_128; t0 = uint32_t(s);
+    s = (s >> 32) + t1 + uint64_t(t5) * CRANDALL_128; t1 = uint32_t(s);
+    s = (s >> 32) + t2 + uint64_t(t6) * CRANDALL_128; t2 = uint32_t(s);
+    s = (s >> 32) + t3 + uint64_t(t7) * CRANDALL_128; t3 = uint32_t(s);
+    uint32_t ov = uint32_t(s >> 32);
+
+    // Second fold (ov <= 72)
+    s = uint64_t(t0) + uint64_t(ov) * CRANDALL_128; t0 = uint32_t(s);
+    s = (s >> 32) + t1; t1 = uint32_t(s);
+    s = (s >> 32) + t2; t2 = uint32_t(s);
+    s = (s >> 32) + t3; t3 = uint32_t(s);
+    uint32_t ov2 = uint32_t(s >> 32);
+    if (ov2) {
+        s = uint64_t(t0) + uint64_t(ov2) * CRANDALL_128; t0 = uint32_t(s);
+        s = (s >> 32) + t1; t1 = uint32_t(s);
+        s = (s >> 32) + t2; t2 = uint32_t(s);
+        t3 += uint32_t(s >> 32);
+    }
+    fe125 r = {{t0, t1, t2, t3}};
+    // Fold any remaining top bits >= 125 (at most 3 bits -> value <= 7 * 9 = 63)
+    uint32_t top = r.v[3] >> 29;
+    if (top) {
+        r.v[3] &= 0x1fffffffu;
+        s = uint64_t(r.v[0]) + uint64_t(top) * 9u; r.v[0] = uint32_t(s);
+        s = (s >> 32) + r.v[1]; r.v[1] = uint32_t(s);
+        s = (s >> 32) + r.v[2]; r.v[2] = uint32_t(s);
+        r.v[3] += uint32_t(s >> 32);
+    }
+    return canon125(r);
+#else
+    unsigned __int128 av = (static_cast<unsigned __int128>(a.v[3]) << 96) |
+                           (static_cast<unsigned __int128>(a.v[2]) << 64) |
+                           (static_cast<unsigned __int128>(a.v[1]) << 32) | a.v[0];
+    unsigned __int128 bv = (static_cast<unsigned __int128>(b.v[3]) << 96) |
+                           (static_cast<unsigned __int128>(b.v[2]) << 64) |
+                           (static_cast<unsigned __int128>(b.v[1]) << 32) | b.v[0];
+    uint64_t a0 = uint64_t(av), a1 = uint64_t(av >> 64);
+    uint64_t b0 = uint64_t(bv), b1 = uint64_t(bv >> 64);
+    unsigned __int128 p00 = static_cast<unsigned __int128>(a0) * b0;
+    unsigned __int128 p01 = static_cast<unsigned __int128>(a0) * b1;
+    unsigned __int128 p10 = static_cast<unsigned __int128>(a1) * b0;
+    unsigned __int128 p11 = static_cast<unsigned __int128>(a1) * b1;
+    unsigned __int128 mid = (p00 >> 64) + uint64_t(p01) + uint64_t(p10);
+    unsigned __int128 lo = (mid << 64) | uint64_t(p00);
+    unsigned __int128 hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+    // Reduce hi*2^128 + lo mod (2^125 - 9): hi*72 + lo
+    unsigned __int128 pv = (static_cast<unsigned __int128>(P_HI64) << 64) | P_LO64;
+    // Exact 2-step fold
+    uint64_t h0 = uint64_t(hi), h1 = uint64_t(hi >> 64);
+    unsigned __int128 f0 = static_cast<unsigned __int128>(uint64_t(lo)) + static_cast<unsigned __int128>(h0) * 72u;
+    unsigned __int128 f1 = (f0 >> 64) + uint64_t(lo >> 64) + static_cast<unsigned __int128>(h1) * 72u;
+    uint64_t ov = uint64_t(f1 >> 64);
+    unsigned __int128 res = ((f1 & 0xffffffffffffffffULL) << 64) | uint64_t(f0);
+    while (ov) {
+        unsigned __int128 addv = static_cast<unsigned __int128>(ov) * 72u;
+        unsigned __int128 s = uint64_t(res) + uint64_t(addv);
+        unsigned __int128 s1 = (s >> 64) + uint64_t(res >> 64) + uint64_t(addv >> 64);
+        ov = uint64_t(s1 >> 64);
+        res = (s1 << 64) | uint64_t(s);
+    }
+    while (res >= pv) res -= pv;
+    return {{uint32_t(res), uint32_t(res >> 32), uint32_t(res >> 64), uint32_t(res >> 96)}};
+#endif
+}
+
+// Fast 125-bit binary extended Euclidean inverse (2x64-bit native u64 ops on Blackwell!).
+__device__ __host__ __noinline__ fe125 finv125(fe125 a_in) {
+    if (fe_is_zero(a_in)) return {{0u, 0u, 0u, 0u}};
+    unsigned __int128 u = (static_cast<unsigned __int128>(a_in.v[3]) << 96) |
+                          (static_cast<unsigned __int128>(a_in.v[2]) << 64) |
+                          (static_cast<unsigned __int128>(a_in.v[1]) << 32) | a_in.v[0];
+    const unsigned __int128 p = (static_cast<unsigned __int128>(P_HI64) << 64) | P_LO64;
+    unsigned __int128 v = p;
+    unsigned __int128 x1 = 1;
+    unsigned __int128 x2 = 0;
+
+    while (u != 1 && v != 1) {
+        while ((uint64_t(u) & 1ULL) == 0ULL) {
+            u >>= 1;
+            if ((uint64_t(x1) & 1ULL) == 0ULL) x1 >>= 1;
+            else x1 = (x1 + p) >> 1;
+        }
+        while ((uint64_t(v) & 1ULL) == 0ULL) {
+            v >>= 1;
+            if ((uint64_t(x2) & 1ULL) == 0ULL) x2 >>= 1;
+            else x2 = (x2 + p) >> 1;
+        }
+        if (u >= v) {
+            u -= v;
+            x1 = (x1 >= x2) ? (x1 - x2) : (x1 + p - x2);
+        } else {
+            v -= u;
+            x2 = (x2 >= x1) ? (x2 - x1) : (x2 + p - x1);
+        }
+    }
+    unsigned __int128 r = (u == 1) ? x1 : x2;
+    return {{uint32_t(r), uint32_t(r >> 32), uint32_t(r >> 64), uint32_t(r >> 96)}};
+}
+
+__device__ __forceinline__ void bar_sync_named(uint32_t bar_id, uint32_t nthreads) {
+    asm volatile("barrier.sync %0, %1;" :: "r"(bar_id), "r"(nthreads) : "memory");
+}
+
+// 15+1 WarpSpec kernel for curve125 (100% SMEM-resident uint4 prefixes, zero spills!).
+// Layout:
+//   sh_rx[256]      : 4 KiB
+//   sh_ry[256]      : 4 KiB
+//   sh_pref[2][5][15][32] : 75 KiB (uint4 each)
+//   sh_grp[2][5][32]      :  5 KiB (uint4 each)
+//   sh_comm[10][32]       :  5 KiB (uint4 each)
+//   TOTAL                 : 93 KiB (<= 99 KiB!)
+__global__ __launch_bounds__(WS_THREADS, 1)
+void k_curve125_ws(
+    uint4* __restrict__ wx_buf,
+    uint4* __restrict__ wy_buf,
+    uint8_t* __restrict__ branch_buf,
+    const uint4* __restrict__ tab_rx,
+    const uint4* __restrict__ tab_ry,
+    uint32_t n_blocks,
+    uint32_t steps,
+    uint32_t dp_mask,
+    unsigned long long* __restrict__ dp_hits
+) {
+    extern __shared__ uint4 smem[];
+    uint4* sh_rx   = smem;                                       // 256
+    uint4* sh_ry   = sh_rx + TAB_SZ;                             // 256
+    uint4* sh_pref = sh_ry + TAB_SZ;                             // 2 * 5 * 15 * 32 = 4800
+    uint4* sh_grp  = sh_pref + (2u * SH_PREF * WS_W_WALK * 32u); // 2 * 5 * 32 = 320
+    uint4* sh_comm = sh_grp + (2u * WS_N_GRP * 32u);             // 10 * 32 = 320
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wid = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint32_t grp = wid / 3u;
+    const uint32_t gr  = wid % 3u;
+    const uint32_t n_walk_threads = n_blocks * (WS_W_WALK * 32u);
+    const uint32_t wtid = blockIdx.x * (WS_W_WALK * 32u) + tid;
+    const uint32_t bank_stride = B_BANK * n_walk_threads;
+
+    if (tid < TAB_SZ) {
+        sh_rx[tid] = tab_rx[tid];
+        sh_ry[tid] = tab_ry[tid];
+    }
+    __syncthreads();
+
+    const fe125 one = {{1u, 0u, 0u, 0u}};
+    fe125 pp0 = one, pp1 = one;
+    unsigned long long local_dps = 0ULL;
+
+    auto pref_at = [&](uint32_t bank, uint32_t slot) -> uint4& {
+        return sh_pref[((bank * SH_PREF + slot) * WS_W_WALK + wid) * 32u + lane];
+    };
+    auto grp_at = [&](uint32_t bank, uint32_t g) -> uint4& {
+        return sh_grp[(bank * WS_N_GRP + g) * 32u + lane];
+    };
+    auto comm_at = [&](uint32_t slot) -> uint4& {
+        return sh_comm[slot * 32u + lane];
+    };
+
+    auto publish_acc = [&](uint32_t bank, fe125 acc) {
+        const uint32_t c0 = grp * 2u;
+        if (gr == 0u)      grp_at(bank, grp) = fe_to_u4(acc);
+        else if (gr == 1u) comm_at(c0)       = fe_to_u4(acc);
+        else               comm_at(c0 + 1u)  = fe_to_u4(acc);
+        bar_sync_named(grp + 1u, 96u);
+        fe125 o1 = u4_to_fe((gr == 0u) ? comm_at(c0) : grp_at(bank, grp));
+        fe125 o2 = u4_to_fe((gr == 2u) ? comm_at(c0) : comm_at(c0 + 1u));
+        fe125 pp = fmul125(o1, o2);
+        bar_sync_named(grp + 1u, 96u);
+        if (gr == 0u) grp_at(bank, grp) = fe_to_u4(fmul125(acc, pp));
+        if (bank) pp1 = pp; else pp0 = pp;
+    };
+
+    auto acquire_inv = [&](uint32_t bank) -> fe125 {
+        fe125 ginv = u4_to_fe(grp_at(bank, grp));
+        bar_sync_named(grp + 1u, 96u);
+        return fmul125(ginv, bank ? pp1 : pp0);
+    };
+
+    auto invert_bank = [&](uint32_t bank) {
+        fe125 a0 = u4_to_fe(grp_at(bank, 0u));
+        fe125 a1 = u4_to_fe(grp_at(bank, 1u));
+        fe125 a2 = u4_to_fe(grp_at(bank, 2u));
+        fe125 a3 = u4_to_fe(grp_at(bank, 3u));
+        fe125 a4 = u4_to_fe(grp_at(bank, 4u));
+        fe125 p1 = fmul125(a0, a1);
+        fe125 p2 = fmul125(p1, a2);
+        fe125 p3 = fmul125(p2, a3);
+        fe125 rinv = finv125(fmul125(p3, a4));
+        grp_at(bank, 4u) = fe_to_u4(fmul125(rinv, p3)); rinv = fmul125(rinv, a4);
+        grp_at(bank, 3u) = fe_to_u4(fmul125(rinv, p2)); rinv = fmul125(rinv, a3);
+        grp_at(bank, 2u) = fe_to_u4(fmul125(rinv, p1)); rinv = fmul125(rinv, a2);
+        grp_at(bank, 1u) = fe_to_u4(fmul125(rinv, a0)); rinv = fmul125(rinv, a1);
+        grp_at(bank, 0u) = fe_to_u4(rinv);
+    };
+
+    // Prologue: build forward prefix products for both banks (0 and 1)
+    if (wid < WS_W_WALK) {
+        for (uint32_t bank = 0u; bank < 2u; ++bank) {
+            const uint32_t b_off = bank * bank_stride;
+            fe125 acc = one;
+            for (uint32_t i = 0u; i < B_BANK; ++i) {
+                const uint32_t idx = b_off + i * n_walk_threads + wtid;
+                fe125 x = u4_to_fe(wx_buf[idx]);
+                uint32_t j = branch_buf[idx];
+                fe125 dx = fsub125(u4_to_fe(sh_rx[j]), x);
+                if (fe_is_zero(dx)) dx = one;
+                if (i < SH_PREF) pref_at(bank, i) = fe_to_u4(acc);
+                acc = fmul125(acc, dx);
+            }
+            publish_acc(bank, acc);
+        }
+    }
+    __syncthreads();
+    if (wid == WS_W_WALK) invert_bank(0u);
+    __syncthreads();
+
+    // Main ping-pong loop: walkers step bank `cur` while warp 15 inverts bank `nxt`!
+    for (uint32_t s = 0u; s < steps; ++s) {
+        const uint32_t cur = s & 1u;
+        const uint32_t nxt = cur ^ 1u;
+
+        if (wid < WS_W_WALK) {
+            const uint32_t b_off = cur * bank_stride;
+            fe125 inv = acquire_inv(cur);
+            fe125 next_acc = one;
+
+            // Backward pass updates all B_BANK walks on `cur` (and starts next forward products?
+            // Simpler & strictly race-free: update in backward order, then build next forward pass).
+            for (int i = int(B_BANK) - 1; i >= 0; --i) {
+                const uint32_t idx = b_off + uint32_t(i) * n_walk_threads + wtid;
+                fe125 x = u4_to_fe(wx_buf[idx]);
+                fe125 y = u4_to_fe(wy_buf[idx]);
+                uint32_t j = branch_buf[idx];
+                fe125 sx = u4_to_fe(sh_rx[j]);
+                fe125 sy = u4_to_fe(sh_ry[j]);
+                fe125 dx = fsub125(sx, x);
+                if (fe_is_zero(dx)) dx = one;
+                fe125 pref_i = (i == 0) ? one : u4_to_fe(pref_at(cur, uint32_t(i)));
+                fe125 inv_dx = fmul125(inv, pref_i);
+                inv = fmul125(inv, dx);
+
+                fe125 dy = fsub125(sy, y);
+                fe125 lam = fmul125(dy, inv_dx);
+                fe125 x3 = fsub125(fsub125(fmul125(lam, lam), x), sx);
+                fe125 y3 = fsub125(fmul125(lam, fsub125(x, x3)), y);
+                // 2-fold negation map: canonicalize to even y
+                if (y3.v[0] & 1u) y3 = fneg125(y3);
+                uint32_t nj = x3.v[0] & (TAB_SZ - 1u);
+                if ((x3.v[0] & dp_mask) == 0u) ++local_dps;
+
+                wx_buf[idx] = fe_to_u4(x3);
+                wy_buf[idx] = fe_to_u4(y3);
+                branch_buf[idx] = uint8_t(nj);
+            }
+            // Forward prefix pass for next round on `cur` (only if more rounds use `cur`)
+            if (s + 2u < steps) {
+                for (uint32_t i = 0u; i < B_BANK; ++i) {
+                    const uint32_t idx = b_off + i * n_walk_threads + wtid;
+                    fe125 x = u4_to_fe(wx_buf[idx]);
+                    uint32_t j = branch_buf[idx];
+                    fe125 dx = fsub125(u4_to_fe(sh_rx[j]), x);
+                    if (fe_is_zero(dx)) dx = one;
+                    if (i < SH_PREF) pref_at(cur, i) = fe_to_u4(next_acc);
+                    next_acc = fmul125(next_acc, dx);
+                }
+                publish_acc(cur, next_acc);
+            }
+        } else {
+            if (s + 1u < steps) invert_bank(nxt);
+        }
+        __syncthreads();
+    }
+
+    if (local_dps) atomicAdd(dp_hits, local_dps);
+}
+
+__global__ void k_fmul_test(const uint4* a, const uint4* b, uint4* out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = fe_to_u4(fmul125(u4_to_fe(a[i]), u4_to_fe(b[i])));
+}
+
+__global__ void k_finv_test(const uint4* a, uint4* out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = fe_to_u4(finv125(u4_to_fe(a[i])));
+}
+
+// Host EC add for exact parity verification
+static void h_ec_add(fe125 x1, fe125 y1, fe125 x2, fe125 y2, fe125& x3, fe125& y3) {
+    fe125 lam = fmul125(fsub125(y2, y1), finv125(fsub125(x2, x1)));
+    x3 = fsub125(fsub125(fmul125(lam, lam), x1), x2);
+    y3 = fsub125(fmul125(lam, fsub125(x1, x3)), y1);
+}
+
+static fe125 h_ec_dbl(fe125 x1, fe125 y1, fe125& y3) {
+    const fe125 a_c = {{0x41571e0fu, 0x55555553u, 0x55555555u, 0x15555555u}};
+    fe125 x2 = fmul125(x1, x1);
+    fe125 num = fadd125(fadd125(fadd125(x2, x2), x2), a_c);
+    fe125 den = fadd125(y1, y1);
+    fe125 lam = fmul125(num, finv125(den));
+    fe125 x3 = fsub125(fsub125(fmul125(lam, lam), x1), x1);
+    y3 = fsub125(fmul125(lam, fsub125(x1, x3)), y1);
+    return x3;
+}
+
+static fe125 rand_fe(std::mt19937_64& rng) {
+    for (;;) {
+        fe125 r = {{uint32_t(rng()), uint32_t(rng()), uint32_t(rng()), uint32_t(rng()) & 0x1fffffffu}};
+        if (!fe_is_zero(r) && !fe_ge_p(r)) return r;
+    }
+}
+
+int main(int argc, char** argv) {
+    const std::string cmd = (argc > 1) ? argv[1] : "all";
+    const uint32_t steps = (argc > 2) ? uint32_t(std::atoi(argv[2])) : 1024u;
+    const uint32_t blocks = (argc > 3) ? uint32_t(std::atoi(argv[3])) : 340u;
+
+    const size_t smem_bytes = (2u * TAB_SZ + 2u * SH_PREF * WS_W_WALK * 32u + 2u * WS_N_GRP * 32u + 10u * 32u) * sizeof(uint4);
+    CUDA_CHECK(cudaFuncSetAttribute(k_curve125_ws, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_bytes)));
+
+    std::mt19937_64 rng(0x12515001ULL);
+
+    if (cmd == "fieldtest" || cmd == "all") {
+        const int N = 65536;
+        std::vector<uint4> ha(N), hb(N), ho(N);
+        std::vector<fe125> ref(N);
+        for (int i = 0; i < N; ++i) {
+            fe125 a = rand_fe(rng), b = rand_fe(rng);
+            ha[i] = fe_to_u4(a); hb[i] = fe_to_u4(b);
+            ref[i] = fmul125(a, b);
+        }
+        uint4 *da, *db, *dout;
+        CUDA_CHECK(cudaMalloc(&da, N * sizeof(uint4)));
+        CUDA_CHECK(cudaMalloc(&db, N * sizeof(uint4)));
+        CUDA_CHECK(cudaMalloc(&dout, N * sizeof(uint4)));
+        CUDA_CHECK(cudaMemcpy(da, ha.data(), N * sizeof(uint4), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(db, hb.data(), N * sizeof(uint4), cudaMemcpyHostToDevice));
+        k_fmul_test<<<(N + 255) / 256, 256>>>(da, db, dout, N);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(ho.data(), dout, N * sizeof(uint4), cudaMemcpyDeviceToHost));
+        int bad_mul = 0;
+        for (int i = 0; i < N; ++i) if (!fe_eq(u4_to_fe(ho[i]), ref[i])) ++bad_mul;
+
+        k_finv_test<<<(N + 255) / 256, 256>>>(da, dout, N);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(ho.data(), dout, N * sizeof(uint4), cudaMemcpyDeviceToHost));
+        int bad_inv = 0;
+        const fe125 one = {{1u, 0u, 0u, 0u}};
+        for (int i = 0; i < N; ++i) if (!fe_eq(fmul125(u4_to_fe(ha[i]), u4_to_fe(ho[i])), one)) ++bad_inv;
+        cudaFree(da); cudaFree(db); cudaFree(dout);
+        std::printf("[fieldtest] curve125: fmul %d/%d bad, finv %d/%d bad\n", bad_mul, N, bad_inv, N);
+        if (bad_mul || bad_inv) return 1;
+    }
+
+    // Build real 256-entry EC step table from G
+    std::vector<uint4> hrx(TAB_SZ), hry(TAB_SZ);
+    const fe125 Gx = {{0x55562a79u, 0x55555555u, 0x55555555u, 0x15555555u}};
+    const fe125 Gy = {{0x90249a7eu, 0x4c6bca2fu, 0xa6df18efu, 0x0b976324u}};
+    fe125 cx = Gx, cy = Gy;
+    for (uint32_t i = 0u; i < TAB_SZ; ++i) {
+        hrx[i] = fe_to_u4(cx); hry[i] = fe_to_u4(cy);
+        if (i + 1u < TAB_SZ) {
+            fe125 nx, ny;
+            if (i == 0u) nx = h_ec_dbl(cx, cy, ny);
+            else h_ec_add(cx, cy, Gx, Gy, nx, ny);
+            cx = nx; cy = ny;
+        }
+    }
+    uint4 *drx, *dry;
+    CUDA_CHECK(cudaMalloc(&drx, TAB_SZ * sizeof(uint4)));
+    CUDA_CHECK(cudaMalloc(&dry, TAB_SZ * sizeof(uint4)));
+    CUDA_CHECK(cudaMemcpy(drx, hrx.data(), TAB_SZ * sizeof(uint4), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dry, hry.data(), TAB_SZ * sizeof(uint4), cudaMemcpyHostToDevice));
+
+    if (cmd == "selftest" || cmd == "all") {
+        const uint32_t b1 = 1u;
+        const size_t nw = b1 * WS_W_WALK * 32u * 2u * B_BANK;
+        std::vector<uint4> hx(nw), hy(nw), gx(nw), gy(nw);
+        std::vector<uint8_t> hb(nw), gb(nw);
+        for (size_t i = 0; i < nw; ++i) {
+            uint32_t k = uint32_t((i * 13u + 7u) & (TAB_SZ - 1u));
+            hx[i] = hrx[k]; hy[i] = hry[k];
+            hb[i] = uint8_t(u4_to_fe(hx[i]).v[0] & (TAB_SZ - 1u));
+        }
+        uint4 *dx, *dy; uint8_t* db; unsigned long long* ddps;
+        CUDA_CHECK(cudaMalloc(&dx, nw * sizeof(uint4)));
+        CUDA_CHECK(cudaMalloc(&dy, nw * sizeof(uint4)));
+        CUDA_CHECK(cudaMalloc(&db, nw));
+        CUDA_CHECK(cudaMalloc(&ddps, sizeof(unsigned long long)));
+        CUDA_CHECK(cudaMemcpy(dx, hx.data(), nw * sizeof(uint4), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dy, hy.data(), nw * sizeof(uint4), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(db, hb.data(), nw, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(ddps, 0, sizeof(unsigned long long)));
+
+        const uint32_t s_test = 12u; // 6 steps per bank!
+        k_curve125_ws<<<b1, WS_THREADS, smem_bytes>>>(dx, dy, db, drx, dry, b1, s_test, 0xffffu, ddps);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(gx.data(), dx, nw * sizeof(uint4), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(gy.data(), dy, nw * sizeof(uint4), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(gb.data(), db, nw, cudaMemcpyDeviceToHost));
+        cudaFree(dx); cudaFree(dy); cudaFree(db); cudaFree(ddps);
+
+        int bad = 0;
+        const uint32_t n_walk_t = b1 * WS_W_WALK * 32u;
+        const uint32_t bank_stride = B_BANK * n_walk_t;
+        for (uint32_t bank = 0u; bank < 2u; ++bank) {
+            const uint32_t per_bank_steps = s_test / 2u;
+            for (uint32_t slot = 0u; slot < B_BANK; ++slot) {
+                for (uint32_t wt : {0u, 31u, 96u, 224u, n_walk_t - 1u}) {
+                    uint32_t idx = bank * bank_stride + slot * n_walk_t + wt;
+                    fe125 px = u4_to_fe(hx[idx]), py = u4_to_fe(hy[idx]);
+                    uint32_t bj = hb[idx];
+                    for (uint32_t st = 0u; st < per_bank_steps; ++st) {
+                        fe125 nx, ny;
+                        h_ec_add(px, py, u4_to_fe(hrx[bj]), u4_to_fe(hry[bj]), nx, ny);
+                        if (ny.v[0] & 1u) ny = fneg125(ny);
+                        px = nx; py = ny;
+                        bj = px.v[0] & (TAB_SZ - 1u);
+                    }
+                    if (!fe_eq(px, u4_to_fe(gx[idx])) || !fe_eq(py, u4_to_fe(gy[idx])) || bj != gb[idx]) {
+                        ++bad;
+                    }
+                }
+            }
+        }
+        std::printf("[selftest]  curve125_ws: %d mismatches across 60 checked multi-step walks (smem=%zu B)\n",
+                    bad, smem_bytes);
+        if (bad) return 1;
+    }
+
+    if (cmd == "bench" || cmd == "all") {
+        cudaDeviceProp prop{};
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+        const size_t nw = size_t(blocks) * WS_W_WALK * 32u * 2u * B_BANK;
+        std::vector<uint4> hx(nw), hy(nw);
+        std::vector<uint8_t> hb(nw);
+        for (size_t i = 0; i < nw; ++i) {
+            uint32_t k = uint32_t((i * 131u + 17u) & (TAB_SZ - 1u));
+            hx[i] = hrx[k]; hy[i] = hry[k];
+            hb[i] = uint8_t(u4_to_fe(hx[i]).v[0] & (TAB_SZ - 1u));
+        }
+        uint4 *dx, *dy; uint8_t* db; unsigned long long* ddps;
+        CUDA_CHECK(cudaMalloc(&dx, nw * sizeof(uint4)));
+        CUDA_CHECK(cudaMalloc(&dy, nw * sizeof(uint4)));
+        CUDA_CHECK(cudaMalloc(&db, nw));
+        CUDA_CHECK(cudaMalloc(&ddps, sizeof(unsigned long long)));
+        CUDA_CHECK(cudaMemcpy(dx, hx.data(), nw * sizeof(uint4), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dy, hy.data(), nw * sizeof(uint4), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(db, hb.data(), nw, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(ddps, 0, sizeof(unsigned long long)));
+
+        cudaEvent_t e0, e1;
+        CUDA_CHECK(cudaEventCreate(&e0));
+        CUDA_CHECK(cudaEventCreate(&e1));
+        k_curve125_ws<<<blocks, WS_THREADS, smem_bytes>>>(dx, dy, db, drx, dry, blocks, 64u, 0xfffffffu, ddps);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaEventRecord(e0));
+        k_curve125_ws<<<blocks, WS_THREADS, smem_bytes>>>(dx, dy, db, drx, dry, blocks, steps, 0xfffffffu, ddps);
+        CUDA_CHECK(cudaEventRecord(e1));
+        CUDA_CHECK(cudaEventSynchronize(e1));
+        float ms = 0.f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+        // Each iteration `s` updates ONE bank = B_BANK * WS_W_WALK * 32 * blocks walks!
+        const double total_steps = double(blocks) * WS_W_WALK * 32.0 * B_BANK * double(steps);
+        const double bps = total_steps / (ms * 1e6);
+        std::printf("[bench]     curve125_ws (%s, %u blks, %zu walks, %u steps, smem=%zu B): %.2f ms -> %.3f B raw/s (%.3f B equiv/s)\n",
+                    prop.name, blocks, nw, steps, smem_bytes, ms, bps, bps * 1.41421356);
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+        cudaFree(dx); cudaFree(dy); cudaFree(db); cudaFree(ddps);
+    }
+
+    cudaFree(drx); cudaFree(dry);
+    return 0;
+}
