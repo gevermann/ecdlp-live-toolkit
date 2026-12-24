@@ -289,7 +289,7 @@ __device__ __host__ __forceinline__ fe125 fmul125(fe125 a, fe125 b) {
     unsigned __int128 res = ((f1 & 0xffffffffffffffffULL) << 64) | uint64_t(f0);
     while (ov) {
         unsigned __int128 addv = static_cast<unsigned __int128>(ov) * 72u;
-        unsigned __int128 s = uint64_t(res) + uint64_t(addv);
+        unsigned __int128 s = static_cast<unsigned __int128>(uint64_t(res)) + static_cast<unsigned __int128>(uint64_t(addv));
         unsigned __int128 s1 = (s >> 64) + uint64_t(res >> 64) + uint64_t(addv >> 64);
         ov = uint64_t(s1 >> 64);
         res = (s1 << 64) | uint64_t(s);

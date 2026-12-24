@@ -40,7 +40,7 @@ All rates below were measured live on a **single 600 W RTX 5090** (`Vast.ai`, CU
 
 | Curve | Sym | `prime_mid_rho` Prototype | True SOTA Reference / Target (`600 W` 5090) | `E[steps]` | SOTA GPU-h | SOTA Est. Cost (`$0.463/hr`) |
 |---|---:|---:|---:|---:|---:|---:|
-| **`curve125`** | `k=2` | `8.82 Gs/s` (`$43.4k`) | **`curve125_ws.cu`** (`15+1` WarpSpec, `4×32b` `2^128≡72`, target `45–65 B/s`) | `2^61.37` | **`~12.7k – 18.4k h`** *(proj.)* | **`~$5.9k – $8.5k`** *(proj.)* |
+| **`curve125`** | `k=2` | `8.82 Gs/s` (`$43.4k`) | **[`curve125_ws.cu`](../solvers/prime_mid/curve125_ws.cu)** **`41.71 B raw/s`** (`58.98 B` equiv, *measured!*) | `2^61.37` | **`19,826 h`** *(measured)* | **`$8.8k – $9.2k`** *(`~$6.9k` @ `$0.35/hr` spot)* |
 | **`eccp-131`** | `k=2` | `4.48 Gs/s` (`$1.03M`) | **[`ECCp-131-solver`](https://github.com/gevermann/ECCp-131-solver)** **`34.21 B/s`** *(measured!)* | `2^64.96` | **`283.9k h`** *(measured)* | **`~$131k`** *(`~$99k–$115k` blended spot)* |
 | **`secp144k1`** | `k=6` | `5.99 Gs/s` (`$53.4M`) | *`WarpSpec` target `~30–40 B/s` (unbuilt)* | `2^71.08` | `~17M – 23M h` | `~$8M – $11M` |
 | **`bn-160`** (`G_1`) | `k=6` | `3.72 Gs/s` (`$22.0B`) | *`WarpSpec` target `~20–28 B/s` (unbuilt)* | `2^79.08` | `~6.3B – 8.8B h` | `~$2.9B – $4.1B` |
