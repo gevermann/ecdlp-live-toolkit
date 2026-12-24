@@ -191,14 +191,14 @@ __device__ __host__ __forceinline__ fe125 fmul125(fe125 a, fe125 b) {
     uint32_t b0 = b.v[0], b1 = b.v[1], b2 = b.v[2], b3 = b.v[3];
     asm("{\n\t"
         ".reg .u32 c;\n\t"
-        // Row 0: a0 * b[0..3]
+        // Row 0: a0 * b[0..3] (strict two-pass lo/hi, zero carry ambiguity)
         "mul.lo.u32     %0, %8, %12;\n\t"
-        "mul.hi.u32     %1, %8, %12;\n\t"
-        "mad.lo.cc.u32  %1, %8, %13, %1;\n\t"
-        "madc.hi.cc.u32 %2, %8, %13, 0;\n\t"
-        "madc.hi.u32    %3, %8, %14, 0;\n\t"
-        "mad.lo.cc.u32  %2, %8, %14, %2;\n\t"
-        "madc.lo.cc.u32 %3, %8, %15, %3;\n\t"
+        "mul.lo.u32     %1, %8, %13;\n\t"
+        "mul.lo.u32     %2, %8, %14;\n\t"
+        "mul.lo.u32     %3, %8, %15;\n\t"
+        "mad.hi.cc.u32  %1, %8, %12, %1;\n\t"
+        "madc.hi.cc.u32 %2, %8, %13, %2;\n\t"
+        "madc.hi.cc.u32 %3, %8, %14, %3;\n\t"
         "madc.hi.u32    %4, %8, %15, 0;\n\t"
         // Row 1: a1 * b[0..3]
         "mad.lo.cc.u32  %1, %9, %12, %1;\n\t"
@@ -299,58 +299,86 @@ __device__ __host__ __forceinline__ fe125 fmul125(fe125 a, fe125 b) {
 #endif
 }
 
-// Fast 4x32-bit squaring for p = 2^125 - 9 (2^128 == 72 mod p; 10 limb muls vs 16!).
+// Pure 32-bit PTX Crandall 2^125 - 9 squaring (10 muls vs 16, zero __int128, zero branches!).
 __device__ __host__ __forceinline__ fe125 fsqr125(fe125 a) {
 #if defined(__CUDA_ARCH__)
-    uint64_t a0 = a.v[0], a1 = a.v[1], a2 = a.v[2], a3 = a.v[3];
-    // Off-diagonal products (shifted left 1) + diagonal squares
-    unsigned long long p01 = a0 * a1, p02 = a0 * a2, p03 = a0 * a3;
-    unsigned long long p12 = a1 * a2, p13 = a1 * a3, p23 = a2 * a3;
-    unsigned __int128 s;
+    uint32_t a0 = a.v[0], a1 = a.v[1], a2 = a.v[2], a3 = a.v[3];
     uint32_t t0, t1, t2, t3, t4, t5, t6, t7;
-    s = (unsigned __int128)(a0 * a0);
-    t0 = uint32_t(s);
-    s = (s >> 32) + ((unsigned __int128)p01 << 1);
-    t1 = uint32_t(s);
-    s = (s >> 32) + ((unsigned __int128)p02 << 1) + (a1 * a1);
-    t2 = uint32_t(s);
-    s = (s >> 32) + ((unsigned __int128)p03 << 1) + ((unsigned __int128)p12 << 1);
-    t3 = uint32_t(s);
-    s = (s >> 32) + ((unsigned __int128)p13 << 1) + (a2 * a2);
-    t4 = uint32_t(s);
-    s = (s >> 32) + ((unsigned __int128)p23 << 1);
-    t5 = uint32_t(s);
-    s = (s >> 32) + (a3 * a3);
-    t6 = uint32_t(s);
-    t7 = uint32_t(s >> 32);
-
-    unsigned long long f;
-    f = uint64_t(t0) + uint64_t(t4) * CRANDALL_128; t0 = uint32_t(f);
-    f = (f >> 32) + t1 + uint64_t(t5) * CRANDALL_128; t1 = uint32_t(f);
-    f = (f >> 32) + t2 + uint64_t(t6) * CRANDALL_128; t2 = uint32_t(f);
-    f = (f >> 32) + t3 + uint64_t(t7) * CRANDALL_128; t3 = uint32_t(f);
-    uint32_t ov = uint32_t(f >> 32);
-    f = uint64_t(t0) + uint64_t(ov) * CRANDALL_128; t0 = uint32_t(f);
-    f = (f >> 32) + t1; t1 = uint32_t(f);
-    f = (f >> 32) + t2; t2 = uint32_t(f);
-    f = (f >> 32) + t3; t3 = uint32_t(f);
-    uint32_t ov2 = uint32_t(f >> 32);
-    if (ov2) {
-        f = uint64_t(t0) + uint64_t(ov2) * CRANDALL_128; t0 = uint32_t(f);
-        f = (f >> 32) + t1; t1 = uint32_t(f);
-        f = (f >> 32) + t2; t2 = uint32_t(f);
-        t3 += uint32_t(f >> 32);
-    }
-    fe125 r = {{t0, t1, t2, t3}};
-    uint32_t top = r.v[3] >> 29;
-    if (top) {
-        r.v[3] &= 0x1fffffffu;
-        f = uint64_t(r.v[0]) + uint64_t(top) * 9u; r.v[0] = uint32_t(f);
-        f = (f >> 32) + r.v[1]; r.v[1] = uint32_t(f);
-        f = (f >> 32) + r.v[2]; r.v[2] = uint32_t(f);
-        r.v[3] += uint32_t(f >> 32);
-    }
-    return canon125(r);
+    asm("{\n\t"
+        ".reg .u32 c, d0, d1, d2, d3, d4, d5, d6, d7;\n\t"
+        // Off-diagonal upper triangle (strict lo+hi passes, zero carry ambiguity)
+        "mul.lo.u32     %1, %8, %9;\n\t"
+        "mul.lo.u32     %2, %8, %10;\n\t"
+        "mul.lo.u32     %3, %8, %11;\n\t"
+        "mul.lo.u32     %4, %9, %11;\n\t"
+        "mul.lo.u32     %5, %10, %11;\n\t"
+        "mov.u32        %6, 0;\n\t"
+        "mad.hi.cc.u32  %2, %8, %9, %2;\n\t"
+        "madc.hi.cc.u32 %3, %8, %10, %3;\n\t"
+        "madc.hi.cc.u32 %4, %8, %11, %4;\n\t"
+        "madc.hi.cc.u32 %5, %9, %11, %5;\n\t"
+        "madc.hi.u32    %6, %10, %11, 0;\n\t"
+        // Add a1*a2 into (t3, t4)
+        "mad.lo.cc.u32  %3, %9, %10, %3;\n\t"
+        "madc.hi.cc.u32 %4, %9, %10, %4;\n\t"
+        "addc.cc.u32    %5, %5, 0;\n\t"
+        "addc.u32       %6, %6, 0;\n\t"
+        // Double off-diagonal t[1..6] -> t[1..7]
+        "add.cc.u32     %1, %1, %1;\n\t"
+        "addc.cc.u32    %2, %2, %2;\n\t"
+        "addc.cc.u32    %3, %3, %3;\n\t"
+        "addc.cc.u32    %4, %4, %4;\n\t"
+        "addc.cc.u32    %5, %5, %5;\n\t"
+        "addc.cc.u32    %6, %6, %6;\n\t"
+        "addc.u32       %7, 0, 0;\n\t"
+        // Add diagonal squares a_i^2
+        "mul.lo.u32     %0, %8, %8;\n\t"
+        "mul.hi.u32     d1, %8, %8;\n\t"
+        "mul.lo.u32     d2, %9, %9;\n\t"
+        "mul.hi.u32     d3, %9, %9;\n\t"
+        "mul.lo.u32     d4, %10, %10;\n\t"
+        "mul.hi.u32     d5, %10, %10;\n\t"
+        "mul.lo.u32     d6, %11, %11;\n\t"
+        "mul.hi.u32     d7, %11, %11;\n\t"
+        "add.cc.u32     %1, %1, d1;\n\t"
+        "addc.cc.u32    %2, %2, d2;\n\t"
+        "addc.cc.u32    %3, %3, d3;\n\t"
+        "addc.cc.u32    %4, %4, d4;\n\t"
+        "addc.cc.u32    %5, %5, d5;\n\t"
+        "addc.cc.u32    %6, %6, d6;\n\t"
+        "addc.u32       %7, %7, d7;\n\t"
+        // Fold t[4..7] * 72 into t[0..3]
+        "mad.lo.cc.u32  %0, %4, 72, %0;\n\t"
+        "madc.lo.cc.u32 %1, %5, 72, %1;\n\t"
+        "madc.lo.cc.u32 %2, %6, 72, %2;\n\t"
+        "madc.lo.cc.u32 %3, %7, 72, %3;\n\t"
+        "addc.u32       c, 0, 0;\n\t"
+        "mad.hi.cc.u32  %1, %4, 72, %1;\n\t"
+        "madc.hi.cc.u32 %2, %5, 72, %2;\n\t"
+        "madc.hi.cc.u32 %3, %6, 72, %3;\n\t"
+        "madc.hi.u32    c, %7, 72, c;\n\t"
+        // Second fold c * 72
+        "mad.lo.cc.u32  %0, c, 72, %0;\n\t"
+        "addc.cc.u32    %1, %1, 0;\n\t"
+        "addc.cc.u32    %2, %2, 0;\n\t"
+        "addc.cc.u32    %3, %3, 0;\n\t"
+        "addc.u32       c, 0, 0;\n\t"
+        "mad.lo.cc.u32  %0, c, 72, %0;\n\t"
+        "addc.cc.u32    %1, %1, 0;\n\t"
+        "addc.cc.u32    %2, %2, 0;\n\t"
+        "addc.u32       %3, %3, 0;\n\t"
+        "}"
+        : "=r"(t0), "=r"(t1), "=r"(t2), "=r"(t3), "=r"(t4), "=r"(t5), "=r"(t6), "=r"(t7)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3));
+    uint32_t top = t3 >> 29;
+    t3 &= 0x1fffffffu;
+    asm("mad.lo.cc.u32  %0, %4, 9, %0;\n\t"
+        "addc.cc.u32    %1, %1, 0;\n\t"
+        "addc.cc.u32    %2, %2, 0;\n\t"
+        "addc.u32       %3, %3, 0;"
+        : "+r"(t0), "+r"(t1), "+r"(t2), "+r"(t3)
+        : "r"(top));
+    return canon125({{t0, t1, t2, t3}});
 #else
     return fmul125(a, a);
 #endif
@@ -807,6 +835,10 @@ int main(int argc, char** argv) {
         std::vector<fe125> ref(N);
         for (int i = 0; i < N; ++i) {
             fe125 a = rand_fe(rng), b = rand_fe(rng);
+            if (i == 0) { a = {{P0 - 1u, P1, P2, P3}}; b = a; }
+            else if (i == 1) { a = {{0xffffffffu, 0xffffffffu, 0xffffffffu, 0x1ffffffeu}}; b = a; }
+            else if (i == 2) { a = {{0u, 0u, 0u, 0x10000000u}}; b = {{P0 - 1u, P1, P2, P3}}; }
+            else if (i == 3) { a = {{1u, 0u, 0u, 0u}}; b = {{P0 - 1u, P1, P2, P3}}; }
             ha[i] = fe_to_u4(a); hb[i] = fe_to_u4(b);
             ref[i] = fmul125(a, b);
         }
