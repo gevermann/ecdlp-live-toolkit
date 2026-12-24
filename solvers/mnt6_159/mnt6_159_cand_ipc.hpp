@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -49,9 +50,15 @@ inline void decode_h32_ab(uint64_t flat_idx, const int64_t V[36], int64_t ab_out
     const int64_t c5 = static_cast<int64_t>((flat_idx >> 30) & 31ULL);
     const int64_t c[6] = {c0, c1, c2, c3, c4, c5};
     for (int j = 0; j < 6; ++j) {
-        int64_t s = 0;
-        for (int i = 0; i < 6; ++i) s += c[i] * V[i * 6 + j];
-        ab_out[j] = s;
+        __int128 s = 0;
+        for (int i = 0; i < 6; ++i) {
+            s += static_cast<__int128>(c[i]) * static_cast<__int128>(V[i * 6 + j]);
+        }
+        if (s < static_cast<__int128>(std::numeric_limits<int64_t>::min()) ||
+            s > static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+            throw std::overflow_error("decode_h32_ab overflowed int64_t");
+        }
+        ab_out[j] = static_cast<int64_t>(s);
     }
 }
 
@@ -87,13 +94,39 @@ inline void read_cand_file(const std::string& path, CandHeader& hdr_out,
         std::fclose(fp);
         throw std::runtime_error("bad IPC poly_id in " + path);
     }
+    if (hdr_out.flags != 0u) {
+        std::fclose(fp);
+        throw std::runtime_error("unsupported IPC flags in " + path);
+    }
+    if (::fseeko(fp, 0, SEEK_END) != 0) {
+        std::fclose(fp);
+        throw std::runtime_error("fseeko failed on IPC file: " + path);
+    }
+    off_t end_pos = ::ftello(fp);
+    if (end_pos < static_cast<off_t>(sizeof(CandHeader))) {
+        std::fclose(fp);
+        throw std::runtime_error("truncated IPC file: " + path);
+    }
+    const uint64_t payload = static_cast<uint64_t>(end_pos) - sizeof(CandHeader);
+    if (payload % sizeof(CandRec) != 0ULL ||
+        hdr_out.count != payload / sizeof(CandRec) ||
+        hdr_out.count > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(CandRec))) {
+        std::fclose(fp);
+        throw std::runtime_error("IPC file size/count mismatch in " + path);
+    }
+    if (::fseeko(fp, static_cast<off_t>(sizeof(CandHeader)), SEEK_SET) != 0) {
+        std::fclose(fp);
+        throw std::runtime_error("fseeko failed on IPC payload: " + path);
+    }
     recs_out.resize(static_cast<size_t>(hdr_out.count));
     if (!recs_out.empty() &&
         std::fread(recs_out.data(), sizeof(CandRec), recs_out.size(), fp) != recs_out.size()) {
         std::fclose(fp);
         throw std::runtime_error("truncated IPC records: " + path);
     }
-    std::fclose(fp);
+    if (std::fclose(fp) != 0) {
+        throw std::runtime_error("failed closing IPC candidate file: " + path);
+    }
 }
 
 } // namespace mnt6_ipc

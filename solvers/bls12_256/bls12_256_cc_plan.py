@@ -10,9 +10,9 @@ Key SOTA finding:
     d = 221,988,125,131,963,224 = 2^3 * 3 * 9001 * 208111 * 4937791 = 2^57.623 (1.34 * r^(1/3))
   with primitive d-th root omega satisfying omega^(d/12) == p (mod r).
 
-  Operation-count complexity drops from ~2^85.5 (G_1 GLV-6 rho) to ~2^57.6 (cyclic correlation),
-  though a single tile requires ~8.9 EB of storage (making it practically memory-bound absent a
-  new memory-reduced variant).
+  Operation-count complexity drops from ~2^84.84 (G_1 GLV-6 rho, ex-walk overhead) to ~2^57.62
+  (cyclic correlation), though a single 12x50b bit-packed tile requires ~1.39 EB/prime
+  (~16.65 EB/tile), making it practically memory-bound absent a new memory-reduced variant.
 
 Zero external dependencies (pure Python 3.9+ stdlib).
 """
@@ -127,13 +127,11 @@ def selftest():
     assert log62 > det_bits + 2.0
 
     # 4. Also verify GLV-6 parameters for G_1 fallback
-    beta = pow(U**3, 1, P)  # not necessarily cube root; compute directly from (p-1)/3
     beta = pow(2, (P - 1) // 3, P)
     g = 3
     while beta == 1:
         beta = pow(g, (P - 1) // 3, P)
         g += 1
-    lam = pow(U, 2, R)  # wait: check lam^2 + lam + 1 == 0 mod R
     lam = (U**2 - 1) % R
     assert (beta * beta + beta + 1) % P == 0
     assert (lam * lam + lam + 1) % R == 0
@@ -161,7 +159,7 @@ def print_plan():
     print(f"  CPU CRT: 12 x <2^50b (prod 2^{sum(math.log2(q) for q in p50):.2f}), tile 1p = {tile_1p_eb:.2f} EB, 12p = {tile_12p_eb:.2f} EB")
     print(f"  GPU CRT: 10 x <2^62b (prod 2^{sum(math.log2(q) for q in p62):.2f})")
     print(f"  G_1 GLV-6 rho: ~sqrt(pi*r/12) = 2^{0.5 * math.log2(math.pi * R / 12):.2f} EC ops (constant RAM)")
-    print("  Verdict: CC beats G_1 rho by ~2^27x in op count (2^57.6 vs 2^84.8), but requires")
+    print("  Verdict: CC beats G_1 rho by ~2^27x in op count (2^57.62 vs 2^84.84), but requires")
     print("           ~1.39 EB/prime (~16.6 EB/tile) unless a memory-bounded CC variant is discovered.")
 
 

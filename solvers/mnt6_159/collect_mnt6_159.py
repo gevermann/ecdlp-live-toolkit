@@ -223,8 +223,121 @@ def _trial_factor(n, fb_primes, fb_set=None):
     return facs, n
 
 
+def _fp_poly_trim(p, mod):
+    p = [c % mod for c in p]
+    while len(p) > 0 and p[-1] == 0:
+        p.pop()
+    return p
+
+
+def _fp_poly_mul(a, b, mod):
+    if not a or not b:
+        return []
+    out = [0] * (len(a) + len(b) - 1)
+    for i, ca in enumerate(a):
+        if ca == 0:
+            continue
+        for j, cb in enumerate(b):
+            out[i + j] = (out[i + j] + ca * cb) % mod
+    return _fp_poly_trim(out, mod)
+
+
+def _fp_poly_mod(a, b, mod):
+    a = _fp_poly_trim(a, mod)
+    b = _fp_poly_trim(b, mod)
+    if not b:
+        raise ZeroDivisionError("poly mod by zero")
+    inv_lc = pow(b[-1], -1, mod)
+    while len(a) >= len(b):
+        fac = (a[-1] * inv_lc) % mod
+        shift = len(a) - len(b)
+        for i, cb in enumerate(b):
+            a[shift + i] = (a[shift + i] - fac * cb) % mod
+        a = _fp_poly_trim(a, mod)
+    return a
+
+
+def _fp_poly_gcd(a, b, mod):
+    a = _fp_poly_trim(a, mod)
+    b = _fp_poly_trim(b, mod)
+    while b:
+        a, b = b, _fp_poly_mod(a, b, mod)
+    if a:
+        inv_lc = pow(a[-1], -1, mod)
+        a = [(c * inv_lc) % mod for c in a]
+    return a
+
+
+def _fp_poly_powmod(base, exp, mod_poly, mod):
+    res = [1]
+    b = _fp_poly_mod(base, mod_poly, mod)
+    while exp > 0:
+        if exp & 1:
+            res = _fp_poly_mod(_fp_poly_mul(res, b, mod), mod_poly, mod)
+        b = _fp_poly_mod(_fp_poly_mul(b, b, mod), mod_poly, mod)
+        exp >>= 1
+    return res
+
+
+def _fp_roots(coeffs, ell):
+    """Find all distinct roots in F_ell of polynomial (ascending coeffs) in O(deg^2 log ell)."""
+    f = _fp_poly_trim(coeffs, ell)
+    if not f:
+        return []
+    if len(f) == 1:
+        return []
+    if ell == 2:
+        return [x for x in (0, 1) if sum(c * pow(x, i, 2) for i, c in enumerate(f)) % 2 == 0]
+    # Monic
+    inv_lc = pow(f[-1], -1, ell)
+    f = [(c * inv_lc) % ell for c in f]
+    # g = gcd(f(x), x^ell - x)
+    x_ell = _fp_poly_powmod([0, 1], ell, f, ell)
+    while len(x_ell) < 2:
+        x_ell.append(0)
+    x_ell[1] = (x_ell[1] - 1) % ell
+    g = _fp_poly_gcd(f, x_ell, ell)
+    roots = []
+    if g and g[0] == 0:
+        roots.append(0)
+        g = g[1:]
+    stack = [g] if g and len(g) > 1 else []
+    a = 1
+    while stack:
+        h = stack.pop()
+        if len(h) <= 1:
+            continue
+        if len(h) == 2:
+            roots.append((-h[0]) % ell)
+            continue
+        # Deterministic Cantor-Zassenhaus split: gcd(h, (x + a)^((ell-1)/2) - 1)
+        for _ in range(128):
+            t = _fp_poly_powmod([a % ell, 1], (ell - 1) // 2, h, ell)
+            if not t:
+                t = [ell - 1]
+            else:
+                t[0] = (t[0] - 1) % ell
+            d = _fp_poly_gcd(h, t, ell)
+            a += 1
+            if 1 < len(d) < len(h):
+                # Compute h / d exactly
+                rem = list(h)
+                quot = [0] * (len(h) - len(d) + 1)
+                for shift in range(len(h) - len(d), -1, -1):
+                    fac = rem[shift + len(d) - 1] % ell
+                    quot[shift] = fac
+                    for i, cd in enumerate(d):
+                        rem[shift + i] = (rem[shift + i] - fac * cd) % ell
+                stack.append(d)
+                stack.append(_fp_poly_trim(quot, ell))
+                break
+        else:
+            raise RuntimeError(f"Cantor-Zassenhaus failed to split poly mod {ell}")
+    return sorted(set(roots))
+
+
 def _match_dividing_ideal(side, ell, a, b, val_exp, poly="phi8"):
-    """Find degree-1 prime ideal(s) (ell, wl, rl) dividing a + bZ mod ell.
+    """Find degree-1 prime ideal(s) (ell, wl, rl) dividing a + bZ mod ell in O(log ell).
 
     Handles single-ideal powers (exact val_exp) and multiplicity-1 splits cleanly;
     higher-order multi-ideal splits and degree-2 ideals require CRT/p-adic valuation
@@ -234,13 +347,13 @@ def _match_dividing_ideal(side, ell, a, b, val_exp, poly="phi8"):
         raise ValueError(f"unsupported poly: {poly}")
     k_g = alg.M_PARAM if poly == "phi8" else alg.K_D14
     hits = []
-    ws = [w for w in range(ell) if (w * w * w + w * w - 2 * w - 1) % ell == 0]
+    ws = _fp_roots([-1, -2, 1, 1], ell)
     if side == 0:
-        rs = [r for r in range(ell) if (r * r - k_g) % ell == 0]
+        rs = _fp_roots([-k_g, 0, 1], ell)
     elif poly == "phi8":
-        rs = [r for r in range(ell) if (r ** 4 + 1) % ell == 0]
+        rs = _fp_roots([1, 0, 0, 0, 1], ell)
     else:
-        rs = [r for r in range(ell) if (alg.D14_F_A * r ** 4 + alg.D14_F_B * r ** 2 + alg.D14_F_E) % ell == 0]
+        rs = _fp_roots([alg.D14_F_E, 0, alg.D14_F_B, 0, alg.D14_F_A], ell)
     ab = (a[0], a[1], a[2], b[0], b[1], b[2])
     for wl in ws:
         for rl in rs:
@@ -377,15 +490,26 @@ def sieve_sq_candidates(V, pg_proj, pf_proj, slices, H0, H1, thresh_g, thresh_f,
 
 
 def export_phi6_text(rows, ncols, out_path, comment="MNT6-159 Phi_6 folded matrix"):
-    """Export folded C_6 relations to .phi6 text format loaded by solvers/bwc_gfr Phi6CsrMatrix."""
+    """Atomically export folded C_6 relations to .phi6 text format loaded by solvers/bwc_gfr Phi6CsrMatrix."""
     safe_comment = str(comment).replace("\r", " ").replace("\n", " ")
     nnz = sum(len(r) for r in rows)
-    with open(out_path, "w") as fp:
-        fp.write(f"# {safe_comment}\n")
-        fp.write(f"{len(rows)} {ncols} {nnz}\n")
-        for r in rows:
-            parts = [str(len(r))] + [f"{col}:{j}:{val}" for col, j, val in r]
-            fp.write(" ".join(parts) + "\n")
+    out_dir = os.path.dirname(os.path.abspath(out_path)) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".phi6_", dir=out_dir)
+    try:
+        with os.fdopen(fd, "w") as fp:
+            fp.write(f"# {safe_comment}\n")
+            fp.write(f"{len(rows)} {ncols} {nnz}\n")
+            for r in rows:
+                parts = [str(len(r))] + [f"{col}:{j}:{val}" for col, j, val in r]
+                fp.write(" ".join(parts) + "\n")
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     return len(rows), ncols, nnz
 
 

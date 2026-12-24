@@ -231,7 +231,7 @@ def merge_deg2_phi6(rows, sms, max_weight=120, max_coeff=1000):
                 col_rows.setdefault(c, set()).add(i)
     merges = 0
     for k in sorted(col_rows.keys()):
-        live = [i for i in col_rows[k] if alive[i]]
+        live = sorted(i for i in col_rows[k] if alive[i])
         if len(live) != 2:
             continue
         i0, i1 = live[0], live[1]
@@ -256,7 +256,19 @@ def merge_deg2_phi6(rows, sms, max_weight=120, max_coeff=1000):
                 cand.pop(c, None)
             else:
                 cand[c] = nv
-        if not ok or not cand or len(cand) > max_weight:
+        if not ok or len(cand) > max_weight:
+            continue
+        # Empty cancellation (cand == {}) retires both linearly dependent rows cleanly.
+        if not cand:
+            for c in rows[i1]:
+                col_rows[c].discard(i1)
+            for c in rows[i0]:
+                col_rows[c].discard(i0)
+            rows[i1] = {}
+            rows[i0] = {}
+            alive[i1] = False
+            alive[i0] = False
+            merges += 1
             continue
         # Update SM vector identically mod R
         fac = (s * OMEGA6_POWS[dj]) % alg.R
@@ -276,7 +288,10 @@ def merge_deg2_phi6(rows, sms, max_weight=120, max_coeff=1000):
 
 
 def trim_square(rows, keep, nsm=3):
-    """Degree-preserving excess trim targeting len(keep) == ncols + nsm."""
+    """Strict degree-preserving excess trim targeting len(keep) == ncols + nsm.
+
+    Never blindly slices rows (which could introduce singletons or empty columns).
+    """
     cdeg = {}
     for i in keep:
         for c in rows[i]:
@@ -288,19 +303,25 @@ def trim_square(rows, keep, nsm=3):
         return keep
     dropped = set()
     alive_n = len(keep)
-    for i in sorted(keep, key=lambda idx: len(rows[idx]), reverse=True):
-        if alive_n <= target:
-            break
-        if all(cdeg[c] >= 3 for c in rows[i]):
-            dropped.add(i)
-            alive_n -= 1
-            for c in rows[i]:
-                cdeg[c] -= 1
-    out = [i for i in keep if i not in dropped]
-    if len(out) > target:
-        out.sort(key=lambda idx: len(rows[idx]))
-        out = out[:target]
-    return out
+    while alive_n > target:
+        progress = False
+        for i in sorted(keep, key=lambda idx: len(rows[idx]), reverse=True):
+            if alive_n <= target:
+                break
+            if i in dropped:
+                continue
+            if all(cdeg[c] >= 3 for c in rows[i]):
+                dropped.add(i)
+                alive_n -= 1
+                for c in rows[i]:
+                    cdeg[c] -= 1
+                progress = True
+        if not progress:
+            raise RuntimeError(
+                f"cannot trim excess without creating degree < 2 columns "
+                f"(alive={alive_n}, target={target})"
+            )
+    return [i for i in keep if i not in dropped]
 
 
 def build_and_export(inputs, phi6_out, sm_out, col_map_out=None, poly="mp2d14",
@@ -321,6 +342,10 @@ def build_and_export(inputs, phi6_out, sm_out, col_map_out=None, poly="mp2d14",
                     continue
                 raw_cnt += 1
                 ab, pg, pf = parsed
+                if math.gcd(*ab) != 1:
+                    if strict:
+                        raise ValueError(f"non-primitive ab vector in relation: {ab}")
+                    continue
                 cab = canon_ab6(ab)
                 if cab in seen_ab:
                     dup_cnt += 1
@@ -352,6 +377,12 @@ def build_and_export(inputs, phi6_out, sm_out, col_map_out=None, poly="mp2d14",
         keep, merges = merge_deg2_phi6(rows, sms, max_weight=max_weight)
         rows = [rows[i] for i in keep]
         sms = [sms[i] for i in keep]
+        if do_purge and rows:
+            keep = purge_singletons(rows)
+            rows = [rows[i] for i in keep]
+            sms = [sms[i] for i in keep]
+    if not rows:
+        raise RuntimeError(f"after_merge=0 (raw={raw_cnt}, dups={dup_cnt}, merges={merges})")
 
     keep = list(range(len(rows)))
     if do_trim:
@@ -374,21 +405,41 @@ def build_and_export(inputs, phi6_out, sm_out, col_map_out=None, poly="mp2d14",
 
     os.makedirs(os.path.dirname(os.path.abspath(phi6_out)) or ".", exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(sm_out)) or ".", exist_ok=True)
-    nrows, exp_ncols, nnz = col_mod.export_phi6_text(
-        phi6_rows, ncols, phi6_out,
-        comment=f"MNT6-159 {poly} C_6/Phi_6 merged matrix (omega_6=-M mod R, side0=+1, side1=-1)",
-    )
-    sm_n, nsm = col_mod.export_sm_text(
-        sms, sm_out, mod=alg.R,
-        comment=f"MNT6-159 {poly} dense omega_6^1-eigenspace Pi_6 SM columns mod R",
-    )
+    try:
+        nrows, exp_ncols, nnz = col_mod.export_phi6_text(
+            phi6_rows, ncols, phi6_out,
+            comment=f"MNT6-159 {poly} C_6/Phi_6 merged matrix (omega_6=-M mod R, side0=+1, side1=-1)",
+        )
+        sm_n, nsm = col_mod.export_sm_text(
+            sms, sm_out, mod=alg.R,
+            comment=f"MNT6-159 {poly} dense omega_6^1-eigenspace Pi_6 SM columns mod R",
+        )
+    except Exception:
+        for p in (phi6_out, sm_out):
+            if os.path.exists(p):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+        raise
     if col_map_out:
-        os.makedirs(os.path.dirname(os.path.abspath(col_map_out)) or ".", exist_ok=True)
-        with open(col_map_out, "w") as fc:
-            fc.write("# col_idx side ell wl rl\n")
-            for new_c, old_c in enumerate(active):
-                side, ell, wl, rl = col_keys[old_c]
-                fc.write(f"{new_c} {side} {ell} {wl} {rl}\n")
+        cm_dir = os.path.dirname(os.path.abspath(col_map_out)) or "."
+        os.makedirs(cm_dir, exist_ok=True)
+        import tempfile as _tf
+        fd, tmp_cm = _tf.mkstemp(prefix=".colmap_", dir=cm_dir)
+        try:
+            with os.fdopen(fd, "w") as fc:
+                fc.write("# col_idx side ell wl rl\n")
+                for new_c, old_c in enumerate(active):
+                    side, ell, wl, rl = col_keys[old_c]
+                    fc.write(f"{new_c} {side} {ell} {wl} {rl}\n")
+            os.replace(tmp_cm, col_map_out)
+        except Exception:
+            try:
+                os.unlink(tmp_cm)
+            except OSError:
+                pass
+            raise
 
     return {
         "raw": raw_cnt,

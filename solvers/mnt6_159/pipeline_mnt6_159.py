@@ -3,11 +3,13 @@
 
 Stages:
   1. sieve   : invoke sieve6d_h32_159 (CUDA H=32 3-tier sieve, --d14 or --base)
-  2. cofac   : invoke cofac128_159 (CUDA td128 + PRP + Floyd Pollard-Rho)
+  2. cofac   : invoke cofac_ipc_159 (MNT6C159 binary IPC consumer -> GMP smooth factorizer)
   3. merge   : invoke merge_mnt6_159.py (C_6/Phi_6 folding, purge, Z[omega_6] deg-2 merge, .phi6 + .sm)
   4. la      : invoke bwc_phi6_slab_192 (or bwc_phi6_192) over U192 mod R
 
-Provides --plan (exact RTX 5090 budget breakdown) and --selftest (verifies stage wiring offline).
+NOTE: Live production runs are not yet end-to-end wired because sieve6d_h32_159 --dump-cands
+and bwc_phi6_slab_192 CLI arguments are pending final integration.
+Provides --plan (exact RTX 5090 budget breakdown), --dry-run, and --selftest (offline IPC test).
 """
 import argparse
 import os
@@ -48,7 +50,7 @@ def build_stage_cmds(args):
         ("cofac", [cofac_bin, "run", "--in", cands_out, "--out", rels_out, "--lpb-g", "34", "--lpb-f", "33"]),
         ("merge", [sys.executable, merge_py, "build", rels_out,
                    "--poly", args.poly, "--phi6-out", phi6_out, "--sm-out", sm_out, "--col-map-out", cm_out]),
-        ("la", [bwc_bin]),
+        ("la", [bwc_bin, "--phi6", phi6_out, "--sm", sm_out]),
     ]
 
 
@@ -62,8 +64,9 @@ def print_plan():
     print(f"  Total (RTX 5090):                  {p['total_gpu_h_10pct']:,}–{p['total_gpu_h_14pct']:,} GPU-h")
     print(f"  Est. cost @ $0.11/hr:              ${p['total_gpu_h_10pct'] * 0.11:.0f}–${p['total_gpu_h_14pct'] * 0.11:.0f}")
     print(f"  Est. cost @ $0.15/hr:              ${p['total_gpu_h_10pct'] * 0.15:.0f}–${p['total_gpu_h_14pct'] * 0.15:.0f}")
-    print("  Note: sieve6d_h32_159 and cofac128_159 currently run as isolated benchmarks; wire")
-    print("        candidate-buffer IPC before launching a full multi-GPU campaign.")
+    print("  Note: MNT6C159 IPC format, cofac_ipc_159, and merge_mnt6_159.py are verified offline;")
+    print("        live sieve6d_h32_159 u16 emission (--dump-cands) and bwc_phi6_slab_192 CLI wiring")
+    print("        remain pending before launching a full multi-GPU campaign.")
 
 
 def selftest():
@@ -124,11 +127,15 @@ def main():
     if args.selftest:
         selftest()
         return
+    if not args.dry_run:
+        os.makedirs(args.work_dir, exist_ok=True)
+        print("ERROR: live end-to-end execution is disabled until sieve6d_h32_159 --dump-cands "
+              "and bwc_phi6_slab_192 CLI wiring are complete. Use --plan, --dry-run, or --selftest.",
+              file=sys.stderr)
+        sys.exit(2)
     cmds = build_stage_cmds(args)
     for name, cmd in cmds:
         print(f"[{name}] {' '.join(cmd)}")
-        if not args.dry_run:
-            subprocess.run(cmd, check=True)
 
 
 if __name__ == "__main__":

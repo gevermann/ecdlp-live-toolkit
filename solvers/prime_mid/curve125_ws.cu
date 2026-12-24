@@ -38,7 +38,7 @@
 //   p = 0x1fff_ffff_ffff_ffff_ffff_ffff_ffff_fff7
 //   a = 0x1555_5555_5555_5555_5555_5553_4157_1e0f
 //   b = 0x0f68_4bda_12f6_84bd_a130_8f79_f3c0_fd9b
-//   n = 0x07ff_ffff_ffff_ffff_8637_2349_fbba_0eb
+//   n = 0x07fffffffffffffff86372349fbba0eb
 //   G = (0x1555_5555_5555_5555_5555_5555_5556_2a79, 0x0b97_6324_a6df_18ef_4c6b_ca2f_9024_9a7e)
 static constexpr uint32_t P0 = 0xfffffff7u;
 static constexpr uint32_t P1 = 0xffffffffu;
@@ -563,7 +563,8 @@ __device__ __noinline__ fe125 finv125(fe125 a_in) {
         (uint32_t(v.v[2]) >> 4) | (uint32_t(v.v[3]) << 26),
         (uint32_t(v.v[3]) >> 6) | (uint32_t(v.v[4]) << 24),
     }};
-    return canon125(r);
+    for (int iter = 0; iter < 4 && fe_ge_p(r); ++iter) r = canon125(r);
+    return r;
 }
 #else
 // Host binary extended Euclidean inverse mod p = 2^125 - 9
@@ -622,7 +623,8 @@ void k_curve125_ws(
     c125_dp::DpRec* __restrict__ dp_buf = nullptr,
     uint32_t dp_cap = 0u,
     const uint64_t* __restrict__ seed_buf = nullptr,
-    uint32_t step_offset = 0u
+    uint32_t step_offset = 0u,
+    const uint32_t* __restrict__ esc_flags = nullptr
 ) {
     extern __shared__ uint4 smem[];
     uint4* sh_rx   = smem;                                       // 256
@@ -758,7 +760,7 @@ void k_curve125_ws(
                         rec.y[0] = y3.v[0]; rec.y[1] = y3.v[1]; rec.y[2] = y3.v[2]; rec.y[3] = y3.v[3];
                         rec.seed = seed_buf ? seed_buf[idx] : static_cast<uint64_t>(idx);
                         rec.step = step_offset + (s >> 1) + 1u;
-                        rec.flags = 0u;
+                        rec.flags = esc_flags ? esc_flags[idx] : 0u;
                         rec.pad = 0u;
                         // Host seals IEEE CRC-32 on drain to keep zero ALU overhead in hot DP path!
                         rec.crc32 = 0u;
@@ -804,9 +806,10 @@ void k_curve125_ws(
     (void)local_dps;
 }
 
-// Separate zero-hot-path-overhead cycle-escape kernel (invoked between step batches, matching
-// curve125_replay.cpp: detects repeated 64-bit snapshot fp and deterministically doubles P -> 2P,
-// preserving the linear invariant P = a*G + b*Q across 2-cycles & short cycles!).
+// Separate zero-hot-path-overhead cycle-escape kernel (invoked between even-step batches).
+// NOTE: doubles P -> 2P as an extra post-batch step (preserving P = a*G + b*Q across 2-cycles
+// & short cycles); production fleets must pass esc_flags and log post-escape batch boundaries
+// so host replay matches the exact doubling step rather than using replay_walk()'s in-loop cadence.
 __global__ void k_curve125_escape(
     uint4* __restrict__ wx_buf,
     uint4* __restrict__ wy_buf,
@@ -822,7 +825,7 @@ __global__ void k_curve125_escape(
     fe125 x = u4_to_fe(wx_buf[idx]);
     fe125 y = u4_to_fe(wy_buf[idx]);
     uint32_t j = branch_buf[idx];
-    uint64_t fp = ((uint64_t(x.v[1]) << 32) | uint64_t(x.v[0])) << 8 | uint64_t(j);
+    uint64_t fp = c125_dp::cycle_fp(x.v[0], x.v[1], j);
     if (!take_snapshot && fp == snap_fp_buf[idx] && !fe_is_zero(y)) {
         // Point doubling on curve125: lam = (3*x^2 + a) / (2*y)
         const fe125 a_c = {{0x41571e0fu, 0x55555553u, 0x55555555u, 0x15555555u}};
@@ -878,8 +881,22 @@ static fe125 rand_fe(std::mt19937_64& rng) {
 
 int main(int argc, char** argv) {
     const std::string cmd = (argc > 1) ? argv[1] : "all";
-    const uint32_t steps = (argc > 2) ? uint32_t(std::atoi(argv[2])) : 1024u;
-    const uint32_t blocks = (argc > 3) ? uint32_t(std::atoi(argv[3])) : 340u;
+    auto parse_pos_int = [](const char* s) -> int {
+        if (!s || !*s) return -1;
+        for (const char* p = s; *p; ++p) if (*p < '0' || *p > '9') return -1;
+        char* end = nullptr;
+        unsigned long v = std::strtoul(s, &end, 10);
+        if (!end || *end != '\0' || v == 0ul || v > 0x7fffffffUL) return -1;
+        return static_cast<int>(v);
+    };
+    const int steps_i = (argc > 2) ? parse_pos_int(argv[2]) : 1024;
+    const int blocks_i = (argc > 3) ? parse_pos_int(argv[3]) : 340;
+    if (steps_i <= 0 || (steps_i & 1) != 0 || blocks_i <= 0) {
+        std::fprintf(stderr, "Usage: %s [all|fieldtest|selftest|dptest|bench] [even_steps>0] [blocks>0]\n", argv[0]);
+        return 2;
+    }
+    const uint32_t steps = uint32_t(steps_i);
+    const uint32_t blocks = uint32_t(blocks_i);
 
     const size_t smem_bytes = (2u * TAB_SZ + 2u * SH_PREF * WS_W_WALK * 32u + 2u * WS_N_GRP * 32u + 10u * 32u) * sizeof(uint4);
     CUDA_CHECK(cudaFuncSetAttribute(k_curve125_ws, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_bytes)));
@@ -1086,9 +1103,11 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaEventCreate(&e0));
         CUDA_CHECK(cudaEventCreate(&e1));
         k_curve125_ws<<<blocks, WS_THREADS, smem_bytes>>>(dx, dy, db, drx, dry, blocks, 64u, 0xfffffffu, ddps);
+        CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaDeviceSynchronize());
         CUDA_CHECK(cudaEventRecord(e0));
         k_curve125_ws<<<blocks, WS_THREADS, smem_bytes>>>(dx, dy, db, drx, dry, blocks, steps, 0xfffffffu, ddps);
+        CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaEventRecord(e1));
         CUDA_CHECK(cudaEventSynchronize(e1));
         float ms = 0.f;

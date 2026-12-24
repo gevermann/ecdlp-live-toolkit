@@ -141,6 +141,7 @@ inline Fe192 reduce_384(const uint64_t t[6], const Fe192& mod) {
 }
 
 // Fast specialized reduction for curve125: p = 2^125 - 9 (2^125 == 9 mod p).
+// Precondition: input t < 2^256 (t[4..5] must be 0 or folded by reduce_384).
 inline Fe192 red_crandall125(const uint64_t t[6], const Fe192& p) {
     // 256-bit product fits in t[0..3]; split at bit 125.
     uint64_t lo0 = t[0];
@@ -347,6 +348,7 @@ inline void fe_batch_inv(const Fe192* in, Fe192* out, int count, const CurveSpec
         out[i] = acc;
         acc = fe_mul(acc, in[i], c);
     }
+    // Precondition: all inputs non-zero (otherwise acc==0 and fe_inv returns 0).
     Fe192 inv_all = fe_inv(acc, c);
     for (int i = count - 1; i >= 0; --i) {
         Fe192 prev = out[i];
@@ -422,6 +424,7 @@ inline void init_mont_constants(CurveSpec& c) {
     Fe192 r = fe_one();
     for (int i = 0; i < 384; ++i) r = fe_add(r, r, c.p);
     c.r2 = r;
+    c.lam2 = fe_zero();
     if (c.has_glv6) c.beta2 = fe_mul(c.beta, c.beta, c);
 }
 

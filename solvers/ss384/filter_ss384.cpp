@@ -447,8 +447,9 @@ class ShardLineReader {
     FILE* gfp_ = nullptr;
     pid_t pid_ = -1;
     std::string path_;
+    char* gz_line_ = nullptr;
+    size_t gz_cap_ = 0;
     bool is_gz_ = false;
-    std::vector<char> buf_;
 
 public:
     explicit ShardLineReader(const std::string& path) : path_(path) {
@@ -468,10 +469,12 @@ public:
         }
         if (pid == 0) {
             ::close(fds[0]);
-            if (::dup2(fds[1], STDOUT_FILENO) < 0) _exit(127);
-            ::close(fds[1]);
+            if (fds[1] != STDOUT_FILENO) {
+                if (::dup2(fds[1], STDOUT_FILENO) < 0) _exit(127);
+                ::close(fds[1]);
+            }
             char* const args[] = {const_cast<char*>("gzip"), const_cast<char*>("-dc"),
-                                  const_cast<char*>(path_.c_str()), nullptr};
+                                  const_cast<char*>("--"), const_cast<char*>(path_.c_str()), nullptr};
             ::execvp("gzip", args);
             _exit(127);
         }
@@ -481,42 +484,42 @@ public:
         if (!gfp_) {
             ::close(fds[0]);
             int st = 0;
-            ::waitpid(pid_, &st, 0);
+            while (::waitpid(pid_, &st, 0) < 0 && errno == EINTR) {}
             pid_ = -1;
             throw std::runtime_error("fdopen() failed for " + path);
         }
-        buf_.resize(4096);
     }
 
     ShardLineReader(const ShardLineReader&) = delete;
     ShardLineReader& operator=(const ShardLineReader&) = delete;
 
     ~ShardLineReader() {
+        std::free(gz_line_);
+        gz_line_ = nullptr;
+        gz_cap_ = 0;
         if (gfp_) {
             std::fclose(gfp_);
             gfp_ = nullptr;
         }
         if (pid_ > 0) {
             int st = 0;
-            ::waitpid(pid_, &st, 0);
+            while (::waitpid(pid_, &st, 0) < 0 && errno == EINTR) {}
             pid_ = -1;
         }
     }
 
     bool getline(std::string& out) {
         if (!is_gz_) return static_cast<bool>(std::getline(ifs_, out));
-        out.clear();
-        for (;;) {
-            if (!std::fgets(buf_.data(), static_cast<int>(buf_.size()), gfp_)) {
-                return !out.empty();
+        ssize_t n = ::getline(&gz_line_, &gz_cap_, gfp_);
+        if (n < 0) {
+            if (std::ferror(gfp_) || !std::feof(gfp_)) {
+                throw std::runtime_error("I/O error reading gzip stream: " + path_);
             }
-            size_t len = std::strlen(buf_.data());
-            out.append(buf_.data(), len);
-            if (!out.empty() && out.back() == '\n') {
-                out.pop_back();
-                return true;
-            }
+            return false;
         }
+        if (n > 0 && gz_line_[n - 1] == '\n') --n;
+        out.assign(gz_line_, static_cast<size_t>(n));
+        return true;
     }
 
     void finish() {

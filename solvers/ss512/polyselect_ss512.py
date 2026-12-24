@@ -10,7 +10,7 @@ Outputs CADO-NFS / cp3_240 compatible .poly files (autom2-neg: x -> -x, side 0 =
 side 1 = c4*x^4 + c2*x^2 + c0) and verifies:
   1. Exact common root m in F_{p^2} \\ F_p with m^p == -m (so sigma(x) = -x acts as -1 on G_n)
   2. Exact resultant Res(g0, g1) == +-P where f_i(x) = g_i(x^2) (so Res(f0, f1) == P^2)
-  3. 2-clean check: d0 % 8 != 1 and no odd prime splits side 1 trivially
+  3. 2-clean check on side 0 (matching solvers/ss_k2/polyselect_ss_k2.py): sf(-Y0*Y2) % 8 != 1 and no odd prime q | s0 with legendre(sf(-Y0*Y2), q) == +1
   4. Irreducibility over Q
   5. Exact 3 odd Schirokauer maps (side 0: x; side 1: x, x^3) are antisymmetric and rank-3 mod n
 
@@ -96,18 +96,28 @@ def _is_irreducible_biquadratic(c4, c2, c0):
     return True
 
 
-def _is_2clean(c4, c2, c0):
-    """Check 2-clean condition for Even(4,2) C_2 folding (no p=2 or odd-prime side-1 splitting issues)."""
-    # Must satisfy d0 = c2^2 - 4*c4*c0 not == 1 (mod 8) and c4, c0 odd.
-    if (c4 & 1) == 0 or (c0 & 1) == 0:
+def _is_2clean_side0(y0, y2):
+    """Canonical Even(4,2) 2-clean check on side-0 quadratic Y2*x^2 + Y0 (matches polyselect_ss_k2.py)."""
+    d0 = -y0 * y2
+    s0 = 1
+    for q in (2, 3, 5, 7, 11, 13, 17, 19, 23):
+        while d0 % (q * q) == 0:
+            d0 //= q * q
+            s0 *= q
+    if d0 % 8 == 1:
         return False
-    d0 = c2 * c2 - 4 * c4 * c0
-    if (d0 % 8) == 1:
-        return False
-    # Also require c2 odd so c4*x^4 + c2*x^2 + c0 is primitive and non-degenerate mod 2 (x^2+x+1)*x^2 or x^4+x^2+1.
-    if (c2 & 1) == 0:
+    if any(
+        s0 % q == 0 and d0 % q != 0 and pow(d0 % q, (q - 1) // 2, q) == 1
+        for q in (3, 5, 7, 11, 13, 17, 19, 23)
+    ):
         return False
     return True
+
+
+def _is_side1_mod2_clean(c4, c2, c0):
+    """Require c4, c2, c0 all odd so c4*x^4 + c2*x^2 + c0 has no rational root mod 2
+    (2 never divides f1(a,b) for coprime a, b)."""
+    return (c4 & 1) == 1 and (c2 & 1) == 1 and (c0 & 1) == 1
 
 
 def _small_primes(bound=200):
@@ -126,10 +136,10 @@ def _alpha_even42(c4, c2, c0, y2, y0, primes):
         a = 0.0
         for ell in primes:
             if deg == 2:
-                # y2*x^2 + y0 mod ell
+                # y2*x^2 + y0 mod ell (include projective root at infinity when ell | y2)
                 if y2 % ell == 0:
-                    continue
-                if y0 % ell == 0:
+                    cnt = 1.0
+                elif y0 % ell == 0:
                     cnt = 1.0
                 else:
                     rhs = (-y0 * pow(y2, -1, ell)) % ell
@@ -139,6 +149,8 @@ def _alpha_even42(c4, c2, c0, y2, y0, primes):
                         cnt = 2.0 if pow(rhs, (ell - 1) // 2, ell) == 1 else 0.0
             else:
                 cnt = sum(1.0 for x in range(ell) if ((c4 * pow(x, 4, ell) + c2 * x * x + c0) % ell) == 0)
+                if c4 % ell == 0:
+                    cnt += 1.0
             a += (1.0 / (ell - 1.0) - cnt / ell) * math.log(ell)
         return a
 
@@ -165,7 +177,7 @@ def _is_x_n2_eq_x_mod_n(c4, c2, c0, n):
     return res == (0, 1, 0, 0)
 
 
-def search_even42(curve_id, max_c4=12, bound=24):
+def search_even42(curve_id, max_c4=11, bound=23):
     """Search 2-clean Even(4,2) Conjugation pairs for curve_id."""
     c = CURVES[curve_id]
     p = c["p"]
@@ -173,15 +185,16 @@ def search_even42(curve_id, max_c4=12, bound=24):
     primes = _small_primes(150)
     best = None
     checked = 0
+    start_b = -bound if (bound & 1) else -(bound - 1)
 
     for c4 in range(1, max_c4 + 1, 2):
-        for c0 in range(-bound, bound + 1, 2):
+        for c0 in range(start_b, bound + 1, 2):
             if c0 == 0:
                 continue
-            for c2 in range(-bound, bound + 1, 2):
+            for c2 in range(start_b, bound + 1, 2):
                 if c2 == 0 or math.gcd(c4, abs(c2), abs(c0)) != 1:
                     continue
-                if not _is_2clean(c4, c2, c0):
+                if not _is_side1_mod2_clean(c4, c2, c0):
                     continue
                 if not _is_irreducible_biquadratic(c4, c2, c0):
                     continue
@@ -204,13 +217,15 @@ def search_even42(curve_id, max_c4=12, bound=24):
                         y0, y2 = -y0, -y2
                     if y2 == 0 or y0 == 0 or math.gcd(abs(y0), abs(y2)) != 1:
                         continue
+                    if not _is_2clean_side0(y0, y2):
+                        continue
                     # Exact resultant Res(c4*Y^2 + c2*Y + c0, y2*Y + y0) == +-P
                     res_val = c4 * y0 * y0 - c2 * y0 * y2 + c0 * y2 * y2
                     if abs(res_val) != p:
                         continue
                     sqrt_uv = math.log2(max(1, math.hypot(y0, y2)))
                     a0, a1 = _alpha_even42(c4, c2, c0, y2, y0, primes)
-                    skew = math.sqrt(max(1.0, abs(y0) / max(1, y2)))
+                    skew = math.sqrt(max(1e-30, abs(y0) / max(1, y2)))
                     # Combined score: log2(||Y||) + (a0 + a1) / ln(2)
                     score = sqrt_uv + (a0 + a1) / math.log(2.0)
                     if best is None or score < best["score"]:
@@ -292,7 +307,7 @@ def compute_sm_odd(cand, a, b):
 
 
 def verify_sm_rank3(cand):
-    """Verify odd SM homomorphism, C_2 antisymmetry, and full rank 3 mod n."""
+    """Verify odd SM C_2 antisymmetry and full rank 3 mod n."""
     n = CURVES[cand["curve_id"]]["n"]
     u = compute_sm_odd(cand, 17, 5)
     v = compute_sm_odd(cand, 23, 11)
@@ -307,25 +322,6 @@ def verify_sm_rank3(cand):
     ) % n
     assert det != 0, "3 odd SM maps are linearly dependent mod n!"
     return True
-
-
-def export_poly(cand, out_path):
-    p = CURVES[cand["curve_id"]]["p"]
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
-    with open(out_path, "w") as fp:
-        fp.write(f"# {cand['curve_id']} 2-clean Even(4,2) Conjugation NFS (autom2-neg: x -> -x)\n")
-        fp.write(f"# sqrt|uv|={cand['sqrt_uv_bits']:.2f}b max_y={cand['max_y_bits']}b "
-                 f"alpha0={cand['alpha0']:.2f} alpha1={cand['alpha1']:.2f} skew={cand['skew']:.3f} imag={cand['imag']}\n")
-        fp.write(f"n: {p}\n")
-        fp.write(f"skew: {cand['skew']:.4f}\n")
-        fp.write(f"c2: {cand['y2']}\n")
-        fp.write("c1: 0\n")
-        fp.write(f"c0: {cand['y0']}\n")
-        fp.write(f"Y4: {cand['c4']}\n")
-        fp.write("Y3: 0\n")
-        fp.write(f"Y2: {cand['c2']}\n")
-        fp.write("Y1: 0\n")
-        fp.write(f"Y0: {cand['c0']}\n")
 
 
 def export_cado_side_order(cand, out_path):
@@ -351,8 +347,8 @@ def export_cado_side_order(cand, out_path):
 def main():
     ap = argparse.ArgumentParser(description="2-clean Even(4,2) polyselect & 3-SM verifier for ss-512 / ss-512-trapdoor")
     ap.add_argument("--curve", choices=("ss-512", "ss-512-trapdoor", "all"), default="all")
-    ap.add_argument("--max-c4", type=int, default=11)
-    ap.add_argument("--bound", type=int, default=23)
+    ap.add_argument("--max-c4", type=int, default=13)
+    ap.add_argument("--bound", type=int, default=31)
     ap.add_argument("--export-dir", default=os.path.dirname(os.path.abspath(__file__)))
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()

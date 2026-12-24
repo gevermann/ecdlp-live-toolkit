@@ -189,15 +189,7 @@ static bool replay_walk(uint64_t seed, const Pt& Q, const std::vector<StepEntry>
     return false;
 }
 
-static bool solve_from_collision(const c125_dp::DpRec& r1, const c125_dp::DpRec& r2,
-                                 const Pt& Q, const std::vector<StepEntry>& tab, u128& d_out) {
-    u128 a1, b1, a2, b2;
-    Pt p1, p2;
-    uint32_t s1 = 0, s2 = 0, f1 = 0, f2 = 0;
-    if (!replay_walk(r1.seed, Q, tab, r1.step, 0u, a1, b1, p1, s1, f1, false)) return false;
-    if (!replay_walk(r2.seed, Q, tab, r2.step, 0u, a2, b2, p2, s2, f2, false)) return false;
-    if (p1.x != u32x4_to_u128(r1.x) || p1.y != u32x4_to_u128(r1.y)) return false;
-    if (p2.x != u32x4_to_u128(r2.x) || p2.y != u32x4_to_u128(r2.y)) return false;
+static bool solve_from_ab(u128 a1, u128 b1, u128 a2, u128 b2, const Pt& Q, u128& d_out) {
     // Check both negation-map signs: P1 == P2 or P1 == -P2
     for (int sgn : {1, -1}) {
         u128 oa = (sgn > 0) ? a2 : neg_mod(a2, N_ORD);
@@ -212,6 +204,18 @@ static bool solve_from_collision(const c125_dp::DpRec& r1, const c125_dp::DpRec&
         }
     }
     return false;
+}
+
+static bool solve_from_collision(const c125_dp::DpRec& r1, const c125_dp::DpRec& r2,
+                                 const Pt& Q, const std::vector<StepEntry>& tab, u128& d_out) {
+    u128 a1, b1, a2, b2;
+    Pt p1, p2;
+    uint32_t s1 = 0, s2 = 0, f1 = 0, f2 = 0;
+    if (!replay_walk(r1.seed, Q, tab, r1.step, 0u, a1, b1, p1, s1, f1, false)) return false;
+    if (!replay_walk(r2.seed, Q, tab, r2.step, 0u, a2, b2, p2, s2, f2, false)) return false;
+    if (p1.x != u32x4_to_u128(r1.x) || p1.y != u32x4_to_u128(r1.y)) return false;
+    if (p2.x != u32x4_to_u128(r2.x) || p2.y != u32x4_to_u128(r2.y)) return false;
+    return solve_from_ab(a1, b1, a2, b2, Q, d_out);
 }
 
 static int cmd_selftest() {
@@ -272,16 +276,15 @@ static int cmd_selftest() {
         std::fprintf(stderr, "[FAIL] colliding alt point check failed\n");
         return 1;
     }
-    // Recover d from (a1, b1) and (-a_alt, -b_alt) (testing negation-map sign flip too!)
+    // Recover d via solve_from_ab() on both direct (+1) and negated (-1) colliding representations!
     u128 d_rec = 0;
-    {
-        u128 oa = neg_mod(a_alt, N_ORD), ob = neg_mod(b_alt, N_ORD);
-        u128 na = neg_mod(oa, N_ORD), nb = neg_mod(ob, N_ORD);
-        u128 db = sub_mod(nb, b1, N_ORD);
-        d_rec = mul_mod(sub_mod(a1, na, N_ORD), inv_mod(db, N_ORD), N_ORD);
+    if (!solve_from_ab(a1, b1, a_alt, b_alt, Q, d_rec) || d_rec != secret_d) {
+        std::fprintf(stderr, "[FAIL] solve_from_ab(+1) failed to recover secret_d\n");
+        return 1;
     }
-    if (d_rec != secret_d) {
-        std::fprintf(stderr, "[FAIL] recovered d != secret_d\n");
+    u128 d_rec_neg = 0;
+    if (!solve_from_ab(a1, b1, neg_mod(a_alt, N_ORD), neg_mod(b_alt, N_ORD), Q, d_rec_neg) || d_rec_neg != secret_d) {
+        std::fprintf(stderr, "[FAIL] solve_from_ab(-1) failed to recover secret_d\n");
         return 1;
     }
 
@@ -313,10 +316,42 @@ static int cmd_selftest() {
     return 0;
 }
 
+static int cmd_verify(const std::string& path) {
+    c125_dp::DpFileHeader hdr{};
+    std::vector<c125_dp::DpRec> recs;
+    c125_dp::read_dp_file(path, hdr, recs);
+    std::unordered_map<uint64_t, std::vector<size_t>> seen;
+    size_t collisions = 0;
+    size_t non_canon = 0;
+    for (size_t i = 0; i < recs.size(); ++i) {
+        u128 x = u32x4_to_u128(recs[i].x);
+        u128 y = u32x4_to_u128(recs[i].y);
+        if (x >= P || y >= P || (uint64_t(y) & 1ULL) != 0ULL) ++non_canon;
+        uint64_t k = uint64_t(recs[i].x[0]) | (uint64_t(recs[i].x[1]) << 32);
+        auto& bucket = seen[k];
+        for (size_t prev : bucket) {
+            if (u32x4_to_u128(recs[prev].x) == x &&
+                !(recs[prev].seed == recs[i].seed && recs[prev].step == recs[i].step)) {
+                ++collisions;
+            }
+        }
+        bucket.push_back(i);
+    }
+    std::printf("[verify] %s: %zu records, dp_bits=%u, tab_sz=%u, CRC-32 OK, non_canon=%zu, full_x_collisions=%zu\n",
+                path.c_str(), recs.size(), hdr.dp_bits, hdr.tab_sz, non_canon, collisions);
+    return non_canon ? 1 : 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 2 || std::string(argv[1]) == "selftest") return cmd_selftest();
-    std::fprintf(stderr, "Usage: %s [selftest]\n", argv[0]);
-    return 2;
+    try {
+        if (argc < 2 || std::string(argv[1]) == "selftest") return cmd_selftest();
+        if (std::string(argv[1]) == "verify" && argc == 3) return cmd_verify(argv[2]);
+        std::fprintf(stderr, "Usage: %s [selftest | verify <file.dpbin>]\n", argv[0]);
+        return 2;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "ERROR: %s\n", e.what());
+        return 1;
+    }
 }

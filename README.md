@@ -60,11 +60,11 @@ ecdlp-live-toolkit/
 │   ├── pre96/               # pre96.cu + hosttest96.c (ecdlp-96)
 │   ├── bn96/                # 6-fold GLV CUDA walker, dpserver, and midnight submitter (fork of eccp109/)
 │   ├── eccp109/             # 109-bit CUDA walker, dpserver, and 1 GiB Blocked Bloom Filter (incl. secp112r1 host params)
-│   ├── prime_mid/           # Unified 3x64b Crandall/Solinas/Mont192 + GLV-6 core (curve125, eccp-131, secp144k1, p160, bn-160, p192)
+│   ├── prime_mid/           # curve125_ws.cu (15+1 WarpSpec + DP/replay) + 3x64b prototype (eccp-131, secp144k1, p160, bn-160, p192)
 │   ├── mnt4_126/            # Clean-room MIT Phase-B STNFS descent solver (8D LLL + GMP Bernstein + 4D sieve)
 │   ├── mnt4_298/            # STNFS K_2(disc=17) algebraic core & balanced divisor norm sampler for mnt4-298
 │   ├── mnt6_124/            # Clean-room MIT Phase-B SexTNFS descent solver (CUDA 6D special-Q + GMP)
-│   ├── mnt6_159/            # Algebraic core, H=32 3-tier sieve, cofac128, Z[omega_6] merger & pipeline driver (Mp2d14)
+│   ├── mnt6_159/            # Algebraic core, H=32 3-tier sieve, cofac128, MNT6C159 IPC (WIP emitter), Z[omega_6] merger & pipeline driver (Mp2d14)
 │   ├── ss_k2/               # Unified Even(4,2) Conjugation NFS toolkit for ss-128/192/224/256/320 (4D LLL + descent)
 │   ├── ss_128/              # Supersingular k=2 (128-bit) Tate-pairing + T_2(F_p) 2D Lagrange-Gauss lift solver
 │   ├── ss384/               # Exact LLL Even(4,2) selector, C_2+sub-LPB+.rels.gz filter & U384 LA driver for ss-384

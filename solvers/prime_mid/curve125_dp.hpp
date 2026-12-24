@@ -6,9 +6,11 @@
 //   - solvers/prime_mid/curve125_replay.cpp (C++20 CPU walk replayer + collision solver)
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -36,7 +38,7 @@ struct DpRec {
     uint64_t seed;     // deterministic walk start seed
     uint32_t step;     // raw walk step index (post-escape counting exact)
     uint32_t flags;    // FLAG_ESCAPED etc.
-    uint32_t crc32;    // IEEE CRC-32 over preceding 48 bytes
+    uint32_t crc32;    // IEEE CRC-32 over preceding 48 bytes (sealed on host drain from GPU)
     uint32_t pad;
 };
 #pragma pack(pop)
@@ -45,8 +47,14 @@ static_assert(sizeof(DpFileHeader) == 24, "DpFileHeader must be 24 bytes");
 static_assert(sizeof(DpRec) == 56, "DpRec must be 56 bytes");
 
 // Compact 64-bit snapshot fingerprint for age-independent 2-cycle / short-cycle detection.
-inline uint64_t cycle_fp(uint32_t x0, uint32_t x1, uint32_t branch_j) {
-    return ((uint64_t(x1) << 32) | uint64_t(x0)) << 8 | (uint64_t(branch_j) & 0xffULL);
+#if defined(__CUDACC__)
+__host__ __device__ __forceinline__
+#else
+inline
+#endif
+uint64_t cycle_fp(uint32_t x0, uint32_t x1, uint32_t /*branch_j*/) {
+    // Full 64 low bits of x (branch_j = x0 & 0xff carries zero extra entropy).
+    return (uint64_t(x1) << 32) | uint64_t(x0);
 }
 
 inline uint32_t ieee_crc32(const void* data, size_t len) {
@@ -104,13 +112,39 @@ inline void read_dp_file(const std::string& path, DpFileHeader& h_out,
         std::fclose(fp);
         throw std::runtime_error("bad DP magic/version: " + path);
     }
+    if (h_out.tab_sz != C125_TAB_SZ || h_out.dp_bits > 125u) {
+        std::fclose(fp);
+        throw std::runtime_error("bad DP header params (tab_sz/dp_bits): " + path);
+    }
+    if (::fseeko(fp, 0, SEEK_END) != 0) {
+        std::fclose(fp);
+        throw std::runtime_error("fseeko failed on DP file: " + path);
+    }
+    off_t end_pos = ::ftello(fp);
+    if (end_pos < static_cast<off_t>(sizeof(DpFileHeader))) {
+        std::fclose(fp);
+        throw std::runtime_error("truncated DP file: " + path);
+    }
+    const uint64_t payload = static_cast<uint64_t>(end_pos) - sizeof(DpFileHeader);
+    if (payload % sizeof(DpRec) != 0ULL ||
+        h_out.count != payload / sizeof(DpRec) ||
+        h_out.count > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(DpRec))) {
+        std::fclose(fp);
+        throw std::runtime_error("DP file size/count mismatch: " + path);
+    }
+    if (::fseeko(fp, static_cast<off_t>(sizeof(DpFileHeader)), SEEK_SET) != 0) {
+        std::fclose(fp);
+        throw std::runtime_error("fseeko failed on DP payload: " + path);
+    }
     recs_out.resize(static_cast<size_t>(h_out.count));
     if (!recs_out.empty() &&
         std::fread(recs_out.data(), sizeof(DpRec), recs_out.size(), fp) != recs_out.size()) {
         std::fclose(fp);
         throw std::runtime_error("truncated DP records: " + path);
     }
-    std::fclose(fp);
+    if (std::fclose(fp) != 0) {
+        throw std::runtime_error("failed closing DP file: " + path);
+    }
     for (size_t i = 0; i < recs_out.size(); ++i) {
         if (!verify_rec_crc(recs_out[i])) {
             throw std::runtime_error("CRC-32 mismatch at DP record " + std::to_string(i));

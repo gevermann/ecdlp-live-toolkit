@@ -353,8 +353,10 @@ __global__ void k_fieldtest(const DevFe* a, const DevFe* b, DevFe* out,
 // Register-slim parallel warp-32 Hillis-Steele cooperative batch inversion:
 // saves idx[W] (1 reg) instead of sx[W],sy[W] (48 regs) and parks pref_l[W] in SMEM (24 regs),
 // cutting W=4 register footprint from 202-226 -> ~100-128 regs for 2x occupancy!
+// Throughput-only microbenchmark kernel (NO orbit canonicalization/merging, NO a/b scalar tracking,
+// NO DP export, and NO cycle escape — use curve125_ws.cu for curve125 production walks).
 template <int MODE, bool HAS_GLV6, int W = 4>
-__global__ void k_rho_coop32(
+__global__ __launch_bounds__(CTA_T) void k_rho_coop32(
     DevFe* __restrict__ wx,
     DevFe* __restrict__ wy,
     const DevFe* __restrict__ rx,
@@ -662,10 +664,12 @@ static float time_coop(DevFe* dwx, DevFe* dwy, const std::vector<DevFe>& hwx, co
     CUDA_CHECK(cudaEventCreate(&e1));
     k_rho_coop32<MODE, HAS_GLV6, W><<<blocks, CTA_T>>>(
         dwx, dwy, drx, dry, to_dev(c.p), c.p_inv, one_rep, r3_rep, beta_rep, beta2_rep, dp_mask, ddps, 8);
+    CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaEventRecord(e0));
     k_rho_coop32<MODE, HAS_GLV6, W><<<blocks, CTA_T>>>(
         dwx, dwy, drx, dry, to_dev(c.p), c.p_inv, one_rep, r3_rep, beta_rep, beta2_rep, dp_mask, ddps, iters);
+    CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(e1));
     CUDA_CHECK(cudaEventSynchronize(e1));
     float ms = 0.f;
@@ -728,8 +732,20 @@ static void run_bench_one(const prime_mid::CurveSpec& c, int blocks, int iters) 
 
 int main(int argc, char** argv) {
     const std::string cmd = (argc > 1) ? argv[1] : "all";
-    const int iters = (argc > 2) ? std::atoi(argv[2]) : 512;
-    const int blocks = (argc > 3) ? std::atoi(argv[3]) : 680;
+    auto parse_pos_int = [](const char* s) -> int {
+        if (!s || !*s) return -1;
+        for (const char* p = s; *p; ++p) if (*p < '0' || *p > '9') return -1;
+        char* end = nullptr;
+        unsigned long v = std::strtoul(s, &end, 10);
+        if (!end || *end != '\0' || v == 0ul || v > 0x7fffffffUL) return -1;
+        return static_cast<int>(v);
+    };
+    const int iters = (argc > 2) ? parse_pos_int(argv[2]) : 512;
+    const int blocks = (argc > 3) ? parse_pos_int(argv[3]) : 680;
+    if (iters <= 0 || blocks <= 0) {
+        std::fprintf(stderr, "Usage: %s [all|fieldtest|bench] [iters>0] [blocks>0]\n", argv[0]);
+        return 2;
+    }
     auto cs = make_curves();
     std::mt19937_64 rng(0x5090125192ULL);
 

@@ -5,17 +5,18 @@ MNT4-298 (retired libsnark / ark-mnt4-298, k = 4, 1,192-bit F_{p^4}):
   - p = x^2 + x + 1 (298b, p == 1 mod 16, p == 1 mod 3, p == 1 mod 5, p == 1 mod 7)
   - r = x^2 + 1     (298b prime, h = 1)
   - t = x + 1       (149b trace)
-  - x = 0x1eef5546609756bec2a33f0dc9a1b671660000 = 2^17 * 3 * 7^2 * 43 * p_117
+  - x = 0x1eef5546609756bec2a33f0dc9a1b671660000 = 2^17 * 3 * 7^2 * 43 * p_120
 
 Key STNFS construction over K_2 = Q[s]/(s^2 - 17) (fundamental disc 17, smallest QNR mod p,
-ring of integers O_{K_2} = Z[(1+s)/2], class number 1, fundamental unit (3+s)/2 of norm -1):
+ring of integers O_{K_2} = Z[(1+s)/2], class number 1, fundamental unit 4+s of norm -1):
   - alpha = s (norm -17, QNR mod p -> alpha * (x/d) is a QNR in F_{p^2} -> defines F_{p^4}!)
   - g(Z) = Z^2 - s * (x / d)            (deg 2 over K_2; ||g|| ~ 149b - log2(d))
-  - f(Z) = d^2 * Z^4 + s * d * Z^2 + 17 (deg 4 over K_2; Res_Z(g, f) == 289 * p!)
+  - f(Z) = d^2 * Z^4 + s * d * Z^2 + 17 (deg 4 over K_2; Res_Z(g, f) == (17*p)^2 = 289*p^2 over K_2!)
   - Even in Z: exact C_2 automorphism Z -> -Z (and Frobenius order-4 C_4 in F_{p^4}!).
 
-Note: x is divisible by 2^17 * 3 * 7^2 * 43, so small divisors d | x allow trading
-log2(d) bits off g(Z) onto f(Z) to minimize the combined 4D norm N_g * N_f!
+Note: x is divisible by 2^17 * 3 * 7^2 * 43, so small divisors d | x allow dividing
+x by d (cutting N_g by ~2*log2(d) at the cost of up to ~4*log2(d) on N_f).
+eval_norms_stnfs() below restricts to the index-2 subring Z[s] subset O_{K_2} = Z[(1+s)/2].
 
 Zero external dependencies (pure Python 3.9+ stdlib).
 """
@@ -139,12 +140,39 @@ def k2_mul_int(u, v):
     return (u[0] * v[0] + D_DISC * u[1] * v[1], u[0] * v[1] + u[1] * v[0])
 
 
+def dickman_rho(u):
+    """Numerical Dickman rho(u) via composite trapezoid rule on u*rho(u) = int_{u-1}^u rho(t) dt."""
+    if u <= 1.0:
+        return 1.0
+    if u <= 2.0:
+        return 1.0 - math.log(u)
+    m = 200
+    n_tot = int(math.ceil(u * m))
+    h = 1.0 / m
+    vals = [1.0] * (m + 1)
+    for k in range(m + 1, n_tot + 1):
+        uk = k * h
+        if uk <= 2.0:
+            vals.append(1.0 - math.log(uk))
+            continue
+        # Trapezoidal integral of vals[k-m .. k] with implicit endpoint rho(uk)
+        s = 0.5 * vals[k - m] + sum(vals[k - m + 1:k])
+        vals.append((h * s) / (uk - 0.5 * h))
+    # Linear interpolation at exact u
+    pos = u * m
+    idx = int(pos)
+    frac = pos - idx
+    if idx + 1 >= len(vals):
+        return vals[-1]
+    return vals[idx] * (1.0 - frac) + vals[idx + 1] * frac
+
+
 def eval_norms_stnfs(a, b, d=1):
     """Exact rational integer norms N_g(a + bZ) and N_f(a + bZ) for 4D element
-    a = (a0, a1), b = (b0, b1) in O_{K_2} = Z[s]:
+    a = (a0, a1), b = (b0, b1) in the index-2 subring Z[s] subset O_{K_2} = Z[(1+s)/2]:
       g(Z) = Z^2 - s * (x / d)            -> N_{K_g/K_2}(a + bZ) = a^2 - b^2 * s * (x/d)
       f(Z) = d^2 * Z^4 + s * d * Z^2 + 17 -> N_{K_f/K_2}(a + bZ) = d^2*a^4 + s*d*a^2*b^2 + 17*b^4
-    Wait: for homogeneous polynomial F(a, b) = b^deg * f(-a/b):
+    For homogeneous polynomial F(a, b) = b^deg * f(-a/b):
       g_hom(a, b) = a^2 - b^2 * s * (x / d)
       f_hom(a, b) = d^2 * a^4 + s * d * a^2 * b^2 + 17 * b^4
     Returns (|N_g|, |N_f|) in Z.
@@ -224,9 +252,17 @@ def selftest():
         t2 = fp2_mul((0, d % P), xi_d)
         assert fp2_add(fp2_add(t4, t2), (17, 0)) == (0, 0)
 
-    # 5. Verify exact resultant check: Res_Z(g, f) over K_2 is 17*p (norm = 17^2 * p^2)
-    ng1, nf1 = eval_norms_stnfs((1, 0), (1, 0), d=1)
-    assert ng1 > 0 and nf1 > 0
+    # 5. Verify exact resultant over K_2: for g(Z) = Z^2 - s*x (roots +-r0),
+    #    f(+-r0) = 17*(x^2 + x + 1) = 17*p, so Res_Z(g, f) = (17*p)^2 = 289*p^2
+    #    and N_{K_2/Q}(Res_Z(g, f)) = 289^2 * p^4.
+    f_at_r0 = k2_mul_int((1, 0), (X_PARAM * X_PARAM * D_DISC, 0))
+    f_at_r0 = (f_at_r0[0] + X_PARAM * D_DISC + D_DISC, f_at_r0[1])
+    assert f_at_r0 == (17 * P, 0)
+    res_k2 = k2_mul_int(f_at_r0, f_at_r0)
+    assert res_k2 == (289 * P * P, 0)
+    assert k2_norm(res_k2) == (289 * 289) * (P ** 4)
+    # Also confirm fundamental unit 4 + s of Q(sqrt(17)) has norm -1
+    assert k2_norm((4, 1)) == -1
 
     # 6. Check divisor-d norm trade-off
     mg1, mf1, tot1 = sample_norms(d=1, H=32, trials=300)
@@ -238,15 +274,22 @@ def selftest():
 
 
 def bench():
-    print("=== MNT4-298 STNFS Norm Trade-off (H=32, 500 samples) ===")
-    print("  d        log2(d)   med Ng    med Nf    Ng+Nf")
+    print("=== MNT4-298 STNFS Norm Trade-off (H=32, 500 samples, B=(34,33)) ===")
+    print("  d        log2(d)   med Ng    med Nf    Ng+Nf    log10(rho*rho)")
+    rows = []
     for d in (1, 2, 4, 8, 16, 48, 64, 196, 1024, 16384, 131072, 131072 * 3, 131072 * 3 * 49, 131072 * 3 * 49 * 43):
         if X_PARAM % d != 0:
             continue
         mg, mf, tot = sample_norms(d=d, H=32, trials=500)
-        print(f"  {d:<10d} {math.log2(d):5.1f}     {mg:5.1f}b    {mf:5.1f}b    {tot:5.1f}b")
-    print("  Note: x = 2^17 * 3 * 7^2 * 43 * p_117; d=828,506,112 cuts Ng 325.2b->265.9b (+110b on Nf),")
-    print("        but Dickman joint rho(u_g)*rho(u_f) at B=(34,33) favors d=1 (-8.91 vs -9.51).")
+        lr = math.log10(dickman_rho(mg / 34.0) * dickman_rho(mf / 33.0))
+        rows.append((d, mg, mf, tot, lr))
+        print(f"  {d:<10d} {math.log2(d):5.1f}     {mg:5.1f}b    {mf:5.1f}b    {tot:5.1f}b      {lr:6.2f}")
+    d1, mg1, mf1, _, r1 = rows[0]
+    dm, mgm, mfm, _, rm = rows[-1]
+    best = max(rows, key=lambda x: x[4])
+    print(f"  Note: x = 2^17 * 3 * 7^2 * 43 * p_120; d={dm:,} cuts Ng {mg1:.1f}b->{mgm:.1f}b (+{mfm - mf1:.1f}b on Nf),")
+    print(f"        but intermediate d={best[0]} (log10={best[4]:.2f}) wins over d={d1} ({r1:.2f}, "
+          f"{10 ** (best[4] - r1):.2f}x) and d={dm:,} ({rm:.2f}, {10 ** (best[4] - rm):.2f}x).")
 
 
 def main():

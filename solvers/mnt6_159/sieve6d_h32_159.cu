@@ -884,7 +884,7 @@ __global__ void k_apply_u16_64k_smem(
 // Candidate-emitting variant of k_apply_u16_64k_smem for production IPC -> cofac128 / cofac_ipc_159.
 __global__ void k_apply_u16_64k_smem_emit(
     const u16* __restrict__ db, const u32* __restrict__ dc, u32 cap, u32 nb,
-    u32 lg, u32 tg, u32* __restrict__ d_out_idx, u32* __restrict__ d_out_cnt, u32 out_cap
+    u32 x5_lo, u32 lg, u32 tg, u64* __restrict__ d_out_idx, u32* __restrict__ d_out_cnt, u32 out_cap
 ) {
     extern __shared__ u32 smem[];
     const u32 b = blockIdx.x;
@@ -905,7 +905,11 @@ __global__ void k_apply_u16_64k_smem_emit(
         for (u32 k = 0; k < 4u; ++k) {
             if (((w >> (k * 8u)) & 0xffu) >= tg) {
                 u32 slot = atomicAdd(d_out_cnt, 1u);
-                if (slot < out_cap) d_out_idx[slot] = (b << 16) | (i * 4u + k);
+                if (slot < out_cap) {
+                    d_out_idx[slot] = (static_cast<u64>(x5_lo) << 30) +
+                                      (static_cast<u64>(b) << 16) +
+                                      static_cast<u64>(i * 4u + k);
+                }
             }
         }
     }
@@ -1312,6 +1316,7 @@ static int run_selftest(const char* k_str) {
     CUDA_CHECK(cudaMemcpy(d_cnt, &h_cnt, sizeof(u32), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemset(d_sc, 0, sizeof(u32)));
     CUDA_CHECK(cudaFuncSetAttribute(k_apply_u16_64k_smem, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    CUDA_CHECK(cudaFuncSetAttribute(k_apply_u16_64k_smem_emit, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
     k_apply_u16_64k_smem<<<1, 256, 65536>>>(d_u16, d_cnt, 16u, 1u, 20u, 250u, d_sc);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -1506,6 +1511,7 @@ int main(int argc, char** argv) {
     }
 
     CUDA_CHECK(cudaFuncSetAttribute(k_apply_u16_64k_smem, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    CUDA_CHECK(cudaFuncSetAttribute(k_apply_u16_64k_smem_emit, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
     cudaEvent_t e0, e1;
     CUDA_CHECK(cudaEventCreate(&e0));
     CUDA_CHECK(cudaEventCreate(&e1));
@@ -1584,30 +1590,18 @@ int main(int argc, char** argv) {
     run_pass(half_mode ? "U32_HALF_16K" : "U32_32768", 1);
 
     if (!dump_cands_path.empty()) {
-        // Export MNT6C159 IPC candidate header + lattice basis V (and any emitted positions).
-        // Uses dbkt/dbc snapshot converted via decode_h32_ab when wired with u16 bucket pass.
-        mnt6_ipc::CandHeader hdr{};
-        hdr.poly_id = use_d14 ? mnt6_ipc::MNT6_POLY_MP2D14 : mnt6_ipc::MNT6_POLY_PHI8;
-        hdr.q_ell = 1000003ULL;
-        for (int i = 0; i < 36; ++i) hdr.V[i] = V[i];
-        std::vector<mnt6_ipc::CandRec> out_recs;
-        // Sample first <= 1024 bucket entries from dbkt for end-to-end IPC verification.
-        std::vector<u32> hc(nb);
-        CUDA_CHECK(cudaMemcpy(hc.data(), dbc, nb * sizeof(u32), cudaMemcpyDeviceToHost));
-        for (u32 b = 0; b < nb && out_recs.size() < 1024u; ++b) {
-            u32 cnt = std::min(hc[b], cap);
-            if (!cnt) continue;
-            u32 take = std::min<u32>(cnt, static_cast<u32>(1024u - out_recs.size()));
-            std::vector<u32> tmp(take);
-            CUDA_CHECK(cudaMemcpy(tmp.data(), dbkt + static_cast<size_t>(b) * cap, take * sizeof(u32), cudaMemcpyDeviceToHost));
-            for (u32 v : tmp) {
-                mnt6_ipc::CandRec cr{};
-                mnt6_ipc::decode_h32_ab(static_cast<u64>(v) & (TOT_H32 - 1ULL), V, cr.ab);
-                out_recs.push_back(cr);
-            }
-        }
-        mnt6_ipc::write_cand_file(dump_cands_path, hdr, out_recs);
-        std::printf("  [IPC] dumped %zu MNT6C159 candidates -> %s\n", out_recs.size(), dump_cands_path.c_str());
+        // MODE==1 (U32_32768) dbkt stores packed scatter entries (lg<<24)|(full&0xfffff),
+        // NOT 35-bit threshold-passing indices, and this benchmark harness uses a hardcoded
+        // test basis V rather than a live special-Q (q_ell, wq, rq). Refuse to emit garbage.
+        std::fprintf(stderr,
+                     "ERROR: --dump-cands (%s) is not yet wired to the u16 bucket pass + "
+                     "k_apply_u16_64k_smem_emit with a live special-Q lattice (q_ell, wq, rq).\n",
+                     dump_cands_path.c_str());
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+        cudaFree(dbb); cudaFree(dbm); cudaFree(dbl);
+        cudaFree(dV); cudaFree(df); cudaFree(dov); cudaFree(dsk); cudaFree(dsc);
+        cudaFree(dbkt); cudaFree(dbc);
+        return 2;
     }
 
     cudaEventDestroy(e0); cudaEventDestroy(e1);

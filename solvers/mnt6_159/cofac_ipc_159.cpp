@@ -12,6 +12,7 @@
 #include <gmp.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -188,14 +189,42 @@ static bool factor_smooth(const Mpz& n_in, const std::vector<uint32_t>& small_p,
 }
 
 static std::vector<uint32_t> build_small_primes(uint32_t lim) {
-    std::vector<uint8_t> comp(lim + 1u, 0u);
+    if (lim > 100000000u) throw std::invalid_argument("--td-lim exceeds 100000000");
+    std::vector<uint8_t> comp(static_cast<size_t>(lim) + 1u, 0u);
     std::vector<uint32_t> ps;
-    for (uint32_t i = 2u; i <= lim; ++i) {
-        if (comp[i]) continue;
-        ps.push_back(i);
-        if (uint64_t(i) * i <= lim) for (uint32_t q = i * i; q <= lim; q += i) comp[q] = 1u;
+    for (uint64_t i = 2u; i <= lim; ++i) {
+        if (comp[static_cast<size_t>(i)]) continue;
+        ps.push_back(static_cast<uint32_t>(i));
+        for (uint64_t q = i * i; q <= lim; q += i) comp[static_cast<size_t>(q)] = 1u;
     }
     return ps;
+}
+
+static uint64_t ab_gcd6(const int64_t ab[6]) {
+    uint64_t g = 0u;
+    for (int i = 0; i < 6; ++i) {
+        uint64_t v = (ab[i] < 0) ? (0ULL - static_cast<uint64_t>(ab[i])) : static_cast<uint64_t>(ab[i]);
+        while (v != 0u) { uint64_t t = g % v; g = v; v = t; }
+    }
+    return g;
+}
+
+static uint32_t parse_u32_strict(const char* s, const char* name) {
+    if (!s || !*s) {
+        throw std::invalid_argument(std::string("invalid unsigned integer for ") + name);
+    }
+    for (const char* p = s; *p; ++p) {
+        if (*p < '0' || *p > '9') {
+            throw std::invalid_argument(std::string("invalid unsigned integer for ") + name);
+        }
+    }
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long val = std::strtoull(s, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0' || val > 0xffffffffULL) {
+        throw std::invalid_argument(std::string("out-of-range unsigned integer for ") + name);
+    }
+    return static_cast<uint32_t>(val);
 }
 
 static int cmd_selftest() {
@@ -246,9 +275,13 @@ static int cmd_selftest() {
 
 static int cmd_run(const std::string& in_path, const std::string& out_path,
                    uint32_t lpb_g, uint32_t lpb_f, uint32_t td_lim) {
+    if (lpb_g < 1u || lpb_g > 62u || lpb_f < 1u || lpb_f > 62u) {
+        throw std::invalid_argument("--lpb-g and --lpb-f must be in [1, 62]");
+    }
     mnt6_ipc::CandHeader hdr{};
     std::vector<mnt6_ipc::CandRec> recs;
     mnt6_ipc::read_cand_file(in_path, hdr, recs);
+    if (hdr.q_ell == 1ULL) throw std::invalid_argument("invalid IPC q_ell == 1");
     auto ps = build_small_primes(td_lim);
     const uint64_t lim_g = 1ULL << lpb_g;
     const uint64_t lim_f = 1ULL << lpb_f;
@@ -258,8 +291,10 @@ static int cmd_run(const std::string& in_path, const std::string& out_path,
     Mpz ng, nf;
     std::vector<uint64_t> fg, ff;
     for (const auto& rec : recs) {
+        if (ab_gcd6(rec.ab) != 1ULL) continue;
         eval_norms(rec.ab, hdr.poly_id, ng, nf);
-        if (hdr.q_ell > 1 && !mpz_divisible_ui_p(ng.v, hdr.q_ell)) continue;
+        if (mpz_sgn(ng.v) == 0 || mpz_sgn(nf.v) == 0) continue;
+        if (hdr.q_ell >= 2ULL && !mpz_divisible_ui_p(ng.v, hdr.q_ell)) continue;
         ++q_ok;
         if (!factor_smooth(nf, ps, lim_f, ff)) continue;
         if (!factor_smooth(ng, ps, lim_g, fg)) continue;
@@ -271,6 +306,10 @@ static int cmd_run(const std::string& in_path, const std::string& out_path,
         out << std::dec << "\n";
         ++rels;
     }
+    out.flush();
+    if (!out) throw std::runtime_error("I/O error writing " + out_path);
+    out.close();
+    if (out.fail()) throw std::runtime_error("failed closing " + out_path);
     std::printf("[cofac_ipc_159] in=%zu q_ok=%llu rels=%llu -> %s\n",
                 recs.size(), static_cast<unsigned long long>(q_ok),
                 static_cast<unsigned long long>(rels), out_path.c_str());
@@ -289,9 +328,9 @@ int main(int argc, char** argv) {
                 std::string a = argv[i];
                 if (a == "--in" && i + 1 < argc) in_p = argv[++i];
                 else if (a == "--out" && i + 1 < argc) out_p = argv[++i];
-                else if (a == "--lpb-g" && i + 1 < argc) lpb_g = static_cast<uint32_t>(std::stoul(argv[++i]));
-                else if (a == "--lpb-f" && i + 1 < argc) lpb_f = static_cast<uint32_t>(std::stoul(argv[++i]));
-                else if (a == "--td-lim" && i + 1 < argc) td_lim = static_cast<uint32_t>(std::stoul(argv[++i]));
+                else if (a == "--lpb-g" && i + 1 < argc) lpb_g = parse_u32_strict(argv[++i], "--lpb-g");
+                else if (a == "--lpb-f" && i + 1 < argc) lpb_f = parse_u32_strict(argv[++i], "--lpb-f");
+                else if (a == "--td-lim" && i + 1 < argc) td_lim = parse_u32_strict(argv[++i], "--td-lim");
                 else throw std::invalid_argument("unknown arg: " + a);
             }
             if (in_p.empty() || out_p.empty()) {
