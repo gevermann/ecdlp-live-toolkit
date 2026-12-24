@@ -44,6 +44,12 @@ sieve6d_sq_159.o: sieve6d_sq_159.cu mnt6_159_sieve6d.h
 sieve6d_bucket_159.o: sieve6d_bucket_159.cu mnt6_159_bucket6d.h mnt6_159_sieve6d.h
 	$(NVCC) $(NVCCFLAGS) -c sieve6d_bucket_159.cu -o sieve6d_bucket_159.o
 
+sieve6d_h32_159: sieve6d_h32_159.cu
+	$(NVCC) $(NVCCFLAGS) -maxrregcount=72 sieve6d_h32_159.cu $(GMP_FLAGS) -o sieve6d_h32_159
+
+cofac128_159: cofac128_159.cu
+	$(NVCC) $(NVCCFLAGS) cofac128_159.cu -o cofac128_159
+
 cofac_bench_159: cofac_bench_159.cpp mnt6_159_sieve6d.h mnt6_159_bucket6d.h
 	$(CXX) $(CXXFLAGS) -pthread cofac_bench_159.cpp $(GMP_FLAGS) -o cofac_bench_159
 
@@ -52,7 +58,7 @@ cofac_bench_159_gpu: cofac_bench_159.cpp sieve6d_sq_159.o sieve6d_bucket_159.o m
 
 cofac: cofac_bench_159
 cofac-gpu: cofac_bench_159_gpu
-gpu: sieve6d_sq_159.o sieve6d_bucket_159.o
+gpu: sieve6d_sq_159.o sieve6d_bucket_159.o sieve6d_h32_159 cofac128_159
 
 test: test_sieve6d_159 test_bucket6d_159
 	./test_sieve6d_159
@@ -60,4 +66,4 @@ test: test_sieve6d_159 test_bucket6d_159
 	python3 mnt6_159_algebra.py
 
 clean:
-	rm -f test_sieve6d_159 test_bucket6d_159 sieve6d_sq_159.o sieve6d_bucket_159.o cofac_bench_159 cofac_bench_159_gpu
+	rm -f test_sieve6d_159 test_bucket6d_159 sieve6d_sq_159.o sieve6d_bucket_159.o sieve6d_h32_159 cofac128_159 cofac_bench_159 cofac_bench_159_gpu
