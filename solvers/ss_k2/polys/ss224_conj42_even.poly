@@ -1,13 +1,13 @@
-# CADO-NFS / cp3_240 Even(4,2) Conjugation polynomial pair for ss-224
+# CADO-NFS / cp3_240 Even(4,2) Conjugation polynomial pair for ss-224 (2-clean, x^{N^2}==x)
 # x -> -x (cp3_240 --galois autom2-neg / CADO-NFS -galois autom2.2), sqside=0 (Y=g heavy side)
-# imag=True (unit_rank_g=0), Res/p=2, al0=+0.43, al1=-1.51
+# imag=False (unit_rank_g=1), Res/p=1, al0=-0.50, al1=-0.35, skip_side1=none (c4, c2, c0 all odd)
 n: 19119681041361698801740965587290703333300369960999670302176900655131
-skew: 1.7320
-c0: 12
+skew: 2.7325
+c0: 19
 c1: 0
-c2: 3
+c2: -3
 c3: 0
-c4: 2
-Y0: 4048146425647069927839905054984189
+c4: 7
+Y0: -1659936147858774950996589573602072
 Y1: 0
-Y2: 1349475345874005310075645245975876
+Y2: 222313796311909785130026533888793
