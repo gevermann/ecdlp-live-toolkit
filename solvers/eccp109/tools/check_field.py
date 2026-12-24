@@ -202,7 +202,7 @@ def main():
                     delta_seen = False
                     section = "curve " + name
                     glv, glv_seen, canonx_seen, last_rot = None, False, 0, None
-                    if not (p & 1) or p >= (1 << 110) or n >= (1 << 111):
+                    if not (p & 1) or p >= (1 << 113) or n >= (1 << 113):
                         bad(lineno, line, "parameter size")
                     if not cur.on(cur.G):
                         bad(lineno, line, "G not on curve")

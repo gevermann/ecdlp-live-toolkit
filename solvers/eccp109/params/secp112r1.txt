@@ -1,0 +1,8 @@
+# Certicom secp112r1 (ecdlp.live secp112r1): y^2 = x^3 + a x + b over F_p, prime order n, h = 1
+name=secp112r1
+p=db7c2abf62e35e668076bead208b
+a=db7c2abf62e35e668076bead2088
+b=659ef8ba043916eede8911702b22
+n=db7c2abf62e35e7628dfac6561c5
+gx=09487239995a5ee76b55f9c2f098
+gy=a89ce5af8724c0a23e0e0ff77500
