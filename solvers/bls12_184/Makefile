@@ -12,7 +12,7 @@ CXXFLAGS ?= -O3 -std=c++20 -Wall -Wextra -Werror -pthread
 
 NVCC ?= nvcc
 SM ?= 120
-TARGETS := test_phase1 test_phase2 test_phase3_dlp test_phase4_bucket ntt_bench
+TARGETS := test_phase1 test_phase2 test_phase3_dlp test_phase4_bucket ntt_bench bls12_184_cc
 BUILD_FLAGS := CXX=$(CXX) CXXFLAGS=$(CXXFLAGS) ARCHFLAGS=$(ARCHFLAGS)
 
 .PHONY: all test cc-gpu clean FORCE
@@ -37,6 +37,9 @@ test_phase4_bucket: test_phase4_bucket.cpp fp184.hpp ntt62.hpp bucket_sort.hpp .
 ntt_bench: ntt_bench.cpp ntt62.hpp .build_flags
 	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -o $@ ntt_bench.cpp
 
+bls12_184_cc: bls12_184_cc.cpp bls12_184_cc.hpp bls12_184_cc_primes.hpp fp184.hpp pairing184.hpp ../bn128_cc/bn128_cc_ntt.hpp .build_flags
+	$(CXX) $(CXXFLAGS) $(ARCHFLAGS) -I../bn128_cc -o $@ bls12_184_cc.cpp
+
 cc-gpu: bls12_184_cc_gpu
 bls12_184_cc_gpu: bls12_184_cc_gpu.cu ../bn128_cc/bn128_cc_gpu.cu
 	$(NVCC) -O3 -std=c++17 -arch=sm_$(SM) -Xcompiler "-Wall -Wextra" bls12_184_cc_gpu.cu -o $@
@@ -48,6 +51,7 @@ test: all
 	./test_phase4_bucket
 	./ntt_bench --suite smoke --verify
 	./ntt_bench --suite epyc --dry-run
+	./bls12_184_cc selftest
 
 clean:
 	rm -f $(TARGETS) bls12_184_cc_gpu .build_flags
