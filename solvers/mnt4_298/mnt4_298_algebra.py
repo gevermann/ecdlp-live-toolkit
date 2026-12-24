@@ -245,8 +245,8 @@ def bench():
             continue
         mg, mf, tot = sample_norms(d=d, H=32, trials=500)
         print(f"  {d:<10d} {math.log2(d):5.1f}     {mg:5.1f}b    {mf:5.1f}b    {tot:5.1f}b")
-    print("  Note: x = 2^17 * 3 * 7^2 * 43 * p_117, so d = 828,506,112 cuts med Ng from 325b -> 265.9b")
-    print("        while keeping med Nf ~167b (with C_2 Z->-Z and C_4 Frobenius in F_{p^4}).")
+    print("  Note: x = 2^17 * 3 * 7^2 * 43 * p_117; d=828,506,112 cuts Ng 325.2b->265.9b (+110b on Nf),")
+    print("        but Dickman joint rho(u_g)*rho(u_f) at B=(34,33) favors d=1 (-8.91 vs -9.51).")
 
 
 def main():

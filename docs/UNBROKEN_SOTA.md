@@ -25,12 +25,42 @@ The 24 unbroken curves split cleanly into **12 stepping-stone curves** (`belowPr
 
 ### Notable Algorithmic Findings from This Audit
 - **`bls12-256`:** `r - 1 = 2^4 · 3^3 · 9001 · 208111 · 4937791 · 16913489 · 8220868982407^2` gives an exact `L=1` cyclic-correlation subgroup `d = 2^57.623` (`1.34× r^(1/3)`), cutting operation count **`~2^27×`** vs `G_1` GLV-6 rho (`2^57.6` vs `2^84.8`), though storage is `~1.39 EB/prime` (`~16.65 EB/tile`) without a new memory-reduced variant.
-- **`mnt4-298`:** `x = 2^17 · 3 · 7^2 · 43 · p_117` allows shifting `29.6` bits directly off `g(Z)` onto `f(Z)` over `K_2 = Q[s]/(s^2 - 17)` (`d = 828,506,112`: median `Ng = 265.9b`, `Nf = 166.2b`, vs `325.2b / 56.1b` at `d = 1`).
+- **`mnt4-298`:** `x = 2^17 · 3 · 7^2 · 43 · p_117` allows shifting `29.6` bits directly off `g(Z)` onto `f(Z)` over `K_2 = Q[s]/(s^2 - 17)` (`d = 828,506,112`: median `Ng = 265.9b`, `Nf = 166.2b`, vs `325.2b / 56.1b` at `d = 1`), though joint Dickman `ρ(u_g)·ρ(u_f)` at `B=(34,33)` still favors `d=1` (`10^-8.91` vs `10^-9.51`, `4×` higher yield).
 - **`bn-160`:** Factoring `r - 1 = 2^2 · 3 · 12,132,793 · 164,442,871,007 · 448,873,741,399 · 135,993,458,106,516,349` confirms no smooth divisor near `r^(1/3) = 2^53.3`, so `G_1` GLV-6 rho (`~2^79–2^80`) remains SOTA.
 
 ---
 
-## 2. Production-Line Canaries (`12` curves, `belowProductionLine: true`)
+## 2. Live RTX 5090 (`sm_120`, 600 W) Benchmarks & Tight Cost/Time Estimates
+
+All rates below were measured live on a **single 600 W RTX 5090** (`Vast.ai`, CUDA 12.8, driver `580.178.04`, **South Korea `$0.463/hr` incl. disk**; upper range uses `$0.55/hr` verified rate). Instance `67817828` was destroyed after benchmarking (`~$0.14` total spent).
+
+### Prime & `G_1` Stepping Stones (`prime_mid_rho`, BEEA + Hillis-Steele `coop32 W=4`, `0/16384` mismatches, `3/3` EC parity)
+
+| Curve | Sym | Measured Rate (Before → After) | `E[steps]` | 1× 5090 GPU-h | Est. Cost (`$0.463–$0.55/hr`) |
+|---|---:|---|---:|---:|---:|
+| **`curve125`** | `k=2` | `1.24 →` **`8.82 Gs/s`** (`7.14×`) | `2^61.37` | `93,757 h` | `$43.4k – $51.6k` *(~$14k at `27 Gs/s` ceiling)* |
+| **`eccp-131`** | `k=2` | `0.98 →` **`4.48 Gs/s`** (`4.59×`) | `2^64.96` | `2.23M h` | `$1.03M – $1.23M` |
+| **`secp144k1`** | `k=6` | `1.18 →` **`5.99 Gs/s`** (`5.07×`) | `2^71.08` | `115.4M h` | `$53.4M – $63.4M` |
+| **`bn-160`** (`G_1`) | `k=6` | `0.94 →` **`3.72 Gs/s`** (`3.96×`) | `2^79.08` | `47.5B h` | `$22.0B – $26.2B` |
+| **`p160`** | `k=2` | `1.12 →` **`4.98 Gs/s`** (`4.44×`) | `2^79.87` | `61.5B h` | `$28.5B – $33.8B` |
+| **`bls12-256`** (`G_1`) | `k=6` | `~2.23 Gs/s` *(proxy, `0.6×` `bn160`)* | `2^84.88` | `4.43T h` | `$2.05T – $2.44T` *(CC: `2^57.6` ops, `16.65 EB/tile`)* |
+| **`p192`** | `k=2` | `1.08 →` **`4.52 Gs/s`** (`4.17×`) | `2^95.87` | `4.45P h` | `$2.06P – $2.45P` |
+
+*(Prime `E[steps] = sqrt(pi · n / (2 · k)) · 1.03` accounts for `r=64` walk + DP tail overhead.)*
+
+### Pairing / NFS Stepping Stones (Live RTX 5090 Kernel Measurements)
+
+| Curve | Live Measured Throughput (`sm_120`) | Total 1× 5090 GPU-h | Est. Cost (`$0.463–$0.55/hr`) | Tight Notes |
+|---|---|---:|---:|---|
+| **`ss-384`** *(cheapest remaining!)* | `las_gpu` `I=16`: **`9.39 Bpts/s`, `66.15 rel/sq`, `515.9 rel/s`** (`0.00194 s/rel`); `bwc_u384`: **`39.28 eff-Gnz/s`** | **`1,026 – 1,452 h` rem.** *(+`156 h` in Ckpt A)* | **`$475 – $799` rem.** | Sieve: `726–864 h` rem. (`$336–$475`); LA (`33,31`, `N_m=10–14M`): `300–588 h` (`$139–$323`). |
+| **`mnt6-159`** *(lowest unbroken eff=58!)* | `sieve6d_h32_159`: **`25.42 Bp/s`** scatter (`233.6 ms` LLL, `ov=0`); `cofac128`: **`6.45M/s`** `125b_3x34+23`, `2.13B/s` `td64`; `bwc_phi6_slab_192`: **`50.86 Gnz/s`** (`n=12M`) | **`4,278 – 4,473 h`** | **`$1,981 – $2,460`** *(`$471–$671` only at `$0.11–$0.15/hr` bulk)* | Full pipeline budget (`Mp2d14, H=32, (34,33)`); remaining code task: candidate-buffer IPC. |
+| **`mnt4-298`** *(model-calibrated)* | Dickman `10^-8.91` (`d=1`) vs `mnt6-159` `10^-6.56` (`224×` harder/pt, `~2×` faster 4D) | **`~50k – 150k h`** *(larger `B=36–38`)* | **`~$23k – $83k`** | `~480k–1.0M h` at `B=(34,33)`; requires optimal `B` + 4D GPU sieve. |
+| **`ss-512-trapdoor`** | `las_gpu` `I=17` (`37/35, mfb0=127`): **`62` rels, `0.45 rel/sq`, `0.930 s/rel`**, `11.83 Bp/s` (`I=16`: `80` rels, `1.411 s/rel`) | **`388k – 775k h`** *(sieve only, `1.5–3.0B` rels)* | **`$179k – $426k`** | 2-core cliff uncalibrated; `I=18` could cut sieve cost further at higher RAM/LA. |
+| **`ss-512`** | `las_gpu` `I=17` (`37/35, mfb0=127`): **`41` rels, `0.30 rel/sq`, `1.460 s/rel`**, `11.73 Bp/s` (`I=16 --verify`: `1.767 s/rel`) | **`608k – 1.22M h`** *(sieve only, `1.5–3.0B` rels)* | **`$282k – $669k`** | 2-core cliff uncalibrated; `+LA` adds `~10–30%`. |
+
+---
+
+## 3. Production-Line Canaries (`12` curves, `belowProductionLine: true`)
 
 All twelve are cryptographically secure against current public algorithms and hardware; listed here solely for completeness of SOTA classification:
 
