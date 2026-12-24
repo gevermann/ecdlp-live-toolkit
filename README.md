@@ -60,15 +60,19 @@ ecdlp-live-toolkit/
 │   ├── pre96/               # pre96.cu + hosttest96.c (ecdlp-96)
 │   ├── bn96/                # 6-fold GLV CUDA walker, dpserver, and midnight submitter (fork of eccp109/)
 │   ├── eccp109/             # 109-bit CUDA walker, dpserver, and 1 GiB Blocked Bloom Filter (incl. secp112r1 host params)
+│   ├── prime_mid/           # Unified 3x64b Crandall/Solinas/Mont192 + GLV-6 core (curve125, eccp-131, secp144k1, p160, bn-160, p192)
 │   ├── mnt4_126/            # Clean-room MIT Phase-B STNFS descent solver (8D LLL + GMP Bernstein + 4D sieve)
+│   ├── mnt4_298/            # STNFS K_2(disc=17) algebraic core & balanced divisor norm sampler for mnt4-298
 │   ├── mnt6_124/            # Clean-room MIT Phase-B SexTNFS descent solver (CUDA 6D special-Q + GMP)
-│   ├── mnt6_159/            # Algebraic core & 6D norm sampler for mnt6-159 (K_{3,7} + pure Phi_8 Z^4 + 1)
+│   ├── mnt6_159/            # Algebraic core, H=32 3-tier sieve, cofac128, Z[omega_6] merger & pipeline driver (Mp2d14)
 │   ├── ss_k2/               # Unified Even(4,2) Conjugation NFS toolkit for ss-128/192/224/256/320 (4D LLL + descent)
 │   ├── ss_128/              # Supersingular k=2 (128-bit) Tate-pairing + T_2(F_p) 2D Lagrange-Gauss lift solver
-│   ├── ss384/               # Exact LLL Joux-Lercier / TowerJL polynomial selector for ss-384 (CADO-NFS poly export)
+│   ├── ss384/               # Exact LLL Even(4,2) selector, C_2+sub-LPB+.rels.gz filter & U384 LA driver for ss-384
+│   ├── ss512/               # 2-clean Even(4,2) polyselect & 3-SM rank-3 verifier for ss-512 / ss-512-trapdoor
 │   ├── char3/               # Characteristic-3 (char3-97, char3-163) QPA + Block Wiedemann solvers
 │   ├── bwc_gfr/             # Clean-room GPU/CPU Block Wiedemann linear algebra over GF(r)
 │   ├── bls12_184/           # C++20 orbit-batch + 4-step 62-bit NTT solver
+│   ├── bls12_256/           # Cyclic-correlation L=1 parameter verifier & planner (d=2^57.623) + G_1 GLV-6
 │   ├── bn128/               # Earlier rational-series orbit-batch bn-128 solver
 │   ├── bn128_cc/            # Clean-room MIT cyclic-correlation bn-128 solver (AVX-512 IFMA52, CUDA 5x62b, streaming)
 │   ├── cp3_240/             # Reusable 2D Conjugation NFS CPU/CUDA siever & Colab/HF runner
@@ -202,6 +206,7 @@ python3 runner/daily.py --curves ecdlp-80
 ## Documentation
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — The low-latency submission pipeline, Blackwell `sm_120` CUDA optimizations, product-tree `block_inv80` with Kaliski inversion, 12-byte sidecar design, walker geometry, and the 1 GiB blocked Bloom filter for `eccp-109`.
 - **[docs/TABLES.md](docs/TABLES.md)** — Exact commands to build, merge, and verify precomputed tables for every curve.
+- **[docs/UNBROKEN_SOTA.md](docs/UNBROKEN_SOTA.md)** — Complete SOTA audit & toolkit matrix for all 24 unbroken `ecdlp.live` curves.
 - **[CREDITS.md](CREDITS.md)** — Acknowledgments and upstream references (including Juho Hanhimäki's MIT cyclic-correlation framework implemented in `solvers/bn128_cc/`).
 - **[LICENSE](LICENSE)** — MIT License.
 

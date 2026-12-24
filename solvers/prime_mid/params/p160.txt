@@ -1,0 +1,11 @@
+# P-160 (secp160r1 / SEC 2 160-bit, p = 2^160 - 2^31 - 1, a = -3)
+name=p160
+mode=solinas160
+p=0xffffffffffffffffffffffffffffffff7fffffff
+a=0xffffffffffffffffffffffffffffffff7ffffffc
+b=0x1c97befc54bd7a8b65acf89f81d4d4adc565fa45
+n=0x0100000000000000000001f4c8f927aed3ca752257
+h=1
+gx=0x4a96b5688ef573284664698968c38bb913cbfc82
+gy=0x23a628553168947d59dcc912042351377ac5fb32
+glv=0

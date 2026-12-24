@@ -4,10 +4,12 @@
 //
 // Matches solvers/ss384/filter_ss384.py bit-for-bit on C_2 folding, odd SMs, purge, merge,
 // safe square trimming, and .mat / .sm output formats, with multi-threaded GMP SM computation.
-// Note: reads uncompressed .rels files (use filter_ss384.py or gunzip for .rels.gz shards).
+// Note: transparently reads both plain .rels and gzip-compressed .rels.gz shards (via gzip -dc).
 //
 // Build: make -C solvers/ss384
 #include <gmp.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -424,9 +426,123 @@ static int cmd_selftest() {
     try { SmVec bad; compute_sm_odd(ctx, 0, 0, bad, sc); } catch (const std::exception&) { threw = true; }
     check(threw, "non-invertible (0,0)");
 
-    printf("[PASS] filter_ss384.cpp selftest: C_2 signed folding & bit-for-bit 3-odd-SM parity with Python!\n");
+    // 4. Optional sub-LPB filter predicate helper
+    auto passes_lpb_cut = [](const std::vector<uint64_t>& p0, const std::vector<uint64_t>& p1,
+                             uint64_t lim0, uint64_t lim1) -> bool {
+        if (lim0 > 0ULL) for (uint64_t p : p0) if (p > lim0) return false;
+        if (lim1 > 0ULL) for (uint64_t p : p1) if (p > lim1) return false;
+        return true;
+    };
+    check(passes_lpb_cut({2, 100}, {50}, 128, 64), "sub-LPB keep");
+    check(!passes_lpb_cut({2, 129}, {50}, 128, 64), "sub-LPB drop s0");
+    check(!passes_lpb_cut({2, 100}, {65}, 128, 64), "sub-LPB drop s1");
+
+    printf("[PASS] filter_ss384.cpp selftest: C_2 signed folding, sub-LPB predicate & bit-for-bit 3-odd-SM parity with Python!\n");
     return 0;
 }
+
+// Shell-free line reader supporting plain text files and .gz shards (via fork/execvp gzip -dc).
+class ShardLineReader {
+    std::ifstream ifs_;
+    FILE* gfp_ = nullptr;
+    pid_t pid_ = -1;
+    std::string path_;
+    bool is_gz_ = false;
+    std::vector<char> buf_;
+
+public:
+    explicit ShardLineReader(const std::string& path) : path_(path) {
+        is_gz_ = path.size() >= 3 && path.compare(path.size() - 3, 3, ".gz") == 0;
+        if (!is_gz_) {
+            ifs_.open(path);
+            if (!ifs_) throw std::runtime_error("cannot open input: " + path);
+            return;
+        }
+        int fds[2];
+        if (::pipe(fds) != 0) throw std::runtime_error("pipe() failed for " + path);
+        pid_t pid = ::fork();
+        if (pid < 0) {
+            ::close(fds[0]);
+            ::close(fds[1]);
+            throw std::runtime_error("fork() failed for " + path);
+        }
+        if (pid == 0) {
+            ::close(fds[0]);
+            if (::dup2(fds[1], STDOUT_FILENO) < 0) _exit(127);
+            ::close(fds[1]);
+            char* const args[] = {const_cast<char*>("gzip"), const_cast<char*>("-dc"),
+                                  const_cast<char*>(path_.c_str()), nullptr};
+            ::execvp("gzip", args);
+            _exit(127);
+        }
+        ::close(fds[1]);
+        pid_ = pid;
+        gfp_ = ::fdopen(fds[0], "r");
+        if (!gfp_) {
+            ::close(fds[0]);
+            int st = 0;
+            ::waitpid(pid_, &st, 0);
+            pid_ = -1;
+            throw std::runtime_error("fdopen() failed for " + path);
+        }
+        buf_.resize(4096);
+    }
+
+    ShardLineReader(const ShardLineReader&) = delete;
+    ShardLineReader& operator=(const ShardLineReader&) = delete;
+
+    ~ShardLineReader() {
+        if (gfp_) {
+            std::fclose(gfp_);
+            gfp_ = nullptr;
+        }
+        if (pid_ > 0) {
+            int st = 0;
+            ::waitpid(pid_, &st, 0);
+            pid_ = -1;
+        }
+    }
+
+    bool getline(std::string& out) {
+        if (!is_gz_) return static_cast<bool>(std::getline(ifs_, out));
+        out.clear();
+        for (;;) {
+            if (!std::fgets(buf_.data(), static_cast<int>(buf_.size()), gfp_)) {
+                return !out.empty();
+            }
+            size_t len = std::strlen(buf_.data());
+            out.append(buf_.data(), len);
+            if (!out.empty() && out.back() == '\n') {
+                out.pop_back();
+                return true;
+            }
+        }
+    }
+
+    void finish() {
+        if (!is_gz_) {
+            if (ifs_.bad()) throw std::runtime_error("I/O error reading input: " + path_);
+            ifs_.close();
+            return;
+        }
+        if (gfp_) {
+            const bool err = std::ferror(gfp_) != 0;
+            std::fclose(gfp_);
+            gfp_ = nullptr;
+            if (err) throw std::runtime_error("I/O error reading gzip stream: " + path_);
+        }
+        if (pid_ > 0) {
+            int st = 0;
+            while (::waitpid(pid_, &st, 0) < 0) {
+                if (errno != EINTR) throw std::runtime_error("waitpid() failed for " + path_);
+            }
+            pid_ = -1;
+            if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+                throw std::runtime_error("gzip -dc failed on " + path_);
+            }
+        }
+    }
+};
 
 static int cmd_build(int argc, char** argv) {
     std::vector<std::string> inputs;
@@ -434,6 +550,8 @@ static int cmd_build(int argc, char** argv) {
     bool has_col_map_out = false;
     size_t max_rels = 0;
     size_t max_weight = 80;
+    size_t lpb0_cut = 0;
+    size_t lpb1_cut = 0;
     bool do_merge = true;
     bool do_markowitz = false;
     bool has_max_deg = false;
@@ -490,6 +608,14 @@ static int cmd_build(int argc, char** argv) {
         }
         else if (a == "--max-rels") max_rels = parse_size_strict(need("--max-rels"), "--max-rels");
         else if (a == "--max-weight") max_weight = parse_size_strict(need("--max-weight"), "--max-weight");
+        else if (a == "--lpb0-cut") {
+            lpb0_cut = parse_size_strict(need("--lpb0-cut"), "--lpb0-cut");
+            if (lpb0_cut > 62) throw std::invalid_argument("--lpb0-cut must be in 0..62");
+        }
+        else if (a == "--lpb1-cut") {
+            lpb1_cut = parse_size_strict(need("--lpb1-cut"), "--lpb1-cut");
+            if (lpb1_cut > 62) throw std::invalid_argument("--lpb1-cut must be in 0..62");
+        }
         else if (a == "--markowitz") do_markowitz = true;
         else if (a == "--max-deg") {
             max_deg = parse_size_strict(need("--max-deg"), "--max-deg");
@@ -511,7 +637,7 @@ static int cmd_build(int argc, char** argv) {
         else { fprintf(stderr, "Unknown arg: %s\n", a.c_str()); return 2; }
     }
     if (inputs.empty() || mat_out.empty() || sm_out.empty() || threads <= 0) {
-        fprintf(stderr, "Usage: %s build <rels...> --mat-out <m> --sm-out <s> [--col-map-out <c>] [--max-rels N] [--max-weight W] [--markowitz] [--max-deg D] [--cull-frac F] [--threads T] [--no-merge] [--no-trim]\n", argv[0]);
+        fprintf(stderr, "Usage: %s build <rels[.gz]...> --mat-out <m> --sm-out <s> [--col-map-out <c>] [--max-rels N] [--max-weight W] [--lpb0-cut B0] [--lpb1-cut B1] [--markowitz] [--max-deg D] [--cull-frac F] [--threads T] [--no-merge] [--no-trim]\n", argv[0]);
         return 2;
     }
     if ((has_max_deg || has_cull_frac) && (!do_markowitz || !do_merge || max_weight == 0)) {
@@ -527,17 +653,25 @@ static int cmd_build(int argc, char** argv) {
     std::vector<SparseEntry> entries;
     row_ptr.push_back(0ULL);
     std::vector<uint64_t> p0, p1;
-    uint64_t raw_cnt = 0, dup_cnt = 0;
+    const uint64_t lim0 = (lpb0_cut > 0) ? (1ULL << lpb0_cut) : 0ULL;
+    const uint64_t lim1 = (lpb1_cut > 0) ? (1ULL << lpb1_cut) : 0ULL;
+    uint64_t raw_cnt = 0, dup_cnt = 0, lpb_drop_cnt = 0;
     const bool keep_col_keys = has_col_map_out;
 
     std::string line;
     for (const auto& path : inputs) {
-        std::ifstream in(path);
-        if (!in) throw std::runtime_error("cannot open input: " + path);
-        while (std::getline(in, line)) {
+        ShardLineReader reader(path);
+        bool hit_cap = false;
+        while (reader.getline(line)) {
             int64_t a = 0, b = 0;
             if (!parse_rel_line(line, a, b, p0, p1)) continue;
             ++raw_cnt;
+            if (lim0 > 0ULL || lim1 > 0ULL) {
+                bool ok = true;
+                if (lim0 > 0ULL) for (uint64_t p : p0) if (p > lim0) { ok = false; break; }
+                if (ok && lim1 > 0ULL) for (uint64_t p : p1) if (p > lim1) { ok = false; break; }
+                if (!ok) { ++lpb_drop_cnt; continue; }
+            }
             PairKey pk{abs_i64(a), abs_i64(b)};
             if (!seen_ab.insert(pk).second) { ++dup_cnt; continue; }
             auto folded = fold_relation_c2_signed(a, b, p0, p1);
@@ -559,10 +693,10 @@ static int cmd_build(int argc, char** argv) {
             rel_a.push_back(a);
             rel_b.push_back(b);
             row_ptr.push_back(static_cast<uint64_t>(entries.size()));
-            if (max_rels > 0 && rel_a.size() >= max_rels) break;
+            if (max_rels > 0 && rel_a.size() >= max_rels) { hit_cap = true; break; }
         }
-        if (in.bad()) throw std::runtime_error("I/O error reading input: " + path);
-        if (max_rels > 0 && rel_a.size() >= max_rels) break;
+        if (!hit_cap) reader.finish();
+        if (hit_cap) break;
     }
     const uint32_t max_col = static_cast<uint32_t>(col_id.size());
     seen_ab.clear();
@@ -629,9 +763,9 @@ static int cmd_build(int argc, char** argv) {
     std::vector<int64_t>().swap(rel_a);
     std::vector<int64_t>().swap(rel_b);
     std::vector<uint8_t>().swap(alive);
-    printf("[filter_ss384.cpp] raw=%llu dups=%llu uniq=%zu after_purge=%zu\n",
-           static_cast<unsigned long long>(raw_cnt), static_cast<unsigned long long>(dup_cnt),
-           n_rels, srows.size());
+    printf("[filter_ss384.cpp] raw=%llu lpb_drop=%llu dups=%llu uniq=%zu after_purge=%zu\n",
+           static_cast<unsigned long long>(raw_cnt), static_cast<unsigned long long>(lpb_drop_cnt),
+           static_cast<unsigned long long>(dup_cnt), n_rels, srows.size());
     if (srows.empty()) throw std::runtime_error("no relations survived singleton purge");
 
     // 3. Multi-threaded GMP odd Schirokauer maps (3 cols) on surviving rows only
