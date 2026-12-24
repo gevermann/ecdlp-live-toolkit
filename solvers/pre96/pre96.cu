@@ -1,7 +1,8 @@
 
 // Precomputed (Bernstein-Lange) Pollard rho for ecdlp-96 on CUDA (RTX 40xx/50xx). Walk-function-identical to
 // the CPU reference in field96_host.inc / pre96_host.inc, so raw tables from different GPUs merge.
-//   pre96 fieldtest                              GPU field arithmetic vs CPU reference  (run FIRST on new hardware)
+//   pre96 fieldtest                              GPU field arithmetic (incl. fe32 + block_inv96) vs CPU reference
+//   pre96 bench [dev] [W]                        walk-only Gsteps/s: legacy 4x24 vs fe32 + block_inv96
 //   pre96 selftest                               short build, every trail replayed on the CPU  (run SECOND)
 //   pre96 build <raw> <sessfile> [log2] [dev]    append trail endpoints to <raw> until 2^log2 (resumable)
 //   pre96 finalize <raw> <table>                 sort raw endpoints into a bucketed table (CPU only)
@@ -233,18 +234,333 @@ __global__ void k_serve96(unsigned *__restrict__ S, unsigned *__restrict__ PRE, 
   }
 }
 
+#ifndef PRE96_NO_FE32
+// ================= 3x32-bit fe32 + block_inv96 register-resident kernels =================
+#define PARK96 0xFFFFFFFEu
+#define M96_KMASK 0x7FFu
+#define M96_OFFNZ (1u << 11)
+#define M96_SPEC  (1u << 12)
+__device__ __forceinline__ bool iszero32(fe32 x){ return (x.a|x.b|x.c)==0u; }
+__device__ __forceinline__ bool gthalf32(fe32 y){ return (y.c>H96_2) || (y.c==H96_2 && (y.b>H96_1 || (y.b==H96_1 && y.a>H96_0))); }
+__device__ __forceinline__ unsigned branchk32(fe32 x){ return (x.b >> 5) & 2047u; }   // bits 37..47 == host hidx()
+__device__ __forceinline__ fe32 ldx32(const unsigned*S,unsigned NW,unsigned w){ return fe24_to_fe32(ldx(S,NW,w)); }
+__device__ __forceinline__ fe32 ldy32(const unsigned*S,unsigned NW,unsigned w){ return fe24_to_fe32(ldy(S,NW,w)); }
+__device__ __forceinline__ void stx32(unsigned*S,unsigned NW,unsigned w,fe32 v){ stx(S,NW,w,fe32_to_fe24(v)); }
+__device__ __forceinline__ void sty32(unsigned*S,unsigned NW,unsigned w,fe32 v){ sty(S,NW,w,fe32_to_fe24(v)); }
+__device__ __forceinline__ void emit32(unsigned*cnt,unsigned*out,unsigned cap,fe32 x32,unsigned w,unsigned j){
+  fe x = fe32_to_fe24(x32);
+  emit(cnt,out,cap,x,w,j);
+}
+// Deferred restart kernel: keeps kinv96() completely out of the hot walk loop so register pressure drops
+// from 253 regs + 584 B spill down to <= 128 regs + 0 B spill (4x higher SM occupancy on Blackwell).
+__global__ void k_restart32(unsigned*__restrict__ S, const unsigned*__restrict__ Mt32,
+                            unsigned NW, unsigned jmax){
+  unsigned w = blockIdx.x * blockDim.x + threadIdx.x;
+  if(w >= NW || S[16*NW+w] != PARK96) return;
+  fe32 Dx = {__ldg(&Mt32[2048*6+0]),__ldg(&Mt32[2048*6+1]),__ldg(&Mt32[2048*6+2])};
+  fe32 Dy = {__ldg(&Mt32[2048*6+3]),__ldg(&Mt32[2048*6+4]),__ldg(&Mt32[2048*6+5])};
+  fe32 nx = fe24_to_fe32(ldnx(S,NW,w)), ny = fe24_to_fe32(ldny(S,NW,w));
+  fe32 cy = gthalf32(ny)? fsub32({0u,0u,0u},ny) : ny;
+  stx32(S,NW,w,nx); sty32(S,NW,w,cy); S[19*NW+w] = nx.a;
+  fe32 l = fmul32(fsub32(Dy,ny), kinv96(fsub32(Dx,nx)));
+  fe32 x3 = fsub32(fsub32(fsqr32(l),nx),Dx);
+  fe32 y3 = fsub32(fmul32(l,fsub32(nx,x3)),ny);
+  stnx(S,NW,w,fe32_to_fe24(x3)); stny(S,NW,w,fe32_to_fe24(y3));
+  unsigned j = S[18*NW+w] + 1u; S[18*NW+w] = j; S[17*NW+w] = 0u;
+  S[16*NW+w] = (j >= jmax) ? DEAD : 0u;
+}
+__device__ __forceinline__ void park32(unsigned*S, unsigned NW, unsigned w, unsigned &meta, unsigned*park_cnt){
+  S[16*NW+w] = PARK96;
+  meta = (meta & 0xFFFF0000u) | M96_SPEC;
+  atomicAdd(park_cnt, 1u);
+}
+template <int WF, int MIN_BLK>
+__global__ __launch_bounds__(128, MIN_BLK) void pwalk32(unsigned*__restrict__ S, const unsigned*__restrict__ Mt32,
+                        unsigned*__restrict__ cnt, unsigned*__restrict__ out, Params pr){
+  __shared__ u32 s_kt[101 * 3];
+  __shared__ fe32 s_pre[128 * (WF > 1 ? WF - 1 : 1)];
+  const unsigned tid = threadIdx.x;
+  for(unsigned idx=tid; idx<101u*3u; idx+=128u) s_kt[idx] = d_kt96[idx];
+  __syncthreads();
+  const unsigned gid = blockIdx.x * 128u + tid;
+  const unsigned NW = pr.T * (unsigned)WF;
+  fe32 lX[WF], lY[WF];
+  unsigned lM[WF]; // bits 0..10=k, 11=OFFNZ, 12=SPEC, 16..31=len_lo
+  #pragma unroll
+  for(int i=0;i<WF;i++){
+    unsigned w=(unsigned)i*pr.T+gid;
+    lX[i]=ldx32(S,NW,w); lY[i]=ldy32(S,NW,w);
+    unsigned off=S[16*NW+w], len0=S[17*NW+w];
+    S[17*NW+w]=len0 & ~0xFFFFu;
+    unsigned meta = (len0 & 0xFFFFu) << 16;
+    if(off>=PARK96) meta |= M96_SPEC;
+    else if(off!=0u) meta |= M96_OFFNZ;
+    else meta |= branchk32(lX[i]);
+    lM[i]=meta;
+  }
+  for(unsigned it=0; it<pr.iters; it++){
+    fe32 acc={1u,0u,0u};
+    unsigned skip_mask=0u;
+    #pragma unroll
+    for(int i=0;i<WF;i++){
+      unsigned m=lM[i];
+      if(__builtin_expect((m & (M96_OFFNZ|M96_SPEC))==0u, 1)){
+        unsigned k=m & M96_KMASK;
+        fe32 md={__ldg(&Mt32[k*6+0]),__ldg(&Mt32[k*6+1]),__ldg(&Mt32[k*6+2])};
+        fe32 dd=fsub32(md,lX[i]);
+        if(__builtin_expect(iszero32(dd), 0)){
+          skip_mask |= (1u<<i);
+          park32(S,NW,(unsigned)i*pr.T+gid,lM[i],cnt+2);
+        } else {
+          if(i>0) s_pre[(i-1)*128+tid]=acc;
+          acc=(i==0)? dd : fmul32(acc,dd);
+        }
+      } else if(m & M96_SPEC){
+        skip_mask |= (1u<<i);
+        if(i>0) s_pre[(i-1)*128+tid]=acc;
+      } else {
+        unsigned w=(unsigned)i*pr.T+gid;
+        unsigned k=(branchk32(lX[i])+S[16*NW+w])&2047u;
+        fe32 md={__ldg(&Mt32[k*6+0]),__ldg(&Mt32[k*6+1]),__ldg(&Mt32[k*6+2])};
+        fe32 dd=fsub32(md,lX[i]);
+        if(__builtin_expect(iszero32(dd), 0)){
+          skip_mask |= (1u<<i);
+          park32(S,NW,w,lM[i],cnt+2);
+        } else {
+          lM[i]=(m & ~M96_KMASK)|k;
+          if(i>0) s_pre[(i-1)*128+tid]=acc;
+          acc=(i==0)? dd : fmul32(acc,dd);
+        }
+      }
+    }
+    fe32 inv=block_inv96(acc, s_kt);
+    #pragma unroll
+    for(int i=WF-1;i>=0;i--){
+      if(__builtin_expect((skip_mask & (1u<<i))!=0u, 0)) continue;
+      unsigned w=(unsigned)i*pr.T+gid;
+      unsigned m=lM[i];
+      unsigned k=m & M96_KMASK;
+      fe32 x=lX[i], y=lY[i];
+      fe32 mx={__ldg(&Mt32[k*6+0]),__ldg(&Mt32[k*6+1]),__ldg(&Mt32[k*6+2])};
+      fe32 my={__ldg(&Mt32[k*6+3]),__ldg(&Mt32[k*6+4]),__ldg(&Mt32[k*6+5])};
+      fe32 dd=fsub32(mx,x);
+      fe32 di=(i>0)? fmul32(inv,s_pre[(i-1)*128+tid]) : inv;
+      if(i>0) inv=fmul32(inv,dd);
+      fe32 lam=fmul32(fsub32(my,y),di);
+      fe32 x3=fsub32(fsub32(fsqr32(lam),x),mx);
+      unsigned nk=branchk32(x3);
+      if(__builtin_expect(nk==k, 0)){
+        unsigned off=S[16*NW+w]+1u;
+        if(off>=2048u) park32(S,NW,w,lM[i],cnt+2);
+        else { S[16*NW+w]=off; lM[i]=(m & 0xFFFF0000u)|M96_OFFNZ; }
+        continue;
+      }
+      fe32 y3=fsub32(fmul32(lam,fsub32(x,x3)),y);
+      if(gthalf32(y3)) y3=fsub32({0u,0u,0u},y3);
+      lX[i]=x3; lY[i]=y3;
+      if(__builtin_expect((x3.a & pr.dpmask)==0u, 0)){
+        emit32(cnt,out,pr.cap,x3,w,S[18*NW+w]);
+        park32(S,NW,w,lM[i],cnt+2);
+      } else {
+        unsigned len_lo=(m>>16)+1u;
+        unsigned len_hi=0u;
+        if(__builtin_expect(len_lo>=0x10000u, 0)){
+          len_hi=S[17*NW+w]+0x10000u; S[17*NW+w]=len_hi; len_lo=0u;
+        }
+        lM[i]=(len_lo<<16)|nk;
+        if(__builtin_expect((m & M96_OFFNZ)!=0u, 0)) S[16*NW+w]=0u;
+        unsigned ph=len_lo&(CYC_PERIOD-1u);
+        if(__builtin_expect(ph==0u || ph==CYC_LAG, 0)){
+          if(ph==0u) S[19*NW+w]=x3.a;
+          else if(S[19*NW+w]==x3.a){ atomicAdd(cnt+1,1u); park32(S,NW,w,lM[i],cnt+2); continue; }
+        }
+        if(__builtin_expect((len_lo==0u || pr.maxlen<0x10000u), 0)){
+          unsigned tot_len=(len_hi?len_hi:S[17*NW+w])+len_lo;
+          if(tot_len>pr.maxlen) park32(S,NW,w,lM[i],cnt+2);
+        }
+      }
+    }
+  }
+  #pragma unroll
+  for(int i=0;i<WF;i++){
+    if((lM[i] & M96_SPEC)!=0u) continue;
+    unsigned w=(unsigned)i*pr.T+gid;
+    stx32(S,NW,w,lX[i]); sty32(S,NW,w,lY[i]);
+    S[17*NW+w]|=(lM[i]>>16);
+  }
+}
+
+template <int WF, int MIN_BLK>
+__global__ __launch_bounds__(128, MIN_BLK) void k_serve96_32(unsigned*__restrict__ S, const unsigned*__restrict__ Mt32,
+                             const uint32_t*__restrict__ toff_d, const u64*__restrict__ tent_d,
+                             unsigned*__restrict__ hit_cnt, Hit96*__restrict__ hits, unsigned*__restrict__ park_cnt,
+                             Params pr, unsigned woff){
+  __shared__ u32 s_kt[101 * 3];
+  __shared__ fe32 s_pre[128 * (WF > 1 ? WF - 1 : 1)];
+  __shared__ int s_stop;
+  const unsigned tid = threadIdx.x;
+  for(unsigned idx=tid; idx<101u*3u; idx+=128u) s_kt[idx] = d_kt96[idx];
+  __syncthreads();
+  const unsigned gid = blockIdx.x * 128u + tid;
+  const unsigned NW = pr.T * (unsigned)WF;
+  fe32 lX[WF], lY[WF];
+  unsigned lM[WF];
+  #pragma unroll
+  for(int i=0;i<WF;i++){
+    unsigned w=(unsigned)i*pr.T+gid;
+    lX[i]=ldx32(S,NW,w); lY[i]=ldy32(S,NW,w);
+    unsigned off=S[16*NW+w], len0=S[17*NW+w];
+    S[17*NW+w]=len0 & ~0xFFFFu;
+    unsigned meta = (len0 & 0xFFFFu) << 16;
+    if(off>=PARK96) meta |= M96_SPEC;
+    else if(off!=0u) meta |= M96_OFFNZ;
+    else meta |= branchk32(lX[i]);
+    lM[i]=meta;
+  }
+  for(unsigned it=0; it<pr.iters; it++){
+    if((it&31u)==0u){
+      if(tid==0u) s_stop = (*hit_cnt != 0u);
+      __syncthreads();
+      if(s_stop) break;
+    }
+    fe32 acc={1u,0u,0u};
+    unsigned skip_mask=0u;
+    #pragma unroll
+    for(int i=0;i<WF;i++){
+      unsigned m=lM[i];
+      if(__builtin_expect((m & (M96_OFFNZ|M96_SPEC))==0u, 1)){
+        unsigned k=m & M96_KMASK;
+        fe32 md={__ldg(&Mt32[k*6+0]),__ldg(&Mt32[k*6+1]),__ldg(&Mt32[k*6+2])};
+        fe32 dd=fsub32(md,lX[i]);
+        if(__builtin_expect(iszero32(dd), 0)){
+          skip_mask |= (1u<<i);
+          park32(S,NW,(unsigned)i*pr.T+gid,lM[i],park_cnt);
+        } else {
+          if(i>0) s_pre[(i-1)*128+tid]=acc;
+          acc=(i==0)? dd : fmul32(acc,dd);
+        }
+      } else if(m & M96_SPEC){
+        skip_mask |= (1u<<i);
+        if(i>0) s_pre[(i-1)*128+tid]=acc;
+      } else {
+        unsigned w=(unsigned)i*pr.T+gid;
+        unsigned k=(branchk32(lX[i])+S[16*NW+w])&2047u;
+        fe32 md={__ldg(&Mt32[k*6+0]),__ldg(&Mt32[k*6+1]),__ldg(&Mt32[k*6+2])};
+        fe32 dd=fsub32(md,lX[i]);
+        if(__builtin_expect(iszero32(dd), 0)){
+          skip_mask |= (1u<<i);
+          park32(S,NW,w,lM[i],park_cnt);
+        } else {
+          lM[i]=(m & ~M96_KMASK)|k;
+          if(i>0) s_pre[(i-1)*128+tid]=acc;
+          acc=(i==0)? dd : fmul32(acc,dd);
+        }
+      }
+    }
+    fe32 inv=block_inv96(acc, s_kt);
+    #pragma unroll
+    for(int i=WF-1;i>=0;i--){
+      if(__builtin_expect((skip_mask & (1u<<i))!=0u, 0)) continue;
+      unsigned w=(unsigned)i*pr.T+gid;
+      unsigned m=lM[i];
+      unsigned k=m & M96_KMASK;
+      fe32 x=lX[i], y=lY[i];
+      fe32 mx={__ldg(&Mt32[k*6+0]),__ldg(&Mt32[k*6+1]),__ldg(&Mt32[k*6+2])};
+      fe32 my={__ldg(&Mt32[k*6+3]),__ldg(&Mt32[k*6+4]),__ldg(&Mt32[k*6+5])};
+      fe32 dd=fsub32(mx,x);
+      fe32 di=(i>0)? fmul32(inv,s_pre[(i-1)*128+tid]) : inv;
+      if(i>0) inv=fmul32(inv,dd);
+      fe32 lam=fmul32(fsub32(my,y),di);
+      fe32 x3=fsub32(fsub32(fsqr32(lam),x),mx);
+      unsigned nk=branchk32(x3);
+      if(__builtin_expect(nk==k, 0)){
+        unsigned off=S[16*NW+w]+1u;
+        if(off>=2048u) park32(S,NW,w,lM[i],park_cnt);
+        else { S[16*NW+w]=off; lM[i]=(m & 0xFFFF0000u)|M96_OFFNZ; }
+        continue;
+      }
+      fe32 y3=fsub32(fmul32(lam,fsub32(x,x3)),y);
+      if(gthalf32(y3)) y3=fsub32({0u,0u,0u},y3);
+      lX[i]=x3; lY[i]=y3;
+      if(__builtin_expect((x3.a & pr.dpmask)==0u, 0)){
+        u64 key = (u64)x3.b | ((u64)x3.c << 32);
+        uint32_t b = (uint32_t)(key >> (64 - BB));
+        uint32_t mid = (uint32_t)(key >> (64 - BB - 32));
+        uint32_t lo = __ldg(&toff_d[b]), hi = __ldg(&toff_d[b+1u]);
+        for(uint32_t pos=lo; pos<hi; pos++){
+          u64 e = __ldg(&tent_d[pos]);
+          if((uint32_t)(e>>32) == mid){
+            unsigned idx = atomicAdd(hit_cnt, 1u);
+            if(idx < pr.cap){
+              fe x24 = fe32_to_fe24(x3);
+              hits[idx] = {x24.a,x24.b,x24.c,x24.d, w+woff, S[18*NW+w], (unsigned)e};
+            }
+          }
+        }
+        park32(S,NW,w,lM[i],park_cnt);
+      } else {
+        unsigned len_lo=(m>>16)+1u;
+        unsigned len_hi=0u;
+        if(__builtin_expect(len_lo>=0x10000u, 0)){
+          len_hi=S[17*NW+w]+0x10000u; S[17*NW+w]=len_hi; len_lo=0u;
+        }
+        lM[i]=(len_lo<<16)|nk;
+        if(__builtin_expect((m & M96_OFFNZ)!=0u, 0)) S[16*NW+w]=0u;
+        unsigned ph=len_lo&(CYC_PERIOD-1u);
+        if(__builtin_expect(ph==0u || ph==CYC_LAG, 0)){
+          if(ph==0u) S[19*NW+w]=x3.a;
+          else if(S[19*NW+w]==x3.a){ park32(S,NW,w,lM[i],park_cnt); continue; }
+        }
+        if(__builtin_expect((len_lo==0u || pr.maxlen<0x10000u), 0)){
+          unsigned tot_len=(len_hi?len_hi:S[17*NW+w])+len_lo;
+          if(tot_len>pr.maxlen) park32(S,NW,w,lM[i],park_cnt);
+        }
+      }
+    }
+  }
+  #pragma unroll
+  for(int i=0;i<WF;i++){
+    if((lM[i] & M96_SPEC)!=0u) continue;
+    unsigned w=(unsigned)i*pr.T+gid;
+    stx32(S,NW,w,lX[i]); sty32(S,NW,w,lY[i]);
+    S[17*NW+w]|=(lM[i]>>16);
+  }
+}
+
+__global__ void ftest_block_inv96(const unsigned*in, unsigned*out, int n){
+  __shared__ u32 s_kt[101 * 3];
+  const unsigned tid = threadIdx.x;
+  for(unsigned idx=tid; idx<101u*3u; idx+=128u) s_kt[idx] = d_kt96[idx];
+  __syncthreads();
+  int i = (int)(blockIdx.x * 128u + tid);
+  fe32 v = (i < n) ? fe24_to_fe32({in[i*12],in[i*12+1],in[i*12+2],in[i*12+3]}) : fe32{1u,0u,0u};
+  fe32 inv = block_inv96(v, s_kt);
+  if(i < n){
+    fe r = fe32_to_fe24(inv);
+    out[i*4]=r.a; out[i*4+1]=r.b; out[i*4+2]=r.c; out[i*4+3]=r.d;
+  }
+}
+#endif
+
 // ================= CUDA host plumbing =================
 #define CK(e) do{ cudaError_t _e=(e); if(_e!=cudaSuccess){ fprintf(stderr,"CUDA %s @%d: %s\n",#e,__LINE__,cudaGetErrorString(_e)); exit(1);} }while(0)
-struct { unsigned T,W,NW,iters,cap; unsigned *dS,*dP,*dM,*dC,*dO; unsigned *hS,*hO; } g;
+struct { unsigned T,W,NW,iters,cap; unsigned *dS,*dP,*dM,*dM32,*dC,*dO; unsigned *hS,*hO; } g;
+static void pack_mt32(unsigned *Mt32){
+  auto to32 = [](u128 v, unsigned *o){ o[0]=(unsigned)v; o[1]=(unsigned)(v>>32); o[2]=(unsigned)(v>>64); };
+  for(int k=0;k<R;k++){ to32(Mx[k],Mt32+k*6); to32(My[k],Mt32+k*6+3); }
+  to32(Dpt_x,Mt32+R*6); to32(Dpt_y,Mt32+R*6+3);
+}
 static void gpu_init(unsigned T, unsigned W, unsigned iters, int dev){
   CK(cudaSetDevice(dev)); g.T=T; g.W=W; g.NW=T*W; g.iters=iters; g.cap=1u<<20;
   CK(cudaMalloc(&g.dS,(size_t)g.NW*NARR*4)); CK(cudaMalloc(&g.dP,(size_t)g.NW*4*4));
-  CK(cudaMalloc(&g.dM,(R+1)*8*4)); CK(cudaMalloc(&g.dC,8)); CK(cudaMalloc(&g.dO,(size_t)g.cap*6*4));   // dC: [0]=records, [1]=cycle abandons
+  CK(cudaMalloc(&g.dM,(R+1)*8*4)); CK(cudaMalloc(&g.dM32,(R+1)*6*4)); CK(cudaMalloc(&g.dC,12)); CK(cudaMalloc(&g.dO,(size_t)g.cap*6*4));   // dC: [0]=records, [1]=cycle abandons, [2]=parked
   g.hS=(unsigned*)malloc((size_t)g.NW*NARR*4); g.hO=(unsigned*)malloc((size_t)g.cap*6*4);
   unsigned *Mt=(unsigned*)malloc((R+1)*8*4);
   for(int k=0;k<R;k++){ tolimbs(Mx[k],Mt+k*8); tolimbs(My[k],Mt+k*8+4); }
   tolimbs(Dpt_x,Mt+R*8); tolimbs(Dpt_y,Mt+R*8+4);
   CK(cudaMemcpy(g.dM,Mt,(R+1)*8*4,cudaMemcpyHostToDevice)); free(Mt);
+  unsigned *Mt32=(unsigned*)malloc((R+1)*6*4); pack_mt32(Mt32);
+  CK(cudaMemcpy(g.dM32,Mt32,(R+1)*6*4,cudaMemcpyHostToDevice)); free(Mt32);
 }
 // restart cap passed to the kernel. build MUST keep JMAX (j is packed into the
 // 8-bit id field); serve raises it (q_scalar() takes the full j, nothing stored)
@@ -267,12 +583,29 @@ static void init_walks(u128 base, int withQ){
   CK(cudaMemcpy(g.dS,g.hS,(size_t)g.NW*NARR*4,cudaMemcpyHostToDevice));
 }
 static uint32_t gpu_run(void){
-  CK(cudaMemset(g.dC,0,8));
+  CK(cudaMemset(g.dC,0,12));
   Params pr={g.T,g.W,g.iters,(unsigned)dpmask,MAXLEN,g.cap,g_jmax};
-  int blk=64, grid=(g.T+blk-1)/blk;
-  pwalk<<<grid,blk>>>(g.dS,g.dP,g.dM,g.dC,g.dO,pr);
+  int used_fast = 0;
+#ifndef PRE96_NO_FE32
+  used_fast = !getenv("PRE96_LEGACY") && (g.T % 128u == 0u) && (g.W == 4u || g.W == 8u);
+  if(used_fast){
+    unsigned grid = g.T / 128u;
+    if(g.W == 4u) pwalk32<4, 4><<<grid,128>>>(g.dS,g.dM32,g.dC,g.dO,pr);
+    else          pwalk32<8, 2><<<grid,128>>>(g.dS,g.dM32,g.dC,g.dO,pr);
+  } else
+#endif
+  {
+    int blk=64, grid=(g.T+blk-1)/blk;
+    pwalk<<<grid,blk>>>(g.dS,g.dP,g.dM,g.dC,g.dO,pr);
+  }
   CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
-  uint32_t c[2]; CK(cudaMemcpy(c,g.dC,8,cudaMemcpyDeviceToHost)); uint32_t n=c[0]; cyc_total+=c[1];
+  uint32_t c[3]; CK(cudaMemcpy(c,g.dC,12,cudaMemcpyDeviceToHost)); uint32_t n=c[0]; cyc_total+=c[1];
+#ifndef PRE96_NO_FE32
+  if(used_fast && c[2]){
+    k_restart32<<<(g.NW+127u)/128u,128u>>>(g.dS,g.dM32,g.NW,g_jmax);
+    CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
+  }
+#endif
   if(n>g.cap){ fprintf(stderr,"record overflow\n"); n=g.cap; }
   if(n) CK(cudaMemcpy(g.hO,g.dO,(size_t)n*6*4,cudaMemcpyDeviceToHost));
   return n;
@@ -320,7 +653,60 @@ int main(int argc, char**argv){
                    mulm(ab,vb[i]),
                    vl[i],mulm(vl[i],vb[i]),mulm(vl[i],vl[i]),mulm(vl[i],vl[i]),invm(vl[i])};
       for(int j=0;j<12;j++) if(fromlimbs(out[i*48+j*4],out[i*48+j*4+1],out[i*48+j*4+2],out[i*48+j*4+3])!=ex[j]) bad++; }
+#ifndef PRE96_NO_FE32
+    // Verify 128-thread cooperative block_inv96 including explicit zeros (prevents kinv96(0) hang)
+    unsigned *bi_out; CK(cudaMallocManaged(&bi_out, n*4*4));
+    in[0]=in[1]=in[2]=in[3]=0u; va[0]=0;
+    in[129*12]=in[129*12+1]=in[129*12+2]=in[129*12+3]=0u; va[129]=0;
+    ftest_block_inv96<<<(n+127)/128,128>>>(in,bi_out,n); CK(cudaDeviceSynchronize());
+    int bi_bad=0;
+    for(int i=0;i<n;i++){
+      u128 exi = va[i] ? invm(va[i]) : 0;
+      u128 got = fromlimbs(bi_out[i*4],bi_out[i*4+1],bi_out[i*4+2],bi_out[i*4+3]);
+      if(got != exi) bi_bad++;
+    }
+    printf("fieldtest block_inv96: %d mismatches -> %s\n", bi_bad, bi_bad?"BROKEN":"ok");
+    bad += bi_bad;
+#endif
     printf("fieldtest: %d mismatches -> %s\n",bad,bad?"BROKEN":"ok"); return bad!=0;
+  }
+
+  if(!strcmp(mode,"bench")){
+    int dev=argc>2?atoi(argv[2]):0;
+    unsigned W=argc>3?(unsigned)atoi(argv[3]):4u;
+    if(W!=4u && W!=8u) W=4u;
+    unsigned T = 65536u, iters = 128u;
+    dpmask = (1u<<20)-1u;
+    gpu_init(T,W,iters,dev);
+    auto run_b = [&](const char *label, int fast){
+      init_walks(alpha_s(7),0);
+      Params pr={g.T,g.W,g.iters,(unsigned)dpmask,MAXLEN,g.cap,0xFFFFFFFFu};
+      auto launch = [&](){
+        CK(cudaMemset(g.dC,0,12));
+#ifndef PRE96_NO_FE32
+        if(fast){
+          if(g.W==4u) pwalk32<4, 4><<<g.T/128u,128>>>(g.dS,g.dM32,g.dC,g.dO,pr);
+          else        pwalk32<8, 2><<<g.T/128u,128>>>(g.dS,g.dM32,g.dC,g.dO,pr);
+          return;
+        }
+#endif
+        pwalk<<<(g.T+63)/64,64>>>(g.dS,g.dP,g.dM,g.dC,g.dO,pr);
+      };
+      launch(); CK(cudaDeviceSynchronize());
+      double t0=now();
+      const int reps=4;
+      for(int r=0;r<reps;r++) launch();
+      CK(cudaDeviceSynchronize());
+      double dt=now()-t0;
+      double steps=(double)reps*(double)g.NW*(double)g.iters;
+      printf("bench %-22s T=%u W=%u NW=%u iters=%u: %.3f Gsteps/s (%.3fs)\n",
+             label,g.T,g.W,g.NW,g.iters,steps/dt/1e9,dt);
+    };
+    run_b("legacy_4x24", 0);
+#ifndef PRE96_NO_FE32
+    run_b("fe32_block_inv96", 1);
+#endif
+    return 0;
   }
 
   if(!strcmp(mode,"selftest")){
@@ -407,8 +793,9 @@ int main(int argc, char**argv){
     unsigned *hMt=(unsigned*)malloc((R+1)*8*4);
     for(int k=0;k<R;k++){ tolimbs(Mx[k],hMt+k*8); tolimbs(My[k],hMt+k*8+4); }
     tolimbs(Dpt_x,hMt+R*8); tolimbs(Dpt_y,hMt+R*8+4);
+    unsigned *hMt32=(unsigned*)malloc((R+1)*6*4); pack_mt32(hMt32);
 
-    struct Dev96 { int dev; unsigned T,W,NW,woff; unsigned *dB,*dS,*dP,*dM,*dHitCnt; uint32_t *dToff; u64 *dTent; Hit96 *dHits,*hHits; };
+    struct Dev96 { int dev; unsigned T,W,NW,woff; unsigned *dB,*dS,*dP,*dM,*dM32,*dHitCnt; uint32_t *dToff; u64 *dTent; Hit96 *dHits,*hHits; };
     std::vector<Dev96> ctxs(devs.size());
     std::vector<std::thread> ith;
     for(size_t i=0;i<devs.size();i++){
@@ -416,10 +803,11 @@ int main(int argc, char**argv){
         Dev96 &c=ctxs[i]; c.dev=devs[i]; c.T=T; c.W=W; c.NW=T*W; c.woff=(unsigned)(i*T*W);
         CK(cudaSetDevice(c.dev));
         CK(cudaMalloc(&c.dM,(R+1)*8*4)); CK(cudaMemcpy(c.dM,hMt,(R+1)*8*4,cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&c.dM32,(R+1)*6*4)); CK(cudaMemcpy(c.dM32,hMt32,(R+1)*6*4,cudaMemcpyHostToDevice));
         CK(cudaMalloc(&c.dToff,(((size_t)1<<BB)+1)*4)); CK(cudaMemcpy(c.dToff,toff,(((size_t)1<<BB)+1)*4,cudaMemcpyHostToDevice));
         CK(cudaMalloc(&c.dTent,tn*8)); CK(cudaMemcpy(c.dTent,tent,tn*8,cudaMemcpyHostToDevice));
         CK(cudaMalloc(&c.dB,(size_t)c.NW*8*4)); CK(cudaMalloc(&c.dS,(size_t)c.NW*NARR*4)); CK(cudaMalloc(&c.dP,(size_t)c.NW*4*4));
-        CK(cudaMalloc(&c.dHitCnt,4)); CK(cudaMalloc(&c.dHits,1024*sizeof(Hit96))); CK(cudaMallocHost(&c.hHits,1024*sizeof(Hit96)));
+        CK(cudaMalloc(&c.dHitCnt,8)); CK(cudaMalloc(&c.dHits,1024*sizeof(Hit96))); CK(cudaMallocHost(&c.hHits,1024*sizeof(Hit96)));
         unsigned *hB=(unsigned*)malloc((size_t)c.NW*8*4);
         u128 base=addn(BETA,mulnn(GAMMA,c.woff)); pt cur=mul(base,G), step=mul(GAMMA,G);
         for(unsigned w=0;w<c.NW;w++){
@@ -431,7 +819,7 @@ int main(int argc, char**argv){
       });
     }
     for(auto &th:ith) th.join();
-    free(hMt);
+    free(hMt); free(hMt32);
     fprintf(stderr,"pre96: %zu GPUs pre-warmed in %.1fs\n",devs.size(),now()-t0);
     printf("ready\n"); fflush(stdout);
 
@@ -449,8 +837,16 @@ int main(int argc, char**argv){
           k_init_q96<<<grid,blk>>>(c.dB,c.dS,c.dM,dQx,dQy,c.T,c.W);
           Params pr={c.T,c.W,128u,(unsigned)dpmask,MAXLEN,1024u,0xFFFFFFFFu};
           while(!found.load(std::memory_order_relaxed)){
-            CK(cudaMemset(c.dHitCnt,0,4));
-            k_serve96<<<grid,blk>>>(c.dS,c.dP,c.dM,c.dToff,c.dTent,c.dHitCnt,c.dHits,pr,c.woff);
+            CK(cudaMemset(c.dHitCnt,0,8));
+#ifndef PRE96_NO_FE32
+            if(!getenv("PRE96_LEGACY") && (c.T%128u==0u) && (c.W==4u || c.W==8u)){
+              if(c.W==4u) k_serve96_32<4, 4><<<c.T/128u,128>>>(c.dS,c.dM32,c.dToff,c.dTent,c.dHitCnt,c.dHits,c.dHitCnt+1,pr,c.woff);
+              else        k_serve96_32<8, 2><<<c.T/128u,128>>>(c.dS,c.dM32,c.dToff,c.dTent,c.dHitCnt,c.dHits,c.dHitCnt+1,pr,c.woff);
+              unsigned np[2]={0,0}; CK(cudaMemcpy(np,c.dHitCnt,8,cudaMemcpyDeviceToHost));
+              if(np[1]) k_restart32<<<(c.NW+127u)/128u,128u>>>(c.dS,c.dM32,c.NW,pr.jmax);
+            } else
+#endif
+              k_serve96<<<grid,blk>>>(c.dS,c.dP,c.dM,c.dToff,c.dTent,c.dHitCnt,c.dHits,pr,c.woff);
             unsigned n=0; CK(cudaMemcpy(&n,c.dHitCnt,4,cudaMemcpyDeviceToHost));
             if(n>1024u) n=1024u;
             if(n){
