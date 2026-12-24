@@ -274,27 +274,260 @@ __device__ __host__ __forceinline__ fe125 fmul125(fe125 a, fe125 b) {
 #endif
 }
 
-// Fast 125-bit binary extended Euclidean inverse (2x64-bit native u64 ops on Blackwell!).
-__device__ __host__ __noinline__ fe125 finv125(fe125 a_in) {
+// Fast 4x32-bit squaring for p = 2^125 - 9 (2^128 == 72 mod p; 10 limb muls vs 16!).
+__device__ __host__ __forceinline__ fe125 fsqr125(fe125 a) {
+#if defined(__CUDA_ARCH__)
+    uint64_t a0 = a.v[0], a1 = a.v[1], a2 = a.v[2], a3 = a.v[3];
+    // Off-diagonal products (shifted left 1) + diagonal squares
+    unsigned long long p01 = a0 * a1, p02 = a0 * a2, p03 = a0 * a3;
+    unsigned long long p12 = a1 * a2, p13 = a1 * a3, p23 = a2 * a3;
+    unsigned __int128 s;
+    uint32_t t0, t1, t2, t3, t4, t5, t6, t7;
+    s = (unsigned __int128)(a0 * a0);
+    t0 = uint32_t(s);
+    s = (s >> 32) + ((unsigned __int128)p01 << 1);
+    t1 = uint32_t(s);
+    s = (s >> 32) + ((unsigned __int128)p02 << 1) + (a1 * a1);
+    t2 = uint32_t(s);
+    s = (s >> 32) + ((unsigned __int128)p03 << 1) + ((unsigned __int128)p12 << 1);
+    t3 = uint32_t(s);
+    s = (s >> 32) + ((unsigned __int128)p13 << 1) + (a2 * a2);
+    t4 = uint32_t(s);
+    s = (s >> 32) + ((unsigned __int128)p23 << 1);
+    t5 = uint32_t(s);
+    s = (s >> 32) + (a3 * a3);
+    t6 = uint32_t(s);
+    t7 = uint32_t(s >> 32);
+
+    unsigned long long f;
+    f = uint64_t(t0) + uint64_t(t4) * CRANDALL_128; t0 = uint32_t(f);
+    f = (f >> 32) + t1 + uint64_t(t5) * CRANDALL_128; t1 = uint32_t(f);
+    f = (f >> 32) + t2 + uint64_t(t6) * CRANDALL_128; t2 = uint32_t(f);
+    f = (f >> 32) + t3 + uint64_t(t7) * CRANDALL_128; t3 = uint32_t(f);
+    uint32_t ov = uint32_t(f >> 32);
+    f = uint64_t(t0) + uint64_t(ov) * CRANDALL_128; t0 = uint32_t(f);
+    f = (f >> 32) + t1; t1 = uint32_t(f);
+    f = (f >> 32) + t2; t2 = uint32_t(f);
+    f = (f >> 32) + t3; t3 = uint32_t(f);
+    uint32_t ov2 = uint32_t(f >> 32);
+    if (ov2) {
+        f = uint64_t(t0) + uint64_t(ov2) * CRANDALL_128; t0 = uint32_t(f);
+        f = (f >> 32) + t1; t1 = uint32_t(f);
+        f = (f >> 32) + t2; t2 = uint32_t(f);
+        t3 += uint32_t(f >> 32);
+    }
+    fe125 r = {{t0, t1, t2, t3}};
+    uint32_t top = r.v[3] >> 29;
+    if (top) {
+        r.v[3] &= 0x1fffffffu;
+        f = uint64_t(r.v[0]) + uint64_t(top) * 9u; r.v[0] = uint32_t(f);
+        f = (f >> 32) + r.v[1]; r.v[1] = uint32_t(f);
+        f = (f >> 32) + r.v[2]; r.v[2] = uint32_t(f);
+        r.v[3] += uint32_t(f >> 32);
+    }
+    return canon125(r);
+#else
+    return fmul125(a, a);
+#endif
+}
+
+// Pornin 2020 5x30-bit binary XGCD modular inversion for curve125 (p = 2^125 - 9).
+// Adapted from gevermann/ECCp-131-solver: Blackwell native 64-bit selp/sub/shr/add.u64
+// inner divsteps loop + exact 60-bit tail early exit (~4-5 rounds = ~130 steps!).
+#if defined(__CUDA_ARCH__)
+static constexpr uint32_t P30_0 = 0x3ffffff7u;
+static constexpr uint32_t P30_1 = 0x3fffffffu;
+static constexpr uint32_t P30_2 = 0x3fffffffu;
+static constexpr uint32_t P30_3 = 0x3fffffffu;
+static constexpr uint32_t P30_4 = 0x0000001fu;
+static constexpr uint32_t MASK30 = 0x3fffffffu;
+static constexpr uint32_t PINV30 = 0x071c71c7u; // p^-1 mod 2^30
+static constexpr uint64_t P30_X62 = (0xffffffffULL << 30) | 0x3ffffff7ULL;
+
+struct s150 { int32_t v[5]; };
+
+__device__ __forceinline__ int64_t mul_wide_s32(int32_t a, int32_t b) {
+    return static_cast<int64_t>(a) * static_cast<int64_t>(b);
+}
+__device__ __forceinline__ int64_t mad_wide_s32(int32_t a, int32_t b, int64_t c) {
+    return static_cast<int64_t>(a) * static_cast<int64_t>(b) + c;
+}
+__device__ __forceinline__ void neg_s150(s150& x) {
+    int64_t c = 0;
+    #pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        int64_t val = -int64_t(x.v[i]) + c;
+        x.v[i] = (i < 4) ? (int32_t(val) & int32_t(MASK30)) : int32_t(val);
+        c = val >> 30;
+    }
+}
+__device__ __forceinline__ void extract_pornin62_125(const s150& a, const s150& b,
+                                                     uint64_t& xa, uint64_t& xb) {
+    uint32_t m4 = uint32_t(a.v[4] | b.v[4]);
+    uint32_t m3 = uint32_t(a.v[3] | b.v[3]);
+    uint32_t m2 = uint32_t(a.v[2] | b.v[2]);
+    if (m4 != 0u) {
+        int sh = 30 - __clz(m4);
+        uint64_t ah = (uint64_t(uint32_t(a.v[4])) << 30) | uint32_t(a.v[3]);
+        uint64_t bh = (uint64_t(uint32_t(b.v[4])) << 30) | uint32_t(b.v[3]);
+        uint32_t at = (sh >= 0) ? uint32_t(ah >> sh) : uint32_t((ah << 1) | (uint32_t(a.v[2]) >> 29));
+        uint32_t bt = (sh >= 0) ? uint32_t(bh >> sh) : uint32_t((bh << 1) | (uint32_t(b.v[2]) >> 29));
+        xa = (uint64_t(at) << 30) | uint32_t(a.v[0]);
+        xb = (uint64_t(bt) << 30) | uint32_t(b.v[0]);
+    } else if (m3 != 0u) {
+        int sh = 30 - __clz(m3);
+        uint64_t ah = (uint64_t(uint32_t(a.v[3])) << 30) | uint32_t(a.v[2]);
+        uint64_t bh = (uint64_t(uint32_t(b.v[3])) << 30) | uint32_t(b.v[2]);
+        uint32_t at = (sh >= 0) ? uint32_t(ah >> sh) : uint32_t((ah << 1) | (uint32_t(a.v[1]) >> 29));
+        uint32_t bt = (sh >= 0) ? uint32_t(bh >> sh) : uint32_t((bh << 1) | (uint32_t(b.v[1]) >> 29));
+        xa = (uint64_t(at) << 30) | uint32_t(a.v[0]);
+        xb = (uint64_t(bt) << 30) | uint32_t(b.v[0]);
+    } else if (m2 != 0u) {
+        int lz = __clz(m2);
+        if (lz >= 30) {
+            xa = (uint64_t(uint32_t(a.v[2])) << 60) | (uint64_t(uint32_t(a.v[1])) << 30) | uint32_t(a.v[0]);
+            xb = (uint64_t(uint32_t(b.v[2])) << 60) | (uint64_t(uint32_t(b.v[1])) << 30) | uint32_t(b.v[0]);
+        } else {
+            int sh = 30 - lz;
+            uint64_t ah = (uint64_t(uint32_t(a.v[2])) << 30) | uint32_t(a.v[1]);
+            uint64_t bh = (uint64_t(uint32_t(b.v[2])) << 30) | uint32_t(b.v[1]);
+            xa = ((ah >> sh) << 30) | uint32_t(a.v[0]);
+            xb = ((bh >> sh) << 30) | uint32_t(b.v[0]);
+        }
+    } else {
+        xa = (uint64_t(uint32_t(a.v[1])) << 30) | uint32_t(a.v[0]);
+        xb = (uint64_t(uint32_t(b.v[1])) << 30) | uint32_t(b.v[0]);
+    }
+}
+__device__ __forceinline__ s150 pornin_uv_125(const s150& u, const s150& v,
+                                              int32_t f, int32_t g,
+                                              int32_t u_neg, int32_t v_neg) {
+    s150 res;
+    int32_t m = (f & u_neg) + (g & v_neg);
+    int64_t c = mad_wide_s32(g, v.v[0], mul_wide_s32(f, u.v[0]));
+    m -= int32_t(((PINV30 * uint32_t(c)) + uint32_t(m)) & MASK30);
+    c = mad_wide_s32(int32_t(P30_0), m, c) >> 30;
+    c = mad_wide_s32(int32_t(P30_1), m, mad_wide_s32(g, v.v[1], mad_wide_s32(f, u.v[1], c))); res.v[0] = int32_t(c) & int32_t(MASK30); c >>= 30;
+    c = mad_wide_s32(int32_t(P30_2), m, mad_wide_s32(g, v.v[2], mad_wide_s32(f, u.v[2], c))); res.v[1] = int32_t(c) & int32_t(MASK30); c >>= 30;
+    c = mad_wide_s32(int32_t(P30_3), m, mad_wide_s32(g, v.v[3], mad_wide_s32(f, u.v[3], c))); res.v[2] = int32_t(c) & int32_t(MASK30); c >>= 30;
+    c = mad_wide_s32(int32_t(P30_4), m, mad_wide_s32(g, v.v[4], mad_wide_s32(f, u.v[4], c))); res.v[3] = int32_t(c) & int32_t(MASK30); res.v[4] = int32_t(c >> 30);
+    return res;
+}
+
+__device__ __noinline__ fe125 finv125(fe125 a_in) {
+    const uint32_t amask = __activemask();
+    const bool is_zero = fe_is_zero(a_in);
+    if (is_zero) a_in = {{1u, 0u, 0u, 0u}};
+    s150 a = {{
+        int32_t(a_in.v[0] & MASK30),
+        int32_t(((a_in.v[0] >> 30) | (a_in.v[1] << 2)) & MASK30),
+        int32_t(((a_in.v[1] >> 28) | (a_in.v[2] << 4)) & MASK30),
+        int32_t(((a_in.v[2] >> 26) | (a_in.v[3] << 6)) & MASK30),
+        int32_t(a_in.v[3] >> 24),
+    }};
+    s150 b = {{int32_t(P30_0), int32_t(P30_1), int32_t(P30_2), int32_t(P30_3), int32_t(P30_4)}};
+    s150 u = {{1, 0, 0, 0, 0}};
+    s150 v = {{0, 0, 0, 0, 0}};
+
+    bool exact = false;
+    uint64_t xa = 0ULL, xb = 0ULL;
+    for (int round = 0; round < 16; ++round) {
+        if (!exact) {
+            if (round == 0) {
+                uint32_t at = (uint32_t(a.v[4]) << 27) | (uint32_t(a.v[3]) >> 3);
+                xa = (uint64_t(at) << 30) | uint32_t(a.v[0]);
+                xb = P30_X62;
+            } else {
+                uint32_t hi_or = uint32_t(a.v[2] | a.v[3] | a.v[4] | b.v[2] | b.v[3] | b.v[4]);
+                if (round >= 3 && __all_sync(amask, hi_or == 0u)) {
+                    exact = true;
+                    xa = (uint64_t(uint32_t(a.v[1])) << 30) | uint32_t(a.v[0]);
+                    xb = (uint64_t(uint32_t(b.v[1])) << 30) | uint32_t(b.v[0]);
+                } else {
+                    extract_pornin62_125(a, b, xa, xb);
+                }
+            }
+        }
+        uint64_t fg0 = 1ULL << 32, fg1 = 1ULL;
+        #pragma unroll 10
+        for (int i = 0; i < 30; ++i) {
+            uint64_t xa_n, xb_n, a_n, b_n;
+            asm("{\n\t.reg .pred p_odd, p_sw;\n\t.reg .u32 xlo;\n\t"
+                "cvt.u32.u64 xlo, %4;\n\tand.b32 xlo, xlo, 1;\n\tsetp.ne.u32 p_odd, xlo, 0;\n\t"
+                "setp.lt.and.u64 p_sw, %4, %5, p_odd;\n\t"
+                "selp.u64 %0, %5, %4, p_sw;\n\tselp.u64 %1, %4, %5, p_sw;\n\t"
+                "selp.u64 %2, %7, %6, p_sw;\n\tselp.u64 %3, %6, %7, p_sw;\n\t"
+                "@p_odd sub.u64 %0, %0, %1;\n\t@p_odd sub.u64 %2, %2, %3;\n\t"
+                "shr.u64 %0, %0, 1;\n\tadd.u64 %3, %3, %3;\n\t}"
+                : "=&l"(xa_n), "=&l"(xb_n), "=&l"(a_n), "=&l"(b_n)
+                : "l"(xa), "l"(xb), "l"(fg0), "l"(fg1));
+            xa = xa_n; xb = xb_n; fg0 = a_n; fg1 = b_n;
+        }
+        int32_t g0 = int32_t(uint32_t(fg0));
+        int32_t f0 = int32_t(uint32_t(fg0 >> 32) + (uint32_t(g0) >> 31));
+        int32_t g1 = int32_t(uint32_t(fg1));
+        int32_t f1 = int32_t(uint32_t(fg1 >> 32) + (uint32_t(g1) >> 31));
+
+        if (!exact) {
+            s150 a_n, b_n;
+            int64_t ca = mad_wide_s32(g0, b.v[0], mul_wide_s32(f0, a.v[0])) >> 30;
+            int64_t cb = mad_wide_s32(g1, b.v[0], mul_wide_s32(f1, a.v[0])) >> 30;
+            ca = mad_wide_s32(g0, b.v[1], mad_wide_s32(f0, a.v[1], ca)); a_n.v[0] = int32_t(ca) & int32_t(MASK30); ca >>= 30;
+            cb = mad_wide_s32(g1, b.v[1], mad_wide_s32(f1, a.v[1], cb)); b_n.v[0] = int32_t(cb) & int32_t(MASK30); cb >>= 30;
+            ca = mad_wide_s32(g0, b.v[2], mad_wide_s32(f0, a.v[2], ca)); a_n.v[1] = int32_t(ca) & int32_t(MASK30); ca >>= 30;
+            cb = mad_wide_s32(g1, b.v[2], mad_wide_s32(f1, a.v[2], cb)); b_n.v[1] = int32_t(cb) & int32_t(MASK30); cb >>= 30;
+            ca = mad_wide_s32(g0, b.v[3], mad_wide_s32(f0, a.v[3], ca)); a_n.v[2] = int32_t(ca) & int32_t(MASK30); ca >>= 30;
+            cb = mad_wide_s32(g1, b.v[3], mad_wide_s32(f1, a.v[3], cb)); b_n.v[2] = int32_t(cb) & int32_t(MASK30); cb >>= 30;
+            ca = mad_wide_s32(g0, b.v[4], mad_wide_s32(f0, a.v[4], ca)); a_n.v[3] = int32_t(ca) & int32_t(MASK30); a_n.v[4] = int32_t(ca >> 30);
+            cb = mad_wide_s32(g1, b.v[4], mad_wide_s32(f1, a.v[4], cb)); b_n.v[3] = int32_t(cb) & int32_t(MASK30); b_n.v[4] = int32_t(cb >> 30);
+            if (a_n.v[4] < 0) { neg_s150(a_n); f0 = -f0; g0 = -g0; }
+            if (b_n.v[4] < 0) { neg_s150(b_n); f1 = -f1; g1 = -g1; }
+            a = a_n; b = b_n;
+        }
+        int32_t u_neg = u.v[4] >> 31, v_neg = v.v[4] >> 31;
+        s150 v_n = pornin_uv_125(u, v, f1, g1, u_neg, v_neg);
+        if (exact && __all_sync(amask, xa == 0ULL)) { v = v_n; break; }
+        s150 u_n = pornin_uv_125(u, v, f0, g0, u_neg, v_neg);
+        u = u_n; v = v_n;
+    }
+    if (is_zero) return {{0u, 0u, 0u, 0u}};
+    const uint32_t p30[5] = {P30_0, P30_1, P30_2, P30_3, P30_4};
+    for (int pass = 0; pass < 2; ++pass) {
+        if (v.v[4] < 0) {
+            int64_t c = 0;
+            #pragma unroll
+            for (int i = 0; i < 5; ++i) {
+                int64_t val = int64_t(v.v[i]) + int64_t(p30[i]) + c;
+                v.v[i] = (i < 4) ? (int32_t(val) & int32_t(MASK30)) : int32_t(val);
+                c = val >> 30;
+            }
+        }
+    }
+    fe125 r = {{
+        uint32_t(v.v[0]) | (uint32_t(v.v[1]) << 30),
+        (uint32_t(v.v[1]) >> 2) | (uint32_t(v.v[2]) << 28),
+        (uint32_t(v.v[2]) >> 4) | (uint32_t(v.v[3]) << 26),
+        (uint32_t(v.v[3]) >> 6) | (uint32_t(v.v[4]) << 24),
+    }};
+    return canon125(r);
+}
+#else
+// Host binary extended Euclidean inverse mod p = 2^125 - 9
+__host__ __noinline__ fe125 finv125(fe125 a_in) {
     if (fe_is_zero(a_in)) return {{0u, 0u, 0u, 0u}};
     unsigned __int128 u = (static_cast<unsigned __int128>(a_in.v[3]) << 96) |
                           (static_cast<unsigned __int128>(a_in.v[2]) << 64) |
                           (static_cast<unsigned __int128>(a_in.v[1]) << 32) | a_in.v[0];
     const unsigned __int128 p = (static_cast<unsigned __int128>(P_HI64) << 64) | P_LO64;
-    unsigned __int128 v = p;
-    unsigned __int128 x1 = 1;
-    unsigned __int128 x2 = 0;
-
+    unsigned __int128 v = p, x1 = 1, x2 = 0;
     while (u != 1 && v != 1) {
         while ((uint64_t(u) & 1ULL) == 0ULL) {
             u >>= 1;
-            if ((uint64_t(x1) & 1ULL) == 0ULL) x1 >>= 1;
-            else x1 = (x1 + p) >> 1;
+            x1 = ((uint64_t(x1) & 1ULL) == 0ULL) ? (x1 >> 1) : ((x1 + p) >> 1);
         }
         while ((uint64_t(v) & 1ULL) == 0ULL) {
             v >>= 1;
-            if ((uint64_t(x2) & 1ULL) == 0ULL) x2 >>= 1;
-            else x2 = (x2 + p) >> 1;
+            x2 = ((uint64_t(x2) & 1ULL) == 0ULL) ? (x2 >> 1) : ((x2 + p) >> 1);
         }
         if (u >= v) {
             u -= v;
@@ -307,6 +540,7 @@ __device__ __host__ __noinline__ fe125 finv125(fe125 a_in) {
     unsigned __int128 r = (u == 1) ? x1 : x2;
     return {{uint32_t(r), uint32_t(r >> 32), uint32_t(r >> 64), uint32_t(r >> 96)}};
 }
+#endif
 
 __device__ __forceinline__ void bar_sync_named(uint32_t bar_id, uint32_t nthreads) {
     asm volatile("barrier.sync %0, %1;" :: "r"(bar_id), "r"(nthreads) : "memory");
@@ -436,8 +670,8 @@ void k_curve125_ws(
             fe125 inv = acquire_inv(cur);
             fe125 next_acc = one;
 
-            // Backward pass updates all B_BANK walks on `cur` (and starts next forward products?
-            // Simpler & strictly race-free: update in backward order, then build next forward pass).
+            // Fused single-pass reverse+forward: each walk's (x, y, j) is loaded and stored ONCE!
+            const bool need_fwd = (s + 2u < steps);
             for (int i = int(B_BANK) - 1; i >= 0; --i) {
                 const uint32_t idx = b_off + uint32_t(i) * n_walk_threads + wtid;
                 fe125 x = u4_to_fe(wx_buf[idx]);
@@ -453,9 +687,8 @@ void k_curve125_ws(
 
                 fe125 dy = fsub125(sy, y);
                 fe125 lam = fmul125(dy, inv_dx);
-                fe125 x3 = fsub125(fsub125(fmul125(lam, lam), x), sx);
+                fe125 x3 = fsub125(fsub125(fsqr125(lam), x), sx);
                 fe125 y3 = fsub125(fmul125(lam, fsub125(x, x3)), y);
-                // 2-fold negation map: canonicalize to even y
                 if (y3.v[0] & 1u) y3 = fneg125(y3);
                 uint32_t nj = x3.v[0] & (TAB_SZ - 1u);
                 if ((x3.v[0] & dp_mask) == 0u) ++local_dps;
@@ -463,19 +696,30 @@ void k_curve125_ws(
                 wx_buf[idx] = fe_to_u4(x3);
                 wy_buf[idx] = fe_to_u4(y3);
                 branch_buf[idx] = uint8_t(nj);
-            }
-            // Forward prefix pass for next round on `cur` (only if more rounds use `cur`)
-            if (s + 2u < steps) {
-                for (uint32_t i = 0u; i < B_BANK; ++i) {
-                    const uint32_t idx = b_off + i * n_walk_threads + wtid;
-                    fe125 x = u4_to_fe(wx_buf[idx]);
-                    uint32_t j = branch_buf[idx];
-                    fe125 dx = fsub125(u4_to_fe(sh_rx[j]), x);
-                    if (fe_is_zero(dx)) dx = one;
-                    if (i > 0u) pref_at(cur, i - 1u) = fe_to_u4(next_acc);
-                    next_acc = fmul125(next_acc, dx);
+
+                // Fuse forward prefix accumulation directly on the new (x3, nj) in registers!
+                // Note: since we walk backwards i=5..0, write next-round prefixes in forward order
+                // only into scratch slots? Wait: keep dx_next in registers (6*4=24 regs) so we can
+                // overwrite pref_at(cur, 0..4) safely after reading them!
+                if (need_fwd) {
+                    fe125 ndx = fsub125(u4_to_fe(sh_rx[nj]), x3);
+                    if (fe_is_zero(ndx)) ndx = one;
+                    // Store ndx right into sh_pref[i-1] AFTER pref_i was already consumed?
+                    // For i=0 we didn't read sh_pref; for i>0 we JUST read pref_at(cur, i-1)!
+                    // Safe to park ndx in pref_at(cur, i-1) for i=1..5 and keep i=0 in next_acc!
+                    if (i > 0) pref_at(cur, uint32_t(i - 1)) = fe_to_u4(ndx);
+                    else next_acc = ndx;
                 }
-                publish_acc(cur, next_acc);
+            }
+            if (need_fwd) {
+                // Convert parked ndx[0..5] into prefix products strictly in registers/SMEM (zero global I/O!)
+                fe125 acc = next_acc; // ndx[0]
+                for (uint32_t i = 1u; i < B_BANK; ++i) {
+                    fe125 ndx = u4_to_fe(pref_at(cur, i - 1u));
+                    pref_at(cur, i - 1u) = fe_to_u4(acc);
+                    acc = fmul125(acc, ndx);
+                }
+                publish_acc(cur, acc);
             }
         } else {
             if (s + 1u < steps) invert_bank(nxt);
