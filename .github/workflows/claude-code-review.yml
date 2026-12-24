@@ -13,9 +13,11 @@ jobs:
     # Fork pull requests get no secrets on a public repository, so
     # CLAUDE_CODE_OAUTH_TOKEN would be empty and the job would fail on exactly
     # the outside contributions the README invites (SM=89 / SM=86 benchmark
-    # numbers). Skip them instead of showing a red X; review those by
-    # commenting "@claude" on the pull request.
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    # numbers). Dependabot pull requests also get no Actions secrets (and
+    # claude-code-action rejects bot actors unless allowlisted). Skip both
+    # instead of showing a red X; review those by commenting "@claude" on the
+    # pull request.
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -40,4 +42,3 @@ jobs:
           claude_args: '--allowedTools "mcp__github_inline_comment__create_inline_comment"'
           # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
           # or https://code.claude.com/docs/en/cli-reference for available options
-
