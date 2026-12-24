@@ -48,6 +48,8 @@ solvers/bls12_184/test_phase2
 solvers/bls12_184/test_phase3_dlp
 solvers/bls12_184/test_phase4_bucket
 solvers/bls12_184/ntt_bench
+solvers/bls12_184/bls12_184_cc
+solvers/bls12_184/bls12_184_cc_gpu
 solvers/cp3_240/las_cpu
 solvers/cp3_240/las_gpu
 solvers/cp3_240/test_gpu_emu

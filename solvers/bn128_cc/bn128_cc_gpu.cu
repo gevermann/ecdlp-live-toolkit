@@ -31,6 +31,7 @@
 
 namespace {
 
+#ifndef CC_PRIME_TYPE_DEFINED
 struct Prime62CC {
     uint64_t q;
     uint64_t q2;
@@ -39,6 +40,7 @@ struct Prime62CC {
     uint64_t r2;       // 2^128 mod q
     uint64_t w_2_25;   // primitive 2^25-th root (standard form)
 };
+#endif
 
 static uint64_t mulmod_host(uint64_t a, uint64_t b, uint64_t q) {
     return static_cast<uint64_t>((static_cast<unsigned __int128>(a) * b) % q);
@@ -66,13 +68,21 @@ static Prime62CC make_prime(uint64_t q, uint64_t w_2_25_std) {
 }
 
 // Exact verified 5 x <2^62 primes for bn-128 d=2^40.252, P=2^25 (prod = 2^310.00).
-static const Prime62CC PRIMES_RAW[5] = {
+#ifndef CC_CUSTOM_PRIMES
+static constexpr const char *CC_CURVE_NAME = "bn-128";
+static constexpr const char *CC_PRIMES_LABEL = "BN128_PRIMES62";
+static constexpr int CC_NUM_PRIMES = 5;
+static constexpr int CC_ROOT_EXP = 25;
+static constexpr int CC_BENCH_KS[] = {20, 24, 25};
+static constexpr uint64_t CC_RNG_SEED = 0xB128CC62ULL;
+static const Prime62CC PRIMES_RAW[CC_NUM_PRIMES] = {
     make_prime(4611673224558673921ULL,  790089417126145952ULL),
     make_prime(4611671939591700481ULL, 4166407633034645194ULL),
     make_prime(4611669797980078081ULL, 1121282035292673742ULL),
     make_prime(4611668084690780161ULL, 4162944954975441818ULL),
     make_prime(4611666799723806721ULL,  745801454792234057ULL),
 };
+#endif
 
 __host__ __device__ __forceinline__ uint64_t mul64_hi(uint64_t a, uint64_t b) {
 #ifdef __CUDA_ARCH__
@@ -320,8 +330,8 @@ struct PlanCC {
 
     void init(int k, Prime62CC prime) {
         destroy();
-        if (k < 1 || k > 25) {
-            fprintf(stderr, "PlanCC::init supports 1 <= k <= 25 (got %d)\n", k);
+        if (k < 1 || k > CC_ROOT_EXP) {
+            fprintf(stderr, "PlanCC::init supports 1 <= k <= %d (got %d)\n", CC_ROOT_EXP, k);
             std::exit(1);
         }
         int max_optin = 48 * 1024;
@@ -355,7 +365,7 @@ struct PlanCC {
             }
             const int log_suf = (suf > 1ULL) ? __builtin_ctzll(suf) : 0;
             const int lp = axes[i] + log_suf;
-            const uint64_t wf_s = powmod_host(p.w_2_25, 1ULL << (25 - lp), p.q);
+            const uint64_t wf_s = powmod_host(p.w_2_25, 1ULL << (CC_ROOT_EXP - lp), p.q);
             const uint64_t wi_s = powmod_host(wf_s, p.q - 2ULL, p.q);
             uint64_t *dtf = nullptr, *dti = nullptr;
             int limbs = 0;
@@ -382,7 +392,7 @@ struct PlanCC {
             }
             d_twf.push_back(dtf); d_twi.push_back(dti); tw_limbs.push_back(limbs);
             auto mk_r = [&](bool fwd) {
-                uint64_t wb = powmod_host(p.w_2_25, 1ULL << (25 - axes[i]), p.q);
+                uint64_t wb = powmod_host(p.w_2_25, 1ULL << (CC_ROOT_EXP - axes[i]), p.q);
                 if (!fwd) wb = powmod_host(wb, p.q - 2ULL, p.q);
                 std::vector<uint64_t> rs(L, 1ULL), rsh(L, shoup_precomp(1ULL, p.q));
                 for (uint32_t mh = 1; mh < L; mh <<= 1) {
@@ -462,12 +472,12 @@ struct PlanCC {
 int main() {
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
-    printf("bn-128 cyclic-correlation GPU 62-bit inner-NTT suite on %s (SM %d.%d, %.2f GiB):\n",
-           prop.name, prop.major, prop.minor, prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0));
+    printf("%s cyclic-correlation GPU 62-bit inner-NTT suite on %s (SM %d.%d, %.2f GiB):\n",
+           CC_CURVE_NAME, prop.name, prop.major, prop.minor, prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0));
 
-    std::mt19937_64 rng(0xB128CC62ULL);
-    // 1. Verify all 5 BN128_PRIMES62 round-trip + cyclic convolution at k=16!
-    for (int pi = 0; pi < 5; ++pi) {
+    std::mt19937_64 rng(CC_RNG_SEED);
+    // 1. Verify all CRT primes round-trip + cyclic convolution at k=16!
+    for (int pi = 0; pi < CC_NUM_PRIMES; ++pi) {
         const int k = 16;
         const uint64_t N = 1ULL << k;
         const Prime62CC p = PRIMES_RAW[pi];
@@ -501,11 +511,11 @@ int main() {
             }
         }
         CUDA_CHECK(cudaFree(db)); CUDA_CHECK(cudaFree(da)); plan.destroy();
-        printf("  [ok] BN128_PRIMES62[%d] (q=%#llx) k=16 cyclic conv exact\n", pi, (unsigned long long)p.q);
+        printf("  [ok] %s[%d] (q=%#llx) k=16 cyclic conv exact\n", CC_PRIMES_LABEL, pi, (unsigned long long)p.q);
     }
 
-    // 2. Non-zero correctness verification + benchmark at P = 2^20, 2^24, 2^25 (256 MiB/prime!)
-    for (int k : {20, 24, 25}) {
+    // 2. Non-zero correctness verification + benchmark at curve's target P sizes
+    for (int k : CC_BENCH_KS) {
         const uint64_t N = 1ULL << k;
         const Prime62CC p = PRIMES_RAW[0];
         PlanCC plan; plan.init(k, p);
@@ -555,6 +565,6 @@ int main() {
         CUDA_CHECK(cudaEventDestroy(e1)); CUDA_CHECK(cudaEventDestroy(e0));
         CUDA_CHECK(cudaFree(db)); CUDA_CHECK(cudaFree(da)); plan.destroy();
     }
-    printf("ALL BN-128 CYCLIC-CORRELATION GPU INNER-NTT TESTS PASSED\n");
+    printf("ALL %s CYCLIC-CORRELATION GPU INNER-NTT TESTS PASSED\n", CC_CURVE_NAME);
     return 0;
 }

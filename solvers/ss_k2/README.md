@@ -5,10 +5,10 @@ Covers all five previously uncovered broken supersingular $k=2$ curves on `ecdlp
 | Curve | Field $p$ | Subgroup $n$ | `Even(4,2)` Poly (`autom2-neg`) | `c(x)` | `sqrt\|uv\|` | `d0 % 8` | `s0_odd_split` | `skip_side1` | `Res/p` |
 |---|---:|---:|---|---|---:|---:|---|---|---:|
 | **`ss-128`** | 128b | 126b | `polys/ss128_conj42_even.poly` | `5x^4 + 15x^2 - 11` | 60.37b | 6 | `{}` | `[]` (2-clean) | 1 |
-| **`ss-192`** | 192b | 190b | `polys/ss192_conj42_even.poly` | `x^4 - 12x^2 - 2` | 93.57b | 1 (`2` splits) | `{3: 1}` | `[2]` | 1 |
-| **`ss-224`** | 224b | 222b | `polys/ss224_conj42_even.poly` | `2x^4 + 3x^2 + 12` | 110.85b | 3 | `{}` | `[2]` | 2 |
-| **`ss-256`** | 256b | 254b | `polys/ss256_conj42_even.poly` | `3x^4 + 4x^2 + 9` | 125.79b | 7 | `{}` | `[2]` | 1 |
-| **`ss-320`** | 320b | 318b | `polys/ss320_conj42_even.poly` | `3x^4 - 2x^2 + 6` | 158.54b | 7 | `{}` | `[2]` | 1 |
+| **`ss-192`** | 192b | 190b | `polys/ss192_conj42_even.poly` | `9x^4 - 7x^2 + 19` | 94.11b | 2 | `{}` | `[]` (2-clean) | 3 |
+| **`ss-224`** | 224b | 222b | `polys/ss224_conj42_even.poly` | `7x^4 - 3x^2 + 19` | 108.90b | 6 | `{}` | `[]` (2-clean) | 1 |
+| **`ss-256`** | 256b | 254b | `polys/ss256_conj42_even.poly` | `7x^4 - 11x^2 + 13` | 125.26b | 3 | `{}` | `[]` (2-clean, `imag`) | 1 |
+| **`ss-320`** | 320b | 318b | `polys/ss320_conj42_even.poly` | `x^4 - 3x^2 - 1` | 158.07b | 5 | `{}` | `[]` (2-clean, `imag`) | 1 |
 
 Every polynomial pair is verified to share an exact common root $m = (0, s) \in \mathbb{F}_{p^2} \setminus \mathbb{F}_p$ with $\sigma(x) = -x$ acting as $-1$ on $G_n$, satisfies $x^{N^2} \equiv x \pmod{N, c(x)}$ (`exp1 = N^2 - 1`), and is directly compatible with `solvers/cp3_240/las_cpu` and `las_gpu` (`--sqside 0 --galois autom2-neg`).
 
@@ -23,18 +23,17 @@ Every polynomial pair is verified to share an exact common root $m = (0, s) \in 
 
 > **Note on `ss-384`:** The existing `solvers/ss384/ss384_conj42_even.poly` has `d0 % 8 == 1` (`s0 = 8`, `2_splits = True`), meaning $2$ splits into conjugate ideals in $\mathcal{O}_{K_0}$ there too. `ss-384` is unbroken and was not modified here, so apply `fold_side0_exact`-style handling if running `ss-384` relations.
 
-## Verified RTX 5090 (`SM=120`) `las_gpu` Benchmarks (`--sqside 0 --galois autom2-neg`)
+## Verified RTX 5090 (`SM=120`) `las_gpu` Benchmarks (All 5 2-Clean Polys, `--sqside 0 --galois autom2-neg`)
 
 | Curve | Sieve Params | `rel/sq` | Throughput |
 |---|---|---:|---:|
-| **`ss-128`** | `I=12, lpb=24, mfb=48` | **`733.8`** | `3.06B pts/s` |
-| **`ss-192`** | `I=13, lpb=22, mfb=(66,44)` | **`16.60`** | `10.34B pts/s` (`11.86B` smaller `lim`) |
-| **`ss-192`** | `I=14, lpb=21, mfb=(63,42)` | **`9.62`** | **`19.63B pts/s`** |
-| **`ss-224`** | `I=13, lpb=25, mfb=(75,50)` | **`27.24`** | `9.57B pts/s` |
-| **`ss-256`** | `I=14, lpb=26, mfb=(78,52)` | **`23.65`** | `15.67B pts/s` |
-| **`ss-320`** | `I=14, lpb=28, mfb=(84,56)` | **`1.29`** | **`17.87B pts/s`** |
+| **`ss-128`** | `I=12, lpb=24, mfb=48` | **`733.81`** | `3.88B pts/s` |
+| **`ss-192`** | `I=13, lpb=22, mfb=(66,44)` | **`20.18`** (`+37.5%` vs old) | `9.83B pts/s` |
+| **`ss-224`** | `I=13, lpb=25, mfb=(75,50)` | **`29.78`** (`+9.3%` vs old) | `8.91B pts/s` |
+| **`ss-256`** | `I=14, lpb=26, mfb=(78,52)` | **`18.14`** (`imag=True`) | **`17.62B pts/s`** |
+| **`ss-320`** | `I=14, lpb=28, mfb=(84,56)` | **`1.26`** (`imag=True`) | **`21.74B pts/s`** |
 
-*Note:* On a full `ss-192` run (`I=13, lpb=21, q=[200k, 2.2M)`), `las_gpu` produced `222,061` raw relations in `98.9s` (`14.12B pts/s`), reducing to `80,472` unique relations after deduplication and `skip_side1={2}` filtering (upgrading `ss-192..320` to 2-clean odd-coefficient `c(x)` polynomials like `ss-128` avoids dropping even `c(a,b)` relations).
+*Note:* Upgrading `ss-192` to the 2-clean odd-coefficient `c(x)` lifted a `99s` `I=13, lpb=21` run from `80,472` unique relations (`keep_ratio = 0.362`, `skip_side1={2}`) to **`125,949` unique relations (`keep_ratio = 0.513`, `+56.5%` more unique rels!)**. All 5/5 polys also pass `las_cpu --verify`.
 
 ## Verified `ss-128` End-to-End Results (Apple Silicon CPU)
 
