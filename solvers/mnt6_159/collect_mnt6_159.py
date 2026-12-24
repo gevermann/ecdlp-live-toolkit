@@ -171,20 +171,26 @@ def ideal_to_proj6d(V, ell, wl, rl):
     return (ell, s, lg)
 
 
-def build_split_ideals(lim_g, lim_f):
-    """Build degree-1 split prime ideal lists (ell, wl, rl) for K_g (Z^2-M) and K_f (Z^4+1)."""
+def build_split_ideals(lim_g, lim_f, poly="phi8"):
+    """Build degree-1 split prime ideal lists (ell, wl, rl) for K_g and K_f (`phi8` or `mp2d14`)."""
+    if poly not in ("phi8", "mp2d14"):
+        raise ValueError(f"unsupported poly: {poly}")
+    k_g = alg.M_PARAM if poly == "phi8" else alg.K_D14
     ig, inf = [], []
     for ell in _primes_upto(max(lim_g, lim_f)):
         ws = [w for w in range(ell) if (w * w * w + w * w - 2 * w - 1) % ell == 0]
         if not ws:
             continue
         if ell <= lim_g:
-            rs_g = [r for r in range(ell) if (r * r - alg.M_PARAM) % ell == 0]
+            rs_g = [r for r in range(ell) if (r * r - k_g) % ell == 0]
             for wl in ws:
                 for rl in rs_g:
                     ig.append((ell, wl, rl))
         if ell <= lim_f:
-            rs_f = [r for r in range(ell) if (r ** 4 + 1) % ell == 0]
+            if poly == "phi8":
+                rs_f = [r for r in range(ell) if (r ** 4 + 1) % ell == 0]
+            else:
+                rs_f = [r for r in range(ell) if (alg.D14_F_A * r ** 4 + alg.D14_F_B * r ** 2 + alg.D14_F_E) % ell == 0]
             for wl in ws:
                 for rl in rs_f:
                     inf.append((ell, wl, rl))
@@ -217,19 +223,24 @@ def _trial_factor(n, fb_primes, fb_set=None):
     return facs, n
 
 
-def _match_dividing_ideal(side, ell, a, b, val_exp):
+def _match_dividing_ideal(side, ell, a, b, val_exp, poly="phi8"):
     """Find degree-1 prime ideal(s) (ell, wl, rl) dividing a + bZ mod ell.
 
     Handles single-ideal powers (exact val_exp) and multiplicity-1 splits cleanly;
     higher-order multi-ideal splits and degree-2 ideals require CRT/p-adic valuation
     and return None.
     """
+    if poly not in ("phi8", "mp2d14"):
+        raise ValueError(f"unsupported poly: {poly}")
+    k_g = alg.M_PARAM if poly == "phi8" else alg.K_D14
     hits = []
     ws = [w for w in range(ell) if (w * w * w + w * w - 2 * w - 1) % ell == 0]
     if side == 0:
-        rs = [r for r in range(ell) if (r * r - alg.M_PARAM) % ell == 0]
-    else:
+        rs = [r for r in range(ell) if (r * r - k_g) % ell == 0]
+    elif poly == "phi8":
         rs = [r for r in range(ell) if (r ** 4 + 1) % ell == 0]
+    else:
+        rs = [r for r in range(ell) if (alg.D14_F_A * r ** 4 + alg.D14_F_B * r ** 2 + alg.D14_F_E) % ell == 0]
     ab = (a[0], a[1], a[2], b[0], b[1], b[2])
     for wl in ws:
         for rl in rs:
@@ -256,14 +267,19 @@ def _is_canonical_slice(slc):
     return True
 
 
-def _norm_score_penalty(ab):
-    """Integer floor(log2(|N_g| * |N_f|)) penalty matching mnt6_159_sieve6d.h ranking."""
-    ng, nf = alg.eval_norms(ab[0:3], ab[3:6])
+def _norm_score_penalty(ab, poly="phi8"):
+    """Integer floor(log2(|N_g| * |N_f|)) penalty matching mnt6_159_sieve6d.h ranking.
+
+    Note: for `mp2d14`, `eval_norms_d14` includes the constant factor `196^3` (+22.8b),
+    so scores are comparable within a polynomial choice rather than across `phi8` vs `mp2d14`.
+    """
+    eval_fn = alg.eval_norms if poly == "phi8" else alg.eval_norms_d14
+    ng, nf = eval_fn(ab[0:3], ab[3:6])
     prod = abs(ng) * abs(nf)
     return prod.bit_length() - 1 if prod > 1 else 0
 
 
-def sieve_sq_candidates(V, pg_proj, pf_proj, slices, H0, H1, thresh_g, thresh_f, max_out):
+def sieve_sq_candidates(V, pg_proj, pf_proj, slices, H0, H1, thresh_g, thresh_f, max_out, poly="phi8"):
     """Pure-Python 6D special-Q line sieve matching mnt6_159_sieve6d.h."""
     if H0 <= 0 or H1 <= 0 or max_out <= 0:
         return []
@@ -354,7 +370,7 @@ def sieve_sq_candidates(V, pg_proj, pf_proj, slices, H0, H1, thresh_g, thresh_f,
                 if cab in seen:
                     continue
                 seen.add(cab)
-                score = gv + (fv if thresh_f > 0 else 0) - _norm_score_penalty(cab)
+                score = gv + (fv if thresh_f > 0 else 0) - _norm_score_penalty(cab, poly=poly)
                 out.append((score, cab))
     out.sort(key=lambda t: t[0], reverse=True)
     return [ab for _, ab in out[:max_out]]
@@ -412,14 +428,17 @@ def export_sm_text(sm_rows, out_path, mod=alg.R, comment="MNT6-159 dense Pi_6 SM
     return len(sm_rows), nsm
 
 
-def collect_relations_demo(q_ell=337, Bg=500, Bf=500, H0=64, H1=6, strict_smooth=False, require_sm=True):
+def collect_relations_demo(q_ell=337, Bg=500, Bf=500, H0=64, H1=6, strict_smooth=False, require_sm=True, poly="phi8"):
     """6D special-Q lattice construction, ideal mapping, sieve, & .phi6 folding smoke test.
 
+    Supports both `phi8` (Z^2 - M, Z^4 + 1) and `mp2d14` (Z^2 - K_D14, 196 Z^4 - 56 Z^2 + 5).
     Sign convention in exported rows: +mult for side 0 (g), -mult for side 1 (f),
     with omega_6^{j+3} == -omega_6^j reduced into canonical exponents j in {0, 1, 2}.
     When strict_smooth=False (default for tiny pure-Python FB smoke tests), only the
     matching FB-bound prime ideals are projected (labeled explicitly in header comment).
     """
+    if poly not in ("phi8", "mp2d14"):
+        raise ValueError(f"unsupported poly: {poly}")
     if q_ell < 2 or not _is_prime(q_ell):
         raise ValueError(f"q must be a prime >= 2, got {q_ell}")
     if Bg < q_ell or Bf < 2:
@@ -427,10 +446,16 @@ def collect_relations_demo(q_ell=337, Bg=500, Bf=500, H0=64, H1=6, strict_smooth
     if H0 <= 0 or H1 <= 0:
         raise ValueError("H0 and H1 must be positive")
 
-    ig, inf = build_split_ideals(Bg, Bf)
+    eval_norms_fn = alg.eval_norms if poly == "phi8" else alg.eval_norms_d14
+    is_free_lin_fn = alg.is_free_linear_phi8 if poly == "phi8" else alg.is_free_linear_d14
+    ideal_map_fn = alg.ideal_map_phi8 if poly == "phi8" else alg.ideal_map_d14
+    sm_g_proj6_fn = alg.sm_g_proj6 if poly == "phi8" else alg.sm_g_proj6_d14
+    sm_f_proj6_fn = alg.sm_f_proj6 if poly == "phi8" else alg.sm_f_proj6_d14
+
+    ig, inf = build_split_ideals(Bg, Bf, poly=poly)
     q_ideals = [it for it in ig if it[0] == q_ell]
     if not q_ideals:
-        raise ValueError(f"no degree-1 split g-ideal above q={q_ell}")
+        raise ValueError(f"no degree-1 split g-ideal above q={q_ell} for poly={poly}")
     _, wq, rq = q_ideals[0]
     V = build_special_q_lattice_6d(q_ell, wq, rq)
     if abs(det_int(V)) != q_ell:
@@ -459,7 +484,7 @@ def collect_relations_demo(q_ell=337, Bg=500, Bf=500, H0=64, H1=6, strict_smooth
 
     # Canonical half-space slices eliminate +-v duplicates across slices
     slices = [s for s in ((0, 0, 0, 0), (1, 0, 0, 0)) if _is_canonical_slice(s)]
-    cands = sieve_sq_candidates(V, pg_proj, pf_proj, slices, H0, H1, thresh_g=16, thresh_f=8, max_out=32)
+    cands = sieve_sq_candidates(V, pg_proj, pf_proj, slices, H0, H1, thresh_g=16, thresh_f=8, max_out=32, poly=poly)
     if not cands:
         raise RuntimeError("no candidates found in demo 6D special-Q sieve")
 
@@ -476,7 +501,7 @@ def collect_relations_demo(q_ell=337, Bg=500, Bf=500, H0=64, H1=6, strict_smooth
     sm_skipped = 0
     for ab in cands:
         a, b = ab[0:3], ab[3:6]
-        ng, nf = alg.eval_norms(a, b)
+        ng, nf = eval_norms_fn(a, b)
         if ng % q_ell != 0:
             raise RuntimeError(f"candidate failed q | N_g for q={q_ell}")
 
@@ -491,18 +516,18 @@ def collect_relations_demo(q_ell=337, Bg=500, Bf=500, H0=64, H1=6, strict_smooth
                 complete = False
                 break
             for ell, exp_e in facs.items():
-                matched = _match_dividing_ideal(side, ell, a, b, exp_e)
+                matched = _match_dividing_ideal(side, ell, a, b, exp_e, poly=poly)
                 if matched is None:
-                    # Provably free primes on Z-linear (a + bZ) relations (incl. K_f quad2_swapped,
-                    # where v_{P_1}(a+bZ) == v_{P_2}(a+bZ) cancels under Z -> -Z) contribute zero.
-                    if alg.is_free_linear_phi8(side, ell):
+                    # Provably free primes on Z-linear (a + bZ) relations (where v_{P_1} == v_{P_2}
+                    # cancels under Z -> -Z) contribute zero.
+                    if is_free_lin_fn(side, ell):
                         continue
                     if strict_smooth:
                         complete = False
                         break
                     continue
                 for wl, rl, mult in matched:
-                    ck, oj, _c0c1, is_free, _meta = alg.ideal_map_phi8(side, ell, wl, rl)
+                    ck, oj, _c0c1, is_free, _meta = ideal_map_fn(side, ell, wl, rl)
                     if is_free:
                         continue
                     if ck not in col_map:
@@ -536,8 +561,8 @@ def collect_relations_demo(q_ell=337, Bg=500, Bf=500, H0=64, H1=6, strict_smooth
                 sm_triple = (0, 0, 0)
         else:
             try:
-                sg_p = alg.sm_g_proj6(a, b) % alg.R
-                sf_p = alg.sm_f_proj6(a, b)
+                sg_p = sm_g_proj6_fn(a, b) % alg.R
+                sf_p = sm_f_proj6_fn(a, b)
                 if sg_p == 0 and sf_p == (0, 0):
                     raise RuntimeError("unexpected zero Pi_6 SM projection on Q-independent candidate")
                 sm_triple = (sg_p, (-sf_p[0]) % alg.R, (-sf_p[1]) % alg.R)
@@ -558,6 +583,7 @@ def collect_relations_demo(q_ell=337, Bg=500, Bf=500, H0=64, H1=6, strict_smooth
             break
 
     return {
+        "poly": poly,
         "q": q_ell,
         "ig": len(ig),
         "inf": len(inf),
@@ -572,23 +598,27 @@ def collect_relations_demo(q_ell=337, Bg=500, Bf=500, H0=64, H1=6, strict_smooth
 
 
 def selftest():
-    res = collect_relations_demo()
-    with tempfile.TemporaryDirectory() as td:
-        tmp_path = os.path.join(td, "mnt6_159_selftest.phi6")
-        sm_path = os.path.join(td, "mnt6_159_selftest.sm")
-        comment = "MNT6-159 Phi_6 FB-projection smoke matrix (side0=+1, side1=-1)"
-        nrows, ncols, nnz = export_phi6_text(res["rows"], res["ncols"], tmp_path, comment=comment)
-        sm_rows, nsm = export_sm_text(res["sm_rows"], sm_path)
-        if nrows < 1 or ncols < 1 or nnz < 1 or sm_rows != nrows or nsm != 3:
-            raise RuntimeError("selftest exported empty/misaligned .phi6/.sm matrix")
-    print(f"[PASS] MNT6-159 6D collector: Q={res['q']} (|det(V)|==q), FB=({res['ig']}g, {res['inf']}f), "
-          f"{res['cands']} unique cands, exported {nrows}x({ncols}+{nsm}SM) ({nnz} nnz) .phi6+.sm "
-          f"(verified {res['sm_checked']} Pi_6 SM triples)!")
+    ig_d14, _ = build_split_ideals(500, 500, poly="mp2d14")
+    q_d14 = next(ell for ell, _, _ in reversed(ig_d14) if ell >= 200)
+    for poly, q_ell in (("phi8", 337), ("mp2d14", q_d14)):
+        res = collect_relations_demo(q_ell=q_ell, poly=poly)
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = os.path.join(td, f"mnt6_159_{poly}_selftest.phi6")
+            sm_path = os.path.join(td, f"mnt6_159_{poly}_selftest.sm")
+            comment = f"MNT6-159 {poly} Phi_6 FB-projection smoke matrix (side0=+1, side1=-1)"
+            nrows, ncols, nnz = export_phi6_text(res["rows"], res["ncols"], tmp_path, comment=comment)
+            sm_rows, nsm = export_sm_text(res["sm_rows"], sm_path)
+            if nrows < 1 or ncols < 1 or nnz < 1 or sm_rows != nrows or nsm != 3:
+                raise RuntimeError(f"selftest({poly}) exported empty/misaligned .phi6/.sm matrix")
+        print(f"[PASS] MNT6-159 6D collector ({poly}): Q={res['q']} (|det(V)|==q), FB=({res['ig']}g, {res['inf']}f), "
+              f"{res['cands']} unique cands, exported {nrows}x({ncols}+{nsm}SM) ({nnz} nnz) .phi6+.sm "
+              f"(verified {res['sm_checked']} Pi_6 SM triples)!")
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", nargs="?", default="selftest", choices=("selftest", "export"))
+    ap.add_argument("--poly", default="phi8", choices=("phi8", "mp2d14"))
     ap.add_argument("--q", type=int, default=337)
     ap.add_argument("--bg", type=int, default=500)
     ap.add_argument("--bf", type=int, default=500)
@@ -602,6 +632,7 @@ def main():
         res = collect_relations_demo(
             q_ell=args.q, Bg=args.bg, Bf=args.bf,
             strict_smooth=args.strict_smooth, require_sm=bool(args.sm_out),
+            poly=args.poly,
         )
         if not res["rows"]:
             raise SystemExit("ERROR: zero relations/rows collected; refusing to write empty .phi6")
@@ -612,7 +643,7 @@ def main():
         tag = "smooth relations" if res["strict_smooth"] else "FB-projection smoke matrix"
         nrows, ncols, nnz = export_phi6_text(
             res["rows"], res["ncols"], args.out,
-            comment=f"MNT6-159 Phi_6 {tag} (side0=+1, side1=-1)",
+            comment=f"MNT6-159 {args.poly} Phi_6 {tag} (side0=+1, side1=-1)",
         )
         msg = f"Exported {nrows}x{ncols} ({nnz} nnz) -> {args.out}"
         if args.sm_out:

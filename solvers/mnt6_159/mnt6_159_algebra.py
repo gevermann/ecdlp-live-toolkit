@@ -554,6 +554,401 @@ def ideal_map_phi8(side, ell, wl, rl):
     return canon_key, orbit_j, W6_PHI6_DECOMP[orbit_j], is_free, meta
 
 
+# Optional Mp2d14 polynomial pair (d=14, c=-2) — cuts Nf substantially for H=32 SexTNFS:
+#   g_d14(Z) = Z^2 - K_D14,  K_D14 = (M + 2) / 14  (76-bit, inert mod p AND mod R!)
+#   f_d14(Z) = (14 Z^2 - 2)^2 + 1 = 196 Z^4 - 56 Z^2 + 5  (even quartic, disc = 2^14 * 5 * 7^6)
+#   Res_Z(g_d14, f_d14) = P^2, same base field K_3 and same C_6 = C_3 x C_2 automorphism group.
+D14_D = 14
+D14_C = -2
+assert (M_PARAM - D14_C) % D14_D == 0
+K_D14 = (M_PARAM - D14_C) // D14_D  # 56507756523875473199382 (76-bit)
+D14_F_A = D14_D * D14_D             # 196
+D14_F_B = 2 * D14_D * D14_C         # -56
+D14_F_E = D14_C * D14_C + 1         # 5
+D14_DISC = 16 * D14_F_A * D14_F_E * (D14_F_B * D14_F_B - 4 * D14_F_A * D14_F_E) ** 2
+assert D14_D * K_D14 + D14_C == M_PARAM
+assert D14_F_A * K_D14 * K_D14 + D14_F_B * K_D14 + D14_F_E == P
+assert pow(K_D14 % P, (P - 1) // 2, P) == P - 1  # non-square mod p -> F_{p^6} = F_{p^3}[Z]/(Z^2 - K_D14)
+assert pow(K_D14 % R, (R - 1) // 2, R) == R - 1  # non-square mod R -> O_{K_g}/R ~= F_{R^2}^3 (exp R^2-1!)
+assert D14_DISC == (2**14) * 5 * (7**6)
+assert math.gcd(D14_F_A, R) == 1
+INV_D14_F_A_R2 = pow(D14_F_A, -1, R2)
+
+
+def eval_norms_d14(a, b):
+    """Exact (N_g(a + bZ), 196^3 * N_f(a + bZ)) for Mp2d14 (Z^2 - K_D14, 196 Z^4 - 56 Z^2 + 5).
+
+    The leading coefficient factor 196^3 = 2^6 * 7^6 only introduces primes {2, 7}, both of
+    which are provably free in K_3 = Q[w]/(w^3 + w^2 - 2w - 1).
+    """
+    a2 = k3_mul(a, a)
+    b2 = k3_mul(b, b)
+    g = (a2[0] - K_D14 * b2[0], a2[1] - K_D14 * b2[1], a2[2] - K_D14 * b2[2])
+    a4 = k3_mul(a2, a2)
+    b4 = k3_mul(b2, b2)
+    a2b2 = k3_mul(a2, b2)
+    f = (
+        D14_F_A * a4[0] + D14_F_B * a2b2[0] + D14_F_E * b4[0],
+        D14_F_A * a4[1] + D14_F_B * a2b2[1] + D14_F_E * b4[1],
+        D14_F_A * a4[2] + D14_F_B * a2b2[2] + D14_F_E * b4[2],
+    )
+    return k3_norm(g), k3_norm(f)
+
+
+def _kg_mul_mod_d14(x, y, mod):
+    k_m = K_D14 % mod
+    p00 = _k3_mul_mod(x[0], y[0], mod)
+    p11 = _k3_mul_mod(x[1], y[1], mod)
+    p01 = _k3_mul_mod(x[0], y[1], mod)
+    p10 = _k3_mul_mod(x[1], y[0], mod)
+    return (
+        ((p00[0] + k_m * p11[0]) % mod, (p00[1] + k_m * p11[1]) % mod, (p00[2] + k_m * p11[2]) % mod),
+        ((p01[0] + p10[0]) % mod, (p01[1] + p10[1]) % mod, (p01[2] + p10[2]) % mod),
+    )
+
+
+def _kf_mul_mod_d14(x, y, mod):
+    """Multiplication in K_3[Z]/(196 Z^4 - 56 Z^2 + 5) mod `mod` (requires gcd(196, mod) == 1)."""
+    inv_a = INV_D14_F_A_R2 if mod == R2 else pow(D14_F_A, -1, mod)
+    c2 = ((-D14_F_B) * inv_a) % mod  # Z^4 = c2 * Z^2 + c0 (mod `mod`)
+    c0 = ((-D14_F_E) * inv_a) % mod
+    t = [[0, 0, 0] for _ in range(7)]
+    for i in range(4):
+        if x[i] == (0, 0, 0):
+            continue
+        for j in range(4):
+            if y[j] == (0, 0, 0):
+                continue
+            prod = _k3_mul_mod(x[i], y[j], mod)
+            k = i + j
+            t[k][0] = (t[k][0] + prod[0]) % mod
+            t[k][1] = (t[k][1] + prod[1]) % mod
+            t[k][2] = (t[k][2] + prod[2]) % mod
+    # Reduce from degree 6 down to 4 so Z^6 cascades cleanly into Z^4 and Z^2.
+    for k in (6, 5, 4):
+        for c in range(3):
+            tk = t[k][c]
+            if tk:
+                t[k - 2][c] = (t[k - 2][c] + c2 * tk) % mod
+                t[k - 4][c] = (t[k - 4][c] + c0 * tk) % mod
+                t[k][c] = 0
+    return tuple(tuple(t[i]) for i in range(4))
+
+
+def _sm_g_from_full_d14(x_pair):
+    """Exact SM on Mp2d14 K_g = K_3[Z]/(Z^2 - K_D14) mod R.
+
+    Because R % 7 == 1 and Legendre(K_D14, R) == -1 (unlike BASE!), O_{K_g}/R ~= F_{R^2}^3,
+    so exponent R^2 - 1 (NOT R - 1) is required.
+    """
+    pw = _pow_mod(x_pair, R * R - 1, R2, _kg_mul_mod_d14, ((1, 0, 0), (0, 0, 0)))
+    if (pw[0][0] % R) != 1 or any((pw[0][c] % R) != 0 for c in (1, 2)) or any((pw[1][c] % R) != 0 for c in range(3)):
+        raise ValueError("sm_g_d14 input is not a unit mod R")
+    return (
+        ((pw[0][0] - 1) // R) % R, (pw[0][1] // R) % R, (pw[0][2] // R) % R,
+        (pw[1][0] // R) % R, (pw[1][1] // R) % R, (pw[1][2] // R) % R,
+    )
+
+
+def sm_g_d14(a, b):
+    return _sm_g_from_full_d14((tuple(v % R2 for v in a), tuple(v % R2 for v in b)))
+
+
+def _sm_f_from_full_d14(x_quad):
+    """Exact SM on Mp2d14 K_f = K_3[Z]/(196 Z^4 - 56 Z^2 + 5) mod R.
+
+    Because R % 7 == 1, R % 4 == 1, and both roots y1, y2 = (2 +- sqrt(-1))/14 are non-squares
+    mod R, O_{K_f}/R ~= F_{R^2}^6, so exponent R^2 - 1 produces the exact map.
+    """
+    pw = _pow_mod(x_quad, R * R - 1, R2, _kf_mul_mod_d14, ((1, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)))
+    for i in range(4):
+        for c in range(3):
+            expected = 1 if (i == 0 and c == 0) else 0
+            if (pw[i][c] % R) != expected:
+                raise ValueError("sm_f_d14 input is not a unit mod R")
+    return tuple(
+        ((pw[i][c] - (1 if (i == 0 and c == 0) else 0)) // R) % R
+        for i in range(4) for c in range(3)
+    )
+
+
+def sm_f_d14(a, b):
+    return _sm_f_from_full_d14((tuple(v % R2 for v in a), tuple(v % R2 for v in b), (0, 0, 0), (0, 0, 0)))
+
+
+def sm_g_proj6_d14(a, b):
+    """Exact omega_6^1-eigenspace SM column for Mp2d14 K_g = K_3[Z]/(Z^2 - K_D14)."""
+    ca = tuple(v % R2 for v in a)
+    cb = tuple(v % R2 for v in b)
+    acc = 0
+    for j in range(6):
+        sg = _sm_g_from_full_d14((ca, cb))
+        acc = (acc + W6_POW[(6 - j) % 6] * pi6_proj(sg[3:6])) % R
+        ca = tuple(v % R2 for v in sigma_k3(ca))
+        cb = tuple((-v) % R2 for v in sigma_k3(cb))
+    return acc
+
+
+def sm_f_proj6_d14(a, b):
+    """Exact omega_6^1-eigenspace SM columns (Z^1, Z^3) for Mp2d14 K_f = K_3[Z]/(196 Z^4 - 56 Z^2 + 5)."""
+    ca = tuple(v % R2 for v in a)
+    cb = tuple(v % R2 for v in b)
+    acc1 = 0
+    acc3 = 0
+    for j in range(6):
+        sf = _sm_f_from_full_d14((ca, cb, (0, 0, 0), (0, 0, 0)))
+        wt = W6_POW[(6 - j) % 6]
+        acc1 = (acc1 + wt * pi6_proj(sf[3:6])) % R
+        acc3 = (acc3 + wt * pi6_proj(sf[9:12])) % R
+        ca = tuple(v % R2 for v in sigma_k3(ca))
+        cb = tuple((-v) % R2 for v in sigma_k3(cb))
+    return (acc1, acc3)
+
+
+def _is_prime_int(n):
+    if n < 2:
+        return False
+    if n in (2, 3):
+        return True
+    if (n & 1) == 0 or (n % 3) == 0:
+        return False
+    d = 5
+    while d * d <= n:
+        if (n % d) == 0 or (n % (d + 2)) == 0:
+            return False
+        d += 6
+    return True
+
+
+def _sqrt_mod_prime(a, p):
+    """Tonelli-Shanks square root mod odd prime p (returns None if non-residue)."""
+    if p < 3 or (p & 1) == 0:
+        raise ValueError(f"_sqrt_mod_prime requires odd prime p >= 3, got {p}")
+    a %= p
+    if a == 0:
+        return 0
+    if pow(a, (p - 1) // 2, p) != 1:
+        return None
+    if (p & 3) == 3:
+        return pow(a, (p + 1) // 4, p)
+    q, s = p - 1, 0
+    while (q & 1) == 0:
+        q >>= 1
+        s += 1
+    z = 2
+    while z < p and pow(z, (p - 1) // 2, p) != p - 1:
+        z += 1
+    if z >= p:
+        raise ValueError(f"_sqrt_mod_prime failed to find non-residue (is {p} prime?)")
+    c = pow(z, q, p)
+    r = pow(a, (q + 1) // 2, p)
+    t = pow(a, q, p)
+    m = s
+    while t != 1:
+        i = 1
+        tt = (t * t) % p
+        while tt != 1:
+            tt = (tt * tt) % p
+            i += 1
+            if i >= m:
+                raise ValueError(f"_sqrt_mod_prime failed (is {p} prime?)")
+        b = pow(c, 1 << (m - i - 1), p)
+        r = (r * b) % p
+        c = (b * b) % p
+        t = (t * c) % p
+        m = i
+    return r
+
+
+def classify_ideal_d14(ell):
+    """Classify rational prime ell in K_3 and Mp2d14 K_f = K_3[Z]/(196 Z^4 - 56 Z^2 + 5).
+
+    Since disc(f_d14) = 2^14 * 5 * 7^6, no K_3-split prime (ell % 7 in {1, 6}) ramifies in K_f.
+    """
+    if not _is_prime_int(ell):
+        raise ValueError(f"ell must be prime >= 2, got {ell}")
+    if ell == 7:
+        k3_type = "ramified"
+    elif (ell % 7) in (1, 6):
+        k3_type = "split"
+    else:
+        k3_type = "inert"
+
+    if ell in (2, 5, 7):
+        d14_type = "ramified"
+        has_linear = (ell == 5)
+    elif (ell % 4) == 3:
+        # sqrt(-1) not in F_ell -> f_d14 has 0 linear roots (either irreducible deg-4
+        # or two conjugate deg-2 factors swapped by Z -> -Z).
+        d14_type = "no_linear_roots"
+        has_linear = False
+    else:
+        im = _sqrt_mod_prime(-1, ell)
+        inv14 = pow(D14_D, -1, ell)
+        y1 = ((2 + im) * inv14) % ell
+        y2 = ((2 - im) * inv14) % ell
+        qr1 = pow(y1, (ell - 1) // 2, ell) == 1
+        qr2 = pow(y2, (ell - 1) // 2, ell) == 1
+        if qr1 and qr2:
+            d14_type = "split4"
+            has_linear = True
+        elif qr1 or qr2:
+            d14_type = "split2_quad2_fixed"
+            has_linear = True
+        else:
+            d14_type = "quad2_fixed"
+            has_linear = False
+
+    # Note: for split2_quad2_fixed, the degree-2 even factor is fixed by Z -> -Z (free),
+    # while the 2 linear roots are non-free when K_3 splits.
+    is_free = (k3_type != "split") or (d14_type in ("ramified", "quad2_fixed"))
+    return {"ell": ell, "k3_type": k3_type, "d14_type": d14_type, "has_linear": has_linear, "is_free": is_free}
+
+
+def is_free_linear_d14(side, ell):
+    """Return True iff every prime above ell contributes 0 to omega_6^1-eigenspace on Z-linear (a + bZ) for Mp2d14."""
+    if side not in (0, 1):
+        raise ValueError("side must be 0 or 1")
+    if not _is_prime_int(ell):
+        raise ValueError(f"ell must be prime >= 2, got {ell}")
+    if side == 1:
+        meta = classify_ideal_d14(ell)
+        return meta["is_free"] or (not meta["has_linear"])
+    return ideal_map_d14(0, ell, 0, 0)[3]
+
+
+def ideal_map_d14(side, ell, wl, rl):
+    """Map an Mp2d14 ideal (side, ell, w=wl, Z=rl) to its canonical C_6 orbit + Phi_6 weight."""
+    if side not in (0, 1):
+        raise ValueError("side must be 0 or 1")
+    if not _is_prime_int(ell):
+        raise ValueError(f"ell must be prime >= 2, got {ell}")
+    canon_key, orbit_j = canon_orbit_c6(side, ell, wl, rl)
+    if side == 1:
+        meta = classify_ideal_d14(ell)
+        is_free = meta["is_free"]
+    else:
+        k3_split = (ell % 7) in (1, 6)
+        z_inert = (ell > 2) and ((K_D14 % ell) != 0) and (pow(K_D14 % ell, (ell - 1) // 2, ell) == ell - 1)
+        z_fixed = (ell == 2) or ((K_D14 % ell) == 0) or z_inert
+        is_free = (not k3_split) or z_fixed
+        meta = {"ell": ell, "k3_type": "split" if k3_split else ("ramified" if ell == 7 else "inert"),
+                "z_fixed": z_fixed, "z_inert": z_inert, "is_free": is_free}
+    return canon_key, orbit_j, W6_PHI6_DECOMP[orbit_j], is_free, meta
+
+
+def selftest_d14():
+    """Verify Mp2d14 (Z^2 - K_D14, 196 Z^4 - 56 Z^2 + 5) algebra, C_6 orbits, SMs, and ideal maps."""
+    a, b = (3, -2, 1), (1, 4, -2)
+    assert eval_norms_d14(a, b) == eval_norms_d14(sigma_k3(a), sigma_k3(b))
+    assert eval_norms_d14(a, b) == eval_norms_d14(a, (-b[0], -b[1], -b[2]))
+
+    # Check K_f ring identity: 196 Z^4 - 56 Z^2 + 5 == 0 mod R^2
+    one = ((1, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0))
+    z = ((0, 0, 0), (1, 0, 0), (0, 0, 0), (0, 0, 0))
+    z2 = _kf_mul_mod_d14(z, z, R2)
+    z4 = _kf_mul_mod_d14(z2, z2, R2)
+    for c in range(3):
+        lhs = (D14_F_A * z4[0][c] + D14_F_B * z2[0][c] + (D14_F_E if c == 0 else 0)) % R2
+        assert lhs == 0, "f_d14(Z) != 0 in K_f"
+        assert (D14_F_A * z4[1][c] + D14_F_B * z2[1][c]) % R2 == 0
+        assert (D14_F_A * z4[2][c] + D14_F_B * z2[2][c]) % R2 == 0
+        assert (D14_F_A * z4[3][c] + D14_F_B * z2[3][c]) % R2 == 0
+    assert _kf_mul_mod_d14(z, one, R2) == z
+
+    # Homomorphism, non-unit, non-degeneracy, & omega_6^1-eigenspace SM checks (exp R^2 - 1 on BOTH sides!)
+    x1 = ((2, 1, -1), (3, -2, 1))
+    x2 = ((1, -3, 2), (2, 1, 4))
+    prod_g = _kg_mul_mod_d14(x1, x2, R2)
+    sg1, sg2, sgp = sm_g_d14(*x1), sm_g_d14(*x2), sm_g_d14(*prod_g)
+    assert any(v != 0 for v in sg1), "sm_g_d14 degenerate"
+    assert sgp == tuple((sg1[i] + sg2[i]) % R for i in range(6)), "sm_g_d14 not homomorphic"
+    try:
+        sm_g_d14((0, 0, 0), (0, 0, 0))
+        raise AssertionError("sm_g_d14 accepted non-unit 0")
+    except ValueError:
+        pass
+
+    y1 = (x1[0], x1[1], (0, 0, 0), (0, 0, 0))
+    y2 = (x2[0], x2[1], (0, 0, 0), (0, 0, 0))
+    prod_f = _kf_mul_mod_d14(y1, y2, R2)
+    sf1, sf2, sfp = sm_f_d14(*x1), sm_f_d14(*x2), _sm_f_from_full_d14(prod_f)
+    assert any(v != 0 for v in sf1), "sm_f_d14 degenerate"
+    assert sfp == tuple((sf1[i] + sf2[i]) % R for i in range(12)), "sm_f_d14 not homomorphic"
+    try:
+        sm_f_d14((0, 0, 0), (0, 0, 0))
+        raise AssertionError("sm_f_d14 accepted non-unit 0")
+    except ValueError:
+        pass
+
+    pg1 = sm_g_proj6_d14(*x1)
+    pg2 = sm_g_proj6_d14(*x2)
+    assert pg1 != 0 and pg1 == (6 * pi6_proj(sg1[3:6])) % R
+    assert sm_g_proj6_d14(sigma_k3(x1[0]), tuple(-v for v in sigma_k3(x1[1]))) == (OMEGA6 * pg1) % R
+    sgp_proj = 0
+    _pa, _pb = prod_g
+    for j in range(6):
+        _s = _sm_g_from_full_d14((_pa, _pb))
+        sgp_proj = (sgp_proj + W6_POW[(6 - j) % 6] * pi6_proj(_s[3:6])) % R
+        _pa = tuple(v % R2 for v in sigma_k3(_pa))
+        _pb = tuple((-v) % R2 for v in sigma_k3(_pb))
+    assert sgp_proj == (pg1 + pg2) % R
+
+    pf1 = sm_f_proj6_d14(*x1)
+    pf2 = sm_f_proj6_d14(*x2)
+    assert pf1[0] != 0 and pf1[1] != 0
+    assert pf1 == ((6 * pi6_proj(sf1[3:6])) % R, (6 * pi6_proj(sf1[9:12])) % R)
+    assert sm_f_proj6_d14(sigma_k3(x1[0]), tuple(-v for v in sigma_k3(x1[1]))) == (
+        (OMEGA6 * pf1[0]) % R, (OMEGA6 * pf1[1]) % R,
+    )
+    assert (pf1[0] * pf2[1] - pf1[1] * pf2[0]) % R != 0
+
+    # Verify classify_ideal_d14 against exact F_ell root counting for all primes 2 <= ell < 250
+    def _is_prime(n):
+        return n >= 2 and all(n % d != 0 for d in range(2, math.isqrt(n) + 1))
+
+    for ell in range(2, 250):
+        if not _is_prime(ell):
+            continue
+        meta = classify_ideal_d14(ell)
+        roots = [r for r in range(ell) if (D14_F_A * r**4 + D14_F_B * r**2 + D14_F_E) % ell == 0]
+        assert meta["has_linear"] == (len(roots) > 0), f"has_linear mismatch at ell={ell}"
+        if meta["d14_type"] == "split4":
+            assert len(roots) == 4
+        elif meta["d14_type"] == "split2_quad2_fixed":
+            assert len(roots) == 2
+        elif meta["d14_type"] in ("quad2_fixed", "no_linear_roots"):
+            assert len(roots) == 0
+
+    # Verify algebraic precondition for Z-linear free primes ell=43 (Leg(5,43)=-1) and ell=71 (Leg(5,71)=+1,
+    # two conjugate swapped quadratics), plus composite-input rejection.
+    assert is_free_linear_d14(1, 43) is True and is_free_linear_d14(1, 71) is True
+    assert is_free_linear_d14(1, 29) is False and is_free_linear_d14(1, 13) is False
+    for ell_lin in (43, 71):
+        w_lin = [w for w in range(ell_lin) if (w * w * w + w * w - 2 * w - 1) % ell_lin == 0]
+        rng_lin = random.Random(1400 + ell_lin)
+        for _ in range(300):
+            a_l = (rng_lin.randint(-ell_lin, ell_lin), rng_lin.randint(-ell_lin, ell_lin), rng_lin.randint(-ell_lin, ell_lin))
+            b_l = (rng_lin.randint(-ell_lin, ell_lin), rng_lin.randint(-ell_lin, ell_lin), rng_lin.randint(-ell_lin, ell_lin))
+            if eval_norms_d14(a_l, b_l)[1] % ell_lin == 0:
+                assert any(((a_l[0] + a_l[1] * w + a_l[2] * w * w) % ell_lin == 0 and
+                            (b_l[0] + b_l[1] * w + b_l[2] * w * w) % ell_lin == 0) for w in w_lin)
+    try:
+        classify_ideal_d14(14)
+        raise AssertionError("classify_ideal_d14 accepted composite 14")
+    except ValueError:
+        pass
+    # Verify ideal_map_d14 side=0 edge cases (ramified, inert, and K_3-split split/inert).
+    assert ideal_map_d14(0, 2, 0, 0)[3] is True
+    assert ideal_map_d14(0, 7, 2, 0)[3] is True
+    split_s0 = next(p for p in range(11, 200) if _is_prime_int(p) and (p % 7) in (1, 6) and (K_D14 % p) != 0 and pow(K_D14 % p, (p - 1) // 2, p) == 1)
+    inert_s0 = next(p for p in range(11, 200) if _is_prime_int(p) and (p % 7) in (1, 6) and (K_D14 % p) != 0 and pow(K_D14 % p, (p - 1) // 2, p) == p - 1)
+    assert ideal_map_d14(0, split_s0, 0, 0)[3] is False
+    assert ideal_map_d14(0, inert_s0, 0, 0)[3] is True
+    print(f"[PASS] MNT6-159 Mp2d14 (Z^2 - K_D14, 196 Z^4 - 56 Z^2 + 5): K_D14={K_D14} (76b, inert mod p & R), "
+          f"disc=2^14*5*7^6, SM (exp R^2-1) homomorphic & C_6-equivariant, ideal map (2<=ell<250) verified!")
+
+
 def _sample_norm_distribution(H=32, trials=2000, seed=159):
     rng = random.Random(seed)
     ng_bits, nf_bits = [], []
@@ -781,6 +1176,7 @@ def selftest():
           f"C_6 direction ({checked_c6} ideals), Pi_6 SM projection (3 cols), Z^4+1 map (2<=ell<200), "
           f"2-bucket Phi_6, & sm_g/sm_f homomorphic checks verified!")
     print(f"       p = 4*x^2 + 1, |x| = {X_ABS} (79b), M = 2*|x| = {M_PARAM} (80b), w^p = sigma^{frob_c3}(w)")
+    selftest_d14()
 
 
 def bench():

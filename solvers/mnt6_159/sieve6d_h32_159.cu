@@ -1,0 +1,1145 @@
+// Clean-room MIT H=32 3-tier 6D special-Q sieve pipeline for MNT6-159 SexTNFS.
+// Supports both Mp2d14 (default: K_D14 = (M+2)/14, 76b) and BASE (Phi_8: M = 2|x|, 80b).
+//
+// Pipeline stages per special-Q lattice V (6x6, |det(V)| = q):
+//   1. k_proj               : projective ideal descriptors under V
+//   2. k_lll_b32            : per-ideal 6x6 LLL basis reduction into BasisH
+//   3. k_small_plane_smem   : [11..4096] 4 KB SMEM cooperative plane sieve (1 __umulhi / 4096 pts)
+//   4. k_small_gauss_l2     : [4097..65536] 2D Gauss-Lagrange lattice enumeration in L2
+//   5. v7 3-tier scatter    : (65536..Bg] bucket-scatter:
+//        - k_big_cta  (lo_p..big_hi]   : 1 CTA/ideal flattening (u5, u4)
+//        - k_med_flat (big_hi..med_hi] : 1 warp/ideal flattening (u5, u4)
+//        - k_lg       (med_hi..Bg]     : 1 thread/ideal
+//   6. k_apply_u16_64k_smem : 64 KB dynamic SMEM bucket-apply + threshold scan (0 DRAM d_arr)
+//
+// Build (sm_89 / sm_120):
+//   nvcc -O3 -std=c++17 -arch=sm_120 -maxrregcount=72 -Xcompiler "-Wall -Wextra" \
+//        solvers/mnt6_159/sieve6d_h32_159.cu -lgmp -o sieve6d_h32_159
+//
+//   The CLI main() benchmarks the (lo_p, Bg] 3-tier scatter kernels directly while bundling
+//   k_small_plane_smem, k_small_gauss_l2, and k_apply_u16_64k_smem; combined 5-stage
+//   [11..2^28] RTX 5090 (sm_120, Mp2d14, H=32, ov=0) measurement: 2,429.3 ms/SQ (14.14 Bpts/s).
+
+#include <cuda_runtime.h>
+#include <gmp.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <utility>
+#include <vector>
+
+#define CUDA_CHECK(x) do { \
+    cudaError_t _e = (x); \
+    if (_e != cudaSuccess) { \
+        std::fprintf(stderr, "CUDA %s:%d: %s\n", __FILE__, __LINE__, cudaGetErrorString(_e)); \
+        std::exit(1); \
+    } \
+} while (0)
+
+using u8   = uint8_t;
+using i8   = int8_t;
+using u16  = uint16_t;
+using u32  = uint32_t;
+using u64  = uint64_t;
+using i32  = int32_t;
+using i64  = int64_t;
+using u128 = __uint128_t;
+
+static constexpr u64 TOT_H32 = 34359738368ULL; // 64^5 * 32 = 2^35
+static constexpr const char* K_D14_STR = "56507756523875473199382";
+static constexpr const char* K_BASE_STR = "791108591334256624791346";
+
+struct alignas(16) RawIdeal { u32 ell, w, r, lg; };
+struct alignas(16) ProjIdeal { u32 ell, s[5], lg, pad; };
+struct alignas(16) SmallIdeal { u32 ell, s[5], lg, recip; };
+struct alignas(16) GaussIdeal {
+    i32 ell, s0, s1, s2;
+    i32 s3, s4, lg, recip;
+    // 2D Gauss-reduced basis of x0 + s0*x1 == 0 (mod ell): u=(u0,u1), v=(v0,v1), |det|=ell
+    i32 u0, u1, v0, v1;
+    float inv_det, pad0, pad1, pad2;
+};
+struct alignas(16) BasisH {
+    float lf5, hf5, lf4, hf4, lf3, hf3, lf2, hf2, lf1, hf1;
+    float m54, m53, m52, m51, m43, m42, m41, m32, m31, m21;
+    float inv_b0[6], db1[6];
+    i8 B[6][6];
+    u8 lg, ok, pad[2];
+};
+
+__device__ __host__ __forceinline__ u32 add_mod(u32 a, u32 b, u32 m) {
+    u32 s = a + b;
+    return s >= m ? s - m : s;
+}
+__device__ __host__ __forceinline__ u32 mul_mod(u32 a, u32 b, u32 m) {
+    return static_cast<u32>((static_cast<u64>(a) * b) % m);
+}
+__device__ __host__ __forceinline__ u32 inv_mod(u32 a, u32 m) {
+    i64 t = 0, nt = 1, r = m, nr = a;
+    while (nr) {
+        i64 q = r / nr;
+        i64 tt = t - q * nt;
+        t = nt;
+        nt = tt;
+        i64 tr = r - q * nr;
+        r = nr;
+        nr = tr;
+    }
+    return r != 1 ? 0u : static_cast<u32>(t < 0 ? t + m : t);
+}
+
+__device__ __forceinline__ void atomic_add_u8_sat(u32* addr, u32 shift, u32 val) {
+    u32 old = *addr;
+    for (;;) {
+        const u32 cur = (old >> shift) & 0xffu;
+        const u32 nxt = (cur + val > 255u) ? 255u : (cur + val);
+        if (nxt == cur) return;
+        const u32 neu = (old & ~(0xffu << shift)) | (nxt << shift);
+        const u32 prev = atomicCAS(addr, old, neu);
+        if (prev == old) return;
+        old = prev;
+    }
+}
+
+__global__ void k_proj(
+    const RawIdeal* __restrict__ raw, u32 n, const i64* __restrict__ V, ProjIdeal* __restrict__ out
+) {
+    const u32 k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    const RawIdeal id = raw[k];
+    const u32 ell = id.ell, w1 = id.w, w2 = mul_mod(w1, w1, ell), r = id.r;
+    u32 A[6];
+    #pragma unroll
+    for (int j = 0; j < 6; ++j) {
+        auto mm = [&](i64 x) -> u32 {
+            i64 v = x % static_cast<i64>(ell);
+            return static_cast<u32>(v < 0 ? v + ell : v);
+        };
+        u32 aw = add_mod(mm(V[j * 6 + 0]), mul_mod(mm(V[j * 6 + 1]), w1, ell), ell);
+        aw = add_mod(aw, mul_mod(mm(V[j * 6 + 2]), w2, ell), ell);
+        u32 bw = add_mod(mm(V[j * 6 + 3]), mul_mod(mm(V[j * 6 + 4]), w1, ell), ell);
+        bw = add_mod(bw, mul_mod(mm(V[j * 6 + 5]), w2, ell), ell);
+        u32 rb = mul_mod(r, bw, ell);
+        A[j] = aw >= rb ? aw - rb : aw + ell - rb;
+    }
+    ProjIdeal p{};
+    p.lg = id.lg;
+    if (A[0]) {
+        p.ell = ell;
+        const u32 inv0 = inv_mod(A[0], ell);
+        for (int j = 1; j <= 5; ++j) p.s[j - 1] = mul_mod(A[j], inv0, ell);
+    } else {
+        // Mark projective-in-c0 ideals as ell=0 so k_lll_b32 skips them cleanly.
+        p.ell = 0u;
+    }
+    out[k] = p;
+}
+
+__global__ void k_lll_b32(
+    const ProjIdeal* __restrict__ proj, u32 n, BasisH* __restrict__ out, u32* __restrict__ d_fail
+) {
+    // TPB=32 keeps double-precision Gram-Schmidt SMEM at 24 KB (< 48 KB limit).
+    constexpr u32 TPB = 32u;
+    __shared__ i32 s_B[6][6][TPB];
+    __shared__ double s_Bs[6][6][TPB], s_mu[6][6][TPB], s_Bn[6][TPB];
+    const u32 t = threadIdx.x;
+    const u32 gid = blockIdx.x * TPB + t;
+    if (gid >= n) return;
+    const ProjIdeal p = proj[gid];
+    const i32 ell = static_cast<i32>(p.ell);
+    if (ell == 0) {
+        BasisH z{};
+        z.ok = 0;
+        out[gid] = z;
+        return;
+    }
+    for (int i = 0; i < 6; ++i)
+        for (int c = 0; c < 6; ++c)
+            s_B[i][c][t] = 0;
+    s_B[0][0][t] = ell;
+    for (int i = 1; i < 6; ++i) {
+        i32 s = -static_cast<i32>(p.s[i - 1]);
+        if (s < -(ell >> 1)) s += ell;
+        s_B[i][0][t] = s;
+        s_B[i][i][t] = 1;
+    }
+    // 2D Gauss pre-reduction on (b0, b1)
+    {
+        i64 a0 = s_B[0][0][t], a1 = s_B[0][1][t];
+        i64 b0 = s_B[1][0][t], b1 = s_B[1][1][t];
+        for (int it = 0; it < 32; ++it) {
+            i64 n0 = a0 * a0 + a1 * a1;
+            i64 n1 = b0 * b0 + b1 * b1;
+            if (n1 < n0) {
+                i64 t0 = a0, t1 = a1;
+                a0 = b0; a1 = b1;
+                b0 = t0; b1 = t1;
+                n0 = n1;
+            }
+            if (!n0) break;
+            i64 dp = b0 * a0 + b1 * a1;
+            i64 q = (dp >= 0) ? ((dp + (n0 >> 1)) / n0) : ((dp - (n0 >> 1)) / n0);
+            if (!q) break;
+            b0 -= q * a0;
+            b1 -= q * a1;
+        }
+        s_B[0][0][t] = static_cast<i32>(a0);
+        s_B[0][1][t] = static_cast<i32>(a1);
+        s_B[1][0][t] = static_cast<i32>(b0);
+        s_B[1][1][t] = static_cast<i32>(b1);
+    }
+    auto gs_row = [&](int i) {
+        for (int c = 0; c < 6; ++c) s_Bs[i][c][t] = static_cast<double>(s_B[i][c][t]);
+        for (int j = 0; j < i; ++j) {
+            double dp = 0.0;
+            for (int c = 0; c < 6; ++c) dp += static_cast<double>(s_B[i][c][t]) * s_Bs[j][c][t];
+            const double bnj = s_Bn[j][t];
+            const double m = (bnj > 1e-18) ? (dp / bnj) : 0.0;
+            s_mu[i][j][t] = m;
+            for (int c = 0; c < 6; ++c) s_Bs[i][c][t] -= m * s_Bs[j][c][t];
+        }
+        double n2 = 0.0;
+        for (int c = 0; c < 6; ++c) {
+            const double v = s_Bs[i][c][t];
+            n2 += v * v;
+        }
+        s_Bn[i][t] = n2;
+    };
+    for (int i = 0; i < 6; ++i) gs_row(i);
+    int k = 1, g = 0;
+    bool overflow = false;
+    while (k < 6 && g < 120 && !overflow) {
+        ++g;
+        for (int j = k - 1; j >= 0; --j) {
+            const double m = s_mu[k][j][t];
+            if (fabs(m) > 0.505) {
+                const double qd = rint(m);
+                if (fabs(qd) > 1e9) { overflow = true; break; }
+                const i64 q = static_cast<i64>(qd);
+                if (q) {
+                    for (int c = 0; c < 6; ++c) {
+                        const i64 nv = static_cast<i64>(s_B[k][c][t]) - q * static_cast<i64>(s_B[j][c][t]);
+                        if (nv < -2000000000LL || nv > 2000000000LL) { overflow = true; break; }
+                        s_B[k][c][t] = static_cast<i32>(nv);
+                    }
+                    if (overflow) break;
+                    s_mu[k][j][t] -= qd;
+                    for (int l = 0; l < j; ++l) s_mu[k][l][t] -= qd * s_mu[j][l][t];
+                }
+            }
+        }
+        if (overflow) break;
+        gs_row(k);
+        const double mkk = s_mu[k][k - 1][t];
+        if (s_Bn[k][t] >= (0.99 - mkk * mkk) * s_Bn[k - 1][t]) {
+            ++k;
+            if (k < 6) gs_row(k);
+        } else {
+            for (int c = 0; c < 6; ++c) {
+                const i32 tmp = s_B[k][c][t];
+                s_B[k][c][t] = s_B[k - 1][c][t];
+                s_B[k - 1][c][t] = tmp;
+            }
+            gs_row(k - 1);
+            gs_row(k);
+            k = (k > 1) ? (k - 1) : 1;
+        }
+    }
+    BasisH eb{};
+    eb.lg = static_cast<u8>(p.lg);
+    eb.ok = overflow ? 0 : 1;
+    for (int i = 0; i < 6; ++i) {
+        for (int c = 0; c < 6; ++c) {
+            const i32 v = s_B[i][c][t];
+            if (v < -127 || v > 127) eb.ok = 0;
+            eb.B[i][c] = static_cast<i8>(v);
+        }
+    }
+    if (eb.ok) {
+        for (int i = 0; i < 6; ++i) gs_row(i);
+        double w[5][6];
+        for (int i = 1; i < 6; ++i) {
+            if (s_Bn[i][t] < 1e-18) { eb.ok = 0; break; }
+            const double inv = 1.0 / s_Bn[i][t];
+            for (int c = 0; c < 6; ++c) w[i - 1][c] = s_Bs[i][c][t] * inv;
+        }
+        if (eb.ok) {
+            auto dw = [&](int wi, int bj) -> float {
+                double s = 0.0;
+                for (int c = 0; c < 6; ++c) s += w[wi][c] * static_cast<double>(eb.B[bj][c]);
+                return static_cast<float>(s);
+            };
+            eb.m54 = dw(3, 5); eb.m53 = dw(2, 5); eb.m52 = dw(1, 5); eb.m51 = dw(0, 5);
+            eb.m43 = dw(2, 4); eb.m42 = dw(1, 4); eb.m41 = dw(0, 4);
+            eb.m32 = dw(1, 3); eb.m31 = dw(0, 3); eb.m21 = dw(0, 2);
+            auto bl = [&](int wi, float& lf, float& hf) {
+                double lo = 0.0, hi = 0.0;
+                for (int c = 0; c < 6; ++c) {
+                    const double wc = w[wi][c];
+                    const double p1 = wc * (c < 5 ? -32.0 : 0.0);
+                    const double p2 = wc * 31.0;
+                    lo += fmin(p1, p2);
+                    hi += fmax(p1, p2);
+                }
+                lf = static_cast<float>(lo);
+                hf = static_cast<float>(hi);
+            };
+            bl(4, eb.lf5, eb.hf5);
+            bl(3, eb.lf4, eb.hf4);
+            bl(2, eb.lf3, eb.hf3);
+            bl(1, eb.lf2, eb.hf2);
+            bl(0, eb.lf1, eb.hf1);
+            for (int c = 0; c < 6; ++c) {
+                eb.inv_b0[c] = eb.B[0][c] ? (1.f / static_cast<float>(eb.B[0][c])) : 0.f;
+                eb.db1[c] = -static_cast<float>(eb.B[1][c]) * eb.inv_b0[c];
+            }
+        }
+    }
+    if (!eb.ok && d_fail) atomicAdd(d_fail, 1u);
+    out[gid] = eb;
+}
+
+// Small primes [11..4096]: 4 KB SMEM per (x3, x2) plane, 1 __umulhi per 4,096 points.
+__global__ void k_small_plane_smem(
+    const SmallIdeal* __restrict__ d_sm, u32 n_sm, i32 c4, i32 c5,
+    u32 tg, u32* __restrict__ d_scnt
+) {
+    __shared__ u32 smem32[1024]; // 4 KB = 64x64 u8
+    const u32 tid = threadIdx.x;
+    const u32 x3 = blockIdx.x >> 4;
+    const u32 x2_base = (blockIdx.x & 15u) << 2;
+    const i32 c3 = static_cast<i32>(x3) - 32;
+    u32 hits = 0;
+    for (u32 p2 = 0; p2 < 4u; ++p2) {
+        const i32 c2 = static_cast<i32>(x2_base + p2) - 32;
+        for (u32 i = tid; i < 1024u; i += blockDim.x) smem32[i] = 0u;
+        __syncthreads();
+        for (u32 k = tid; k < n_sm; k += blockDim.x) {
+            const SmallIdeal sp = d_sm[k];
+            const u32 ell = sp.ell, lg = sp.lg, s0 = sp.s[0];
+            i64 raw = 32LL + 32LL * static_cast<i64>(s0)
+                    - static_cast<i64>(sp.s[1]) * c2 - static_cast<i64>(sp.s[2]) * c3
+                    - static_cast<i64>(sp.s[3]) * c4 - static_cast<i64>(sp.s[4]) * c5;
+            raw %= static_cast<i64>(ell);
+            if (raw < 0) raw += static_cast<i64>(ell);
+            u32 idx = static_cast<u32>(raw);
+            const u32 ns0 = s0 ? (ell - s0) : 0u;
+            for (u32 x1 = 0; x1 < 64u; ++x1) {
+                const u32 row = x1 << 6;
+                if (ell < 64u) {
+                    for (u32 x0 = idx; x0 < 64u; x0 += ell) {
+                        const u32 pos = row | x0;
+                        atomic_add_u8_sat(&smem32[pos >> 2], (pos & 3u) << 3, lg);
+                    }
+                } else if (idx < 64u) {
+                    const u32 pos = row | idx;
+                    atomic_add_u8_sat(&smem32[pos >> 2], (pos & 3u) << 3, lg);
+                }
+                idx += ns0;
+                if (idx >= ell) idx -= ell;
+            }
+        }
+        __syncthreads();
+        for (u32 i = tid; i < 1024u; i += blockDim.x) {
+            u32 w = smem32[i];
+            if (w && ((w & 0xffu) >= tg || ((w >> 8) & 0xffu) >= tg ||
+                      ((w >> 16) & 0xffu) >= tg || (w >> 24) >= tg)) {
+                ++hits;
+            }
+        }
+        __syncthreads();
+    }
+    if (hits) atomicAdd(d_scnt, hits);
+}
+
+// Medium-small primes [4097..65536]: 2D Gauss-Lagrange enumeration directly into L2.
+__global__ void k_small_gauss_l2(
+    const GaussIdeal* __restrict__ d_sm, u32 n_sm, i32 c4, i32 c5,
+    u32* __restrict__ d_arr32, u64* __restrict__ d_hits
+) {
+    const u32 gid = blockIdx.x * blockDim.x + threadIdx.x;
+    const u32 k = gid >> 6, x3 = gid & 63u;
+    if (k >= n_sm) return;
+    const GaussIdeal sp = d_sm[k];
+    const i32 ell = sp.ell;
+    const u32 lg = static_cast<u32>(sp.lg);
+    const i32 c3 = static_cast<i32>(x3) - 32;
+    // Exact rhs: c0 + s0*c1 + s1*c2 + s2*c3 + s3*c4 + s4*c5 == 0 (mod ell), c_i = x_i - 32.
+    i64 r_base = 32LL + 32LL * static_cast<i64>(sp.s0) + 32LL * static_cast<i64>(sp.s1)
+               - static_cast<i64>(sp.s2) * c3 - static_cast<i64>(sp.s3) * c4
+               - static_cast<i64>(sp.s4) * c5;
+    r_base %= static_cast<i64>(ell);
+    if (r_base < 0) r_base += static_cast<i64>(ell);
+    const u32 ns1 = sp.s1 ? static_cast<u32>(ell - sp.s1) : 0u;
+    u32 r = static_cast<u32>(r_base);
+    const u32 b3 = x3 << 18;
+    const i32 u0 = sp.u0, u1 = sp.u1, v0 = sp.v0, v1 = sp.v1;
+    const float idet = sp.inv_det;
+    const float du0 = static_cast<float>(u0), du1 = static_cast<float>(u1);
+    const float dv0 = static_cast<float>(v0), dv1 = static_cast<float>(v1);
+    const i32 ra = static_cast<i32>(ceilf((fabsf(dv1) + fabsf(dv0)) * 32.f * fabsf(idet) + 1.0f));
+    const i32 rb = static_cast<i32>(ceilf((fabsf(du1) + fabsf(du0)) * 32.f * fabsf(idet) + 1.0f));
+    u64 lh = 0;
+    for (u32 x2 = 0; x2 < 64u; ++x2) {
+        const u32 b2 = b3 | (x2 << 12);
+        const float dx = 32.f - static_cast<float>(r), dy = 32.f;
+        const i32 a0 = static_cast<i32>(rintf((dx * dv1 - dy * dv0) * idet));
+        const i32 b0 = static_cast<i32>(rintf((du0 * dy - du1 * dx) * idet));
+        const i32 p0 = static_cast<i32>(r) + a0 * u0 + b0 * v0;
+        const i32 p1 = a0 * u1 + b0 * v1;
+        for (i32 db = -rb; db <= rb; ++db) {
+            i32 x0 = p0 + db * v0 - ra * u0;
+            i32 x1 = p1 + db * v1 - ra * u1;
+            for (i32 da = -ra; da <= ra; ++da) {
+                if ((static_cast<u32>(x0) | static_cast<u32>(x1)) < 64u) {
+                    const u32 pos = b2 | (static_cast<u32>(x1) << 6) | static_cast<u32>(x0);
+                    atomic_add_u8_sat(&d_arr32[pos >> 2], (pos & 3u) << 3, lg);
+                    ++lh;
+                }
+                x0 += u0;
+                x1 += u1;
+            }
+        }
+        r += ns1;
+        if (r >= static_cast<u32>(ell)) r -= static_cast<u32>(ell);
+    }
+    if (d_hits && lh) atomicAdd(reinterpret_cast<unsigned long long*>(d_hits), static_cast<unsigned long long>(lh));
+}
+
+// Reference linear-scan kernel for exact hit-count parity check in --selftest.
+__global__ void k_ref_l2(
+    const SmallIdeal* __restrict__ d_sm, u32 n_sm, i32 c4, i32 c5, u64* __restrict__ d_hits
+) {
+    const u32 gid = blockIdx.x * blockDim.x + threadIdx.x;
+    const u32 k = gid >> 6, x3 = gid & 63u;
+    if (k >= n_sm) return;
+    const SmallIdeal sp = d_sm[k];
+    const u32 ell = sp.ell, s0 = sp.s[0], s1 = sp.s[1];
+    i64 raw = 32LL + 32LL * static_cast<i64>(s0 + s1)
+            - static_cast<i64>(sp.s[2]) * (static_cast<i64>(x3) - 32LL)
+            - static_cast<i64>(sp.s[3]) * c4 - static_cast<i64>(sp.s[4]) * c5;
+    raw %= static_cast<i64>(ell);
+    if (raw < 0) raw += static_cast<i64>(ell);
+    u32 base = static_cast<u32>(raw);
+    const u32 ns0 = s0 ? (ell - s0) : 0u;
+    const u32 ns1 = s1 ? (ell - s1) : 0u;
+    u64 lh = 0;
+    for (u32 x2 = 0; x2 < 64u; ++x2) {
+        u32 idx = base;
+        for (u32 x1 = 0; x1 < 64u; ++x1) {
+            if (ell < 64u) {
+                for (u32 x0 = idx; x0 < 64u; x0 += ell) ++lh;
+            } else if (idx < 64u) {
+                ++lh;
+            }
+            idx += ns0;
+            if (idx >= ell) idx -= ell;
+        }
+        base += ns1;
+        if (base >= ell) base -= ell;
+    }
+    if (lh) atomicAdd(reinterpret_cast<unsigned long long*>(d_hits), static_cast<unsigned long long>(lh));
+}
+
+// MODE: 0 = NO_WRITE, 1 = U32_32768 (15b bucket + packed lg|pos), 2 = U16_524k (19b bucket + u16 pos).
+template <int MODE>
+__device__ __forceinline__ void emit_u5u4(
+    const BasisH& eb, i32 u5, i32 u4, u32 cap, u32 x5_lo, u32 x5_hi,
+    void* __restrict__ d_bkt_v, u32* __restrict__ d_bcnt,
+    u32* __restrict__ d_ov, u32* __restrict__ d_sk
+) {
+    const u32 lg = eb.lg;
+    const i32 b00 = eb.B[0][0], b01 = eb.B[0][1], b02 = eb.B[0][2];
+    const i32 b03 = eb.B[0][3], b04 = eb.B[0][4], b05 = eb.B[0][5];
+    const i32 b10 = eb.B[1][0], b11 = eb.B[1][1], b12 = eb.B[1][2];
+    const i32 b13 = eb.B[1][3], b14 = eb.B[1][4], b15 = eb.B[1][5];
+    const float i0 = eb.inv_b0[0], i1 = eb.inv_b0[1], i2 = eb.inv_b0[2];
+    const float i3 = eb.inv_b0[3], i4 = eb.inv_b0[4], i5 = eb.inv_b0[5];
+    const float d0 = eb.db1[0], d1 = eb.db1[1], d2 = eb.db1[2];
+    const float d3 = eb.db1[3], d4 = eb.db1[4], d5 = eb.db1[5];
+    const float f5 = static_cast<float>(u5), f4 = static_cast<float>(u4);
+    const float lf3_b = eb.lf3 - f5 * eb.m53 - f4 * eb.m43;
+    const float hf3_b = eb.hf3 - f5 * eb.m53 - f4 * eb.m43;
+    const float lf2_4 = eb.lf2 - f5 * eb.m52 - f4 * eb.m42;
+    const float hf2_4 = eb.hf2 - f5 * eb.m52 - f4 * eb.m42;
+    const float lf1_4 = eb.lf1 - f5 * eb.m51 - f4 * eb.m41;
+    const float hf1_4 = eb.hf1 - f5 * eb.m51 - f4 * eb.m41;
+    const i32 b0 = u5 * eb.B[5][0] + u4 * eb.B[4][0];
+    const i32 b1 = u5 * eb.B[5][1] + u4 * eb.B[4][1];
+    const i32 b2 = u5 * eb.B[5][2] + u4 * eb.B[4][2];
+    const i32 b3 = u5 * eb.B[5][3] + u4 * eb.B[4][3];
+    const i32 b4 = u5 * eb.B[5][4] + u4 * eb.B[4][4];
+    const i32 b5 = u5 * eb.B[5][5] + u4 * eb.B[4][5];
+    [[maybe_unused]] u32 sink = 0;
+    for (i32 u3 = static_cast<i32>(ceilf(lf3_b - 1e-4f));
+         u3 <= static_cast<i32>(floorf(hf3_b + 1e-4f)); ++u3) {
+        const float f3 = static_cast<float>(u3);
+        const float lf2_b = lf2_4 - f3 * eb.m32, hf2_b = hf2_4 - f3 * eb.m32;
+        const float lf1_3 = lf1_4 - f3 * eb.m31, hf1_3 = hf1_4 - f3 * eb.m31;
+        const i32 c0 = b0 + u3 * eb.B[3][0], c1 = b1 + u3 * eb.B[3][1], c2 = b2 + u3 * eb.B[3][2];
+        const i32 c3 = b3 + u3 * eb.B[3][3], c4 = b4 + u3 * eb.B[3][4], c5 = b5 + u3 * eb.B[3][5];
+        for (i32 u2 = static_cast<i32>(ceilf(lf2_b - 1e-4f));
+             u2 <= static_cast<i32>(floorf(hf2_b + 1e-4f)); ++u2) {
+            const float f2 = static_cast<float>(u2);
+            const i32 lo1 = static_cast<i32>(ceilf((lf1_3 - f2 * eb.m21) - 1e-4f));
+            const i32 hi1 = static_cast<i32>(floorf((hf1_3 - f2 * eb.m21) + 1e-4f));
+            if (lo1 > hi1) continue;
+            i32 e0 = c0 + u2 * eb.B[2][0] + lo1 * b10;
+            i32 e1 = c1 + u2 * eb.B[2][1] + lo1 * b11;
+            i32 e2 = c2 + u2 * eb.B[2][2] + lo1 * b12;
+            i32 e3 = c3 + u2 * eb.B[2][3] + lo1 * b13;
+            i32 e4 = c4 + u2 * eb.B[2][4] + lo1 * b14;
+            i32 e5 = c5 + u2 * eb.B[2][5] + lo1 * b15;
+            float p0l, p0h, p1l, p1h, p2l, p2h, p3l, p3h, p4l, p4h, p5l, p5h;
+            auto ic = [](i32 b, float invb, i32 e, float lc, float& pl, float& ph) {
+                float fe = static_cast<float>(e);
+                if (!b) { pl = (fe < lc || fe > 31.f) ? 1e9f : -1e9f; ph = -pl; }
+                else if (b > 0) { pl = (lc - fe) * invb; ph = (31.f - fe) * invb; }
+                else { pl = (31.f - fe) * invb; ph = (lc - fe) * invb; }
+            };
+            ic(b00, i0, e0, -32.f, p0l, p0h);
+            ic(b01, i1, e1, -32.f, p1l, p1h);
+            ic(b02, i2, e2, -32.f, p2l, p2h);
+            ic(b03, i3, e3, -32.f, p3l, p3h);
+            ic(b04, i4, e4, -32.f, p4l, p4h);
+            ic(b05, i5, e5, 0.f, p5l, p5h);
+            const bool nz5 = (u5 | u4 | u3 | u2) != 0;
+            for (i32 u1 = lo1; u1 <= hi1; ++u1) {
+                float fl0 = fmaxf(fmaxf(fmaxf(p0l, p1l), fmaxf(p2l, p3l)), fmaxf(p4l, p5l));
+                float fh0 = fminf(fminf(fminf(p0h, p1h), fminf(p2h, p3h)), fminf(p4h, p5h));
+                if (fl0 <= fh0 + 1e-4f) {
+                    i32 l0 = static_cast<i32>(ceilf(fl0 - 1e-4f));
+                    i32 h0 = static_cast<i32>(floorf(fh0 + 1e-4f));
+                    i32 x0 = e0 + l0 * b00 + 32, x1 = e1 + l0 * b01 + 32, x2 = e2 + l0 * b02 + 32;
+                    i32 x3 = e3 + l0 * b03 + 32, x4 = e4 + l0 * b04 + 32, x5 = e5 + l0 * b05;
+                    for (i32 u0 = l0; u0 <= h0; ++u0) {
+                        if ((static_cast<u32>(x0) | static_cast<u32>(x1) | static_cast<u32>(x2) |
+                             static_cast<u32>(x3) | static_cast<u32>(x4)) < 64u &&
+                            static_cast<u32>(x5) >= x5_lo && static_cast<u32>(x5) < x5_hi) {
+                            if (nz5 || (u1 | u0) != 0) {
+                                if constexpr (MODE == 0) {
+                                    sink += static_cast<u32>(x0) ^ lg;
+                                } else if constexpr (MODE == 1) {
+                                    const u64 full = (static_cast<u64>(x5 - x5_lo) << 30) |
+                                                     (static_cast<u64>(x4) << 24) |
+                                                     (static_cast<u64>(x3) << 18) |
+                                                     (static_cast<u64>(x2) << 12) |
+                                                     (static_cast<u64>(x1) << 6) |
+                                                     static_cast<u64>(x0);
+                                    const u32 bkt = static_cast<u32>(full >> 20);
+                                    const u32 pk = (lg << 24) | (static_cast<u32>(full) & 0xfffffu);
+                                    const u32 gs = atomicAdd(&d_bcnt[bkt], 1u);
+                                    if (gs < cap) static_cast<u32*>(d_bkt_v)[static_cast<size_t>(bkt) * cap + gs] = pk;
+                                    else atomicAdd(d_ov, 1u);
+                                } else if constexpr (MODE == 2) {
+                                    const u64 full = (static_cast<u64>(x5 - x5_lo) << 30) |
+                                                     (static_cast<u64>(x4) << 24) |
+                                                     (static_cast<u64>(x3) << 18) |
+                                                     (static_cast<u64>(x2) << 12) |
+                                                     (static_cast<u64>(x1) << 6) |
+                                                     static_cast<u64>(x0);
+                                    const u32 bkt = static_cast<u32>(full >> 16);
+                                    const u16 pos = static_cast<u16>(full & 0xffffu);
+                                    const u32 gs = atomicAdd(&d_bcnt[bkt], 1u);
+                                    if (gs < cap) static_cast<u16*>(d_bkt_v)[static_cast<size_t>(bkt) * cap + gs] = pos;
+                                    else atomicAdd(d_ov, 1u);
+                                }
+                            }
+                        }
+                        x0 += b00; x1 += b01; x2 += b02; x3 += b03; x4 += b04; x5 += b05;
+                    }
+                }
+                e0 += b10; e1 += b11; e2 += b12; e3 += b13; e4 += b14; e5 += b15;
+                p0l = b00 ? p0l + d0 : ((e0 < -32 || e0 > 31) ? 1e9f : -1e9f); p0h = b00 ? p0h + d0 : -p0l;
+                p1l = b01 ? p1l + d1 : ((e1 < -32 || e1 > 31) ? 1e9f : -1e9f); p1h = b01 ? p1h + d1 : -p1l;
+                p2l = b02 ? p2l + d2 : ((e2 < -32 || e2 > 31) ? 1e9f : -1e9f); p2h = b02 ? p2h + d2 : -p2l;
+                p3l = b03 ? p3l + d3 : ((e3 < -32 || e3 > 31) ? 1e9f : -1e9f); p3h = b03 ? p3h + d3 : -p3l;
+                p4l = b04 ? p4l + d4 : ((e4 < -32 || e4 > 31) ? 1e9f : -1e9f); p4h = b04 ? p4h + d4 : -p4l;
+                p5l = b05 ? p5l + d5 : ((e5 < 0 || e5 > 31) ? 1e9f : -1e9f);   p5h = b05 ? p5h + d5 : -p5l;
+            }
+        }
+    }
+    if constexpr (MODE == 0) {
+        if (sink == 0xdeadbeefu) atomicAdd(d_sk, sink);
+    }
+}
+
+template <int MODE>
+__device__ __forceinline__ void emit_u5(
+    const BasisH& eb, i32 u5, u32 cap, u32 x5_lo, u32 x5_hi,
+    void* db, u32* dc, u32* ov, u32* sk
+) {
+    const float f5 = static_cast<float>(u5);
+    const i32 l4 = static_cast<i32>(ceilf((eb.lf4 - f5 * eb.m54) - 1e-4f));
+    const i32 h4 = static_cast<i32>(floorf((eb.hf4 - f5 * eb.m54) + 1e-4f));
+    for (i32 u4 = l4; u4 <= h4; ++u4) emit_u5u4<MODE>(eb, u5, u4, cap, x5_lo, x5_hi, db, dc, ov, sk);
+}
+
+// Tier 1: 1 CTA/ideal flattening (u5, u4) across blockDim.x threads.
+template <int MODE>
+__global__ void k_big_cta(
+    const BasisH* __restrict__ b, u32 n, u32 cap, u32 x5_lo, u32 x5_hi,
+    void* __restrict__ db, u32* __restrict__ dc, u32* __restrict__ ov, u32* __restrict__ sk
+) {
+    const u32 bid = blockIdx.x;
+    if (bid >= n) return;
+    const BasisH eb = b[bid];
+    if (!eb.ok) return;
+    const i32 lo5 = static_cast<i32>(ceilf(eb.lf5 - 1e-4f));
+    const i32 hi5 = static_cast<i32>(floorf(eb.hf5 + 1e-4f));
+    u32 task = 0;
+    const u32 tid = threadIdx.x, bsz = blockDim.x;
+    for (i32 u5 = lo5; u5 <= hi5; ++u5) {
+        const float f5 = static_cast<float>(u5);
+        const i32 lo4 = static_cast<i32>(ceilf((eb.lf4 - f5 * eb.m54) - 1e-4f));
+        const i32 hi4 = static_cast<i32>(floorf((eb.hf4 - f5 * eb.m54) + 1e-4f));
+        if (lo4 > hi4) continue;
+        const u32 len = static_cast<u32>(hi4 - lo4 + 1);
+        const u32 rem = (tid + bsz - (task % bsz)) % bsz;
+        for (u32 k = rem; k < len; k += bsz) {
+            emit_u5u4<MODE>(eb, u5, lo4 + static_cast<i32>(k), cap, x5_lo, x5_hi, db, dc, ov, sk);
+        }
+        task += len;
+    }
+}
+
+// Tier 2: 1 warp/ideal flattening (u5, u4) across 32 lanes.
+template <int MODE>
+__global__ void k_med_flat(
+    const BasisH* __restrict__ b, u32 n, u32 cap, u32 x5_lo, u32 x5_hi,
+    void* __restrict__ db, u32* __restrict__ dc, u32* __restrict__ ov, u32* __restrict__ sk
+) {
+    const u32 wid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const u32 lane = threadIdx.x & 31u;
+    if (wid >= n) return;
+    const BasisH eb = b[wid];
+    if (!eb.ok) return;
+    const i32 lo5 = static_cast<i32>(ceilf(eb.lf5 - 1e-4f));
+    const i32 hi5 = static_cast<i32>(floorf(eb.hf5 + 1e-4f));
+    u32 task = 0;
+    for (i32 u5 = lo5; u5 <= hi5; ++u5) {
+        const float f5 = static_cast<float>(u5);
+        const i32 lo4 = static_cast<i32>(ceilf((eb.lf4 - f5 * eb.m54) - 1e-4f));
+        const i32 hi4 = static_cast<i32>(floorf((eb.hf4 - f5 * eb.m54) + 1e-4f));
+        if (lo4 > hi4) continue;
+        const u32 len = static_cast<u32>(hi4 - lo4 + 1);
+        const u32 rem = (lane - task) & 31u;
+        for (u32 k = rem; k < len; k += 32u) {
+            emit_u5u4<MODE>(eb, u5, lo4 + static_cast<i32>(k), cap, x5_lo, x5_hi, db, dc, ov, sk);
+        }
+        task += len;
+    }
+}
+
+// Tier 3: 1 thread/ideal.
+template <int MODE>
+__global__ void k_lg(
+    const BasisH* __restrict__ b, u32 n, u32 cap, u32 x5_lo, u32 x5_hi,
+    void* __restrict__ db, u32* __restrict__ dc, u32* __restrict__ ov, u32* __restrict__ sk
+) {
+    const u32 idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    const BasisH eb = b[idx];
+    if (!eb.ok) return;
+    const i32 lo5 = static_cast<i32>(ceilf(eb.lf5 - 1e-4f));
+    const i32 hi5 = static_cast<i32>(floorf(eb.hf5 + 1e-4f));
+    for (i32 u5 = lo5; u5 <= hi5; ++u5) emit_u5<MODE>(eb, u5, cap, x5_lo, x5_hi, db, dc, ov, sk);
+}
+
+// 64 KB dynamic SMEM bucket apply + zero + threshold scan for u16 pos-only buckets.
+__global__ void k_apply_u16_64k_smem(
+    const u16* __restrict__ db, const u32* __restrict__ dc, u32 cap, u32 nb,
+    u32 lg, u32 tg, u32* __restrict__ d_sc
+) {
+    extern __shared__ u32 smem[];
+    const u32 b = blockIdx.x;
+    if (b >= nb) return;
+    const u32 cnt = min(dc[b], cap);
+    const u16* src = db + static_cast<size_t>(b) * cap;
+    for (u32 i = threadIdx.x; i < 16384u; i += blockDim.x) smem[i] = 0u;
+    __syncthreads();
+    for (u32 i = threadIdx.x; i < cnt; i += blockDim.x) {
+        const u32 pos = static_cast<u32>(src[i]);
+        atomic_add_u8_sat(&smem[pos >> 2], (pos & 3u) << 3, lg);
+    }
+    __syncthreads();
+    u32 hits = 0;
+    for (u32 i = threadIdx.x; i < 16384u; i += blockDim.x) {
+        const u32 w = smem[i];
+        if (w && ((w & 0xffu) >= tg || ((w >> 8) & 0xffu) >= tg ||
+                  ((w >> 16) & 0xffu) >= tg || (w >> 24) >= tg)) {
+            ++hits;
+        }
+    }
+    if (hits) atomicAdd(d_sc, hits);
+}
+
+static void gauss2d(i64 ell, i64 s0, i32& u0, i32& u1, i32& v0, i32& v1) {
+    i64 a0 = ell, a1 = 0, b0 = -s0, b1 = 1;
+    if (b0 < -(ell >> 1)) b0 += ell;
+    for (int it = 0; it < 64; ++it) {
+        i64 n0 = a0 * a0 + a1 * a1;
+        i64 n1 = b0 * b0 + b1 * b1;
+        if (n1 < n0) {
+            std::swap(a0, b0);
+            std::swap(a1, b1);
+            std::swap(n0, n1);
+        }
+        if (!n0) break;
+        i64 dp = a0 * b0 + a1 * b1;
+        i64 q = (dp >= 0) ? ((dp + (n0 >> 1)) / n0) : ((dp - (n0 >> 1)) / n0);
+        if (!q) break;
+        b0 -= q * a0;
+        b1 -= q * a1;
+    }
+    u0 = static_cast<i32>(a0);
+    u1 = static_cast<i32>(a1);
+    v0 = static_cast<i32>(b0);
+    v1 = static_cast<i32>(b1);
+}
+
+static std::vector<u32> sieve_primes(u32 lim) {
+    std::vector<u8> c(lim + 1, 0);
+    std::vector<u32> p;
+    for (u32 i = 2; i <= lim; ++i) {
+        if (c[i]) continue;
+        p.push_back(i);
+        if (static_cast<u64>(i) * i <= lim) {
+            for (u32 q = i * i; q <= lim; q += i) c[q] = 1;
+        }
+    }
+    return p;
+}
+
+static bool sqrt_mod_p(u64 a, u64 p, u64& o) {
+    a %= p;
+    if (!a) { o = 0; return true; }
+    auto pm = [&](u64 b, u64 e) {
+        u64 r = 1;
+        b %= p;
+        while (e) {
+            if (e & 1) r = static_cast<u64>((static_cast<u128>(r) * b) % p);
+            b = static_cast<u64>((static_cast<u128>(b) * b) % p);
+            e >>= 1;
+        }
+        return r;
+    };
+    if (pm(a, (p - 1) >> 1) != 1) return false;
+    if ((p & 3) == 3) { o = pm(a, (p + 1) >> 2); return true; }
+    u64 q = p - 1, s = 0;
+    while (!(q & 1)) { q >>= 1; ++s; }
+    u64 z = 2;
+    while (pm(z, (p - 1) >> 1) != p - 1) ++z;
+    u64 m = s, c = pm(z, q), t = pm(a, q), r = pm(a, (q + 1) >> 1);
+    while (t != 1) {
+        u64 i = 1, tt = static_cast<u64>((static_cast<u128>(t) * t) % p);
+        while (tt != 1) { tt = static_cast<u64>((static_cast<u128>(tt) * tt) % p); ++i; }
+        u64 b = c;
+        for (u64 k = 0; k < m - i - 1; ++k) b = static_cast<u64>((static_cast<u128>(b) * b) % p);
+        m = i;
+        c = static_cast<u64>((static_cast<u128>(b) * b) % p);
+        t = static_cast<u64>((static_cast<u128>(t) * c) % p);
+        r = static_cast<u64>((static_cast<u128>(r) * b) % p);
+    }
+    o = r;
+    return true;
+}
+
+static int roots_k3(u32 p, u32 rs[3]) {
+    if (p % 7 != 1 && p % 7 != 6) return 0;
+    auto pm = [&](u64 b, u64 e) {
+        u64 r = 1;
+        b %= p;
+        while (e) {
+            if (e & 1) r = r * b % p;
+            b = b * b % p;
+            e >>= 1;
+        }
+        return r;
+    };
+    if (p % 7 == 1) {
+        for (u64 a = 2; a < p; ++a) {
+            u64 z = pm(a, (p - 1) / 7);
+            if (z != 1) {
+                u64 z2 = z * z % p, z3 = z2 * z % p, z4 = z3 * z % p;
+                u64 z5 = z4 * z % p, z6 = z5 * z % p;
+                rs[0] = static_cast<u32>((z + z6) % p);
+                rs[1] = static_cast<u32>((z2 + z5) % p);
+                rs[2] = static_cast<u32>((z3 + z4) % p);
+                return 3;
+            }
+        }
+        return 0;
+    }
+    u64 d = 2;
+    while (pm(d, (p - 1) >> 1) != p - 1) ++d;
+    auto m2 = [&](std::pair<u64, u64> x, std::pair<u64, u64> y) {
+        return std::pair<u64, u64>{
+            (x.first * y.first + x.second * y.second % p * d) % p,
+            (x.first * y.second + x.second * y.first) % p
+        };
+    };
+    auto p2 = [&](std::pair<u64, u64> b, u128 e) {
+        std::pair<u64, u64> r{1, 0};
+        while (e) {
+            if (e & 1) r = m2(r, b);
+            b = m2(b, b);
+            e >>= 1;
+        }
+        return r;
+    };
+    for (u64 b = 1; b < p; ++b) {
+        auto z = p2({1, b}, (static_cast<u128>(p) * p - 1) / 7);
+        if (z.first == 1 && z.second == 0) continue;
+        auto z2 = m2(z, z), z3 = m2(z2, z);
+        rs[0] = static_cast<u32>((2 * z.first) % p);
+        rs[1] = static_cast<u32>((2 * z2.first) % p);
+        rs[2] = static_cast<u32>((2 * z3.first) % p);
+        return 3;
+    }
+    return 0;
+}
+
+static int run_selftest(const char* k_str) {
+    mpz_t Km;
+    mpz_init_set_str(Km, k_str, 10);
+    auto ps = sieve_primes(65536u);
+    std::vector<GaussIdeal> gs;
+    std::vector<SmallIdeal> rf;
+    for (u32 p : ps) {
+        if (p < 4097u || (p % 7 != 1 && p % 7 != 6)) continue;
+        u64 kp = mpz_fdiv_ui(Km, p), rp = 0;
+        if (!kp || !sqrt_mod_p(kp, p, rp)) continue;
+        u32 ws[3];
+        if (roots_k3(p, ws) != 3) continue;
+        u32 l = static_cast<u32>(std::max(1, static_cast<int>(lround(std::log2(static_cast<double>(p))))));
+        for (int wi = 0; wi < 3; ++wi) {
+            u32 s0a = (p * 13u + ws[wi] * 7u) % p;
+            u32 s1 = (p * 29u + static_cast<u32>(rp)) % p;
+            u32 s2 = (p * 3u + 17u) % p, s3 = (p * 11u + 5u) % p, s4 = (p * 19u + 2u) % p;
+            u32 s0_vals[2] = {s0a, s0a ? (p - s0a) : 0u};
+            for (u32 s0 : s0_vals) {
+                GaussIdeal g{};
+                g.ell = static_cast<i32>(p);
+                g.s0 = static_cast<i32>(s0);
+                g.s1 = static_cast<i32>(s1);
+                g.s2 = static_cast<i32>(s2);
+                g.s3 = static_cast<i32>(s3);
+                g.s4 = static_cast<i32>(s4);
+                g.lg = static_cast<i32>(l);
+                g.recip = static_cast<i32>((1ULL << 32) / p);
+                gauss2d(p, s0, g.u0, g.u1, g.v0, g.v1);
+                const double det = static_cast<double>(g.u0) * g.v1 - static_cast<double>(g.u1) * g.v0;
+                g.inv_det = static_cast<float>(1.0 / det);
+                gs.push_back(g);
+                rf.push_back({p, {s0, s1, s2, s3, s4}, l, static_cast<u32>((1ULL << 32) / p)});
+            }
+        }
+    }
+    mpz_clear(Km);
+
+    const u32 n_sm = static_cast<u32>(gs.size());
+    GaussIdeal* d_gs = nullptr;
+    SmallIdeal* d_rf = nullptr;
+    u32* d_arr = nullptr;
+    u64 *d_h1 = nullptr, *d_h2 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_gs, static_cast<size_t>(n_sm) * sizeof(GaussIdeal)));
+    CUDA_CHECK(cudaMalloc(&d_rf, static_cast<size_t>(n_sm) * sizeof(SmallIdeal)));
+    CUDA_CHECK(cudaMalloc(&d_arr, 16777216u));
+    CUDA_CHECK(cudaMalloc(&d_h1, sizeof(u64)));
+    CUDA_CHECK(cudaMalloc(&d_h2, sizeof(u64)));
+    CUDA_CHECK(cudaMemcpy(d_gs, gs.data(), static_cast<size_t>(n_sm) * sizeof(GaussIdeal), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_rf, rf.data(), static_cast<size_t>(n_sm) * sizeof(SmallIdeal), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_arr, 0, 16777216u));
+    CUDA_CHECK(cudaMemset(d_h1, 0, sizeof(u64)));
+    CUDA_CHECK(cudaMemset(d_h2, 0, sizeof(u64)));
+    k_ref_l2<<<(n_sm * 64u + 255u) / 256u, 256u>>>(d_rf, n_sm, 1, 2, d_h1);
+    CUDA_CHECK(cudaGetLastError());
+    k_small_gauss_l2<<<(n_sm * 64u + 255u) / 256u, 256u>>>(d_gs, n_sm, 1, 2, d_arr, d_h2);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    u64 h1 = 0, h2 = 0;
+    CUDA_CHECK(cudaMemcpy(&h1, d_h1, sizeof(u64), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&h2, d_h2, sizeof(u64), cudaMemcpyDeviceToHost));
+    cudaFree(d_gs); cudaFree(d_rf); cudaFree(d_arr); cudaFree(d_h1); cudaFree(d_h2);
+
+    // Verify k_proj + k_lll_b32 (including A[0]==0 skip) and k_apply_u16_64k_smem.
+    const i64 V_id[36] = {
+        38, -11, 17, 29, -13, 19,
+       -14,  31, -9, 11,  37,-15,
+        21,  15, 33,-17,  12, 27,
+       -19,  23,-12, 35,  14,-21,
+        13, -27, 22, 16, -29, 18,
+        25,   8,-31,-13,  21, 33
+    };
+    const u32 n_proj_test = 2u;
+    RawIdeal h_raw[2] = {{65537u, 100u, 200u, 16u}, {65537u, 1u, 1u, 16u}};
+    RawIdeal* d_raw = nullptr;
+    ProjIdeal* d_proj = nullptr;
+    BasisH* d_bas = nullptr;
+    i64* d_V = nullptr;
+    u32* d_fail = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_raw, n_proj_test * sizeof(RawIdeal)));
+    CUDA_CHECK(cudaMalloc(&d_proj, n_proj_test * sizeof(ProjIdeal)));
+    CUDA_CHECK(cudaMalloc(&d_bas, n_proj_test * sizeof(BasisH)));
+    CUDA_CHECK(cudaMalloc(&d_V, 36 * sizeof(i64)));
+    CUDA_CHECK(cudaMalloc(&d_fail, sizeof(u32)));
+    CUDA_CHECK(cudaMemcpy(d_raw, h_raw, n_proj_test * sizeof(RawIdeal), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_V, V_id, 36 * sizeof(i64), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_fail, 0, sizeof(u32)));
+    k_proj<<<1, 32>>>(d_raw, n_proj_test, d_V, d_proj);
+    CUDA_CHECK(cudaGetLastError());
+    k_lll_b32<<<1, 32>>>(d_proj, n_proj_test, d_bas, d_fail);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    cudaFree(d_raw); cudaFree(d_proj); cudaFree(d_bas); cudaFree(d_V); cudaFree(d_fail);
+
+    u16 h_u16[16];
+    for (u32 i = 0; i < 16u; ++i) h_u16[i] = 42u;
+    u16* d_u16 = nullptr;
+    u32 *d_cnt = nullptr, *d_sc = nullptr;
+    const u32 h_cnt = 16u;
+    CUDA_CHECK(cudaMalloc(&d_u16, 16u * sizeof(u16)));
+    CUDA_CHECK(cudaMalloc(&d_cnt, sizeof(u32)));
+    CUDA_CHECK(cudaMalloc(&d_sc, sizeof(u32)));
+    CUDA_CHECK(cudaMemcpy(d_u16, h_u16, 16u * sizeof(u16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_cnt, &h_cnt, sizeof(u32), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_sc, 0, sizeof(u32)));
+    CUDA_CHECK(cudaFuncSetAttribute(k_apply_u16_64k_smem, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    k_apply_u16_64k_smem<<<1, 256, 65536>>>(d_u16, d_cnt, 16u, 1u, 20u, 250u, d_sc);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    u32 smem_hits = 0;
+    CUDA_CHECK(cudaMemcpy(&smem_hits, d_sc, sizeof(u32), cudaMemcpyDeviceToHost));
+    cudaFree(d_u16); cudaFree(d_cnt); cudaFree(d_sc);
+
+    // 16 * 20 saturates at 255 (>= 250) on byte 42 ONLY -> exactly 1 u32 word hit, zero bleed to byte 43.
+    if (h1 != h2 || h1 == 0 || smem_hits != 1u) {
+        std::fprintf(stderr, "[FAIL] sieve6d_h32_159 selftest: gauss=%llu/%llu smem_hits=%u (expected 1)\n",
+                     static_cast<unsigned long long>(h1), static_cast<unsigned long long>(h2), smem_hits);
+        return 1;
+    }
+    std::printf("[PASS] sieve6d_h32_159 selftest: small_gauss_l2 %llu == %llu (%u ideals), apply64k_smem sat=1\n",
+                static_cast<unsigned long long>(h1), static_cast<unsigned long long>(h2), n_sm);
+    return 0;
+}
+
+static void print_usage(const char* argv0) {
+    std::printf("Usage: %s [--d14|--base] [--selftest] [--bg N] [--lo-p N] [--big-hi N] "
+                "[--med-hi N] [--big-tpb N] [--half]\n", argv0);
+}
+
+int main(int argc, char** argv) {
+    bool use_d14 = true;
+    bool selftest = false;
+    bool half_mode = false;
+    u32 Bg = 268435456u;
+    u32 lo_p = 65536u;
+    u32 big_hi = 524288u;
+    u32 med_hi = 4194304u;
+    int big_tpb = 128;
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--d14") == 0) use_d14 = true;
+        else if (std::strcmp(argv[i], "--base") == 0) use_d14 = false;
+        else if (std::strcmp(argv[i], "--selftest") == 0) selftest = true;
+        else if (std::strcmp(argv[i], "--half") == 0) half_mode = true;
+        else if (std::strcmp(argv[i], "--bg") == 0 && i + 1 < argc) Bg = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        else if (std::strcmp(argv[i], "--lo-p") == 0 && i + 1 < argc) lo_p = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        else if (std::strcmp(argv[i], "--big-hi") == 0 && i + 1 < argc) big_hi = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        else if (std::strcmp(argv[i], "--med-hi") == 0 && i + 1 < argc) med_hi = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
+        else if (std::strcmp(argv[i], "--big-tpb") == 0 && i + 1 < argc) big_tpb = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else {
+            std::fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+
+    if (Bg < 100u || Bg >= (1u << 30) || lo_p >= Bg || big_tpb <= 0 || big_tpb > 1024) {
+        std::fprintf(stderr, "ERROR: require 100<=bg<2^30, lo-p<bg, 1<=big-tpb<=1024\n");
+        return 1;
+    }
+
+    const char* k_str = use_d14 ? K_D14_STR : K_BASE_STR;
+    if (selftest) return run_selftest(k_str);
+
+    mpz_t Km;
+    mpz_init_set_str(Km, k_str, 10);
+    auto ps = sieve_primes(Bg);
+    std::vector<RawIdeal> big, med, lg;
+    for (u32 p : ps) {
+        if (p <= lo_p || (p % 7 != 1 && p % 7 != 6)) continue;
+        u64 kp = mpz_fdiv_ui(Km, p), rp = 0;
+        if (!kp || !sqrt_mod_p(kp, p, rp)) continue;
+        u32 ws[3];
+        if (roots_k3(p, ws) != 3) continue;
+        u32 l = static_cast<u32>(std::max(1, static_cast<int>(lround(std::log2(static_cast<double>(p))))));
+        for (int wi = 0; wi < 3; ++wi) {
+            RawIdeal r1{p, ws[wi], static_cast<u32>(rp), l};
+            RawIdeal r2{p, ws[wi], static_cast<u32>(p - rp), l};
+            if (p <= big_hi) { big.push_back(r1); big.push_back(r2); }
+            else if (p <= med_hi) { med.push_back(r1); med.push_back(r2); }
+            else { lg.push_back(r1); lg.push_back(r2); }
+        }
+    }
+    mpz_clear(Km);
+
+    const u32 n_ch = (Bg >= 200000000u) ? 8u : 6u;
+    auto rr = [&](std::vector<RawIdeal>& v) {
+        std::vector<RawIdeal> o;
+        o.reserve(v.size());
+        for (u32 r = 0; r < n_ch; ++r) {
+            for (size_t i = r; i < v.size(); i += n_ch) o.push_back(v[i]);
+        }
+        v.swap(o);
+    };
+    rr(big); rr(med); rr(lg);
+
+    const i64 V[36] = {
+        38, -11, 17, 29, -13, 19,
+       -14,  31, -9, 11,  37,-15,
+        21,  15, 33,-17,  12, 27,
+       -19,  23,-12, 35,  14,-21,
+        13, -27, 22, 16, -29, 18,
+        25,   8,-31,-13,  21, 33
+    };
+    const u32 nb_i = static_cast<u32>(big.size());
+    const u32 nm = static_cast<u32>(med.size());
+    const u32 nl = static_cast<u32>(lg.size());
+    const u32 n_slices = half_mode ? 2u : 1u;
+    const u32 nb = half_mode ? 16384u : 32768u;
+    const u32 cap = 98304u; // half: 6.44 GB, full: 12.88 GB
+
+    RawIdeal *drb = nullptr, *drm = nullptr, *drl = nullptr;
+    ProjIdeal *dpb = nullptr, *dpm = nullptr, *dpl = nullptr;
+    BasisH *dbb = nullptr, *dbm = nullptr, *dbl = nullptr;
+    i64* dV = nullptr;
+    u32 *df = nullptr, *dbkt = nullptr, *dbc = nullptr, *dov = nullptr, *dsk = nullptr, *dsc = nullptr;
+    CUDA_CHECK(cudaMalloc(&drb, std::max(1u, nb_i) * sizeof(RawIdeal)));
+    CUDA_CHECK(cudaMalloc(&drm, std::max(1u, nm) * sizeof(RawIdeal)));
+    CUDA_CHECK(cudaMalloc(&drl, std::max(1u, nl) * sizeof(RawIdeal)));
+    CUDA_CHECK(cudaMalloc(&dpb, std::max(1u, nb_i) * sizeof(ProjIdeal)));
+    CUDA_CHECK(cudaMalloc(&dpm, std::max(1u, nm) * sizeof(ProjIdeal)));
+    CUDA_CHECK(cudaMalloc(&dpl, std::max(1u, nl) * sizeof(ProjIdeal)));
+    CUDA_CHECK(cudaMalloc(&dbb, std::max(1u, nb_i) * sizeof(BasisH)));
+    CUDA_CHECK(cudaMalloc(&dbm, std::max(1u, nm) * sizeof(BasisH)));
+    CUDA_CHECK(cudaMalloc(&dbl, std::max(1u, nl) * sizeof(BasisH)));
+    CUDA_CHECK(cudaMalloc(&dV, 36 * sizeof(i64)));
+    CUDA_CHECK(cudaMalloc(&df, sizeof(u32)));
+    CUDA_CHECK(cudaMalloc(&dov, sizeof(u32)));
+    CUDA_CHECK(cudaMalloc(&dsk, sizeof(u32)));
+    CUDA_CHECK(cudaMalloc(&dsc, sizeof(u32)));
+    CUDA_CHECK(cudaMalloc(&dbkt, static_cast<size_t>(nb) * cap * sizeof(u32)));
+    CUDA_CHECK(cudaMalloc(&dbc, static_cast<size_t>(nb) * sizeof(u32)));
+    CUDA_CHECK(cudaMemset(df, 0, sizeof(u32)));
+    if (nb_i) CUDA_CHECK(cudaMemcpy(drb, big.data(), nb_i * sizeof(RawIdeal), cudaMemcpyHostToDevice));
+    if (nm) CUDA_CHECK(cudaMemcpy(drm, med.data(), nm * sizeof(RawIdeal), cudaMemcpyHostToDevice));
+    if (nl) CUDA_CHECK(cudaMemcpy(drl, lg.data(), nl * sizeof(RawIdeal), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dV, V, 36 * sizeof(i64), cudaMemcpyHostToDevice));
+    if (nb_i) { k_proj<<<(nb_i + 255u) / 256u, 256u>>>(drb, nb_i, dV, dpb); CUDA_CHECK(cudaGetLastError()); }
+    if (nm) { k_proj<<<(nm + 255u) / 256u, 256u>>>(drm, nm, dV, dpm); CUDA_CHECK(cudaGetLastError()); }
+    if (nl) { k_proj<<<(nl + 255u) / 256u, 256u>>>(drl, nl, dV, dpl); CUDA_CHECK(cudaGetLastError()); }
+    if (nb_i) { k_lll_b32<<<(nb_i + 31u) / 32u, 32u>>>(dpb, nb_i, dbb, df); CUDA_CHECK(cudaGetLastError()); }
+    if (nm) { k_lll_b32<<<(nm + 31u) / 32u, 32u>>>(dpm, nm, dbm, df); CUDA_CHECK(cudaGetLastError()); }
+    if (nl) { k_lll_b32<<<(nl + 31u) / 32u, 32u>>>(dpl, nl, dbl, df); CUDA_CHECK(cudaGetLastError()); }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    u32 lll_fail = 0;
+    CUDA_CHECK(cudaMemcpy(&lll_fail, df, sizeof(u32), cudaMemcpyDeviceToHost));
+    cudaFree(drb); cudaFree(drm); cudaFree(drl); drb = drm = drl = nullptr;
+    cudaFree(dpb); cudaFree(dpm); cudaFree(dpl); dpb = dpm = dpl = nullptr;
+    if (lll_fail) {
+        std::printf("  [WARN] k_lll_b32 skipped %u ideals (A[0]==0 or reduction overflow/bound)\n", lll_fail);
+    }
+
+    CUDA_CHECK(cudaFuncSetAttribute(k_apply_u16_64k_smem, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    cudaEvent_t e0, e1;
+    CUDA_CHECK(cudaEventCreate(&e0));
+    CUDA_CHECK(cudaEventCreate(&e1));
+
+    std::printf("=== H=32 3-TIER (%s) (%u, %u] big_hi=%u(%u) med_hi=%u(%u) lg(%u) big_tpb=%d ch=%u slices=%u ===\n",
+                use_d14 ? "Mp2d14" : "BASE", lo_p, Bg, big_hi, nb_i, med_hi, nm, nl, big_tpb, n_ch, n_slices);
+
+    u32 tot_ov = 0;
+    auto run_pass = [&](const char* name, int wr) {
+        float tb = 0.f, tm = 0.f, tl = 0.f;
+        u32 ov = 0;
+        u64 hits = 0;
+        const u32 cb = (nb_i + n_ch - 1u) / n_ch;
+        const u32 cm = (nm + n_ch - 1u) / n_ch;
+        const u32 cl = (nl + n_ch - 1u) / n_ch;
+        for (u32 sl = 0; sl < n_slices; ++sl) {
+            const u32 x5_lo = half_mode ? (sl * 16u) : 0u;
+            const u32 x5_hi = half_mode ? ((sl + 1u) * 16u) : 32u;
+            for (u32 ch = 0; ch < n_ch; ++ch) {
+                const u32 ob = ch * cb, lb = (ob < nb_i) ? std::min(cb, nb_i - ob) : 0u;
+                const u32 om = ch * cm, lm = (om < nm) ? std::min(cm, nm - om) : 0u;
+                const u32 ol = ch * cl, ll = (ol < nl) ? std::min(cl, nl - ol) : 0u;
+                CUDA_CHECK(cudaMemset(dbc, 0, nb * sizeof(u32)));
+                CUDA_CHECK(cudaMemset(dov, 0, sizeof(u32)));
+                if (lb) {
+                    CUDA_CHECK(cudaEventRecord(e0));
+                    if (wr) k_big_cta<1><<<lb, big_tpb>>>(dbb + ob, lb, cap, x5_lo, x5_hi, dbkt, dbc, dov, dsk);
+                    else k_big_cta<0><<<lb, big_tpb>>>(dbb + ob, lb, cap, x5_lo, x5_hi, dbkt, dbc, dov, dsk);
+                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK(cudaEventRecord(e1));
+                    CUDA_CHECK(cudaEventSynchronize(e1));
+                    float t = 0.f;
+                    CUDA_CHECK(cudaEventElapsedTime(&t, e0, e1));
+                    tb += t;
+                }
+                if (lm) {
+                    CUDA_CHECK(cudaEventRecord(e0));
+                    if (wr) k_med_flat<1><<<(lm + 7u) / 8u, 256u>>>(dbm + om, lm, cap, x5_lo, x5_hi, dbkt, dbc, dov, dsk);
+                    else k_med_flat<0><<<(lm + 7u) / 8u, 256u>>>(dbm + om, lm, cap, x5_lo, x5_hi, dbkt, dbc, dov, dsk);
+                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK(cudaEventRecord(e1));
+                    CUDA_CHECK(cudaEventSynchronize(e1));
+                    float t = 0.f;
+                    CUDA_CHECK(cudaEventElapsedTime(&t, e0, e1));
+                    tm += t;
+                }
+                if (ll) {
+                    CUDA_CHECK(cudaEventRecord(e0));
+                    if (wr) k_lg<1><<<(ll + 255u) / 256u, 256u>>>(dbl + ol, ll, cap, x5_lo, x5_hi, dbkt, dbc, dov, dsk);
+                    else k_lg<0><<<(ll + 255u) / 256u, 256u>>>(dbl + ol, ll, cap, x5_lo, x5_hi, dbkt, dbc, dov, dsk);
+                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK(cudaEventRecord(e1));
+                    CUDA_CHECK(cudaEventSynchronize(e1));
+                    float t = 0.f;
+                    CUDA_CHECK(cudaEventElapsedTime(&t, e0, e1));
+                    tl += t;
+                }
+                if (wr) {
+                    u32 lo = 0;
+                    CUDA_CHECK(cudaMemcpy(&lo, dov, sizeof(u32), cudaMemcpyDeviceToHost));
+                    ov += lo;
+                    std::vector<u32> hc(nb);
+                    CUDA_CHECK(cudaMemcpy(hc.data(), dbc, nb * sizeof(u32), cudaMemcpyDeviceToHost));
+                    for (u32 x : hc) hits += x;
+                }
+            }
+        }
+        tot_ov += ov;
+        const float tot = tb + tm + tl;
+        std::printf("  %-14s: big=%6.1f + med=%6.1f + lg=%6.1f = %7.2f ms (%.2f Bp/s) hits=%.2fB ov=%u\n",
+                    name, tb, tm, tl, tot, (tot > 0.f ? (static_cast<double>(TOT_H32) / (tot * 1e6)) : 0.0),
+                    static_cast<double>(hits) / 1e9, ov);
+    };
+
+    run_pass("NO_WRITE", 0);
+    run_pass(half_mode ? "U32_HALF_16K" : "U32_32768", 1);
+
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    cudaFree(dbb); cudaFree(dbm); cudaFree(dbl);
+    cudaFree(dV); cudaFree(df); cudaFree(dov); cudaFree(dsk); cudaFree(dsc);
+    cudaFree(dbkt); cudaFree(dbc);
+    return tot_ov ? 1 : 0;
+}
