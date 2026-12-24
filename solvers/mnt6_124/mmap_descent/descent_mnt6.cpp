@@ -1,3 +1,4 @@
+#include "mont_ecm.hpp"
 // Fast C++20 + GMP + pthreads Stage 5a/5b Descent Engine for MNT6-124 (Raullen tower).
 // Clean extern "C" ABI so Phase 4 RTX 5090 CUDA can drop into mnt6_stage5b_search directly.
 
@@ -1840,6 +1841,34 @@ bool ecm_stage1_mpz(mpz_t out, const mpz_t n, u32 B1, int n_curves) {
     return found;
 }
 
+static inline bool prime_ok_split_u64(u64 p) {
+    u64 p7 = p % 7;
+    if (p7 != 1 && p7 != 6) return true;
+    return (p & 3) == 1;
+}
+static inline bool prime_ok_split_u128(u128 p) {
+    u64 p7 = u64(p % 7);
+    if (p7 != 1 && p7 != 6) return true;
+    return (u64(p) & 3) == 1;
+}
+static inline bool mpz_is_bad_prime(const mpz_t z, int max_p_bits) {
+    size_t b = mpz_sizeinbase(z, 2);
+    if (b <= 64) {
+        u64 v = mpz_get_ui(z);
+        if (!is_prime_u64(v)) return false;
+        if (int(64 - __builtin_clzll(v)) > max_p_bits) return true;
+        return !prime_ok_split_u64(v);
+    }
+    if (mpz_probab_prime_p(z, 3) > 0) {
+        if (int(b) > max_p_bits || b > 120) return true;
+        u64 lo = mpz_get_ui(z);
+        mpz_t hi_z; mpz_init(hi_z); mpz_tdiv_q_2exp(hi_z, z, 64);
+        u64 hi = mpz_get_ui(hi_z); mpz_clear(hi_z);
+        return !prime_ok_split_u128((u128(hi) << 64) | u128(lo));
+    }
+    return false;
+}
+
 static bool factor_smooth_ecm_rec(const mpz_t n, int max_p_bits, int rho_steps, int ecm_B1, int ecm_curves,
                                   std::vector<u128>& out_primes) {
     if (mpz_cmp_ui(n, 1) <= 0) return true;
@@ -1848,12 +1877,15 @@ static bool factor_smooth_ecm_rec(const mpz_t n, int max_p_bits, int rho_steps, 
         u64 v = mpz_get_ui(n);
         if (is_prime_u64(v)) {
             if (int(64 - __builtin_clzll(v)) > max_p_bits) return false;
+            if (!prime_ok_split_u64(v)) return false;
             out_primes.push_back(u128(v));
             return true;
         }
         u64 d = brent_rho_u64(v, 65536);
         if (d == 0) return false;
-        mpz_t a, b; mpz_init_set_ui(a, d); mpz_init_set_ui(b, v / d);
+        u64 q = v / d;
+        if (d > q) std::swap(d, q);
+        mpz_t a, b; mpz_init_set_ui(a, d); mpz_init_set_ui(b, q);
         bool ok = factor_smooth_ecm_rec(a, max_p_bits, rho_steps, ecm_B1, ecm_curves, out_primes) &&
                   factor_smooth_ecm_rec(b, max_p_bits, rho_steps, ecm_B1, ecm_curves, out_primes);
         mpz_clear(a); mpz_clear(b);
@@ -1864,17 +1896,43 @@ static bool factor_smooth_ecm_rec(const mpz_t n, int max_p_bits, int rho_steps, 
         u64 lo = mpz_get_ui(n);
         mpz_t hi_z; mpz_init(hi_z); mpz_tdiv_q_2exp(hi_z, n, 64);
         u64 hi = mpz_get_ui(hi_z); mpz_clear(hi_z);
-        out_primes.push_back((u128(hi) << 64) | u128(lo));
+        u128 p128 = (u128(hi) << 64) | u128(lo);
+        if (!prime_ok_split_u128(p128)) return false;
+        out_primes.push_back(p128);
         return true;
     }
     mpz_t d, q; mpz_init(d); mpz_init(q);
-    // Fast Rho first (catches <=28b factors in <0.2ms), then p-1, then ECM (catches 30-60b factors!)
-    bool split = brent_rho_mpz(d, n, (bits > 110) ? std::min(rho_steps, 3000) : rho_steps);
-    if (!split && bits > 70 && bits <= 395) split = pollard_pm1_mpz(d, n, 4000);
-    if (!split && ecm_curves > 0 && bits > 70 && bits <= 395) split = ecm_stage1_mpz(d, n, 3000, 10);
-    if (!split && ecm_curves > 0 && bits > 70 && bits <= 325) split = ecm_stage1_mpz(d, n, u32(ecm_B1), ecm_curves);
+    bool split = false;
+    bool use_mont = (bits <= 384) && mpz_odd_p(n);
+    int rsteps = (bits > 150) ? std::min(rho_steps, 2000) : ((bits > 110) ? std::min(rho_steps, 3000) : std::min(rho_steps, 12000));
+    if (use_mont) {
+        split = mont_ecm::brent_rho_dispatch(d, n, rsteps);
+        if (!split && bits > 70)
+            split = mont_ecm::pollard_pm1_dispatch(d, n, 4000, 60000, g_small_primes);
+        if (!split && ecm_curves > 0 && bits > 64) {
+            if (bits > 300) {
+                // Fast Rho + p-1 filter only on >300b cofactors
+            } else if (bits > 250) {
+                split = mont_ecm::ecm_mont_dispatch(d, n, 2000, 50000, 3, 0, g_small_primes);
+            } else if (bits > 180) {
+                split = mont_ecm::ecm_mont_dispatch(d, n, 4000, 100000, 6, 0, g_small_primes);
+            } else {
+                u32 b1 = (ecm_B1 > 6000) ? u32(ecm_B1) : 6000u;
+                int nc = (ecm_curves > 8) ? ecm_curves : 8;
+                split = mont_ecm::ecm_mont_dispatch(d, n, b1, b1 * 25, nc, 0, g_small_primes);
+            }
+        }
+    } else {
+        split = brent_rho_mpz(d, n, rsteps);
+        if (!split && bits > 70 && bits <= 395) split = pollard_pm1_mpz(d, n, 4000);
+        if (!split && ecm_curves > 0 && bits > 70 && bits <= 250) split = ecm_stage1_mpz(d, n, u32(ecm_B1), ecm_curves);
+    }
     if (!split) { mpz_clear(d); mpz_clear(q); return false; }
     mpz_divexact(q, n, d);
+    if (mpz_is_bad_prime(d, max_p_bits) || mpz_is_bad_prime(q, max_p_bits)) {
+        mpz_clear(d); mpz_clear(q); return false;
+    }
+    if (mpz_cmp(d, q) > 0) mpz_swap(d, q);
     bool ok = factor_smooth_ecm_rec(d, max_p_bits, rho_steps, ecm_B1, ecm_curves, out_primes) &&
               factor_smooth_ecm_rec(q, max_p_bits, rho_steps, ecm_B1, ecm_curves, out_primes);
     mpz_clear(d); mpz_clear(q);
@@ -1963,42 +2021,49 @@ int mnt6_lll12(const char* in_str, char* out_buf, int out_len) {
     mpf_init2(half, PREC); mpf_set_d(half, 0.5);
     mpf_init2(delta, PREC); mpf_set_d(delta, 0.99);
 
-    auto recompute_gs = [&]() {
-        for (int i = 0; i < N; ++i)
-            for (int j = 0; j < N; ++j) mpf_set_z(bd[i][j], B[i][j]);
-        for (int i = 0; i < N; ++i) {
-            for (int j = 0; j < N; ++j) mpf_set(gs[i][j], bd[i][j]);
-            for (int k = 0; k < i; ++k) {
-                mpf_set_ui(dot, 0);
-                for (int j = 0; j < N; ++j) {
-                    mpf_mul(tmp, bd[i][j], gs[k][j]);
-                    mpf_add(dot, dot, tmp);
-                }
-                if (mpf_sgn(norm2[k]) > 0) mpf_div(mu[i][k], dot, norm2[k]);
-                else mpf_set_ui(mu[i][k], 0);
-                for (int j = 0; j < N; ++j) {
-                    mpf_mul(tmp, mu[i][k], gs[k][j]);
-                    mpf_sub(gs[i][j], gs[i][j], tmp);
-                }
-            }
-            mpf_set_ui(norm2[i], 0);
+    auto compute_gs_row = [&](int i) {
+        for (int j = 0; j < N; ++j) {
+            mpf_set_z(bd[i][j], B[i][j]);
+            mpf_set(gs[i][j], bd[i][j]);
+        }
+        for (int r = 0; r < i; ++r) {
+            mpf_set_ui(dot, 0);
             for (int j = 0; j < N; ++j) {
-                mpf_mul(tmp, gs[i][j], gs[i][j]);
-                mpf_add(norm2[i], norm2[i], tmp);
+                mpf_mul(tmp, bd[i][j], gs[r][j]);
+                mpf_add(dot, dot, tmp);
             }
+            if (mpf_sgn(norm2[r]) > 0) mpf_div(mu[i][r], dot, norm2[r]);
+            else mpf_set_ui(mu[i][r], 0);
+            for (int j = 0; j < N; ++j) {
+                mpf_mul(tmp, mu[i][r], gs[r][j]);
+                mpf_sub(gs[i][j], gs[i][j], tmp);
+            }
+        }
+        mpf_set_ui(norm2[i], 0);
+        for (int j = 0; j < N; ++j) {
+            mpf_mul(tmp, gs[i][j], gs[i][j]);
+            mpf_add(norm2[i], norm2[i], tmp);
+        }
+    };
+
+    int gs_valid = 0;
+    auto ensure_gs = [&](int upto) {
+        while (gs_valid <= upto) {
+            compute_gs_row(gs_valid);
+            ++gs_valid;
         }
     };
 
     mpz_t qz; mpz_init(qz);
-    recompute_gs();
+    mpf_t qf; mpf_init2(qf, PREC);
     int k = 1, iters = 0;
     while (k < N && iters < 20000) {
         ++iters;
+        ensure_gs(k);
         bool reduced = false;
         for (int j = k - 1; j >= 0; --j) {
             mpf_abs(tmp, mu[k][j]);
             if (mpf_cmp(tmp, half) > 0) {
-                // round mu[k][j] to nearest integer
                 if (mpf_sgn(mu[k][j]) >= 0) {
                     mpf_add(tmp, mu[k][j], half);
                     mpf_floor(tmp, tmp);
@@ -2009,12 +2074,17 @@ int mnt6_lll12(const char* in_str, char* out_buf, int out_len) {
                 mpz_set_f(qz, tmp);
                 if (mpz_sgn(qz) != 0) {
                     for (int c = 0; c < N; ++c) mpz_submul(B[k][c], qz, B[j][c]);
+                    mpf_set_z(qf, qz);
+                    mpf_sub(mu[k][j], mu[k][j], qf);
+                    for (int l = 0; l < j; ++l) {
+                        mpf_mul(tmp, qf, mu[j][l]);
+                        mpf_sub(mu[k][l], mu[k][l], tmp);
+                    }
                     reduced = true;
                 }
             }
         }
-        if (reduced) recompute_gs();
-        // Lovasz: norm2[k] >= (delta - mu[k][k-1]^2) * norm2[k-1]
+        if (reduced) compute_gs_row(k);
         mpf_mul(tmp, mu[k][k - 1], mu[k][k - 1]);
         mpf_sub(rhs, delta, tmp);
         mpf_mul(rhs, rhs, norm2[k - 1]);
@@ -2022,10 +2092,11 @@ int mnt6_lll12(const char* in_str, char* out_buf, int out_len) {
             ++k;
         } else {
             for (int c = 0; c < N; ++c) mpz_swap(B[k][c], B[k - 1][c]);
-            recompute_gs();
+            if (gs_valid > k - 1) gs_valid = k - 1;
             k = std::max(1, k - 1);
         }
     }
+    mpf_clear(qf);
     mpz_clear(qz);
     mpf_clear(dot); mpf_clear(tmp); mpf_clear(rhs); mpf_clear(lhs); mpf_clear(half); mpf_clear(delta);
     for (int i = 0; i < N; ++i) {
@@ -2622,6 +2693,19 @@ int mnt6_stage5a_kf_shortball_batch(const char* bases_str, int n_bases,
     std::atomic<int> min_cof_b{999};
     std::mutex res_mu;
     int best_bi = -1;
+    int best_max_p = 999;
+    int best_n_big = 999;
+    int best_n_gt35 = 999;
+    int best_sum_big = 1 << 30;
+    // Easy win (2026-12-23): by default scan the WHOLE batch and return the best split by
+    // (max_p, #primes >35b, sum of bits of >31b primes, n_big) instead of stopping at the first split
+    // (which could be a 61-63b split while a <=60b split sat later in the same batch).
+    // MNT6_5A_FIRST_HIT=1 restores the old first-hit behaviour.
+    const char* env_fh = std::getenv("MNT6_5A_FIRST_HIT");
+    const bool first_hit = env_fh && env_fh[0] == '1';
+    std::atomic<bool> stop_scan{false};
+    const char* env_stop = std::getenv("MNT6_5A_STOP_BITS");
+    const int stop_bits = env_stop ? std::atoi(env_stop) : 0;  // >0: may stop early once best max_p <= stop_bits
     i64 best_u[12] = {};
     std::string best_fac;
 
@@ -2632,7 +2716,7 @@ int mnt6_stage5a_kf_shortball_batch(const char* bases_str, int n_bases,
         for (int i = 0; i < 4; ++i) for (int j = 0; j < 3; ++j) mpz_init(um[i][j]);
         char lll_out[16384];
 
-        while (!found.load(std::memory_order_relaxed)) {
+        while (!stop_scan.load(std::memory_order_relaxed) && !(first_hit && found.load(std::memory_order_relaxed))) {
             int bi = next_b.fetch_add(1, std::memory_order_relaxed);
             if (bi >= n_bases) break;
             if (mnt6_lll12(base_strs[bi].c_str(), lll_out, sizeof(lll_out)) != 0) continue;
@@ -2689,7 +2773,7 @@ int mnt6_stage5a_kf_shortball_batch(const char* bases_str, int n_bases,
             c_pts.fetch_add(batch_u.size(), std::memory_order_relaxed);
             kf_bernstein::batch_peel_1m(batch_x);
 
-            for (size_t idx = 0; idx < batch_u.size() && !found.load(std::memory_order_relaxed); ++idx) {
+            for (size_t idx = 0; idx < batch_u.size() && !stop_scan.load(std::memory_order_relaxed) && !(first_hit && found.load(std::memory_order_relaxed)); ++idx) {
                 int bl = int(mpz_sizeinbase(*batch_x[idx], 2));
                 int cur_min = min_cof_b.load(std::memory_order_relaxed);
                 while (bl < cur_min && !min_cof_b.compare_exchange_weak(cur_min, bl)) {}
@@ -2751,9 +2835,27 @@ int mnt6_stage5a_kf_shortball_batch(const char* bases_str, int n_bases,
                 }
                 if (!ok_split) continue;
                 c_spl.fetch_add(1, std::memory_order_relaxed);
+                int cand_max_p = 0, cand_n_big = 0, cand_n_gt35 = 0, cand_sum_big = 0;
+                for (const auto& [p128, e] : merged) {
+                    u64 hi = u64(p128 >> 64), lo = u64(p128);
+                    int pb = hi ? (128 - __builtin_clzll(hi)) : (64 - __builtin_clzll(lo));
+                    if (pb > cand_max_p) cand_max_p = pb;
+                    if (pb > 31) { ++cand_n_big; cand_sum_big += pb; }
+                    if (pb > 35) ++cand_n_gt35;
+                }
                 std::lock_guard<std::mutex> lk(res_mu);
-                if (!found.load()) {
+                bool better;
+                if (!found.load()) better = true;
+                else if (cand_max_p != best_max_p) better = cand_max_p < best_max_p;
+                else if (cand_n_gt35 != best_n_gt35) better = cand_n_gt35 < best_n_gt35;
+                else if (cand_sum_big != best_sum_big) better = cand_sum_big < best_sum_big;
+                else better = cand_n_big < best_n_big;
+                if (better) {
+                    best_n_gt35 = cand_n_gt35;
+                    best_sum_big = cand_sum_big;
                     best_bi = bi;
+                    best_max_p = cand_max_p;
+                    best_n_big = cand_n_big;
                     std::memcpy(best_u, bu, sizeof(best_u));
                     std::string sfac;
                     for (size_t i = 0; i < merged.size(); ++i) {
@@ -2763,6 +2865,7 @@ int mnt6_stage5a_kf_shortball_batch(const char* bases_str, int n_bases,
                     best_fac = std::move(sfac);
                     found.store(true);
                 }
+                if (stop_bits > 0 && best_max_p <= stop_bits) stop_scan.store(true);
             }
             for (auto* z : batch_x) { mpz_clear(*z); delete[] z; }
         }

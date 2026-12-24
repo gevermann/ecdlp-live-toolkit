@@ -800,10 +800,11 @@ class DescentSolver:
                     (32, H, 50, 12, mg, mf, mm, 8000),
                 ]
 
-    def _try_cands_for_ideal(
-        self, canon_key, side, q, q_bits, depth, max_p_g, max_p_f, max_try_cands,
-        cands, visiting, failed, force_descend, budget, cancel_event,
-    ) -> Optional[int]:
+    def _parse_cands_for_ideal(
+        self, canon_key, side, q, max_p_g, max_p_f, max_try_cands, cands, cancel_event,
+    ) -> list:
+        """Validate/factor raw (a, b, n_miss_est, max_miss) search hits and compute their missing children.
+        Returns parsed tuples (sort_key, a, b, g_id, f_id, target_coeff, missing_uniq), unsorted."""
         parsed_cands = []
         for a, b, n_miss_est, _ in cands[:max_try_cands]:
             if cancel_event is not None and cancel_event.is_set():
@@ -859,9 +860,17 @@ class DescentSolver:
             n_hard_g = sum(1 for k in missing_uniq if k[0] == 0 and k[1].bit_length() <= 31)
             max_b = max((k[1].bit_length() for k in missing_uniq), default=0)
             parsed_cands.append(((len(missing_uniq) > 0, n_hard_g, len(missing_uniq), max_b), a, b, g_id, f_id, target_coeff, missing_uniq))
+        return parsed_cands
 
-        parsed_cands.sort(key=lambda x: x[0])
+    def _descend_parsed_cands(
+        self, canon_key, side, q, q_bits, depth, parsed_cands,
+        visiting, failed, force_descend, budget, cancel_event,
+    ) -> Optional[int]:
+        """Try parsed candidates in order (caller sorts); descend missing children; return vlog or None."""
+        dbg = os.environ.get("MNT6_DEBUG") == "1" and depth == 0
+        cand_no = 0
         for _, a, b, g_id, f_id, target_coeff, missing_uniq in parsed_cands:
+            cand_no += 1
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError("cancelled")
             if not force_descend:
@@ -871,13 +880,26 @@ class DescentSolver:
             with self._lock:
                 skip_failed = any(ch in failed and failed[ch] <= depth + 1 for ch in missing_uniq)
             if skip_failed:
+                if dbg:
+                    bad = [ch for ch in missing_uniq if ch in failed and failed[ch] <= depth + 1]
+                    print(f"  [5b-dbg d=0] ({side}, {q_bits}b q={q}) cand#{cand_no} n_miss={len(missing_uniq)} "
+                          f"children={[(c[0], c[1].bit_length(), c[1]) for c in missing_uniq]} -> skip_failed "
+                          f"(known-failed {[(c[0], c[1].bit_length(), c[1]) for c in bad]})", flush=True)
                 continue
+            if dbg:
+                print(f"  [5b-dbg d=0] ({side}, {q_bits}b q={q}) cand#{cand_no} n_miss={len(missing_uniq)} "
+                      f"children={[(c[0], c[1].bit_length(), c[1]) for c in missing_uniq]} budget={budget[0] if budget is not None else '-'}", flush=True)
             ok_children = True
+            fail_reason = None
+            fail_child = None
             child_budget = budget
             if depth == 0 and budget is None:
                 if self.dlib.has_cuda:
                     nm = len(missing_uniq)
-                    child_budget = [110 if nm == 1 else (90 if nm == 2 else 64)]
+                    # Fix 1 (2026-12-23): n_miss>=3 root branches burned ~64-90 searches (~75-100 s) each
+                    # on the 48b root of the 62b replay split; give them a much smaller budget.
+                    hard_budget = int(os.environ.get("MNT6_5B_ROOT_HARD_BUDGET", "64"))  # tuned 2026-12-24 (was 16)
+                    child_budget = [110 if nm == 1 else (90 if nm == 2 else hard_budget)]
                 else:
                     child_budget = [18 if len(missing_uniq) <= 2 else 12]
             for child in missing_uniq:
@@ -885,16 +907,26 @@ class DescentSolver:
                     self.descend_ideal(child, depth=depth + 1, visiting=visiting, failed=failed,
                                        budget=child_budget, cancel_event=cancel_event)
                 except _BudgetExhausted:
+                    fail_reason, fail_child = "budget_exhausted", child
                     if depth == 0:
                         if self.verbose:
                             print(f"  [5b d=0] branch budget exhausted on ({side}, {q_bits}b q={q}) cand (n_miss={len(missing_uniq)}), trying next", flush=True)
                         ok_children = False
                         break
                     raise
-                except Exception:
+                except Exception as exc_child:
+                    fail_reason, fail_child = "child_failed", child
+                    if dbg:
+                        print(f"  [5b-dbg d=0] ({side}, {q_bits}b q={q}) cand#{cand_no} child "
+                              f"({child[0]}, {child[1].bit_length()}b q={child[1]}) raised: {str(exc_child)[:120]}", flush=True)
                     ok_children = False
                     break
             if not ok_children:
+                if dbg:
+                    fc = fail_child
+                    print(f"  [5b-dbg d=0] ({side}, {q_bits}b q={q}) cand#{cand_no} n_miss={len(missing_uniq)} -> {fail_reason} "
+                          f"on child {(fc[0], fc[1].bit_length(), fc[1]) if fc else None} "
+                          f"budget_left={child_budget[0] if child_budget is not None else '-'}", flush=True)
                 continue
 
             t5c = time.perf_counter()
@@ -910,8 +942,24 @@ class DescentSolver:
                 self.stats["t_5c"] += time.perf_counter() - t5c
             if not force_descend:
                 self.put_vlog(canon_key, val)
+            if dbg:
+                print(f"  [5b-dbg d=0] ({side}, {q_bits}b q={q}) cand#{cand_no} n_miss={len(missing_uniq)} -> solved", flush=True)
             return val
+        if dbg:
+            print(f"  [5b-dbg d=0] ({side}, {q_bits}b q={q}) all {cand_no} candidates of this batch exhausted", flush=True)
         return None
+
+    def _try_cands_for_ideal(
+        self, canon_key, side, q, q_bits, depth, max_p_g, max_p_f, max_try_cands,
+        cands, visiting, failed, force_descend, budget, cancel_event,
+    ) -> Optional[int]:
+        parsed_cands = self._parse_cands_for_ideal(
+            canon_key, side, q, max_p_g, max_p_f, max_try_cands, cands, cancel_event)
+        parsed_cands.sort(key=lambda x: x[0])
+        return self._descend_parsed_cands(
+            canon_key, side, q, q_bits, depth, parsed_cands,
+            visiting, failed, force_descend, budget, cancel_event,
+        )
 
     def descend_ideal(self, ideal_key: tuple[int, int, int, int], depth: int = 0,
                       visiting: Optional[set] = None, failed: Optional[dict] = None,
@@ -948,8 +996,39 @@ class DescentSolver:
             q_bits = q.bit_length()
             sched = self._box_schedule(side, q_bits, depth)
             is_small_g_leaf = (side == 0 and q_bits <= 33)
+            if is_small_g_leaf and depth >= 1 and self.dlib.has_cuda:
+                # tuned 2026-12-24: default side-0 leaf W order; override with MNT6_5B_S0_LEAF_W_ORDER
+                # (set it to "default" to restore the raw _box_schedule order).
+                _order = os.environ.get("MNT6_5B_S0_LEAF_W_ORDER", "").strip()
+                if not _order:
+                    _order = "2,4,16,32,64,1,48,8,96,3"
+                elif _order.lower() == "default":
+                    _order = ""
+                if _order:
+                    try:
+                        _want = [int(x) for x in _order.replace(";", ",").split(",") if x.strip()]
+                        _by_w = {}
+                        for _e in sched:
+                            _by_w.setdefault(_e[0], []).append(_e)
+                        _new = []
+                        for _w in _want:
+                            _new.extend(_by_w.pop(_w, []))
+                        for _e in sched:
+                            if _e[0] in _by_w:
+                                _new.append(_e)
+                                _by_w.pop(_e[0])
+                        sched = _new
+                    except ValueError:
+                        pass
+            # Fix 2b: depth-6 used max_miss=0 (fully-known relations only), which doomed hard depth-6
+            # leaves to 0-candidate loops.  Allow max_miss=1 at depth 6 when the branch budget allows.
+            d6_miss = 0
+            if depth >= 6 and os.environ.get("MNT6_5B_D6_MAXMISS1", "1") == "1":
+                min_left = int(os.environ.get("MNT6_5B_D6_MIN_BUDGET", "4"))
+                if budget is None or budget[0] >= min_left:
+                    d6_miss = 1
             if is_small_g_leaf and depth >= 1:
-                mm_cap = 0 if depth >= 6 else (1 if depth >= 5 else 2)
+                mm_cap = d6_miss if depth >= 6 else (1 if depth >= 5 else 2)
                 lim = (6 if depth >= 4 else 8) if self.dlib.has_cuda else 3
                 sched = [(W, H, tg, tf, mg, mf, min(mm, mm_cap), min(ms, 6000)) for (W, H, tg, tf, mg, mf, mm, ms) in sched[:lim]]
                 max_try_cands = 2
@@ -960,7 +1039,7 @@ class DescentSolver:
                 sched = sched[:4] if self.dlib.has_cuda else sched[:2]
                 max_try_cands = 3 if self.dlib.has_cuda else 2
             elif depth >= 3:
-                mm_cap = 0 if depth >= 6 else (1 if depth >= 5 else 2)
+                mm_cap = d6_miss if depth >= 6 else (1 if depth >= 5 else 2)
                 lim = 3 if self.dlib.has_cuda else 2
                 sched = [(W, H, tg, tf, mg, mf, min(mm, mm_cap), min(ms, 6000)) for (W, H, tg, tf, mg, mf, mm, ms) in sched[:lim]]
                 max_try_cands = 2
@@ -968,7 +1047,71 @@ class DescentSolver:
                 max_try_cands = 10
 
             if self._pool5b is None:
-                for W, H, tg, tf, max_p_g, max_p_f, max_miss, max_ms in sched:
+                sched_idx = 0
+                # Fix 1: depth-0 multi-W candidate collection.  Search the first K box sizes, pool all
+                # candidates, and descend them best-first (n_miss<=2 before n_miss>=3) instead of
+                # exhausting every candidate of W#1 before looking at W#2.
+                root_collect = int(os.environ.get("MNT6_5B_ROOT_COLLECT_W", "5"))
+                if depth == 0 and root_collect > 1 and len(sched) > 1:
+                    pooled = []
+                    seen_ab = set()
+                    n_collected_w = 0
+                    for W, H, tg, tf, max_p_g, max_p_f, max_miss, max_ms in sched:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise RuntimeError("cancelled")
+                        sched_idx += 1
+                        n_collected_w += 1
+                        t0 = time.perf_counter()
+                        red = weighted_sq_lll(q, wq, rq, W=W)
+                        cands = self.dlib.stage5b_search(
+                            side, q, red, H, tg, tf, max_p_g, max_p_f, max_miss,
+                            max_cands=12, n_threads=self.n_threads, max_ms=max_ms
+                        )
+                        self.stats["t_5b"] += time.perf_counter() - t0
+                        if self.verbose:
+                            print(f"  [5b d=0] ({side}, {q_bits}b q={q}) W={W} -> {len(cands)} cands "
+                                  f"(best n_miss={cands[0][2] if cands else '-'}) [collect {n_collected_w}/{len(sched)}]", flush=True)
+                        fresh = []
+                        for c in cands:
+                            key_ab = (tuple(c[0]), tuple(c[1]))
+                            if key_ab in seen_ab:
+                                continue
+                            seen_ab.add(key_ab)
+                            fresh.append(c)
+                        if fresh:
+                            pooled.extend(self._parse_cands_for_ideal(
+                                canon_key, side, q, max_p_g, max_p_f, len(fresh), fresh, cancel_event))
+                        if any(len(pc[6]) <= 1 for pc in pooled):
+                            break  # an n_miss<=1 candidate is in hand: stop collecting
+                        # tuned 2026-12-24: after root_collect W, stop only if an n_miss<=2 candidate is
+                        # pooled; if the best is n_miss>=3 (or nothing yet), keep scanning the remaining
+                        # W of the root schedule before burning branch budgets on n_miss>=3 candidates.
+                        if n_collected_w >= root_collect and any(len(pc[6]) <= 2 for pc in pooled):
+                            break
+                    if pooled:
+                        # easy candidates first: n_miss<=2 group before n_miss>=3, then
+                        # (n_miss, max child bits, sum child bits, #hard small g children)
+                        def _root_rank(pc):
+                            miss = pc[6]
+                            nm = len(miss)
+                            bits = [k[1].bit_length() for k in miss]
+                            n_hard_g = pc[0][1]
+                            return (nm >= 3, nm, max(bits, default=0), sum(bits), n_hard_g)
+                        pooled.sort(key=_root_rank)
+                        if self.verbose:
+                            print(f"  [5b d=0] ({side}, {q_bits}b q={q}) pooled {len(pooled)} cands from {n_collected_w} W: "
+                                  f"n_miss={[len(pc[6]) for pc in pooled]}", flush=True)
+                        val = self._descend_parsed_cands(
+                            canon_key, side, q, q_bits, depth, pooled,
+                            visiting, failed, force_descend, budget, cancel_event,
+                        )
+                        if val is not None:
+                            return val
+                # Fix 2a: cap consecutive empty-W retries on <=33b side-0 leaves.
+                leaf_empty_cap = int(os.environ.get("MNT6_5B_LEAF_EMPTY_CAP", "3"))
+                empty_streak = 0
+                sched_rest = sched[sched_idx:]
+                for pos_w, (W, H, tg, tf, max_p_g, max_p_f, max_miss, max_ms) in enumerate(sched_rest):
                     if budget is not None:
                         if budget[0] <= 0:
                             raise _BudgetExhausted()
@@ -990,6 +1133,17 @@ class DescentSolver:
                     )
                     if val is not None:
                         return val
+                    if is_small_g_leaf and depth >= 1 and leaf_empty_cap > 0:
+                        empty_streak = empty_streak + 1 if not cands else 0
+                        if empty_streak >= leaf_empty_cap:
+                            if self.verbose:
+                                print(f"  [5b d={depth}] ({side}, {q_bits}b q={q}) {empty_streak} consecutive empty W -> stop leaf", flush=True)
+                            if os.environ.get("MNT6_DEBUG") == "1":
+                                untried = [e[0] for e in sched_rest[pos_w + 1:]]
+                                tried = [e[0] for e in sched_rest[:pos_w + 1]]
+                                print(f"  [5b-dbg leafcap] d={depth} ({side}, {q_bits}b q={q}) cap={leaf_empty_cap} "
+                                      f"tried W={tried} untried W={untried} budget_left={budget[0] if budget is not None else '-'}", flush=True)
+                            break
             else:
                 idx = 0
                 while idx < len(sched):
@@ -1064,22 +1218,25 @@ class DescentSolver:
         finally:
             visiting.discard(canon_key)
 
-    def find_initial_split(self, target_gt, max_p_bits: int = 70, max_rounds: int = 200, seed: int = 20261218,
+    def find_initial_split(self, target_gt, max_p_bits: int = 60, max_rounds: int = 400, seed: int = 20261218,
                            exclude_s=None):
         """Stage 5a via K_f degree-3 torus lift: find s and u(Z) with
-        target_gt * T_G^s == phi(u(Z))/phi(u(-Z)) and N_f(u) 2^{max_p_bits}-smooth."""
+        target_gt * T_G^s == phi(u(Z))/phi(u(-Z)) and N_f(u) 2^{max_p_bits}-smooth.
+        Uses tiered max_p acceptance (<=60b first, relaxing to <=63b then <=66b if needed)."""
+        cof_lim = int(os.environ.get("MNT6_COF_LIM", "335"))
         if self.cluster_stage5a:
             from cluster_stage5a import stage5a_cluster_split
             s, uv, pe, ideals, dt, _winner, _hstats = stage5a_cluster_split(
                 target_gt, self.t_g, verify_kf_torus, factor_deg3_f_ideals,
-                max_p_bits=max_p_bits, cof_lim_bits=345, ecm_B1=8000, ecm_curves=6,
+                max_p_bits=min(max_p_bits, 62), cof_lim_bits=cof_lim, ecm_B1=6000, ecm_curves=8,
                 max_rounds=max_rounds, seed=seed, verbose=self.verbose, exclude_s=exclude_s,
             )
         else:
+            batch_sz = max(self.n_threads * 4, 112)
             s, uv, pe, ideals, dt = stage5a_kf_split(
                 target_gt, self.t_g, self.dlib,
-                max_p_bits=max_p_bits, cof_lim_bits=345, ecm_B1=8000, ecm_curves=6,
-                batch_size=self.n_threads, max_rounds=max_rounds,
+                max_p_bits=max_p_bits, cof_lim_bits=cof_lim, ecm_B1=6000, ecm_curves=8,
+                batch_size=batch_sz, max_rounds=max_rounds,
                 n_threads=self.n_threads, seed=seed, verbose=self.verbose, exclude_s=exclude_s,
             )
         self.stats["t_5a"] += dt
@@ -1097,7 +1254,9 @@ class DescentSolver:
             n_conc = min(len(missing_lpt), self._pool5b.num_workers)
             cancel_ev = threading.Event()
             shared_failed: dict = {}
-            attempt_timeout_s = float(os.environ.get("MNT6_5B_ATTEMPT_TIMEOUT_S", "450"))
+            max_root_b = max((k[1].bit_length() for k in missing_lpt), default=0)
+            default_to = "180" if max_root_b >= 64 else "450"
+            attempt_timeout_s = float(os.environ.get("MNT6_5B_ATTEMPT_TIMEOUT_S", default_to))
             timed_out = [False]
             timer = None
             if attempt_timeout_s > 0:
@@ -1362,26 +1521,82 @@ def factor_deg3_f_ideals(uv: list[int], pe: list[tuple[int, int]]):
     return ideals
 
 
+def stage5a_split_score(ideals) -> tuple[int, int, int, int]:
+    """Stage 5a split quality, lower is better (Stage 5b cost grows steeply with the largest missing prime):
+    (max prime bits, #primes > 35b, sum of bits of primes > 31b, #primes > 31b).
+    Only the ideals whose vlog is still unknown matter for Stage 5b, but at split time that is not
+    known here, so score all split primes (known ones are typically <= 31-45b and cached/in-table)."""
+    bits = [p.bit_length() for p, _, _, _, _ in ideals]
+    big = [b for b in bits if b > 31]
+    return (max(bits, default=0), sum(1 for b in bits if b > 35), sum(big), len(big))
+
+
 def stage5a_kf_split(
     target_gt,
     t_g,
     dlib: DescentLib,
-    max_p_bits: int = 58,
-    cof_lim_bits: int = 235,
-    ecm_B1: int = 12000,
-    ecm_curves: int = 16,
-    batch_size: int = 28,
-    max_rounds: int = 30,
+    max_p_bits: int = 60,
+    cof_lim_bits: int = 335,
+    ecm_B1: int = 6000,
+    ecm_curves: int = 8,
+    batch_size: int = 112,
+    max_rounds: int = 400,
     n_threads: int = DEFAULT_THREADS,
     seed: int = 20261218,
     verbose: bool = True,
     exclude_s=None,
 ):
-    """Stage 5a via K_f degree-3 torus lift (28-thread parallel 12D LLL + Bernstein P_4M + Montgomery ECM).
+    """Stage 5a via K_f degree-3 torus lift (tiered Montgomery ECM + incremental 12D LLL + tiered max_p).
     Returns (s, uv, pe, ideals, elapsed_s) with target_gt * t_g^s == phi(u(Z))/phi(u(-Z))."""
     rng = random.Random(seed)
     t0 = time.perf_counter()
+    # Easy win (2026-12-23): hunt strictly <=60b for (almost) the whole round budget before
+    # accepting a deferred 61-63b split.  The old default (20000 bases, ~110 s) promoted the
+    # deferred 62b split of attempt 1 while Stage 5b on it then burned >489 s.
+    # Tiers are expressed as fractions of the round budget so a smaller max_rounds still relaxes
+    # near its end.  With batch_size=112, max_rounds=400: 41440 / 43680 bases.
+    budget_bases = max_rounds * batch_size
+    tier1_bases = int(os.environ.get("MNT6_TIER1_BASES", str(int(budget_bases * 0.925))))
+    tier2_bases = int(os.environ.get("MNT6_TIER2_BASES", str(int(budget_bases * 0.975))))
+    # Once a <=60b split is found, keep hunting this many more bases for a better-scoring <=60b
+    # split (0 disables).  ~180 b/s => 2240 bases ~ 12 s.
+    extra_60_bases = int(os.environ.get("MNT6_5A_EXTRA60_BASES", "2240"))
+    tier1_cap = min(max_p_bits, 60)
+    tier2_cap = min(max_p_bits, 63)
+    tier3_cap = min(max_p_bits, 66)
+    deferred = None  # best (score, s, uv, pe, ideals) with score = stage5a_split_score(...) if found > tier1_cap
+    best60 = None    # best (score, s, uv, pe, ideals) with max_p <= tier1_cap
+    best60_bases = 0
+    bases_done = 0
     for rnd in range(1, max_rounds + 1):
+        cur_cap = tier1_cap if bases_done < tier1_bases else (tier2_cap if bases_done < tier2_bases else tier3_cap)
+        # If we crossed into a relaxed tier and already have a deferred split meeting cur_cap, use it immediately!
+        # A <=60b split in hand always beats any deferred >60b split.
+        if best60 is not None and (bases_done - best60_bases >= extra_60_bases or bases_done >= tier1_bases):
+            dt = time.perf_counter() - t0
+            score, s, uv, pe, ideals = best60
+            if verbose:
+                print(f"  [5a] USING best <={tier1_cap}b split at {bases_done} bases ({dt:.2f}s): max_p={score[0]}b,"
+                      f" n_gt35={score[1]}, sum_big={score[2]}, n_big={score[3]}, s={s}", flush=True)
+            return s, uv, pe, ideals, dt
+        if best60 is None and deferred is not None and deferred[0][0] <= cur_cap:
+            dt = time.perf_counter() - t0
+            score, s, uv, pe, ideals = deferred
+            if verbose:
+                print(f"  [5a] PROMOTED deferred split at {bases_done} bases ({dt:.2f}s)! max_p={score[0]}b,"
+                      f" n_gt35={score[1]}, sum_big={score[2]}, n_big={score[3]}, s={s}", flush=True)
+            return s, uv, pe, ideals, dt
+        # Search up to tier2_cap so we can capture a 61-63b backup while hunting <=60b.
+        # (Safe now: the C++ batch scans all bases and returns its best split, so a 61-63b
+        # split can no longer hide a <=60b split in the same batch.)
+        search_cap = max(cur_cap, tier2_cap)
+        if best60 is not None and bases_done - best60_bases >= extra_60_bases:
+            dt = time.perf_counter() - t0
+            score, s, uv, pe, ideals = best60
+            if verbose:
+                print(f"  [5a] HIT (best <={tier1_cap}b after +{bases_done - best60_bases} extra bases) at {bases_done} bases"
+                      f" in {dt:.2f}s! max_p={score[0]}b, n_gt35={score[1]}, sum_big={score[2]}, n_big={score[3]}, s={s}", flush=True)
+            return s, uv, pe, ideals, dt
         s_list = []
         z_list = []
         parts = []
@@ -1394,8 +1609,9 @@ def stage5a_kf_split(
             parts.append(" ".join(str(x) for row in B for x in row))
         bases_str = " ".join(parts).encode()
         res = dlib.stage5a_kf_shortball_batch(
-            bases_str, batch_size, cof_lim_bits, max_p_bits, ecm_B1, ecm_curves, n_threads
+            bases_str, batch_size, cof_lim_bits, search_cap, ecm_B1, ecm_curves, n_threads
         )
+        bases_done += batch_size
         dt = time.perf_counter() - t0
         if res is not None:
             idx, uv, pe = res
@@ -1410,11 +1626,44 @@ def stage5a_kf_split(
             ideals = factor_deg3_f_ideals(uv, pe)
             if ideals is None:
                 continue
-            max_b = max((p.bit_length() for p, _, _, _, _ in ideals), default=0)
-            n_big = sum(1 for p, _, _, _, _ in ideals if p.bit_length() > 31)
-            if verbose:
-                print(f"  [5a] HIT round {rnd} in {dt:.2f}s! max_p={max_b}b, n_big={n_big}, s={s}", flush=True)
-            return s, uv, pe, ideals, dt
-        elif verbose and (rnd % 3 == 0):
-            print(f"  [5a] round {rnd}/{max_rounds} ({dt:.1f}s)...", flush=True)
-    raise RuntimeError(f"Stage 5a failed to find <= {max_p_bits}b split in {max_rounds} rounds")
+            score = stage5a_split_score(ideals)
+            max_b, n_big = score[0], score[3]
+            if max_b <= tier1_cap:
+                if best60 is None:
+                    best60_bases = bases_done
+                    if verbose:
+                        print(f"  [5a] HIT round {rnd} ({bases_done} bases, {bases_done/dt:.1f} b/s) in {dt:.2f}s! max_p={max_b}b,"
+                              f" n_gt35={score[1]}, sum_big={score[2]}, n_big={n_big}, s={s}"
+                              + (f"; hunting {extra_60_bases} more bases for a better <={tier1_cap}b split" if extra_60_bases > 0 else ""), flush=True)
+                if best60 is None or score < best60[0]:
+                    best60 = (score, s, uv, pe, ideals)
+                if extra_60_bases <= 0 or score[0] <= tier1_cap - 4:
+                    # clearly easy (<=56b) or extra hunting disabled: take it now
+                    score, s, uv, pe, ideals = best60
+                    dt = time.perf_counter() - t0
+                    return s, uv, pe, ideals, dt
+                continue
+            if max_b <= cur_cap:
+                if verbose:
+                    print(f"  [5a] HIT round {rnd} ({bases_done} bases, {bases_done/dt:.1f} b/s) in {dt:.2f}s! max_p={max_b}b, n_big={n_big}, s={s}", flush=True)
+                return s, uv, pe, ideals, dt
+            if deferred is None or score < deferred[0]:
+                deferred = (score, s, uv, pe, ideals)
+                if verbose:
+                    print(f"  [5a] deferred {max_b}b split at {bases_done} bases ({dt:.1f}s), still hunting <={cur_cap}b...", flush=True)
+        elif verbose and (rnd % 25 == 0):
+            print(f"  [5a] round {rnd}/{max_rounds} ({bases_done} bases in {dt:.1f}s, {bases_done/dt:.1f} b/s, cap<={cur_cap}b)...", flush=True)
+    if best60 is not None:
+        dt = time.perf_counter() - t0
+        score, s, uv, pe, ideals = best60
+        if verbose:
+            print(f"  [5a] USING best <={tier1_cap}b split at end of budget ({dt:.2f}s): max_p={score[0]}b, n_big={score[3]}, s={s}", flush=True)
+        return s, uv, pe, ideals, dt
+    if deferred is not None:
+        dt = time.perf_counter() - t0
+        score, s, uv, pe, ideals = deferred
+        if verbose:
+            print(f"  [5a] USING deferred split at end of budget ({dt:.2f}s): max_p={score[0]}b,"
+                  f" n_gt35={score[1]}, sum_big={score[2]}, n_big={score[3]}, s={s}", flush=True)
+        return s, uv, pe, ideals, dt
+    raise RuntimeError(f"Stage 5a failed to find <= {tier3_cap}b split in {max_rounds} rounds")
