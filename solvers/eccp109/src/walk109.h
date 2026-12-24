@@ -296,7 +296,7 @@ static inline int w109_mod_init(w109_mod *M, u128 m) {
   u64 inv;
   u128 x;
   int i;
-  if (!(m & 1) || m < 3 || (m >> 111) != 0) return -1;
+  if (!(m & 1) || m < 3 || (m >> 113) != 0) return -1;
   M->m = m; M->m0 = (u64)m; M->m1 = (u64)(m >> 64);
   inv = M->m0;                               /* correct to 3 bits */
   for (i = 0; i < 6; i++) inv *= 2 - M->m0 * inv;
@@ -625,8 +625,8 @@ static inline int w109_ctx_init(w109_ctx *c, const char *name, u128 p, u128 a, u
   w109_pt G;
   memset(c, 0, sizeof(*c));
   if (name) { strncpy(c->name, name, sizeof(c->name) - 1); c->name[sizeof(c->name) - 1] = 0; }
-  if ((p >> 110) != 0 || p < 5 || !(p & 1)) { fprintf(stderr, "w109: p must be an odd prime < 2^110\n"); return -1; }
-  if ((n >> 111) != 0 || n < 5 || !(n & 1)) { fprintf(stderr, "w109: n must be an odd prime < 2^111\n"); return -2; }
+  if ((p >> 113) != 0 || p < 5 || !(p & 1)) { fprintf(stderr, "w109: p must be an odd prime < 2^113\n"); return -1; }
+  if ((n >> 113) != 0 || n < 5 || !(n & 1)) { fprintf(stderr, "w109: n must be an odd prime < 2^113\n"); return -2; }
   if (w109_mod_init(&c->fp, p) != 0 || w109_mod_init(&c->fn, n) != 0) { fprintf(stderr, "w109: bad modulus\n"); return -3; }
   if (!w109_mod_is_prp(&c->fp)) { fprintf(stderr, "w109: p is not prime\n"); return -4; }
   if (!w109_mod_is_prp(&c->fn)) { fprintf(stderr, "w109: n is not prime\n"); return -5; }

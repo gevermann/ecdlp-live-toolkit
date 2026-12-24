@@ -1,0 +1,13 @@
+# CADO-NFS / cp3_240 Even(4,2) Conjugation polynomial pair for ss-256
+# x -> -x (cp3_240 --galois autom2-neg / CADO-NFS -galois autom2.2), sqside=0 (Y=g heavy side)
+# imag=False (unit_rank_g=1), Res/p=1, al0=+0.67, al1=-1.05
+n: 79244003786365670076781290468374524902724074962593820318059910280188380661131
+skew: 1.4466
+c0: 9
+c1: 0
+c2: 4
+c3: 0
+c4: 3
+Y0: -106653199885557499098454930965423603365
+Y1: 0
+Y2: 50965064208539571085250299307142518252

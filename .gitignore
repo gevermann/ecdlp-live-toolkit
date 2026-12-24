@@ -68,6 +68,7 @@ solvers/bn128_cc/bn128_cc
 solvers/bn128_cc/bn128_cc_gpu
 solvers/pre80/pre80
 solvers/ss384/filter_ss384
+solvers/ss_k2/solve_mat_gfr
 .build_flags
 .env
 .env.*

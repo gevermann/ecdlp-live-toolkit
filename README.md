@@ -27,6 +27,7 @@ The best live results below come from the public leaderboard (`ecdlp.live/api/le
 | **`mnt6-124`** (Phase-B SexTNFS) | CPU C++20 + GMP + CUDA 6D special-Q (`solvers/mnt6_124/`) | `vlogs.bin` + `col_map.bin` (~1.07 GB, fetched via `fetch_table.py`) | `tests/test_mnt6_124.py` & `solve_mnt6.py selftest` pass | Supported by `daily.py` |
 | **`char3-97` / `char3-163`** | C++20 QPA / Block Wiedemann (`solvers/char3/`) | Precomputed FB + `.glog` (`fb_char3_*.bin`) | See [solvers/char3/README.md](solvers/char3/README.md) | Solved live (see leaderboard) |
 | **`bls12-184`** | C++20 orbit-batch + 4-step 62-bit NTT (`solvers/bls12_184/`) | — | `tests/test_bls12_184.py --quick` passes | R&D / benchmark |
+| **`ss-128`..`ss-320`** | Unified `Even(4,2)` Conjugation NFS (`solvers/ss_k2/`) | `SSK2FB01` (`712 KB` for `ss-128`) | `ss-128`: `20,705/20,705` LA rows `== 0 mod N`, double-checked `log_g`, **5/5** blind `d*G == Q` in `6.8–22.3 s` | `ss-128` verified offline; `ss-192..320` polys + tooling ready |
 | **`cp3-240`** (2D Conjugation NFS) | C++20/CUDA v4 siever + Colab/HF runner (`solvers/cp3_240/`) | HF canonical `autom3.2g` shards | `make -C solvers/cp3_240 test` passes | Solved by `zkgbo` (2026-12-21); siever reusable |
 
 `daily.py` drives the six small curves (`ecdlp-36/52/64`, `ss-36/52/68`), `ecdlp-80`, `mnt4-126`, and `mnt6-124`. The `bn-96` run used `submit_bn96.py armed-run`. For `ecdlp-96`, this repo has the solver and table tools, but not the multi-GPU orchestration script used for the live run.
@@ -57,10 +58,11 @@ ecdlp-live-toolkit/
 │   ├── pre80/               # pre80.cu (PTX field arithmetic, 32-group inversion, 12-byte sidecar) & Metal port
 │   ├── pre96/               # pre96.cu + hosttest96.c (ecdlp-96)
 │   ├── bn96/                # 6-fold GLV CUDA walker, dpserver, and midnight submitter (fork of eccp109/)
-│   ├── eccp109/             # 109-bit CUDA walker, dpserver, and 1 GiB Blocked Bloom Filter
+│   ├── eccp109/             # 109-bit CUDA walker, dpserver, and 1 GiB Blocked Bloom Filter (incl. secp112r1 host params)
 │   ├── mnt4_126/            # Clean-room MIT Phase-B STNFS descent solver (8D LLL + GMP Bernstein + 4D sieve)
 │   ├── mnt6_124/            # Clean-room MIT Phase-B SexTNFS descent solver (CUDA 6D special-Q + GMP)
 │   ├── mnt6_159/            # Algebraic core & 6D norm sampler for mnt6-159 (K_{3,7} + pure Phi_8 Z^4 + 1)
+│   ├── ss_k2/               # Unified Even(4,2) Conjugation NFS toolkit for ss-128/192/224/256/320 (4D LLL + descent)
 │   ├── ss_128/              # Supersingular k=2 (128-bit) Tate-pairing + T_2(F_p) 2D Lagrange-Gauss lift solver
 │   ├── ss384/               # Exact LLL Joux-Lercier / TowerJL polynomial selector for ss-384 (CADO-NFS poly export)
 │   ├── char3/               # Characteristic-3 (char3-97, char3-163) QPA + Block Wiedemann solvers
