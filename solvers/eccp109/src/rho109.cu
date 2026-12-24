@@ -715,6 +715,55 @@ __device__ __noinline__ fe d_finv_eccp109(fe x) {
   const fe T = fe_make(__ldg(t), __ldg(t + 1), __ldg(t + 2), __ldg(t + 3));
   return d_f_mred(d_mm_lazy(a29, T, P29, d_cN0), P29);
 }
+
+#include "kal_secp112r1.inc"
+__device__ __noinline__ fe d_finv_secp112r1(fe x) {
+  const fe P29 = fe_make(0x1ead208bu, 0x133403b5u, 0x0fd8b8d7u, 0x01b6f855u);
+  const fe P32 = fe_make(0xbead208bu, 0x5e668076u, 0x2abf62e3u, 0x0000db7cu);
+  x = d_f_mred(x, P29);
+  if ((x.l0 | x.l1 | x.l2 | x.l3) == 0u) return x;
+  const u64 lo = d_pack_lo64(x), hi = d_pack_hi64(x);
+  fe u = P32;
+  fe v = fe_make((u32)lo, (u32)(lo >> 32), (u32)hi, (u32)(hi >> 32));
+  fe r = fe_make(0u, 0u, 0u, 0u);
+  fe s = fe_make(1u, 0u, 0u, 0u);
+  u32 k = 0u;
+  while (v.l0 == 0u) { v = fe_make(v.l1, v.l2, v.l3, 0u); k += 32u; }
+  { const u32 tz = (u32)(__ffs((int)v.l0) - 1); v = d_bgcd_shr(v, tz); k += tz; }
+  for (;;) {
+    fe d;
+    const u32 bw = d_s_sub4(u, v, d);
+    const u32 m = 0u - bw;
+    d = d_s_add4(fe_make(d.l0 ^ m, d.l1 ^ m, d.l2 ^ m, d.l3 ^ m), fe_make(bw, 0u, 0u, 0u));
+    const fe sum = d_s_add4(r, s);
+    if ((d.l0 | d.l1 | d.l2 | d.l3) == 0u) {
+      r = d_kal_shl(r, 1u); k += 1u; break;
+    }
+    const bool lt = (bw != 0u);
+    fe c = d_kal_pick(lt, r, s);
+    if (__builtin_expect(d.l0 == 0u, 0)) {
+      do { d = fe_make(d.l1, d.l2, d.l3, 0u); c = fe_make(0u, c.l0, c.l1, c.l2); k += 32u; } while (d.l0 == 0u);
+    }
+    const u32 tz = (u32)(__ffs((int)d.l0) - 1);
+    const fe D = d_bgcd_shr(d, tz);
+    const fe sh = d_kal_shl(c, tz);
+    k += tz;
+    u = d_kal_pick(lt, u, D);
+    v = d_kal_pick(lt, D, v);
+    r = d_kal_pick(lt, sh, sum);
+    s = d_kal_pick(lt, sum, sh);
+  }
+  fe pr;
+  if (!d_s_sub4(r, P32, pr)) r = pr;
+  d_s_sub4(P32, r, pr);
+  const u64 rlo = (u64)pr.l0 | ((u64)pr.l1 << 32);
+  const u64 rhi = (u64)pr.l2 | ((u64)pr.l3 << 32);
+  const fe a29 = fe_make((u32)rlo & W109_M29, (u32)(rlo >> 29) & W109_M29,
+                         ((u32)(rlo >> 58) | ((u32)rhi << 6)) & W109_M29, (u32)(rhi >> 23));
+  const u32 *t = d_kal_T_112[k - 112u];
+  const fe T = fe_make(__ldg(t), __ldg(t + 1), __ldg(t + 2), __ldg(t + 3));
+  return d_f_mred(d_mm_lazy(a29, T, P29, d_cN0_112), P29);
+}
 #endif
 #endif
 
@@ -748,6 +797,10 @@ __device__ __forceinline__ fe d_finv(fe x, fe p, u32 n0, fe e, u32 ntriples) {
 #ifdef W109_R116
   if (p.l0 == 0x0d9fb599u && p.l1 == 0x1ada90f3u && p.l2 == 0x1e4ace02u && p.l3 == 0x0037aaf2u)
     return d_finv_eccp109(x);
+#ifndef W109_FINV_OLD
+  if (p.l0 == 0x1ead208bu && p.l1 == 0x133403b5u && p.l2 == 0x0fd8b8d7u && p.l3 == 0x01b6f855u)
+    return d_finv_secp112r1(x);
+#endif
 #endif
   return d_finv_generic(x, p, n0, e, ntriples);
 }
@@ -1450,11 +1503,17 @@ __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_109(u32 *__restrict__
  *   - Drops A[K], MC[8192] loads, d_s_madd, and d_s_mneg completely.
  *   - Emits 16-byte (key, id) records; CPU replays only the 2 colliding trails (~0.8s).
  *   - At B=128, K=6, UNR=6: X[6]+Y[6]+M[6] fit 100% in registers (0 B stack, 0 spills!). */
-template <int B, int K, int MIN_BLK, int UNR = 1>
+/* 2-Level Block-Cooperative Register-Resident Walk Kernel for ECCp-109 / secp112r1 (W109_R116):
+ *   - Parameterized on P, P2, PH, ONE, LX_MASK_BITS so secp112r1 (112b, p.l3=25b) reuses the exact
+ *     same zero-spill register-resident kernel as eccp-109 (109b, p.l3=22b) with its own Kaliski inv. */
+template <int B, int K, int MIN_BLK, int UNR = 1, bool IS_112 = false>
 __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_noa_109(u32 *__restrict__ S,
                                  const u32 *__restrict__ MXY,
                                  Ctl *__restrict__ ctl, u32 *__restrict__ out) {
   constexpr int SLOTS = B / 32;
+  constexpr u32 LX_M = IS_112 ? 0x01FFFFFFu : LX_MASK;
+  constexpr u32 LEN_SH = IS_112 ? 25u : 22u;
+  constexpr u32 LEN_MASK = IS_112 ? 127u : 1023u;
   __shared__ u32 sDD[4 * B];
   __shared__ u32 sPRE[4 * (SLOTS - 1) * 32];
   __shared__ u32 sLPRE[4 * (K - 1) * B];
@@ -1462,11 +1521,15 @@ __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_noa_109(u32 *__restri
   const u32 gid = blockIdx.x * (u32)B + tid;
   const u32 T = dC.T;
   const u32 NW = T * (u32)K, iters = dC.iters, cap = dC.cap;
-  const fe P   = fe_make(0x0d9fb599u, 0x1ada90f3u, 0x1e4ace02u, 0x0037aaf2u);
-  const fe P2  = fe_make(0x1b3f6b32u, 0x15b521e6u, 0x1c959c05u, 0x006f55e5u);
-  const fe PH  = fe_make(0x16cfdaccu, 0x0d6d4879u, 0x0f256701u, 0x001bd579u);
-  const fe ONE = fe_make(0x0d4ab925u, 0x147ec438u, 0x1b0bb45eu, 0x0008d67eu);
-  const u32 N0 = d_cN0;   /* not an immediate: see d_cN0 */
+  const fe P   = IS_112 ? fe_make(0x1ead208bu, 0x133403b5u, 0x0fd8b8d7u, 0x01b6f855u)
+                        : fe_make(0x0d9fb599u, 0x1ada90f3u, 0x1e4ace02u, 0x0037aaf2u);
+  const fe P2  = IS_112 ? fe_make(0x1d5a4116u, 0x0668076bu, 0x1fb171afu, 0x036df0aau)
+                        : fe_make(0x1b3f6b32u, 0x15b521e6u, 0x1c959c05u, 0x006f55e5u);
+  const fe PH  = IS_112 ? fe_make(0x1f569045u, 0x199a01dau, 0x17ec5c6bu, 0x00db7c2au)
+                        : fe_make(0x16cfdaccu, 0x0d6d4879u, 0x0f256701u, 0x001bd579u);
+  const fe ONE = IS_112 ? fe_make(0x17d3b63au, 0x0657bd34u, 0x02c300d7u, 0x012289fdu)
+                        : fe_make(0x0d4ab925u, 0x147ec438u, 0x1b0bb45eu, 0x0008d67eu);
+  const u32 N0 = IS_112 ? d_cN0_112 : d_cN0;   /* not an immediate: see d_cN0 */
 
   fe X[K], Y[K];
   u32 M[K]; /* bits [12:0]=k, [13]=OFFNZ, [14]=SPEC */
@@ -1476,13 +1539,13 @@ __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_noa_109(u32 *__restri
     fe x = d_ld(S, NW, w, C_X);
     fe y = d_ld(S, NW, w, C_Y);
     const u32 len0 = S[C_LLO * NW + w];
-    S[C_LLO * NW + w] = len0 & ~1023u;
+    S[C_LLO * NW + w] = len0 & ~LEN_MASK;
     const u32 off = S[C_OFF * NW + w];
     u32 meta;
     if (off >= OFF_PARK) meta = 0x4000u;
     else if (off != 0u)  meta = 0x2000u;
     else                 meta = d_branchk(x) & LA_KMASK;
-    x.l3 |= (len0 & 1023u) << 22;
+    x.l3 |= (len0 & LEN_MASK) << LEN_SH;
     X[j] = x; Y[j] = y; M[j] = meta;
   }
 
@@ -1493,7 +1556,7 @@ __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_noa_109(u32 *__restri
     for (int j = 0; j < K; j++) {
       fe x = X[j];
       const u32 m = M[j];
-      x.l3 &= LX_MASK;
+      x.l3 &= LX_M;
       fe dd = ONE;
       if (__builtin_expect((m & 0x6000u) == 0u, 1)) {
         const u32 k = m & LA_KMASK;
@@ -1548,7 +1611,7 @@ __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_noa_109(u32 *__restri
         const fe d = fe_make(sDD[0*B+idx], sDD[1*B+idx], sDD[2*B+idx], sDD[3*B+idx]);
         acc = d_mm_lazy(acc, d, P, N0);
       }
-      fe inv = d_finv_eccp109(acc);
+      fe inv = IS_112 ? d_finv_secp112r1(acc) : d_finv_eccp109(acc);
       #pragma unroll 1
       for (int s = SLOTS - 1; s > 0; s--) {
         const u32 idx = (u32)s * 32u + tid;
@@ -1570,8 +1633,8 @@ __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_noa_109(u32 *__restri
       if (__builtin_expect((m & 0x4000u) != 0u, 0)) continue;
       const u32 k = m & LA_KMASK;
       fe x = X[j];
-      const u32 lo10_prev = x.l3 >> 22;
-      x.l3 &= LX_MASK;
+      const u32 lo10_prev = x.l3 >> LEN_SH;
+      x.l3 &= LX_M;
       fe y = Y[j];
       const fe mx = d_ldm_ro(MXY, k * 8u), my = d_ldm_ro(MXY, k * 8u + 4u);
       fe di;
@@ -1620,12 +1683,13 @@ __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_noa_109(u32 *__restri
       } else {
         u32 lo10 = lo10_prev + 1u;
         u32 meta = knext;
-        if (__builtin_expect(lo10 == 1024u || lo10 == W109_CYC_LAG || lo10 == (dC.lim_lo & 1023u), 0)) {
+        constexpr u32 LEN_WRAP = LEN_MASK + 1u;
+        if (__builtin_expect(lo10 == LEN_WRAP || lo10 == W109_CYC_LAG || lo10 == (dC.lim_lo & LEN_MASK), 0)) {
           const u32 w = (u32)j * T + gid;
           u32 base = S[C_LLO * NW + w];
-          if (lo10 == 1024u) {
+          if (lo10 == LEN_WRAP) {
             lo10 = 0u;
-            base += 1024u;
+            base += LEN_WRAP;
             S[C_LLO * NW + w] = base;
             if (base == 0u) S[C_LHI * NW + w] += 1u;
           }
@@ -1636,7 +1700,7 @@ __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_noa_109(u32 *__restri
           else if (ph == 0u) S[C_CYC * NW + w] = tag;
           else if (ph == W109_CYC_LAG && S[C_CYC * NW + w] == tag) { S[C_OFF * NW + w] = OFF_PARK; meta = 0x4000u; atomicAdd(&ctl->cyc, 1ULL); }
         }
-        x3.l3 |= (lo10 << 22);
+        x3.l3 |= (lo10 << LEN_SH);
         X[j] = x3; Y[j] = y3; M[j] = meta;
       }
     }
@@ -1645,8 +1709,8 @@ __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_noa_109(u32 *__restri
   for (int j = 0; j < K; j++) {
     const u32 w = (u32)j * T + gid;
     fe x = X[j];
-    const u32 lo10 = x.l3 >> 22;
-    x.l3 &= LX_MASK;
+    const u32 lo10 = x.l3 >> LEN_SH;
+    x.l3 &= LX_M;
     d_st(S, NW, w, C_X, x);
     d_st(S, NW, w, C_Y, Y[j]);
     S[C_LLO * NW + w] |= lo10;
@@ -1978,7 +2042,21 @@ static u32 gpu_run(Gpu *g, Ctl *h) {
   bool used_fast = false;
   const bool is_eccp109 = (g->C.p.l0 == 0x0d9fb599u && g->C.p.l1 == 0x1ada90f3u &&
                            g->C.p.l2 == 0x1e4ace02u && g->C.p.l3 == 0x0037aaf2u);
-  if (is_eccp109 && g->no_a && g->dpb >= 16u && g->blk == 256u && g->W == 6u && (g->T % 256u) == 0u) {
+  const bool is_secp112r1 = (g->C.p.l0 == 0x1ead208bu && g->C.p.l1 == 0x133403b5u &&
+                             g->C.p.l2 == 0x0fd8b8d7u && g->C.p.l3 == 0x01b6f855u);
+  if (is_secp112r1 && g->no_a && g->dpb >= 16u && g->blk == 256u && g->W == 6u && (g->T % 256u) == 0u) {
+    k_pwalk_coop_noa_109<256, 6, 3, 1, true><<<grid, 256>>>(g->dS, g->dMXY, g->dCtl, g->dO);
+    used_fast = true;
+  } else if (is_secp112r1 && g->no_a && g->dpb >= 16u && g->blk == 256u && g->W == 5u && (g->T % 256u) == 0u) {
+    k_pwalk_coop_noa_109<256, 5, 4, 1, true><<<grid, 256>>>(g->dS, g->dMXY, g->dCtl, g->dO);
+    used_fast = true;
+  } else if (is_secp112r1 && g->no_a && g->dpb >= 16u && g->blk == 256u && g->W == 4u && (g->T % 256u) == 0u) {
+    k_pwalk_coop_noa_109<256, 4, 4, 1, true><<<grid, 256>>>(g->dS, g->dMXY, g->dCtl, g->dO);
+    used_fast = true;
+  } else if (is_secp112r1 && g->no_a && g->dpb >= 16u && g->blk == 128u && g->W == 6u && (g->T % 128u) == 0u) {
+    k_pwalk_coop_noa_109<128, 6, 4, 6, true><<<grid, 128>>>(g->dS, g->dMXY, g->dCtl, g->dO);
+    used_fast = true;
+  } else if (is_eccp109 && g->no_a && g->dpb >= 16u && g->blk == 256u && g->W == 6u && (g->T % 256u) == 0u) {
     k_pwalk_coop_noa_109<256, 6, 3, 1><<<grid, 256>>>(g->dS, g->dMXY, g->dCtl, g->dO);
     used_fast = true;
   } else if (is_eccp109 && g->no_a && g->dpb >= 16u && g->blk == 256u && g->W == 5u && (g->T % 256u) == 0u) {

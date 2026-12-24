@@ -23,6 +23,19 @@ Every polynomial pair is verified to share an exact common root $m = (0, s) \in 
 
 > **Note on `ss-384`:** The existing `solvers/ss384/ss384_conj42_even.poly` has `d0 % 8 == 1` (`s0 = 8`, `2_splits = True`), meaning $2$ splits into conjugate ideals in $\mathcal{O}_{K_0}$ there too. `ss-384` is unbroken and was not modified here, so apply `fold_side0_exact`-style handling if running `ss-384` relations.
 
+## Verified RTX 5090 (`SM=120`) `las_gpu` Benchmarks (`--sqside 0 --galois autom2-neg`)
+
+| Curve | Sieve Params | `rel/sq` | Throughput |
+|---|---|---:|---:|
+| **`ss-128`** | `I=12, lpb=24, mfb=48` | **`733.8`** | `3.06B pts/s` |
+| **`ss-192`** | `I=13, lpb=22, mfb=(66,44)` | **`16.60`** | `10.34B pts/s` (`11.86B` smaller `lim`) |
+| **`ss-192`** | `I=14, lpb=21, mfb=(63,42)` | **`9.62`** | **`19.63B pts/s`** |
+| **`ss-224`** | `I=13, lpb=25, mfb=(75,50)` | **`27.24`** | `9.57B pts/s` |
+| **`ss-256`** | `I=14, lpb=26, mfb=(78,52)` | **`23.65`** | `15.67B pts/s` |
+| **`ss-320`** | `I=14, lpb=28, mfb=(84,56)` | **`1.29`** | **`17.87B pts/s`** |
+
+*Note:* On a full `ss-192` run (`I=13, lpb=21, q=[200k, 2.2M)`), `las_gpu` produced `222,061` raw relations in `98.9s` (`14.12B pts/s`), reducing to `80,472` unique relations after deduplication and `skip_side1={2}` filtering (upgrading `ss-192..320` to 2-clean odd-coefficient `c(x)` polynomials like `ss-128` avoids dropping even `c(a,b)` relations).
+
 ## Verified `ss-128` End-to-End Results (Apple Silicon CPU)
 
 - **Linear algebra (`solve_mat_gfr`):** `20,705 / 20,705` rows verified `== 0 mod N` in `50.16s` (and `547 / 547` on `ss-36` in `0.10s`).
