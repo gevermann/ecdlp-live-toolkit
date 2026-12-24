@@ -416,7 +416,7 @@ void k_curve125_ws(
                 uint32_t j = branch_buf[idx];
                 fe125 dx = fsub125(u4_to_fe(sh_rx[j]), x);
                 if (fe_is_zero(dx)) dx = one;
-                if (i < SH_PREF) pref_at(bank, i) = fe_to_u4(acc);
+                if (i > 0u) pref_at(bank, i - 1u) = fe_to_u4(acc);
                 acc = fmul125(acc, dx);
             }
             publish_acc(bank, acc);
@@ -447,7 +447,7 @@ void k_curve125_ws(
                 fe125 sy = u4_to_fe(sh_ry[j]);
                 fe125 dx = fsub125(sx, x);
                 if (fe_is_zero(dx)) dx = one;
-                fe125 pref_i = (i == 0) ? one : u4_to_fe(pref_at(cur, uint32_t(i)));
+                fe125 pref_i = (i == 0) ? one : u4_to_fe(pref_at(cur, uint32_t(i - 1)));
                 fe125 inv_dx = fmul125(inv, pref_i);
                 inv = fmul125(inv, dx);
 
@@ -472,7 +472,7 @@ void k_curve125_ws(
                     uint32_t j = branch_buf[idx];
                     fe125 dx = fsub125(u4_to_fe(sh_rx[j]), x);
                     if (fe_is_zero(dx)) dx = one;
-                    if (i < SH_PREF) pref_at(cur, i) = fe_to_u4(next_acc);
+                    if (i > 0u) pref_at(cur, i - 1u) = fe_to_u4(next_acc);
                     next_acc = fmul125(next_acc, dx);
                 }
                 publish_acc(cur, next_acc);
