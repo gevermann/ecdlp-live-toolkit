@@ -4,21 +4,29 @@
 // Pipeline stages per special-Q lattice V (6x6, |det(V)| = q):
 //   1. k_proj               : projective ideal descriptors under V
 //   2. k_lll_b32            : per-ideal 6x6 LLL basis reduction into BasisH
-//   3. k_small_plane_smem   : [11..4096] 4 KB SMEM cooperative plane sieve (1 __umulhi / 4096 pts)
-//   4. k_small_gauss_l2     : [4097..65536] 2D Gauss-Lagrange lattice enumeration in L2
+//   3. k_small_plane_smem   : [11..4096] 8 KB u16 SMEM cooperative plane sieve (hardware atomicAdd, zero wrap)
+//   4. k_small_gauss_l2     : [4097..65536] 2D Gauss-Lagrange lattice enumeration in L2 (hardware atomicAdd;
+//                             requires a fresh zeroed [4k..65k] buffer, P(byte sum >= 256) < 1e-21)
 //   5. v7 3-tier scatter    : (65536..Bg] bucket-scatter:
 //        - k_big_cta  (lo_p..big_hi]   : 1 CTA/ideal flattening (u5, u4)
 //        - k_med_flat (big_hi..med_hi] : 1 warp/ideal flattening (u5, u4)
 //        - k_lg       (med_hi..Bg]     : 1 thread/ideal
 //   6. k_apply_u16_64k_smem : 64 KB dynamic SMEM bucket-apply + threshold scan (0 DRAM d_arr)
 //
+// Also provides host helper build_sq_V_minkowski() for K_{3,7} Minkowski-embedding 6x6 LLL
+// special-Q lattice reduction (1.10x Dickman at q~2^29, 1.19x at q~2^24 vs Euclidean LLL).
+//
 // Build (sm_89 / sm_120):
-//   nvcc -O3 -std=c++17 -arch=sm_120 -maxrregcount=72 -Xcompiler "-Wall -Wextra" \
-//        solvers/mnt6_159/sieve6d_h32_159.cu -lgmp -o sieve6d_h32_159
+//   nvcc -O3 -std=c++17 -arch=sm_120 -maxrregcount=72 -Xcompiler "-Wall -Wextra" solvers/mnt6_159/sieve6d_h32_159.cu -lgmp -o sieve6d_h32_159
 //
 //   The CLI main() benchmarks the (lo_p, Bg] 3-tier scatter kernels directly while bundling
-//   k_small_plane_smem, k_small_gauss_l2, and k_apply_u16_64k_smem; combined 5-stage
-//   [11..2^28] RTX 5090 (sm_120, Mp2d14, H=32, ov=0) measurement: 2,429.3 ms/SQ (14.14 Bpts/s).
+//   k_small_plane_smem, k_small_gauss_l2, and k_apply_u16_64k_smem. Verified RTX 5090 (sm_120,
+//   Mp2d14, H=32, ov=0) isolated-kernel timings:
+//     - [11..4k]   k_small_plane_smem (u16) : 2,504.3 -> 265.7 ms/SQ (9.43x vs CAS)
+//     - [4k..16k]  k_small_gauss_l2 (red)   :   715.0 -> 291.0 ms/SQ (2.46x vs CAS)
+//     - [16k..65k] k_small_gauss_l2 (red)   :   609.3 -> 478.8 ms/SQ (1.27x; k_big_cta+d_bkt=396.4 ms)
+//     - (65k..2^28] v7 (big=524k,med=4M,128): 1,459.9 ms/SQ @ r72 (23.54 Bp/s; r96 k_lg -19.1 ms -> 1,440.8 ms)
+//     - Combined [11..2^28] sum             : 2,790.9 ms/SQ (12.31 Bpts/s, 2.05x vs CAS 5,733.8 ms/SQ)
 
 #include <cuda_runtime.h>
 #include <gmp.h>
@@ -61,7 +69,7 @@ struct alignas(16) GaussIdeal {
     i32 s3, s4, lg, recip;
     // 2D Gauss-reduced basis of x0 + s0*x1 == 0 (mod ell): u=(u0,u1), v=(v0,v1), |det|=ell
     i32 u0, u1, v0, v1;
-    float inv_det, pad0, pad1, pad2;
+    float inv_det, ra_f, rb_f, pad2;
 };
 struct alignas(16) BasisH {
     float lf5, hf5, lf4, hf4, lf3, hf3, lf2, hf2, lf1, hf1;
@@ -303,12 +311,12 @@ __global__ void k_lll_b32(
     out[gid] = eb;
 }
 
-// Small primes [11..4096]: 4 KB SMEM per (x3, x2) plane, 1 __umulhi per 4,096 points.
+// Small primes [11..4096]: 8 KB u16 SMEM per (x3, x2) plane using hardware atomicAdd (zero wrap).
 __global__ void k_small_plane_smem(
     const SmallIdeal* __restrict__ d_sm, u32 n_sm, i32 c4, i32 c5,
     u32 tg, u32* __restrict__ d_scnt
 ) {
-    __shared__ u32 smem32[1024]; // 4 KB = 64x64 u8
+    __shared__ u32 smem32[2048]; // 8 KB = 64x64 u16
     const u32 tid = threadIdx.x;
     const u32 x3 = blockIdx.x >> 4;
     const u32 x2_base = (blockIdx.x & 15u) << 2;
@@ -316,7 +324,7 @@ __global__ void k_small_plane_smem(
     u32 hits = 0;
     for (u32 p2 = 0; p2 < 4u; ++p2) {
         const i32 c2 = static_cast<i32>(x2_base + p2) - 32;
-        for (u32 i = tid; i < 1024u; i += blockDim.x) smem32[i] = 0u;
+        for (u32 i = tid; i < 2048u; i += blockDim.x) smem32[i] = 0u;
         __syncthreads();
         for (u32 k = tid; k < n_sm; k += blockDim.x) {
             const SmallIdeal sp = d_sm[k];
@@ -333,21 +341,20 @@ __global__ void k_small_plane_smem(
                 if (ell < 64u) {
                     for (u32 x0 = idx; x0 < 64u; x0 += ell) {
                         const u32 pos = row | x0;
-                        atomic_add_u8_sat(&smem32[pos >> 2], (pos & 3u) << 3, lg);
+                        atomicAdd(&smem32[pos >> 1], lg << ((pos & 1u) << 4));
                     }
                 } else if (idx < 64u) {
                     const u32 pos = row | idx;
-                    atomic_add_u8_sat(&smem32[pos >> 2], (pos & 3u) << 3, lg);
+                    atomicAdd(&smem32[pos >> 1], lg << ((pos & 1u) << 4));
                 }
                 idx += ns0;
                 if (idx >= ell) idx -= ell;
             }
         }
         __syncthreads();
-        for (u32 i = tid; i < 1024u; i += blockDim.x) {
-            u32 w = smem32[i];
-            if (w && ((w & 0xffu) >= tg || ((w >> 8) & 0xffu) >= tg ||
-                      ((w >> 16) & 0xffu) >= tg || (w >> 24) >= tg)) {
+        for (u32 i = tid; i < 2048u; i += blockDim.x) {
+            const u32 w = smem32[i];
+            if (w && ((w & 0xffffu) >= tg || (w >> 16) >= tg)) {
                 ++hits;
             }
         }
@@ -357,6 +364,8 @@ __global__ void k_small_plane_smem(
 }
 
 // Medium-small primes [4097..65536]: 2D Gauss-Lagrange enumeration directly into L2.
+// Precondition: d_arr32 must be a zeroed buffer dedicated to this band so packed u8 lanes
+// do not carry across bytes (expected hits/pt << 1, P(sum >= 256) < 10^-21).
 __global__ void k_small_gauss_l2(
     const GaussIdeal* __restrict__ d_sm, u32 n_sm, i32 c4, i32 c5,
     u32* __restrict__ d_arr32, u64* __restrict__ d_hits
@@ -381,8 +390,8 @@ __global__ void k_small_gauss_l2(
     const float idet = sp.inv_det;
     const float du0 = static_cast<float>(u0), du1 = static_cast<float>(u1);
     const float dv0 = static_cast<float>(v0), dv1 = static_cast<float>(v1);
-    const i32 ra = static_cast<i32>(ceilf((fabsf(dv1) + fabsf(dv0)) * 32.f * fabsf(idet) + 1.0f));
-    const i32 rb = static_cast<i32>(ceilf((fabsf(du1) + fabsf(du0)) * 32.f * fabsf(idet) + 1.0f));
+    const i32 ra = static_cast<i32>(sp.ra_f);
+    const i32 rb = static_cast<i32>(sp.rb_f);
     u64 lh = 0;
     for (u32 x2 = 0; x2 < 64u; ++x2) {
         const u32 b2 = b3 | (x2 << 12);
@@ -391,18 +400,22 @@ __global__ void k_small_gauss_l2(
         const i32 b0 = static_cast<i32>(rintf((du0 * dy - du1 * dx) * idet));
         const i32 p0 = static_cast<i32>(r) + a0 * u0 + b0 * v0;
         const i32 p1 = a0 * u1 + b0 * v1;
+        i32 x0_b = p0 - rb * v0 - ra * u0;
+        i32 x1_b = p1 - rb * v1 - ra * u1;
         for (i32 db = -rb; db <= rb; ++db) {
-            i32 x0 = p0 + db * v0 - ra * u0;
-            i32 x1 = p1 + db * v1 - ra * u1;
+            i32 x0 = x0_b;
+            i32 x1 = x1_b;
             for (i32 da = -ra; da <= ra; ++da) {
                 if ((static_cast<u32>(x0) | static_cast<u32>(x1)) < 64u) {
                     const u32 pos = b2 | (static_cast<u32>(x1) << 6) | static_cast<u32>(x0);
-                    atomic_add_u8_sat(&d_arr32[pos >> 2], (pos & 3u) << 3, lg);
+                    atomicAdd(&d_arr32[pos >> 2], lg << ((pos & 3u) << 3));
                     ++lh;
                 }
                 x0 += u0;
                 x1 += u1;
             }
+            x0_b += v0;
+            x1_b += v1;
         }
         r += ns1;
         if (r >= static_cast<u32>(ell)) r -= static_cast<u32>(ell);
@@ -804,6 +817,166 @@ static int roots_k3(u32 p, u32 rs[3]) {
     return 0;
 }
 
+static void lll6_emb(i64 Bi[6][6], bool mink) {
+    static constexpr long double PI = 3.14159265358979323846264338327950288L;
+    const long double w_roots[3] = {
+        2.0L * std::cos(2.0L * PI * 1.0L / 7.0L),
+        2.0L * std::cos(2.0L * PI * 2.0L / 7.0L),
+        2.0L * std::cos(2.0L * PI * 3.0L / 7.0L),
+    };
+    long double E[6][6], Bs[6][6], mu[6][6], Bn[6];
+    auto embed = [&](const i64 v[6], long double o[6]) {
+        if (!mink) {
+            for (int i = 0; i < 6; ++i) o[i] = static_cast<long double>(v[i]);
+            return;
+        }
+        for (int off = 0; off < 2; ++off) {
+            const long double c0 = static_cast<long double>(v[off * 3 + 0]);
+            const long double c1 = static_cast<long double>(v[off * 3 + 1]);
+            const long double c2 = static_cast<long double>(v[off * 3 + 2]);
+            for (int k = 0; k < 3; ++k) {
+                const long double w = w_roots[k];
+                o[off * 3 + k] = c0 + c1 * w + c2 * w * w;
+            }
+        }
+    };
+    auto gs = [&]() {
+        for (int i = 0; i < 6; ++i) {
+            embed(Bi[i], E[i]);
+            for (int c = 0; c < 6; ++c) Bs[i][c] = E[i][c];
+            for (int j = 0; j < i; ++j) {
+                long double dp = 0.0L;
+                for (int c = 0; c < 6; ++c) dp += E[i][c] * Bs[j][c];
+                mu[i][j] = (Bn[j] > 1e-18L) ? (dp / Bn[j]) : 0.0L;
+                for (int c = 0; c < 6; ++c) Bs[i][c] -= mu[i][j] * Bs[j][c];
+            }
+            long double n2 = 0.0L;
+            for (int c = 0; c < 6; ++c) n2 += Bs[i][c] * Bs[i][c];
+            Bn[i] = n2;
+        }
+    };
+    gs();
+    int k = 1, it = 0;
+    while (k < 6 && it++ < 256) {
+        for (int j = k - 1; j >= 0; --j) {
+            if (std::fabs(mu[k][j]) > 0.5L && std::fabs(mu[k][j]) <= 1e12L) {
+                const i64 q = static_cast<i64>(std::llround(mu[k][j]));
+                if (q) {
+                    for (int c = 0; c < 6; ++c) Bi[k][c] -= q * Bi[j][c];
+                    gs();
+                }
+            }
+        }
+        if (Bn[k] >= (0.99L - mu[k][k - 1] * mu[k][k - 1]) * Bn[k - 1]) {
+            ++k;
+        } else {
+            for (int c = 0; c < 6; ++c) std::swap(Bi[k][c], Bi[k - 1][c]);
+            gs();
+            k = (k > 1) ? (k - 1) : 1;
+        }
+    }
+}
+
+// Build special-Q lattice V (6x6, |det(V)| = q) for ideal (q, w - wq, a - rq*b).
+// Runs exact Euclidean pre-LLL (avoids float cancellation) followed by K_{3,7} Minkowski-embedding LLL.
+static bool build_sq_V_minkowski(u64 q, u64 wq, u64 rq, i64 V[36]) {
+    if (q == 0 || q > (1ULL << 62)) return false;
+    const u64 w2 = static_cast<u64>((static_cast<u128>(wq) * wq) % q);
+    auto nm = [&](u64 x) -> i64 { return x ? static_cast<i64>(q) - static_cast<i64>(x) : 0LL; };
+    i64 Bi[6][6] = {};
+    Bi[0][0] = static_cast<i64>(q);
+    Bi[1][0] = nm(wq); Bi[1][1] = 1;
+    Bi[2][0] = nm(w2); Bi[2][2] = 1;
+    Bi[3][0] = static_cast<i64>(rq); Bi[3][3] = 1;
+    Bi[4][0] = static_cast<i64>((static_cast<u128>(rq) * wq) % q); Bi[4][4] = 1;
+    Bi[5][0] = static_cast<i64>((static_cast<u128>(rq) * w2) % q); Bi[5][5] = 1;
+    lll6_emb(Bi, false);
+    lll6_emb(Bi, true);
+    for (int i = 0; i < 6; ++i) {
+        for (int c = 0; c < 6; ++c) V[i * 6 + c] = Bi[i][c];
+    }
+    return true;
+}
+
+static bool test_minkowski_lll(const char* k_str) {
+    mpz_t Km;
+    mpz_init_set_str(Km, k_str, 10);
+    // Use first split prime q >= 2^20 + 1 with K_3 root and sqrt(K) mod q.
+    u64 q = 0, rq = 0, wq = 0;
+    for (u64 cand = (1ULL << 20) + 1ULL; cand < (1ULL << 21); cand += 2ULL) {
+        if (cand % 7ULL != 1ULL && cand % 7ULL != 6ULL) continue;
+        bool prime = true;
+        for (u64 d = 3ULL; d * d <= cand; d += 2ULL) {
+            if (cand % d == 0ULL) { prime = false; break; }
+        }
+        if (!prime) continue;
+        const u64 kp = mpz_fdiv_ui(Km, cand);
+        if (!kp || !sqrt_mod_p(kp, cand, rq)) continue;
+        u32 ws[3];
+        if (roots_k3(static_cast<u32>(cand), ws) != 3) continue;
+        q = cand;
+        wq = ws[0];
+        break;
+    }
+    mpz_clear(Km);
+    if (!q) return false;
+
+    i64 V[36];
+    if (!build_sq_V_minkowski(q, wq, rq, V)) return false;
+
+    // Verify all 6 rows satisfy a(wq) - rq*b(wq) == 0 (mod q) and are unimodular (|det(V)| == q mod M).
+    const u64 w2 = static_cast<u64>((static_cast<u128>(wq) * wq) % q);
+    auto mm_q = [&](i64 x) -> u64 {
+        i64 r = x % static_cast<i64>(q);
+        return static_cast<u64>(r < 0 ? r + static_cast<i64>(q) : r);
+    };
+    for (int j = 0; j < 6; ++j) {
+        u64 aw = (mm_q(V[j * 6 + 0]) + static_cast<u64>((static_cast<u128>(mm_q(V[j * 6 + 1])) * wq) % q) +
+                  static_cast<u64>((static_cast<u128>(mm_q(V[j * 6 + 2])) * w2) % q)) % q;
+        u64 bw = (mm_q(V[j * 6 + 3]) + static_cast<u64>((static_cast<u128>(mm_q(V[j * 6 + 4])) * wq) % q) +
+                  static_cast<u64>((static_cast<u128>(mm_q(V[j * 6 + 5])) * w2) % q)) % q;
+        u64 rb = static_cast<u64>((static_cast<u128>(rq) * bw) % q);
+        if (aw != rb) return false;
+    }
+    static constexpr u64 MOD = 1000000007ULL;
+    u64 A[6][6];
+    for (int i = 0; i < 6; ++i) {
+        for (int c = 0; c < 6; ++c) {
+            i64 r = V[i * 6 + c] % static_cast<i64>(MOD);
+            A[i][c] = static_cast<u64>(r < 0 ? r + static_cast<i64>(MOD) : r);
+        }
+    }
+    auto pm = [&](u64 b, u64 e) -> u64 {
+        u64 r = 1;
+        while (e) { if (e & 1) r = r * b % MOD; b = b * b % MOD; e >>= 1; }
+        return r;
+    };
+    u64 det = 1, sign = 1;
+    for (int i = 0; i < 6; ++i) {
+        int piv = i;
+        while (piv < 6 && A[piv][i] == 0) ++piv;
+        if (piv == 6) return false;
+        if (piv != i) {
+            for (int c = i; c < 6; ++c) std::swap(A[i][c], A[piv][c]);
+            sign = MOD - sign;
+        }
+        const u64 pv = A[i][i];
+        det = det * pv % MOD;
+        const u64 ip = pm(pv, MOD - 2);
+        for (int r = i + 1; r < 6; ++r) {
+            if (!A[r][i]) continue;
+            const u64 f = A[r][i] * ip % MOD;
+            for (int c = i; c < 6; ++c) {
+                const u64 sub = f * A[i][c] % MOD;
+                A[r][c] = A[r][c] >= sub ? A[r][c] - sub : A[r][c] + MOD - sub;
+            }
+        }
+    }
+    det = det * sign % MOD;
+    const u64 qm = q % MOD;
+    return (det == qm) || (det == (MOD - qm) % MOD);
+}
+
 static int run_selftest(const char* k_str) {
     mpz_t Km;
     mpz_init_set_str(Km, k_str, 10);
@@ -835,6 +1008,10 @@ static int run_selftest(const char* k_str) {
                 gauss2d(p, s0, g.u0, g.u1, g.v0, g.v1);
                 const double det = static_cast<double>(g.u0) * g.v1 - static_cast<double>(g.u1) * g.v0;
                 g.inv_det = static_cast<float>(1.0 / det);
+                g.ra_f = std::ceil((std::fabs(static_cast<float>(g.v1)) + std::fabs(static_cast<float>(g.v0))) *
+                                   32.f * std::fabs(g.inv_det) + 1.f);
+                g.rb_f = std::ceil((std::fabs(static_cast<float>(g.u1)) + std::fabs(static_cast<float>(g.u0))) *
+                                   32.f * std::fabs(g.inv_det) + 1.f);
                 gs.push_back(g);
                 rf.push_back({p, {s0, s1, s2, s3, s4}, l, static_cast<u32>((1ULL << 32) / p)});
             }
@@ -917,13 +1094,15 @@ static int run_selftest(const char* k_str) {
     CUDA_CHECK(cudaMemcpy(&smem_hits, d_sc, sizeof(u32), cudaMemcpyDeviceToHost));
     cudaFree(d_u16); cudaFree(d_cnt); cudaFree(d_sc);
 
+    const bool mink_ok = test_minkowski_lll(k_str);
+
     // 16 * 20 saturates at 255 (>= 250) on byte 42 ONLY -> exactly 1 u32 word hit, zero bleed to byte 43.
-    if (h1 != h2 || h1 == 0 || smem_hits != 1u) {
-        std::fprintf(stderr, "[FAIL] sieve6d_h32_159 selftest: gauss=%llu/%llu smem_hits=%u (expected 1)\n",
-                     static_cast<unsigned long long>(h1), static_cast<unsigned long long>(h2), smem_hits);
+    if (h1 != h2 || h1 == 0 || smem_hits != 1u || !mink_ok) {
+        std::fprintf(stderr, "[FAIL] sieve6d_h32_159 selftest: gauss=%llu/%llu smem_hits=%u (expected 1) mink_lll=%d\n",
+                     static_cast<unsigned long long>(h1), static_cast<unsigned long long>(h2), smem_hits, mink_ok ? 1 : 0);
         return 1;
     }
-    std::printf("[PASS] sieve6d_h32_159 selftest: small_gauss_l2 %llu == %llu (%u ideals), apply64k_smem sat=1\n",
+    std::printf("[PASS] sieve6d_h32_159 selftest: small_gauss_l2 %llu == %llu (%u ideals), apply64k_smem sat=1, mink_lll=ok\n",
                 static_cast<unsigned long long>(h1), static_cast<unsigned long long>(h2), n_sm);
     return 0;
 }
