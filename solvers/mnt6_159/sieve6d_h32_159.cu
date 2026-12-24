@@ -17,8 +17,7 @@
 // special-Q lattice reduction (1.10x Dickman at q~2^29, 1.19x at q~2^24 vs Euclidean LLL).
 //
 // Build (sm_89 / sm_120):
-//   nvcc -O3 -std=c++17 -arch=sm_120 -maxrregcount=72 -Xcompiler "-Wall -Wextra" \
-//        solvers/mnt6_159/sieve6d_h32_159.cu -lgmp -o sieve6d_h32_159
+//   nvcc -O3 -std=c++17 -arch=sm_120 -maxrregcount=72 -Xcompiler "-Wall -Wextra" solvers/mnt6_159/sieve6d_h32_159.cu -lgmp -o sieve6d_h32_159
 //
 //   The CLI main() benchmarks the (lo_p, Bg] 3-tier scatter kernels directly while bundling
 //   k_small_plane_smem, k_small_gauss_l2, and k_apply_u16_64k_smem. Verified RTX 5090 (sm_120,
@@ -860,8 +859,8 @@ static void lll6_emb(i64 Bi[6][6], bool mink) {
     int k = 1, it = 0;
     while (k < 6 && it++ < 256) {
         for (int j = k - 1; j >= 0; --j) {
-            if (std::fabsl(mu[k][j]) > 0.5L && std::fabsl(mu[k][j]) <= 1e12L) {
-                const i64 q = static_cast<i64>(std::llroundl(mu[k][j]));
+            if (std::fabs(mu[k][j]) > 0.5L && std::fabs(mu[k][j]) <= 1e12L) {
+                const i64 q = static_cast<i64>(std::llround(mu[k][j]));
                 if (q) {
                     for (int c = 0; c < 6; ++c) Bi[k][c] -= q * Bi[j][c];
                     gs();
