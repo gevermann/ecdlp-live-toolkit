@@ -3,7 +3,7 @@
 //
 // Pipeline stages per special-Q lattice V (6x6, |det(V)| = q):
 //   1. k_proj               : projective ideal descriptors under V
-//   2. k_lll_b32            : per-ideal 6x6 LLL basis reduction into BasisH
+//   2. k_lll_smem + retry   : FP32 6x6 LLL in SMEM (TPB=64, 24 KB) with exact FP64 k_lll_b32 fallback
 //   3. k_small_plane_smem   : [11..4096] 8 KB u16 SMEM cooperative plane sieve (hardware atomicAdd, zero wrap)
 //   4. k_small_gauss_l2     : [4097..65536] 2D Gauss-Lagrange lattice enumeration in L2 (hardware atomicAdd;
 //                             requires a fresh zeroed [4k..65k] buffer, P(byte sum >= 256) < 1e-21)
@@ -19,14 +19,16 @@
 // Build (sm_89 / sm_120):
 //   nvcc -O3 -std=c++17 -arch=sm_120 -maxrregcount=72 -Xcompiler "-Wall -Wextra" solvers/mnt6_159/sieve6d_h32_159.cu -lgmp -o sieve6d_h32_159
 //
-//   The CLI main() benchmarks the (lo_p, Bg] 3-tier scatter kernels directly while bundling
+//   The CLI main() benchmarks LLL + the (lo_p, Bg] 3-tier scatter kernels directly while bundling
 //   k_small_plane_smem, k_small_gauss_l2, and k_apply_u16_64k_smem. Verified RTX 5090 (sm_120,
 //   Mp2d14, H=32, ov=0) isolated-kernel timings:
-//     - [11..4k]   k_small_plane_smem (u16) : 2,504.3 -> 265.7 ms/SQ (9.43x vs CAS)
-//     - [4k..16k]  k_small_gauss_l2 (red)   :   715.0 -> 291.0 ms/SQ (2.46x vs CAS)
-//     - [16k..65k] k_small_gauss_l2 (red)   :   609.3 -> 478.8 ms/SQ (1.27x; k_big_cta+d_bkt=396.4 ms)
-//     - (65k..2^28] v7 (big=524k,med=4M,128): 1,459.9 ms/SQ @ r72 (23.54 Bp/s; r96 k_lg -19.1 ms -> 1,440.8 ms)
-//     - Combined [11..2^28] sum             : 2,790.9 ms/SQ (12.31 Bpts/s, 2.05x vs CAS 5,733.8 ms/SQ)
+//     - [LLL]      k_lll_smem (f32+d64)     : 1,188.6 -> 231.0 ms/SQ (5.15x vs d64; retried=172, fail=172)
+//     - [11..4k]   k_small_plane_smem (u16) : 2,504.3 -> 278.4 ms/SQ (8.99x vs CAS)
+//     - [4k..16k]  k_small_gauss_l2 (red)   :   715.0 -> 300.4 ms/SQ (2.38x vs CAS)
+//     - [16k..65k] k_big_cta / gauss_l2     :   609.3 -> 482.6 ms/SQ (1.26x vs CAS)
+//     - (65k..2^28] v7 (big=524k,med=4M,128): 1,444.7 -> 1,343.7 ms/SQ @ r72 (25.57 Bp/s)
+//     - [apply64k] k_apply_u16_64k_smem     :   261.3 ms/SQ (73.83 Bh/s)
+//     - Combined [11..2^28] sum             : 2,897.4 ms/SQ (11.86 Bpts/s, 1.98x vs CAS 5,733.8 ms/SQ)
 
 #include <cuda_runtime.h>
 #include <gmp.h>
@@ -148,15 +150,17 @@ __global__ void k_proj(
 }
 
 __global__ void k_lll_b32(
-    const ProjIdeal* __restrict__ proj, u32 n, BasisH* __restrict__ out, u32* __restrict__ d_fail
+    const ProjIdeal* __restrict__ proj, u32 n, BasisH* __restrict__ out,
+    u32* __restrict__ d_fail, const u32* __restrict__ d_idx
 ) {
     // TPB=32 keeps double-precision Gram-Schmidt SMEM at 24 KB (< 48 KB limit).
     constexpr u32 TPB = 32u;
     __shared__ i32 s_B[6][6][TPB];
     __shared__ double s_Bs[6][6][TPB], s_mu[6][6][TPB], s_Bn[6][TPB];
     const u32 t = threadIdx.x;
-    const u32 gid = blockIdx.x * TPB + t;
-    if (gid >= n) return;
+    const u32 tid = blockIdx.x * TPB + t;
+    if (tid >= n) return;
+    const u32 gid = d_idx ? d_idx[tid] : tid;
     const ProjIdeal p = proj[gid];
     const i32 ell = static_cast<i32>(p.ell);
     if (ell == 0) {
@@ -308,6 +312,191 @@ __global__ void k_lll_b32(
         }
     }
     if (!eb.ok && d_fail) atomicAdd(d_fail, 1u);
+    out[gid] = eb;
+}
+
+// Fast FP32 6x6 LLL in SMEM (TPB=64, 24 KB). Exploits consumer Blackwell's 64:1 FP32:FP64
+// throughput; any non-projective ideal that overflows/fails FP32 is queued for exact FP64 retry.
+__global__ void k_lll_smem(
+    const ProjIdeal* __restrict__ proj, u32 n, BasisH* __restrict__ out,
+    u32* __restrict__ d_fail, u32* __restrict__ d_retry_idx,
+    u32* __restrict__ d_retry_cnt, u32 retry_cap
+) {
+    constexpr u32 TPB = 64u;
+    __shared__ i32 s_B[6][6][TPB];
+    __shared__ float s_Bs[6][6][TPB], s_mu[6][6][TPB], s_Bn[6][TPB];
+    const u32 t = threadIdx.x;
+    const u32 gid = blockIdx.x * TPB + t;
+    if (gid >= n) return;
+    const ProjIdeal p = proj[gid];
+    const i32 ell = static_cast<i32>(p.ell);
+    if (ell == 0) {
+        BasisH z{};
+        z.ok = 0;
+        out[gid] = z;
+        return;
+    }
+    #pragma unroll
+    for (int i = 0; i < 6; ++i)
+        for (int c = 0; c < 6; ++c)
+            s_B[i][c][t] = 0;
+    s_B[0][0][t] = ell;
+    for (int i = 1; i < 6; ++i) {
+        i32 s = -static_cast<i32>(p.s[i - 1]);
+        if (s < -(ell >> 1)) s += ell;
+        s_B[i][0][t] = s;
+        s_B[i][i][t] = 1;
+    }
+    // 2D Gauss pre-reduction on (b0, b1) in exact i64
+    {
+        i64 a0 = s_B[0][0][t], a1 = s_B[0][1][t];
+        i64 b0 = s_B[1][0][t], b1 = s_B[1][1][t];
+        for (int it = 0; it < 32; ++it) {
+            i64 n0 = a0 * a0 + a1 * a1;
+            i64 n1 = b0 * b0 + b1 * b1;
+            if (n1 < n0) {
+                i64 t0 = a0, t1 = a1;
+                a0 = b0; a1 = b1;
+                b0 = t0; b1 = t1;
+                n0 = n1;
+            }
+            if (!n0) break;
+            i64 dp = b0 * a0 + b1 * a1;
+            i64 q = (dp >= 0) ? ((dp + (n0 >> 1)) / n0) : ((dp - (n0 >> 1)) / n0);
+            if (!q) break;
+            b0 -= q * a0;
+            b1 -= q * a1;
+        }
+        s_B[0][0][t] = static_cast<i32>(a0);
+        s_B[0][1][t] = static_cast<i32>(a1);
+        s_B[1][0][t] = static_cast<i32>(b0);
+        s_B[1][1][t] = static_cast<i32>(b1);
+    }
+    auto gs_row = [&](int i) {
+        #pragma unroll
+        for (int c = 0; c < 6; ++c) s_Bs[i][c][t] = static_cast<float>(s_B[i][c][t]);
+        for (int j = 0; j < i; ++j) {
+            float dp = 0.f;
+            #pragma unroll
+            for (int c = 0; c < 6; ++c) dp += static_cast<float>(s_B[i][c][t]) * s_Bs[j][c][t];
+            const float bnj = s_Bn[j][t];
+            const float m = (bnj > 1e-12f) ? (dp / bnj) : 0.f;
+            s_mu[i][j][t] = m;
+            #pragma unroll
+            for (int c = 0; c < 6; ++c) s_Bs[i][c][t] -= m * s_Bs[j][c][t];
+        }
+        float n2 = 0.f;
+        #pragma unroll
+        for (int c = 0; c < 6; ++c) {
+            const float v = s_Bs[i][c][t];
+            n2 += v * v;
+        }
+        s_Bn[i][t] = n2;
+    };
+    for (int i = 0; i < 6; ++i) gs_row(i);
+    int k = 1, g = 0;
+    bool overflow = false;
+    while (k < 6 && g < 120 && !overflow) {
+        ++g;
+        for (int j = k - 1; j >= 0; --j) {
+            const float m = s_mu[k][j][t];
+            if (fabsf(m) > 0.505f) {
+                const float qd = rintf(m);
+                if (fabsf(qd) > 1e9f) { overflow = true; break; }
+                const i64 q = static_cast<i64>(qd);
+                if (q) {
+                    #pragma unroll
+                    for (int c = 0; c < 6; ++c) {
+                        const i64 nv = static_cast<i64>(s_B[k][c][t]) - q * static_cast<i64>(s_B[j][c][t]);
+                        if (nv < -2000000000LL || nv > 2000000000LL) { overflow = true; break; }
+                        s_B[k][c][t] = static_cast<i32>(nv);
+                    }
+                    if (overflow) break;
+                    s_mu[k][j][t] -= qd;
+                    for (int l = 0; l < j; ++l) s_mu[k][l][t] -= qd * s_mu[j][l][t];
+                }
+            }
+        }
+        if (overflow) break;
+        gs_row(k);
+        const float mkk = s_mu[k][k - 1][t];
+        if (s_Bn[k][t] >= (0.99f - mkk * mkk) * s_Bn[k - 1][t]) {
+            ++k;
+            if (k < 6) gs_row(k);
+        } else {
+            #pragma unroll
+            for (int c = 0; c < 6; ++c) {
+                const i32 tmp = s_B[k][c][t];
+                s_B[k][c][t] = s_B[k - 1][c][t];
+                s_B[k - 1][c][t] = tmp;
+            }
+            gs_row(k - 1);
+            gs_row(k);
+            k = (k > 1) ? (k - 1) : 1;
+        }
+    }
+    BasisH eb{};
+    eb.lg = static_cast<u8>(p.lg);
+    eb.ok = overflow ? 0 : 1;
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        for (int c = 0; c < 6; ++c) {
+            const i32 v = s_B[i][c][t];
+            if (v < -127 || v > 127) eb.ok = 0;
+            eb.B[i][c] = static_cast<i8>(v);
+        }
+    }
+    if (eb.ok) {
+        for (int i = 0; i < 6; ++i) gs_row(i);
+        float w[5][6];
+        for (int i = 1; i < 6; ++i) {
+            if (s_Bn[i][t] < 1e-12f) { eb.ok = 0; break; }
+            const float inv = 1.f / s_Bn[i][t];
+            #pragma unroll
+            for (int c = 0; c < 6; ++c) w[i - 1][c] = s_Bs[i][c][t] * inv;
+        }
+        if (eb.ok) {
+            auto dw = [&](int wi, int bj) -> float {
+                float s = 0.f;
+                for (int c = 0; c < 6; ++c) s += w[wi][c] * static_cast<float>(eb.B[bj][c]);
+                return s;
+            };
+            eb.m54 = dw(3, 5); eb.m53 = dw(2, 5); eb.m52 = dw(1, 5); eb.m51 = dw(0, 5);
+            eb.m43 = dw(2, 4); eb.m42 = dw(1, 4); eb.m41 = dw(0, 4);
+            eb.m32 = dw(1, 3); eb.m31 = dw(0, 3); eb.m21 = dw(0, 2);
+            auto bl = [&](int wi, float& lf, float& hf) {
+                float lo = 0.f, hi = 0.f;
+                for (int c = 0; c < 6; ++c) {
+                    const float wc = w[wi][c];
+                    const float p1 = wc * (c < 5 ? -32.f : 0.f);
+                    const float p2 = wc * 31.f;
+                    lo += fminf(p1, p2);
+                    hi += fmaxf(p1, p2);
+                }
+                lf = lo;
+                hf = hi;
+            };
+            bl(4, eb.lf5, eb.hf5);
+            bl(3, eb.lf4, eb.hf4);
+            bl(2, eb.lf3, eb.hf3);
+            bl(1, eb.lf2, eb.hf2);
+            bl(0, eb.lf1, eb.hf1);
+            for (int c = 0; c < 6; ++c) {
+                eb.inv_b0[c] = eb.B[0][c] ? (1.f / static_cast<float>(eb.B[0][c])) : 0.f;
+                eb.db1[c] = -static_cast<float>(eb.B[1][c]) * eb.inv_b0[c];
+            }
+        }
+    }
+    if (!eb.ok) {
+        if (d_retry_idx && d_retry_cnt) {
+            const u32 slot = atomicAdd(d_retry_cnt, 1u);
+            if (slot < retry_cap) {
+                d_retry_idx[slot] = gid;
+                return;
+            }
+        }
+        if (d_fail) atomicAdd(d_fail, 1u);
+    }
     out[gid] = eb;
 }
 
@@ -1070,10 +1259,15 @@ static int run_selftest(const char* k_str) {
     CUDA_CHECK(cudaMemset(d_fail, 0, sizeof(u32)));
     k_proj<<<1, 32>>>(d_raw, n_proj_test, d_V, d_proj);
     CUDA_CHECK(cudaGetLastError());
-    k_lll_b32<<<1, 32>>>(d_proj, n_proj_test, d_bas, d_fail);
+    k_lll_b32<<<1, 32>>>(d_proj, n_proj_test, d_bas, d_fail, nullptr);
+    CUDA_CHECK(cudaGetLastError());
+    k_lll_smem<<<1, 64>>>(d_proj, n_proj_test, d_bas, d_fail, nullptr, nullptr, 0u);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
+    BasisH h_bas[2];
+    CUDA_CHECK(cudaMemcpy(h_bas, d_bas, n_proj_test * sizeof(BasisH), cudaMemcpyDeviceToHost));
     cudaFree(d_raw); cudaFree(d_proj); cudaFree(d_bas); cudaFree(d_V); cudaFree(d_fail);
+    const bool lll_ok = (h_bas[0].ok == 1);
 
     u16 h_u16[16];
     for (u32 i = 0; i < 16u; ++i) h_u16[i] = 42u;
@@ -1097,25 +1291,27 @@ static int run_selftest(const char* k_str) {
     const bool mink_ok = test_minkowski_lll(k_str);
 
     // 16 * 20 saturates at 255 (>= 250) on byte 42 ONLY -> exactly 1 u32 word hit, zero bleed to byte 43.
-    if (h1 != h2 || h1 == 0 || smem_hits != 1u || !mink_ok) {
-        std::fprintf(stderr, "[FAIL] sieve6d_h32_159 selftest: gauss=%llu/%llu smem_hits=%u (expected 1) mink_lll=%d\n",
-                     static_cast<unsigned long long>(h1), static_cast<unsigned long long>(h2), smem_hits, mink_ok ? 1 : 0);
+    if (h1 != h2 || h1 == 0 || smem_hits != 1u || !mink_ok || !lll_ok) {
+        std::fprintf(stderr, "[FAIL] sieve6d_h32_159 selftest: gauss=%llu/%llu smem_hits=%u (expected 1) mink_lll=%d lll_smem=%d\n",
+                     static_cast<unsigned long long>(h1), static_cast<unsigned long long>(h2),
+                     smem_hits, mink_ok ? 1 : 0, lll_ok ? 1 : 0);
         return 1;
     }
-    std::printf("[PASS] sieve6d_h32_159 selftest: small_gauss_l2 %llu == %llu (%u ideals), apply64k_smem sat=1, mink_lll=ok\n",
+    std::printf("[PASS] sieve6d_h32_159 selftest: small_gauss_l2 %llu == %llu (%u ideals), apply64k_smem sat=1, mink_lll=ok, lll_smem=ok\n",
                 static_cast<unsigned long long>(h1), static_cast<unsigned long long>(h2), n_sm);
     return 0;
 }
 
 static void print_usage(const char* argv0) {
     std::printf("Usage: %s [--d14|--base] [--selftest] [--bg N] [--lo-p N] [--big-hi N] "
-                "[--med-hi N] [--big-tpb N] [--half]\n", argv0);
+                "[--med-hi N] [--big-tpb N] [--half] [--lll-d64]\n", argv0);
 }
 
 int main(int argc, char** argv) {
     bool use_d14 = true;
     bool selftest = false;
     bool half_mode = false;
+    bool lll_d64 = false;
     u32 Bg = 268435456u;
     u32 lo_p = 65536u;
     u32 big_hi = 524288u;
@@ -1127,6 +1323,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--base") == 0) use_d14 = false;
         else if (std::strcmp(argv[i], "--selftest") == 0) selftest = true;
         else if (std::strcmp(argv[i], "--half") == 0) half_mode = true;
+        else if (std::strcmp(argv[i], "--lll-d64") == 0) lll_d64 = true;
         else if (std::strcmp(argv[i], "--bg") == 0 && i + 1 < argc) Bg = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
         else if (std::strcmp(argv[i], "--lo-p") == 0 && i + 1 < argc) lo_p = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
         else if (std::strcmp(argv[i], "--big-hi") == 0 && i + 1 < argc) big_hi = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
@@ -1226,16 +1423,53 @@ int main(int argc, char** argv) {
     if (nb_i) { k_proj<<<(nb_i + 255u) / 256u, 256u>>>(drb, nb_i, dV, dpb); CUDA_CHECK(cudaGetLastError()); }
     if (nm) { k_proj<<<(nm + 255u) / 256u, 256u>>>(drm, nm, dV, dpm); CUDA_CHECK(cudaGetLastError()); }
     if (nl) { k_proj<<<(nl + 255u) / 256u, 256u>>>(drl, nl, dV, dpl); CUDA_CHECK(cudaGetLastError()); }
-    if (nb_i) { k_lll_b32<<<(nb_i + 31u) / 32u, 32u>>>(dpb, nb_i, dbb, df); CUDA_CHECK(cudaGetLastError()); }
-    if (nm) { k_lll_b32<<<(nm + 31u) / 32u, 32u>>>(dpm, nm, dbm, df); CUDA_CHECK(cudaGetLastError()); }
-    if (nl) { k_lll_b32<<<(nl + 31u) / 32u, 32u>>>(dpl, nl, dbl, df); CUDA_CHECK(cudaGetLastError()); }
-    CUDA_CHECK(cudaDeviceSynchronize());
+    cudaEvent_t lll_e0, lll_e1;
+    CUDA_CHECK(cudaEventCreate(&lll_e0));
+    CUDA_CHECK(cudaEventCreate(&lll_e1));
+    const u32 retry_cap = 65536u;
+    u32 *d_retry_idx = nullptr, *d_retry_cnt = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_retry_idx, retry_cap * sizeof(u32)));
+    CUDA_CHECK(cudaMalloc(&d_retry_cnt, sizeof(u32)));
+    u32 tot_retried = 0;
+
+    CUDA_CHECK(cudaEventRecord(lll_e0));
+    auto run_lll_tier = [&](const ProjIdeal* dp, u32 n, BasisH* db) {
+        if (!n) return;
+        if (lll_d64) {
+            k_lll_b32<<<(n + 31u) / 32u, 32u>>>(dp, n, db, df, nullptr);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        CUDA_CHECK(cudaMemset(d_retry_cnt, 0, sizeof(u32)));
+        k_lll_smem<<<(n + 63u) / 64u, 64u>>>(dp, n, db, df, d_retry_idx, d_retry_cnt, retry_cap);
+        CUDA_CHECK(cudaGetLastError());
+        u32 rc = 0;
+        CUDA_CHECK(cudaMemcpy(&rc, d_retry_cnt, sizeof(u32), cudaMemcpyDeviceToHost));
+        if (rc) {
+            const u32 n_run = std::min(rc, retry_cap);
+            tot_retried += n_run;
+            k_lll_b32<<<(n_run + 31u) / 32u, 32u>>>(dp, n_run, db, df, d_retry_idx);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    };
+    run_lll_tier(dpb, nb_i, dbb);
+    run_lll_tier(dpm, nm, dbm);
+    run_lll_tier(dpl, nl, dbl);
+    CUDA_CHECK(cudaEventRecord(lll_e1));
+    CUDA_CHECK(cudaEventSynchronize(lll_e1));
+    float lll_ms = 0.f;
+    CUDA_CHECK(cudaEventElapsedTime(&lll_ms, lll_e0, lll_e1));
+    cudaEventDestroy(lll_e0); cudaEventDestroy(lll_e1);
+    cudaFree(d_retry_idx); cudaFree(d_retry_cnt);
     u32 lll_fail = 0;
     CUDA_CHECK(cudaMemcpy(&lll_fail, df, sizeof(u32), cudaMemcpyDeviceToHost));
+    std::printf("  [LLL] %s (%u ideals): %.2f ms (retried_d64=%u, fail=%u)\n",
+                lll_d64 ? "k_lll_b32(d64)" : "k_lll_smem(f32+d64)",
+                nb_i + nm + nl, lll_ms, tot_retried, lll_fail);
     cudaFree(drb); cudaFree(drm); cudaFree(drl); drb = drm = drl = nullptr;
     cudaFree(dpb); cudaFree(dpm); cudaFree(dpl); dpb = dpm = dpl = nullptr;
     if (lll_fail) {
-        std::printf("  [WARN] k_lll_b32 skipped %u ideals (A[0]==0 or reduction overflow/bound)\n", lll_fail);
+        std::printf("  [WARN] LLL skipped %u ideals (A[0]==0 or reduction overflow/bound)\n", lll_fail);
     }
 
     CUDA_CHECK(cudaFuncSetAttribute(k_apply_u16_64k_smem, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
