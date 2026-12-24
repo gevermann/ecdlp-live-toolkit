@@ -99,8 +99,21 @@ __device__ __host__ __forceinline__ fe125 sub_p(fe125 a) {
 }
 
 __device__ __host__ __forceinline__ fe125 canon125(fe125 a) {
-    // Handles a < 2*p
+#if defined(__CUDA_ARCH__)
+    // Branchless subtract-if-ge-p (single PTX carry chain + 4 selp!)
+    uint32_t d0, d1, d2, d3, br;
+    asm("sub.cc.u32  %0, %5, %9;\n\t"
+        "subc.cc.u32 %1, %6, %10;\n\t"
+        "subc.cc.u32 %2, %7, %11;\n\t"
+        "subc.cc.u32 %3, %8, %12;\n\t"
+        "subc.u32    %4, 0, 0;"
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3), "=r"(br)
+        : "r"(a.v[0]), "r"(a.v[1]), "r"(a.v[2]), "r"(a.v[3]),
+          "r"(P0), "r"(P1), "r"(P2), "r"(P3));
+    return br ? a : fe125{{d0, d1, d2, d3}};
+#else
     return fe_ge_p(a) ? sub_p(a) : a;
+#endif
 }
 
 // Fast modular add (inputs in [0, p), output in [0, p))
@@ -132,28 +145,26 @@ __device__ __host__ __forceinline__ fe125 fadd125(fe125 a, fe125 b) {
 #endif
 }
 
-// Fast modular sub (inputs in [0, p), output in [0, p))
+// Branchless fast modular sub (inputs in [0, p), output in [0, p))
 __device__ __host__ __forceinline__ fe125 fsub125(fe125 a, fe125 b) {
 #if defined(__CUDA_ARCH__)
-    fe125 d;
-    uint32_t br;
+    uint32_t d0, d1, d2, d3, br;
     asm("sub.cc.u32  %0, %5, %9;\n\t"
         "subc.cc.u32 %1, %6, %10;\n\t"
         "subc.cc.u32 %2, %7, %11;\n\t"
         "subc.cc.u32 %3, %8, %12;\n\t"
         "subc.u32    %4, 0, 0;"
-        : "=r"(d.v[0]), "=r"(d.v[1]), "=r"(d.v[2]), "=r"(d.v[3]), "=r"(br)
+        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3), "=r"(br)
         : "r"(a.v[0]), "r"(a.v[1]), "r"(a.v[2]), "r"(a.v[3]),
           "r"(b.v[0]), "r"(b.v[1]), "r"(b.v[2]), "r"(b.v[3]));
-    if (br) {
-        asm("add.cc.u32  %0, %0, %4;\n\t"
-            "addc.cc.u32 %1, %1, %5;\n\t"
-            "addc.cc.u32 %2, %2, %6;\n\t"
-            "addc.u32    %3, %3, %7;"
-            : "+r"(d.v[0]), "+r"(d.v[1]), "+r"(d.v[2]), "+r"(d.v[3])
-            : "r"(P0), "r"(P1), "r"(P2), "r"(P3));
-    }
-    return d;
+    uint32_t a0 = br & P0, a1 = br & P1, a2 = br & P2, a3 = br & P3;
+    asm("add.cc.u32  %0, %0, %4;\n\t"
+        "addc.cc.u32 %1, %1, %5;\n\t"
+        "addc.cc.u32 %2, %2, %6;\n\t"
+        "addc.u32    %3, %3, %7;"
+        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3));
+    return {{d0, d1, d2, d3}};
 #else
     unsigned __int128 av = (static_cast<unsigned __int128>(a.v[3]) << 96) |
                            (static_cast<unsigned __int128>(a.v[2]) << 64) |
@@ -171,73 +182,87 @@ __device__ __host__ __forceinline__ fe125 fneg125(fe125 a) {
     return fe_is_zero(a) ? a : fsub125({{0u, 0u, 0u, 0u}}, a);
 }
 
-// Fast 4x32-bit PTX Crandall multiply for p = 2^125 - 9 (2^128 == 72 mod p!).
+// Pure 32-bit PTX mad.lo/hi.cc Crandall 2^125 - 9 multiply (2^128 == 72 mod p, ZERO branches!).
 // Inputs in [0, p), output in [0, p).
 __device__ __host__ __forceinline__ fe125 fmul125(fe125 a, fe125 b) {
 #if defined(__CUDA_ARCH__)
     uint32_t t0, t1, t2, t3, t4, t5, t6, t7;
-    // NVCC compiles 32x32->64 mad.wide into exact mad.lo.cc/madc.hi.cc pairs on sm_120!
-    unsigned long long r0 = uint64_t(a.v[0]) * b.v[0];
-    t0 = uint32_t(r0);
-    unsigned long long s = (r0 >> 32) + uint64_t(a.v[0]) * b.v[1];
-    t1 = uint32_t(s);
-    s = (s >> 32) + uint64_t(a.v[0]) * b.v[2];
-    t2 = uint32_t(s);
-    s = (s >> 32) + uint64_t(a.v[0]) * b.v[3];
-    t3 = uint32_t(s);
-    t4 = uint32_t(s >> 32);
-
-    // Row 1
-    s = uint64_t(t1) + uint64_t(a.v[1]) * b.v[0]; t1 = uint32_t(s);
-    s = (s >> 32) + t2 + uint64_t(a.v[1]) * b.v[1]; t2 = uint32_t(s);
-    s = (s >> 32) + t3 + uint64_t(a.v[1]) * b.v[2]; t3 = uint32_t(s);
-    s = (s >> 32) + t4 + uint64_t(a.v[1]) * b.v[3]; t4 = uint32_t(s);
-    t5 = uint32_t(s >> 32);
-
-    // Row 2
-    s = uint64_t(t2) + uint64_t(a.v[2]) * b.v[0]; t2 = uint32_t(s);
-    s = (s >> 32) + t3 + uint64_t(a.v[2]) * b.v[1]; t3 = uint32_t(s);
-    s = (s >> 32) + t4 + uint64_t(a.v[2]) * b.v[2]; t4 = uint32_t(s);
-    s = (s >> 32) + t5 + uint64_t(a.v[2]) * b.v[3]; t5 = uint32_t(s);
-    t6 = uint32_t(s >> 32);
-
-    // Row 3
-    s = uint64_t(t3) + uint64_t(a.v[3]) * b.v[0]; t3 = uint32_t(s);
-    s = (s >> 32) + t4 + uint64_t(a.v[3]) * b.v[1]; t4 = uint32_t(s);
-    s = (s >> 32) + t5 + uint64_t(a.v[3]) * b.v[2]; t5 = uint32_t(s);
-    s = (s >> 32) + t6 + uint64_t(a.v[3]) * b.v[3]; t6 = uint32_t(s);
-    t7 = uint32_t(s >> 32);
-
-    // Fold upper 128 bits (t4..t7) by 72 = 2^128 mod (2^125 - 9)!
-    s = uint64_t(t0) + uint64_t(t4) * CRANDALL_128; t0 = uint32_t(s);
-    s = (s >> 32) + t1 + uint64_t(t5) * CRANDALL_128; t1 = uint32_t(s);
-    s = (s >> 32) + t2 + uint64_t(t6) * CRANDALL_128; t2 = uint32_t(s);
-    s = (s >> 32) + t3 + uint64_t(t7) * CRANDALL_128; t3 = uint32_t(s);
-    uint32_t ov = uint32_t(s >> 32);
-
-    // Second fold (ov <= 72)
-    s = uint64_t(t0) + uint64_t(ov) * CRANDALL_128; t0 = uint32_t(s);
-    s = (s >> 32) + t1; t1 = uint32_t(s);
-    s = (s >> 32) + t2; t2 = uint32_t(s);
-    s = (s >> 32) + t3; t3 = uint32_t(s);
-    uint32_t ov2 = uint32_t(s >> 32);
-    if (ov2) {
-        s = uint64_t(t0) + uint64_t(ov2) * CRANDALL_128; t0 = uint32_t(s);
-        s = (s >> 32) + t1; t1 = uint32_t(s);
-        s = (s >> 32) + t2; t2 = uint32_t(s);
-        t3 += uint32_t(s >> 32);
-    }
-    fe125 r = {{t0, t1, t2, t3}};
-    // Fold any remaining top bits >= 125 (at most 3 bits -> value <= 7 * 9 = 63)
-    uint32_t top = r.v[3] >> 29;
-    if (top) {
-        r.v[3] &= 0x1fffffffu;
-        s = uint64_t(r.v[0]) + uint64_t(top) * 9u; r.v[0] = uint32_t(s);
-        s = (s >> 32) + r.v[1]; r.v[1] = uint32_t(s);
-        s = (s >> 32) + r.v[2]; r.v[2] = uint32_t(s);
-        r.v[3] += uint32_t(s >> 32);
-    }
-    return canon125(r);
+    uint32_t a0 = a.v[0], a1 = a.v[1], a2 = a.v[2], a3 = a.v[3];
+    uint32_t b0 = b.v[0], b1 = b.v[1], b2 = b.v[2], b3 = b.v[3];
+    asm("{\n\t"
+        ".reg .u32 c;\n\t"
+        // Row 0: a0 * b[0..3]
+        "mul.lo.u32     %0, %8, %12;\n\t"
+        "mul.hi.u32     %1, %8, %12;\n\t"
+        "mad.lo.cc.u32  %1, %8, %13, %1;\n\t"
+        "madc.hi.cc.u32 %2, %8, %13, 0;\n\t"
+        "madc.hi.u32    %3, %8, %14, 0;\n\t"
+        "mad.lo.cc.u32  %2, %8, %14, %2;\n\t"
+        "madc.lo.cc.u32 %3, %8, %15, %3;\n\t"
+        "madc.hi.u32    %4, %8, %15, 0;\n\t"
+        // Row 1: a1 * b[0..3]
+        "mad.lo.cc.u32  %1, %9, %12, %1;\n\t"
+        "madc.lo.cc.u32 %2, %9, %13, %2;\n\t"
+        "madc.lo.cc.u32 %3, %9, %14, %3;\n\t"
+        "madc.lo.cc.u32 %4, %9, %15, %4;\n\t"
+        "addc.u32       %5, 0, 0;\n\t"
+        "mad.hi.cc.u32  %2, %9, %12, %2;\n\t"
+        "madc.hi.cc.u32 %3, %9, %13, %3;\n\t"
+        "madc.hi.cc.u32 %4, %9, %14, %4;\n\t"
+        "madc.hi.u32    %5, %9, %15, %5;\n\t"
+        // Row 2: a2 * b[0..3]
+        "mad.lo.cc.u32  %2, %10, %12, %2;\n\t"
+        "madc.lo.cc.u32 %3, %10, %13, %3;\n\t"
+        "madc.lo.cc.u32 %4, %10, %14, %4;\n\t"
+        "madc.lo.cc.u32 %5, %10, %15, %5;\n\t"
+        "addc.u32       %6, 0, 0;\n\t"
+        "mad.hi.cc.u32  %3, %10, %12, %3;\n\t"
+        "madc.hi.cc.u32 %4, %10, %13, %4;\n\t"
+        "madc.hi.cc.u32 %5, %10, %14, %5;\n\t"
+        "madc.hi.u32    %6, %10, %15, %6;\n\t"
+        // Row 3: a3 * b[0..3]
+        "mad.lo.cc.u32  %3, %11, %12, %3;\n\t"
+        "madc.lo.cc.u32 %4, %11, %13, %4;\n\t"
+        "madc.lo.cc.u32 %5, %11, %14, %5;\n\t"
+        "madc.lo.cc.u32 %6, %11, %15, %6;\n\t"
+        "addc.u32       %7, 0, 0;\n\t"
+        "mad.hi.cc.u32  %4, %11, %12, %4;\n\t"
+        "madc.hi.cc.u32 %5, %11, %13, %5;\n\t"
+        "madc.hi.cc.u32 %6, %11, %14, %6;\n\t"
+        "madc.hi.u32    %7, %11, %15, %7;\n\t"
+        // Fold t[4..7] * 72 into t[0..3]
+        "mad.lo.cc.u32  %0, %4, 72, %0;\n\t"
+        "madc.lo.cc.u32 %1, %5, 72, %1;\n\t"
+        "madc.lo.cc.u32 %2, %6, 72, %2;\n\t"
+        "madc.lo.cc.u32 %3, %7, 72, %3;\n\t"
+        "addc.u32       c, 0, 0;\n\t"
+        "mad.hi.cc.u32  %1, %4, 72, %1;\n\t"
+        "madc.hi.cc.u32 %2, %5, 72, %2;\n\t"
+        "madc.hi.cc.u32 %3, %6, 72, %3;\n\t"
+        "madc.hi.u32    c, %7, 72, c;\n\t"
+        // Second fold c * 72 (c <= 9, so c * 72 <= 648 < 2^10; zero overflow possible on t3!)
+        "mad.lo.cc.u32  %0, c, 72, %0;\n\t"
+        "addc.cc.u32    %1, %1, 0;\n\t"
+        "addc.cc.u32    %2, %2, 0;\n\t"
+        "addc.cc.u32    %3, %3, 0;\n\t"
+        "addc.u32       c, 0, 0;\n\t"
+        "mad.lo.cc.u32  %0, c, 72, %0;\n\t"
+        "addc.cc.u32    %1, %1, 0;\n\t"
+        "addc.cc.u32    %2, %2, 0;\n\t"
+        "addc.u32       %3, %3, 0;\n\t"
+        "}"
+        : "=r"(t0), "=r"(t1), "=r"(t2), "=r"(t3), "=r"(t4), "=r"(t5), "=r"(t6), "=r"(t7)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(b2), "r"(b3));
+    // Fold top 3 bits (bits 125..127) by 9, branchlessly!
+    uint32_t top = t3 >> 29;
+    t3 &= 0x1fffffffu;
+    asm("mad.lo.cc.u32  %0, %4, 9, %0;\n\t"
+        "addc.cc.u32    %1, %1, 0;\n\t"
+        "addc.cc.u32    %2, %2, 0;\n\t"
+        "addc.u32       %3, %3, 0;"
+        : "+r"(t0), "+r"(t1), "+r"(t2), "+r"(t3)
+        : "r"(top));
+    return canon125({{t0, t1, t2, t3}});
 #else
     unsigned __int128 av = (static_cast<unsigned __int128>(a.v[3]) << 96) |
                            (static_cast<unsigned __int128>(a.v[2]) << 64) |
@@ -670,8 +695,9 @@ void k_curve125_ws(
             fe125 inv = acquire_inv(cur);
             fe125 next_acc = one;
 
-            // Fused single-pass reverse+forward: each walk's (x, y, j) is loaded and stored ONCE!
+            // Fused single-pass reverse+forward: unrolled so sh_pref offsets are compile-time constants!
             const bool need_fwd = (s + 2u < steps);
+            #pragma unroll
             for (int i = int(B_BANK) - 1; i >= 0; --i) {
                 const uint32_t idx = b_off + uint32_t(i) * n_walk_threads + wtid;
                 fe125 x = u4_to_fe(wx_buf[idx]);
