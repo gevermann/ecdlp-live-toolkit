@@ -350,8 +350,9 @@ __global__ void k_fieldtest(const DevFe* a, const DevFe* b, DevFe* out,
     if (i < n) out[i] = d_mul<MODE>(a[i], b[i], p, p_inv);
 }
 
-// Parallel warp-32 Hillis-Steele cooperative batch inversion with W walkers/thread
-// (32*W walkers share 1 single d_beea_inv per step!).
+// Register-slim parallel warp-32 Hillis-Steele cooperative batch inversion:
+// saves idx[W] (1 reg) instead of sx[W],sy[W] (48 regs) and parks pref_l[W] in SMEM (24 regs),
+// cutting W=4 register footprint from 202-226 -> ~100-128 regs for 2x occupancy!
 template <int MODE, bool HAS_GLV6, int W = 4>
 __global__ void k_rho_coop32(
     DevFe* __restrict__ wx,
@@ -364,9 +365,12 @@ __global__ void k_rho_coop32(
     unsigned long long* __restrict__ dp_hits,
     int iters
 ) {
+    __shared__ DevFe s_pref[W][CTA_T];
+    __shared__ DevFe s_dx[W][CTA_T];
     const unsigned FULL = 0xffffffffu;
-    const int lane = threadIdx.x & 31;
-    const int base = (blockIdx.x * blockDim.x + threadIdx.x) * W;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int base = (blockIdx.x * blockDim.x + tid) * W;
 
     DevFe x[W], y[W];
     #pragma unroll
@@ -377,7 +381,7 @@ __global__ void k_rho_coop32(
     uint64_t local_dps = 0ULL;
 
     for (int it = 0; it < iters; ++it) {
-        DevFe sx[W], sy[W], dx[W], dy[W], pref_l[W];
+        uint8_t idx_w[W];
         DevFe prod_l = one_rep;
         #pragma unroll
         for (int w = 0; w < W; ++w) {
@@ -389,13 +393,12 @@ __global__ void k_rho_coop32(
                 if (d_cmp(x2, cx) < 0) cx = x2;
             }
             const int idx = static_cast<int>(cx.v[0] & (R_TAB - 1));
-            sx[w] = rx[idx];
-            sy[w] = ry[idx];
-            dx[w] = d_sub(sx[w], x[w], p);
-            dy[w] = d_sub(sy[w], y[w], p);
-            if (d_is_zero(dx[w])) dx[w] = one_rep;
-            pref_l[w] = prod_l;
-            prod_l = d_mul<MODE>(prod_l, dx[w], p, p_inv);
+            idx_w[w] = static_cast<uint8_t>(idx);
+            DevFe dx = d_sub(rx[idx], x[w], p);
+            if (d_is_zero(dx)) dx = one_rep;
+            s_pref[w][tid] = prod_l;
+            s_dx[w][tid] = dx;
+            prod_l = d_mul<MODE>(prod_l, dx, p, p_inv);
             if ((cx.v[0] & dp_mask) == 0ULL) ++local_dps;
         }
 
@@ -415,8 +418,7 @@ __global__ void k_rho_coop32(
         if (lane == 31) inv_tot = d_inv<MODE>(total, p, p_inv, r3_mod_p);
         inv_tot = d_shfl_fe(FULL, inv_tot, 31);
 
-        // Extract per-lane inverse of prod_l: inv_prod_l = inv_tot * excl * suffix_of_inc!
-        // Compute exclusive suffix product via shuffle-down in 5 muls:
+        // Exclusive suffix product via shuffle-down in 5 muls:
         DevFe suf = prod_l;
         #pragma unroll
         for (unsigned off = 1u; off < 32u; off <<= 1) {
@@ -434,10 +436,14 @@ __global__ void k_rho_coop32(
 
         #pragma unroll
         for (int w = W - 1; w >= 0; --w) {
-            DevFe inv_dx = d_mul<MODE>(inv_lane, pref_l[w], p, p_inv);
-            inv_lane = d_mul<MODE>(inv_lane, dx[w], p, p_inv);
-            DevFe lam = d_mul<MODE>(dy[w], inv_dx, p, p_inv);
-            DevFe x3 = d_sub(d_sub(d_mul<MODE>(lam, lam, p, p_inv), x[w], p), sx[w], p);
+            const int idx = idx_w[w];
+            const DevFe sx = rx[idx];
+            const DevFe sy = ry[idx];
+            DevFe inv_dx = d_mul<MODE>(inv_lane, s_pref[w][tid], p, p_inv);
+            inv_lane = d_mul<MODE>(inv_lane, s_dx[w][tid], p, p_inv);
+            DevFe dy = d_sub(sy, y[w], p);
+            DevFe lam = d_mul<MODE>(dy, inv_dx, p, p_inv);
+            DevFe x3 = d_sub(d_sub(d_mul<MODE>(lam, lam, p, p_inv), x[w], p), sx, p);
             DevFe y3 = d_sub(d_mul<MODE>(lam, d_sub(x[w], x3, p), p, p_inv), y[w], p);
             x[w] = x3;
             y[w] = y3;
