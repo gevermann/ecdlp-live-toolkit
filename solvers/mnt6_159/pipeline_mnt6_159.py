@@ -33,18 +33,20 @@ PLAN_MP2D14 = {
 
 def build_stage_cmds(args):
     sieve_bin = os.path.join(HERE, "sieve6d_h32_159")
-    cofac_bin = os.path.join(HERE, "cofac128_159")
+    cofac_bin = os.path.join(HERE, "cofac_ipc_159")
     merge_py = os.path.join(HERE, "merge_mnt6_159.py")
     bwc_bin = os.path.join(BWC_DIR, "bwc_phi6_slab_192")
     poly_flag = "--d14" if args.poly == "mp2d14" else "--base"
     work = args.work_dir
+    cands_out = os.path.join(work, f"mnt6_159_{args.poly}.m6c")
+    rels_out = os.path.join(work, f"mnt6_159_{args.poly}.rels")
     phi6_out = os.path.join(work, f"mnt6_159_{args.poly}.phi6")
     sm_out = os.path.join(work, f"mnt6_159_{args.poly}.sm")
     cm_out = os.path.join(work, f"mnt6_159_{args.poly}.colmap")
     return [
-        ("sieve", [sieve_bin, poly_flag, "--bg", str(args.bg)]),
-        ("cofac", [cofac_bin]),
-        ("merge", [sys.executable, merge_py, "build", os.path.join(work, "rels.gz"),
+        ("sieve", [sieve_bin, poly_flag, "--bg", str(args.bg), "--dump-cands", cands_out]),
+        ("cofac", [cofac_bin, "run", "--in", cands_out, "--out", rels_out, "--lpb-g", "34", "--lpb-f", "33"]),
+        ("merge", [sys.executable, merge_py, "build", rels_out,
                    "--poly", args.poly, "--phi6-out", phi6_out, "--sm-out", sm_out, "--col-map-out", cm_out]),
         ("la", [bwc_bin]),
     ]
@@ -65,12 +67,45 @@ def print_plan():
 
 
 def selftest():
+    import struct, tempfile
     r = subprocess.run([sys.executable, os.path.join(HERE, "merge_mnt6_159.py"), "selftest"],
                        capture_output=True, text=True, check=True)
     print(r.stdout.strip())
     r2 = subprocess.run([sys.executable, os.path.join(HERE, "collect_mnt6_159.py"), "selftest"],
                         capture_output=True, text=True, check=True)
     print(r2.stdout.strip())
+    cofac_bin = os.path.join(HERE, "cofac_ipc_159")
+    if os.path.exists(cofac_bin):
+        r3 = subprocess.run([cofac_bin, "selftest"], capture_output=True, text=True, check=True)
+        print(r3.stdout.strip())
+        # Full closed-loop IPC test: MNT6C159 -> cofac_ipc_159 -> merge_mnt6_159 -> .phi6 + .sm
+        with tempfile.TemporaryDirectory() as td:
+            m6c = os.path.join(td, "t.m6c")
+            rels = os.path.join(td, "t.rels")
+            phi6 = os.path.join(td, "t.phi6")
+            sm = os.path.join(td, "t.sm")
+            # Write exact 336B CandHeader (poly=mp2d14, q_ell=12433, identity V) + real (34,33)-smooth candidate
+            V = [1 if i == j else 0 for i in range(6) for j in range(6)]
+            hdr = struct.pack("<IIIIQQQQ36q", 0x3143364D, 1, 1, 0, 12433, 0, 0, 1, *V)
+            rec = struct.pack("<6q", 84, 0, 0, 1, 0, 0)
+            with open(m6c, "wb") as fp:
+                fp.write(hdr + rec)
+            r4 = subprocess.run([cofac_bin, "run", "--in", m6c, "--out", rels,
+                                 "--lpb-g", "34", "--lpb-f", "33", "--td-lim", "20000"], capture_output=True, text=True, check=True)
+            print(r4.stdout.strip())
+            with open(rels) as fp:
+                lines = [ln.strip() for ln in fp if ln.strip()]
+            assert len(lines) == 1 and lines[0].startswith("84,0,0,1,0,0:"), f"unexpected rel: {lines}"
+            # Verify merge_mnt6_159 strict=True matches every prime ideal of the 228b (34,33)-smooth
+            # Q-rational relation (84,0,0,1,0,0) and proves its omega_6^1-eigenspace projection is 0!
+            sys.path.insert(0, HERE)
+            import merge_mnt6_159 as mm
+            parsed = mm.parse_rel6d_line(lines[0], base=16)
+            assert parsed is not None
+            folded = mm.fold_relation_phi6(parsed[0], parsed[1], parsed[2], poly="mp2d14", strict=True)
+            assert folded == {}, f"expected Q-rational relation to vanish under omega_6^1, got {folded}"
+            print(f"[PASS] closed-loop IPC (MNT6C159 -> cofac_ipc_159 -> merge_mnt6_159 [strict=True]): "
+                  f"rel={lines[0]} (omega_6^1 proj == 0 OK!)")
     print("[PASS] pipeline_mnt6_159 selftest OK!")
 
 

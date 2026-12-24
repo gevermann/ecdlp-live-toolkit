@@ -16,6 +16,7 @@
 // Build: nvcc -O3 -std=c++17 -arch=sm_120 solvers/prime_mid/curve125_ws.cu -o curve125_ws
 // Run:   ./curve125_ws all [steps] [blocks]
 
+#include "curve125_dp.hpp"
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <cstdio>
@@ -617,7 +618,11 @@ void k_curve125_ws(
     uint32_t n_blocks,
     uint32_t steps,
     uint32_t dp_mask,
-    unsigned long long* __restrict__ dp_hits
+    unsigned long long* __restrict__ dp_hits,
+    c125_dp::DpRec* __restrict__ dp_buf = nullptr,
+    uint32_t dp_cap = 0u,
+    const uint64_t* __restrict__ seed_buf = nullptr,
+    uint32_t step_offset = 0u
 ) {
     extern __shared__ uint4 smem[];
     uint4* sh_rx   = smem;                                       // 256
@@ -745,7 +750,21 @@ void k_curve125_ws(
                 fe125 y3 = fsub125(fmul125(lam, fsub125(x, x3)), y);
                 if (y3.v[0] & 1u) y3 = fneg125(y3);
                 uint32_t nj = x3.v[0] & (TAB_SZ - 1u);
-                if ((x3.v[0] & dp_mask) == 0u) ++local_dps;
+                if ((x3.v[0] & dp_mask) == 0u) {
+                    unsigned long long slot = atomicAdd(dp_hits, 1ULL);
+                    if (dp_buf && slot < static_cast<unsigned long long>(dp_cap)) {
+                        c125_dp::DpRec rec;
+                        rec.x[0] = x3.v[0]; rec.x[1] = x3.v[1]; rec.x[2] = x3.v[2]; rec.x[3] = x3.v[3];
+                        rec.y[0] = y3.v[0]; rec.y[1] = y3.v[1]; rec.y[2] = y3.v[2]; rec.y[3] = y3.v[3];
+                        rec.seed = seed_buf ? seed_buf[idx] : static_cast<uint64_t>(idx);
+                        rec.step = step_offset + (s >> 1) + 1u;
+                        rec.flags = 0u;
+                        rec.pad = 0u;
+                        // Host seals IEEE CRC-32 on drain to keep zero ALU overhead in hot DP path!
+                        rec.crc32 = 0u;
+                        dp_buf[slot] = rec;
+                    }
+                }
 
                 wx_buf[idx] = fe_to_u4(x3);
                 wy_buf[idx] = fe_to_u4(y3);
@@ -781,7 +800,45 @@ void k_curve125_ws(
         __syncthreads();
     }
 
-    if (local_dps) atomicAdd(dp_hits, local_dps);
+    // Note: DP emissions already incremented dp_hits atomically in the hot loop (zero double-count).
+    (void)local_dps;
+}
+
+// Separate zero-hot-path-overhead cycle-escape kernel (invoked between step batches, matching
+// curve125_replay.cpp: detects repeated 64-bit snapshot fp and deterministically doubles P -> 2P,
+// preserving the linear invariant P = a*G + b*Q across 2-cycles & short cycles!).
+__global__ void k_curve125_escape(
+    uint4* __restrict__ wx_buf,
+    uint4* __restrict__ wy_buf,
+    uint8_t* __restrict__ branch_buf,
+    uint64_t* __restrict__ snap_fp_buf,
+    uint32_t* __restrict__ esc_flags,
+    uint32_t total_walks,
+    uint32_t take_snapshot,
+    unsigned long long* __restrict__ esc_count
+) {
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_walks) return;
+    fe125 x = u4_to_fe(wx_buf[idx]);
+    fe125 y = u4_to_fe(wy_buf[idx]);
+    uint32_t j = branch_buf[idx];
+    uint64_t fp = ((uint64_t(x.v[1]) << 32) | uint64_t(x.v[0])) << 8 | uint64_t(j);
+    if (!take_snapshot && fp == snap_fp_buf[idx] && !fe_is_zero(y)) {
+        // Point doubling on curve125: lam = (3*x^2 + a) / (2*y)
+        const fe125 a_c = {{0x41571e0fu, 0x55555553u, 0x55555555u, 0x15555555u}};
+        fe125 x2 = fsqr125(x);
+        fe125 num = fadd125(fadd125(fadd125(x2, x2), x2), a_c);
+        fe125 lam = fmul125(num, finv125(fadd125(y, y)));
+        fe125 x3 = fsub125(fsub125(fsqr125(lam), x), x);
+        fe125 y3 = fsub125(fmul125(lam, fsub125(x, x3)), y);
+        if (y3.v[0] & 1u) y3 = fneg125(y3);
+        wx_buf[idx] = fe_to_u4(x3);
+        wy_buf[idx] = fe_to_u4(y3);
+        branch_buf[idx] = uint8_t(x3.v[0] & (TAB_SZ - 1u));
+        if (esc_flags) esc_flags[idx] |= c125_dp::FLAG_ESCAPED;
+        if (esc_count) atomicAdd(esc_count, 1ULL);
+    }
+    if (take_snapshot) snap_fp_buf[idx] = fp;
 }
 
 __global__ void k_fmul_test(const uint4* a, const uint4* b, uint4* out, int n) {
@@ -940,6 +997,68 @@ int main(int argc, char** argv) {
         std::printf("[selftest]  curve125_ws: %d mismatches across 60 checked multi-step walks (smem=%zu B)\n",
                     bad, smem_bytes);
         if (bad) return 1;
+    }
+
+    if (cmd == "dptest" || cmd == "all") {
+        // Verify GPU DP emission + CRC-32 sealing + binary .dpbin round-trip + k_curve125_escape
+        const uint32_t b1 = 1u;
+        const size_t nw = b1 * WS_W_WALK * 32u * 2u * B_BANK;
+        std::vector<uint4> hx(nw), hy(nw);
+        std::vector<uint8_t> hb(nw);
+        for (size_t i = 0; i < nw; ++i) {
+            uint32_t k = uint32_t((i * 19u + 5u) & (TAB_SZ - 1u));
+            hx[i] = hrx[k]; hy[i] = hry[k];
+            hb[i] = uint8_t(u4_to_fe(hx[i]).v[0] & (TAB_SZ - 1u));
+        }
+        const uint32_t dp_cap = 4096u;
+        uint4 *dx, *dy; uint8_t* db; unsigned long long *ddps, *desc;
+        uint64_t* dsnap; uint32_t* def; c125_dp::DpRec* ddp;
+        CUDA_CHECK(cudaMalloc(&dx, nw * sizeof(uint4)));
+        CUDA_CHECK(cudaMalloc(&dy, nw * sizeof(uint4)));
+        CUDA_CHECK(cudaMalloc(&db, nw));
+        CUDA_CHECK(cudaMalloc(&ddps, sizeof(unsigned long long)));
+        CUDA_CHECK(cudaMalloc(&desc, sizeof(unsigned long long)));
+        CUDA_CHECK(cudaMalloc(&dsnap, nw * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&def, nw * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&ddp, dp_cap * sizeof(c125_dp::DpRec)));
+        CUDA_CHECK(cudaMemcpy(dx, hx.data(), nw * sizeof(uint4), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dy, hy.data(), nw * sizeof(uint4), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(db, hb.data(), nw, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(ddps, 0, sizeof(unsigned long long)));
+        CUDA_CHECK(cudaMemset(desc, 0, sizeof(unsigned long long)));
+        CUDA_CHECK(cudaMemset(def, 0, nw * sizeof(uint32_t)));
+
+        k_curve125_ws<<<b1, WS_THREADS, smem_bytes>>>(dx, dy, db, drx, dry, b1, 16u, 0xffu, ddps, ddp, dp_cap, nullptr, 0u);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        unsigned long long got_dps = 0ULL;
+        CUDA_CHECK(cudaMemcpy(&got_dps, ddps, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+        uint32_t n_save = static_cast<uint32_t>(std::min<unsigned long long>(got_dps, dp_cap));
+        std::vector<c125_dp::DpRec> hdp(n_save);
+        if (n_save) CUDA_CHECK(cudaMemcpy(hdp.data(), ddp, n_save * sizeof(c125_dp::DpRec), cudaMemcpyDeviceToHost));
+        for (auto& r : hdp) {
+            if ((r.x[0] & 0xffu) != 0u || (r.y[0] & 1u) != 0u) {
+                std::fprintf(stderr, "[FAIL] dptest emitted non-DP or odd-y record\n");
+                return 1;
+            }
+            c125_dp::seal_rec(r);
+            if (!c125_dp::verify_rec_crc(r)) return 1;
+        }
+        // Snapshot + forced cycle escape test (walk 0 stays at same point -> must double & increment esc_count!)
+        k_curve125_escape<<<(nw + 255u) / 256u, 256u>>>(dx, dy, db, dsnap, def, uint32_t(nw), 1u, desc);
+        k_curve125_escape<<<(nw + 255u) / 256u, 256u>>>(dx, dy, db, dsnap, def, uint32_t(nw), 0u, desc);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        unsigned long long got_esc = 0ULL;
+        CUDA_CHECK(cudaMemcpy(&got_esc, desc, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+        cudaFree(dx); cudaFree(dy); cudaFree(db); cudaFree(ddps); cudaFree(desc);
+        cudaFree(dsnap); cudaFree(def); cudaFree(ddp);
+        if (got_dps == 0ULL || got_esc != nw) {
+            std::fprintf(stderr, "[FAIL] dptest: dps=%llu esc=%llu/%zu\n", got_dps, got_esc, nw);
+            return 1;
+        }
+        std::printf("[dptest]    curve125_ws: %llu DPs emitted & CRC-32 sealed, %llu/%zu cycle-escape doubles OK\n",
+                    got_dps, got_esc, nw);
     }
 
     if (cmd == "bench" || cmd == "all") {
