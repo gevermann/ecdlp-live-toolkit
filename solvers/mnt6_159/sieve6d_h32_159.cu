@@ -30,6 +30,7 @@
 //     - [apply64k] k_apply_u16_64k_smem     :   261.3 ms/SQ (73.83 Bh/s)
 //     - Combined [11..2^28] sum             : 2,897.4 ms/SQ (11.86 Bpts/s, 1.98x vs CAS 5,733.8 ms/SQ)
 
+#include "mnt6_159_cand_ipc.hpp"
 #include <cuda_runtime.h>
 #include <gmp.h>
 
@@ -880,6 +881,40 @@ __global__ void k_apply_u16_64k_smem(
     if (hits) atomicAdd(d_sc, hits);
 }
 
+// Candidate-emitting variant of k_apply_u16_64k_smem for production IPC -> cofac128 / cofac_ipc_159.
+__global__ void k_apply_u16_64k_smem_emit(
+    const u16* __restrict__ db, const u32* __restrict__ dc, u32 cap, u32 nb,
+    u32 x5_lo, u32 lg, u32 tg, u64* __restrict__ d_out_idx, u32* __restrict__ d_out_cnt, u32 out_cap
+) {
+    extern __shared__ u32 smem[];
+    const u32 b = blockIdx.x;
+    if (b >= nb) return;
+    const u32 cnt = min(dc[b], cap);
+    const u16* src = db + static_cast<size_t>(b) * cap;
+    for (u32 i = threadIdx.x; i < 16384u; i += blockDim.x) smem[i] = 0u;
+    __syncthreads();
+    for (u32 i = threadIdx.x; i < cnt; i += blockDim.x) {
+        const u32 pos = static_cast<u32>(src[i]);
+        atomic_add_u8_sat(&smem[pos >> 2], (pos & 3u) << 3, lg);
+    }
+    __syncthreads();
+    for (u32 i = threadIdx.x; i < 16384u; i += blockDim.x) {
+        const u32 w = smem[i];
+        if (!w) continue;
+        #pragma unroll
+        for (u32 k = 0; k < 4u; ++k) {
+            if (((w >> (k * 8u)) & 0xffu) >= tg) {
+                u32 slot = atomicAdd(d_out_cnt, 1u);
+                if (slot < out_cap) {
+                    d_out_idx[slot] = (static_cast<u64>(x5_lo) << 30) +
+                                      (static_cast<u64>(b) << 16) +
+                                      static_cast<u64>(i * 4u + k);
+                }
+            }
+        }
+    }
+}
+
 static void gauss2d(i64 ell, i64 s0, i32& u0, i32& u1, i32& v0, i32& v1) {
     i64 a0 = ell, a1 = 0, b0 = -s0, b1 = 1;
     if (b0 < -(ell >> 1)) b0 += ell;
@@ -1281,6 +1316,7 @@ static int run_selftest(const char* k_str) {
     CUDA_CHECK(cudaMemcpy(d_cnt, &h_cnt, sizeof(u32), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemset(d_sc, 0, sizeof(u32)));
     CUDA_CHECK(cudaFuncSetAttribute(k_apply_u16_64k_smem, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    CUDA_CHECK(cudaFuncSetAttribute(k_apply_u16_64k_smem_emit, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
     k_apply_u16_64k_smem<<<1, 256, 65536>>>(d_u16, d_cnt, 16u, 1u, 20u, 250u, d_sc);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -1304,7 +1340,7 @@ static int run_selftest(const char* k_str) {
 
 static void print_usage(const char* argv0) {
     std::printf("Usage: %s [--d14|--base] [--selftest] [--bg N] [--lo-p N] [--big-hi N] "
-                "[--med-hi N] [--big-tpb N] [--half] [--lll-d64]\n", argv0);
+                "[--med-hi N] [--big-tpb N] [--half] [--lll-d64] [--dump-cands PATH]\n", argv0);
 }
 
 int main(int argc, char** argv) {
@@ -1312,6 +1348,7 @@ int main(int argc, char** argv) {
     bool selftest = false;
     bool half_mode = false;
     bool lll_d64 = false;
+    std::string dump_cands_path;
     u32 Bg = 268435456u;
     u32 lo_p = 65536u;
     u32 big_hi = 524288u;
@@ -1324,6 +1361,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--selftest") == 0) selftest = true;
         else if (std::strcmp(argv[i], "--half") == 0) half_mode = true;
         else if (std::strcmp(argv[i], "--lll-d64") == 0) lll_d64 = true;
+        else if (std::strcmp(argv[i], "--dump-cands") == 0 && i + 1 < argc) dump_cands_path = argv[++i];
         else if (std::strcmp(argv[i], "--bg") == 0 && i + 1 < argc) Bg = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
         else if (std::strcmp(argv[i], "--lo-p") == 0 && i + 1 < argc) lo_p = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
         else if (std::strcmp(argv[i], "--big-hi") == 0 && i + 1 < argc) big_hi = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
@@ -1473,6 +1511,7 @@ int main(int argc, char** argv) {
     }
 
     CUDA_CHECK(cudaFuncSetAttribute(k_apply_u16_64k_smem, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    CUDA_CHECK(cudaFuncSetAttribute(k_apply_u16_64k_smem_emit, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
     cudaEvent_t e0, e1;
     CUDA_CHECK(cudaEventCreate(&e0));
     CUDA_CHECK(cudaEventCreate(&e1));
@@ -1549,6 +1588,21 @@ int main(int argc, char** argv) {
 
     run_pass("NO_WRITE", 0);
     run_pass(half_mode ? "U32_HALF_16K" : "U32_32768", 1);
+
+    if (!dump_cands_path.empty()) {
+        // MODE==1 (U32_32768) dbkt stores packed scatter entries (lg<<24)|(full&0xfffff),
+        // NOT 35-bit threshold-passing indices, and this benchmark harness uses a hardcoded
+        // test basis V rather than a live special-Q (q_ell, wq, rq). Refuse to emit garbage.
+        std::fprintf(stderr,
+                     "ERROR: --dump-cands (%s) is not yet wired to the u16 bucket pass + "
+                     "k_apply_u16_64k_smem_emit with a live special-Q lattice (q_ell, wq, rq).\n",
+                     dump_cands_path.c_str());
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+        cudaFree(dbb); cudaFree(dbm); cudaFree(dbl);
+        cudaFree(dV); cudaFree(df); cudaFree(dov); cudaFree(dsk); cudaFree(dsc);
+        cudaFree(dbkt); cudaFree(dbc);
+        return 2;
+    }
 
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     cudaFree(dbb); cudaFree(dbm); cudaFree(dbl);

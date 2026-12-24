@@ -1,0 +1,13 @@
+# BN-160 (SAC 2005 App. A / ChallengeBN160, y^2 = x^3 + 3, 6-fold GLV on G_1)
+name=bn160
+mode=mont192
+p=0xffffffda48afd02cccf4fe550dc1ddf3f4046e43
+a=0x0
+b=0x3
+n=0xffffffda48afd02cccf3fe550dd4bad595810cdd
+h=1
+gx=0x1
+gy=0x2
+glv=1
+beta=0x13988e11dedda31a637591d8c8ec840
+lam=0x27311c23bd8b4634ca743f9da0e9839

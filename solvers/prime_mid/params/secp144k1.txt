@@ -1,0 +1,13 @@
+# secp144k1 (Koblitz 144-bit, y^2 = x^3 + 7, p = 2^144 - 1869, 6-fold GLV)
+name=secp144k1
+mode=crandall144
+p=0xfffffffffffffffffffffffffffffffff8b3
+a=0x0
+b=0x7
+n=0xfffffffffffffffffe75f6f0f0c72fe841d1
+h=1
+gx=0xb33f4f69a88768a79d3f029c3928d61ff18d
+gy=0x29c5fdf724157d6b1bcca8a783ff6d7676c3
+glv=1
+beta=0xeac5b724a55094d6438108d9bc8820023805
+lam=0xc5f07229f41b7e4495807fbb167fb020f819

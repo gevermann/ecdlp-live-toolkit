@@ -71,6 +71,11 @@ solvers/bn128_cc/bn128_cc_gpu
 solvers/pre80/pre80
 solvers/ss384/filter_ss384
 solvers/ss_k2/solve_mat_gfr
+solvers/prime_mid/prime_mid_host
+solvers/prime_mid/prime_mid_rho
+solvers/prime_mid/curve125_ws
+solvers/prime_mid/curve125_replay
+solvers/mnt6_159/cofac_ipc_159
 .build_flags
 .env
 .env.*

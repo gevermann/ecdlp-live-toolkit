@@ -1,0 +1,11 @@
+# Curve125 (CFRG NUMS Montgomery/Edwards stepping stone, p = 2^125 - 9, h = 4)
+name=curve125
+mode=crandall125
+p=0x1ffffffffffffffffffffffffffffff7
+a=0x15555555555555555555555341571e0f
+b=0x0f684bda12f684bda1308f79f3c0fd9b
+n=0x07fffffffffffffff86372349fbba0eb
+h=4
+gx=0x15555555555555555555555555562a79
+gy=0x0b976324a6df18ef4c6bca2f90249a7e
+glv=0
