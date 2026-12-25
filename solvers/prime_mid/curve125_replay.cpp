@@ -701,22 +701,27 @@ static int cmd_bench_walk(size_t nwalks, uint32_t dp_bits, uint32_t max_steps) {
     std::printf("[bench-walk] curve125 TAB_SZ=%u (no escape):\n", c125_dp::C125_TAB_SZ);
     auto lin_base = run_mode("linear (j+1)G baseline", tab_lin, false);
     auto rnd_base = run_mode("random c_j*G baseline", tab_rnd, false);
-    auto rnd_opt  = run_mode("random c_j*G + neg&&nj!=j", tab_rnd, true);
+    auto rnd_opt  = run_mode("random c_j*G + !(neg&&nj==j)", tab_rnd, true);
     if (rnd_opt.first != 0 || rnd_opt.second <= rnd_base.second || rnd_opt.second <= lin_base.second) {
         std::fprintf(stderr, "[FAIL] bench-walk expected 0 2-cycles and higher DP yield\n");
         return 1;
     }
-    std::printf("[PASS] 2-cycles eliminated (%zu -> %zu); DP yield %zu (linear) / %zu (rand base) -> %zu (rand+neg&&nj!=j, %.2fx vs rand base, %.2fx vs linear)\n",
+    std::printf("[PASS] 2-cycles eliminated (%zu -> %zu); DP yield %zu (linear) / %zu (rand base) -> %zu (rand+!(neg&&nj==j), %.2fx vs rand base, %.2fx vs linear)\n",
                 rnd_base.first, rnd_opt.first, lin_base.second, rnd_base.second, rnd_opt.second,
                 rnd_base.second ? double(rnd_opt.second) / double(rnd_base.second) : 0.0,
                 lin_base.second ? double(rnd_opt.second) / double(lin_base.second) : 0.0);
     return 0;
 }
 
-// BLS 2011/003 §6 style seed-ordered statistical validation + (SNAP_MASK, SNAP_WINDOW) optimality.
-// Runs independent prime-order subgroups (or exact cyclic-group negation oracle) at configurable scale
-// to verify sqrt(2) negation gain, exact 1/(2r) neg&&nj==j rate, and (r-1)/(4*r^3) 4-cycle rate.
+// Antisymmetric-parity cyclic-group oracle (mirrors curve125 negation walk combinatorics:
+// canonical representative <= (MOD-1)/2, negation flips parity, r=tab_sz random steps c_j,
+// SplitMix64 branch hash) to verify 0 induced 2-cycles, 1/(2r) neg&&nj==j reject rate,
+// (r-1)/(4*r^3) residual 4-cycle rate, and SNAP_MASK optimality.
 static int cmd_stat_bls(size_t n_trials, uint32_t tab_sz, uint32_t max_steps) {
+    if (n_trials == 0) {
+        std::fprintf(stderr, "ERROR: stat-bls n_trials must be > 0\n");
+        return 2;
+    }
     // Antisymmetric-parity cyclic-group oracle (mirrors curve125 negation walk exact combinatorics:
     // canonical y even <=> val <= (MOD-1)/2, negation flips parity, r=tab_sz random steps c_j).
     constexpr uint64_t MOD_P = (1ULL << 61) - 1ULL; // Mersenne prime 2^61 - 1

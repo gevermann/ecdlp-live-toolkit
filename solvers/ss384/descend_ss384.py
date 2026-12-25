@@ -656,11 +656,16 @@ def find_random_vector_descent(
     integer combinations sum_i c_i * b_i (c_i in {-2,-1,0,1,2}) from the LLL-reduced
     (dh+1)-dim lattice and picks the candidate minimizing |Res(c, h)| (verified exact mod p).
     """
+    if dh < 3 or (dh % 2) == 0:
+        raise ValueError("dh must be an odd integer >= 3")
+    if max_tries <= 0:
+        raise ValueError("max_tries must be > 0")
     if m is None:
         m = find_common_root_m()
     s2 = (-m[1] * m[1]) % SS384_P
     c_poly = [SS384_C0, 0, SS384_C2, 0, SS384_C4]
     rng = random.Random(seed)
+    rng_comb = random.Random(seed ^ 0x517cc1b727220a95)
     dim = dh + 1
     half_d = (dh + 1) // 2
     s2_pows = [pow(s2, k, SS384_P) for k in range(half_d)]
@@ -683,20 +688,24 @@ def find_random_vector_descent(
             row[j] = 1
             lat.append(row)
         red = int_lll_nd(lat)
-        cands = list(red[:2])
+        cands = list(red)
         for _ in range(rand_vecs):
             comb = [0] * dim
             for r_i, basis_v in enumerate(red):
-                coeff = rng.randint(-2, 2) if r_i < 2 else rng.randint(-1, 1)
+                coeff = rng_comb.randint(-2, 2) if r_i < 2 else rng_comb.randint(-1, 1)
                 if coeff:
                     for t_i in range(dim):
                         comb[t_i] += coeff * basis_v[t_i]
             if any(comb):
                 cands.append(comb)
         for h_vec in cands:
-            if not any(h_vec[1:]):
-                continue
-            res = fast_res_even4_deg3(SS384_C0, SS384_C2, SS384_C4, h_vec[0], h_vec[1], h_vec[2], h_vec[3]) if dh == 3 else sylvester_resultant(c_poly, h_vec)
+            val_o = sum(h_vec[2 * j + 1] * s2_pows[j] for j in range(half_d)) % SS384_P
+            if val_o == 0:
+                continue  # multiple of c(x) or Y(x), unrelated to target z
+            if dh == 3 and h_vec[3] != 0:
+                res = fast_res_even4_deg3(SS384_C0, SS384_C2, SS384_C4, h_vec[0], h_vec[1], h_vec[2], h_vec[3])
+            else:
+                res = sylvester_resultant(c_poly, h_vec)
             res_abs = abs(res)
             if res_abs == 0:
                 continue

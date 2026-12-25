@@ -12,7 +12,6 @@ Zero external dependencies (pure Python 3.9+ stdlib).
 from __future__ import annotations
 
 import argparse
-import math
 
 CALIBRATED = {
     "ss-512": {
@@ -25,7 +24,9 @@ CALIBRATED = {
         "bpts_per_s": 11.70,
         "rels_lo": 1.5e9,
         "rels_hi": 3.0e9,
-        "la_eff_gnz_s": 18.0,  # ~0.46x of ss-384's 39.28 eff-Gnz/s (8x64 vs 6x64 limb ratio scaled)
+        # Scaled from ss-384's large-matrix 22.23 eff-Gnz/s (solvers/ss384/README.md:122) by (6/8)^2 = 0.5625
+        # for 8x64 vs 6x64 CIOS Montgomery multiplication (total batched throughput, NOT per-lane).
+        "la_eff_gnz_s": 12.5,
     },
     "ss-512-trapdoor": {
         "poly": "13x^4+17x^2+19",
@@ -37,31 +38,25 @@ CALIBRATED = {
         "bpts_per_s": 11.57,
         "rels_lo": 1.5e9,
         "rels_hi": 3.0e9,
-        "la_eff_gnz_s": 18.0,
+        "la_eff_gnz_s": 12.5,
     },
 }
 
 
-def estimate_curve(cid: str, dup_frac: float = 0.15, merge_keep: float = 0.18,
-                   avg_deg: float = 120.0, dph_lo: float = 0.463, dph_hi: float = 0.55) -> dict:
+def estimate_curve(cid: str, dup_frac: float = 0.15, merge_keep: float = 0.012,
+                   avg_deg: float = 100.0, dph_lo: float = 0.463, dph_hi: float = 0.55) -> dict:
+    """Estimate 1x RTX 5090 sieve + Block Wiedemann LA budget using ss-384's 3*N_m^2*deg/eff_Gnz_s rule."""
     cfg = CALIBRATED[cid]
     sieve_h_lo = (cfg["rels_lo"] * cfg["sec_per_rel"]) / 3600.0
     sieve_h_hi = (cfg["rels_hi"] * cfg["sec_per_rel"]) / 3600.0
     uniq_lo = cfg["rels_lo"] * (1.0 - dup_frac)
     uniq_hi = cfg["rels_hi"] * (1.0 - dup_frac)
-    # After C_2 folding & Markowitz merge to target density avg_deg
+    # Sub-LPB + C_2 folding + Markowitz merge ratio (ss-384 achieved ~1.0-1.4% of R_uniq -> 10M-14M rows).
     nm_lo = uniq_lo * merge_keep
     nm_hi = uniq_hi * merge_keep
-    # Block Wiedemann (batch width W=64, ~2 * N_m / W iterations of SpMV over N_m * avg_deg nonzeros):
-    # Wait: ss-384's 39.28 eff-Gnz/s already measures effective nnz/s per lane of batched SpMV,
-    # so total scalar-equivalent nonzero-ops = 2 * N_m * (N_m * avg_deg) / W_eff?
-    # Better: anchor directly to ss-384's measured 300-588 h at N_m=10M-14M, scaling quadratically in N_m
-    # and linearly in avg_deg & limb-width ratio (8x64 vs 6x64 = 1.33x, ~0.46x effective Gnz/s).
-    # For ss-512, LA is only ~10-30% of sieve at tuned N_m (docs/UNBROKEN_SOTA.md); keep model honest.
-    la_bw_h_lo = (2.0 * nm_lo * nm_lo * avg_deg) / (cfg["la_eff_gnz_s"] * 1e9 * 3600.0 * 64.0)
-    la_bw_h_hi = (2.0 * nm_hi * nm_hi * avg_deg) / (cfg["la_eff_gnz_s"] * 1e9 * 3600.0 * 64.0)
-    la_h_lo = la_bw_h_lo
-    la_h_hi = la_bw_h_hi
+    # Exact solvers/ss384/README.md:122 convention: eff-Gnz/s already includes batch width W.
+    la_h_lo = (3.0 * nm_lo * nm_lo * avg_deg) / (cfg["la_eff_gnz_s"] * 1e9 * 3600.0)
+    la_h_hi = (3.0 * nm_hi * nm_hi * avg_deg) / (cfg["la_eff_gnz_s"] * 1e9 * 3600.0)
     tot_h_lo = sieve_h_lo + la_h_lo
     tot_h_hi = sieve_h_hi + la_h_hi
     return {
@@ -92,8 +87,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="ss-512 / ss-512-trapdoor 2-core filter & LA budget estimator")
     ap.add_argument("cmd", nargs="?", default="report", choices=("report", "selftest"))
     ap.add_argument("--dup-frac", type=float, default=0.15)
-    ap.add_argument("--merge-keep", type=float, default=0.18)
-    ap.add_argument("--avg-deg", type=float, default=120.0)
+    ap.add_argument("--merge-keep", type=float, default=0.012)
+    ap.add_argument("--avg-deg", type=float, default=100.0)
     args = ap.parse_args()
     if args.cmd == "selftest":
         return selftest()

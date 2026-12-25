@@ -577,7 +577,7 @@ def init_split_bench(trials=12, seed=298):
     obtain w = u0 * u1^{-1} = w0 + w1*s, then LLL-reduce the 4D lattice of (a0, a1, b0, b1)
     in O_{K_2}^2 (w_k = (1+s)/2) satisfying a - b*w == 0 (mod p) (det = p^2).
     Any short vector produces a + b*Z == b * z_scaled (mod (p, g)) with |a|, |b| ~ sqrt(p)
-    (~149b instead of ~298b naive lift!), cutting the g-side norm by ~2x before descent.
+    (~149b instead of ~298b naive lift!), cutting g-norm from p^4 (~1191b) to p^3 (~894b).
     """
     rng = random.Random(seed)
     xi = (0, X_PARAM)
@@ -585,6 +585,7 @@ def init_split_bench(trials=12, seed=298):
     # w_k = (1 + s) / 2 in F_{p^2}
     wk_fp2 = (inv2, inv2)
     naive_g_bits, sublat_g_bits = [], []
+    ex = None
     for t in range(trials):
         sec = rng.randrange(2, R)
         z = fp4_pow(((2, 3), (1, 1)), sec, xi)
@@ -593,15 +594,16 @@ def init_split_bench(trials=12, seed=298):
             continue
         w = fp2_mul(u0, fp2_inv(u1))  # w = w0 + w1*s in F_{p^2}
         # Express w in {1, wk} basis: w = (w0 - w1) + 2*w1 * wk
-        # Naive lift: a = w, b = 1 -> |a|, |b| ~ 298b
-        na_bits = max(w[0].bit_length(), w[1].bit_length())
-        ng_naive, _ = eval_norms_ok2((w[0], w[1]), (1, 0), d1=(1, 0), d2=(1, 0))
+        c0 = (w[0] - w[1]) % P
+        c1 = (2 * w[1]) % P
+        c0_ctr = c0 - P if c0 > P // 2 else c0
+        c1_ctr = c1 - P if c1 > P // 2 else c1
+        na_bits = max(abs(c0_ctr).bit_length(), abs(c1_ctr).bit_length())
+        ng_naive, _ = eval_norms_ok2((c0_ctr, c1_ctr), (1, 0), d1=(1, 0), d2=(1, 0))
         naive_g_bits.append(ng_naive.bit_length())
 
         # Sublattice L_z in Z^4 for (a0, a1, b0, b1) with (a0 + a1*wk) - (b0 + b1*wk)*w == 0 mod p
         # Since wk^2 = wk + 4: wk * (c0 + c1*wk) = (4*c1) + (c0 + c1)*wk
-        c0 = (w[0] - w[1]) % P
-        c1 = (2 * w[1]) % P
         w_wk = ((4 * c1) % P, (c0 + c1) % P)
         lat = [
             [P, 0, 0, 0],
@@ -619,12 +621,13 @@ def init_split_bench(trials=12, seed=298):
         assert a_fp2 == fp2_mul(b_fp2, w), f"trial {t}: sublattice lift failed congruence mod p"
         ng_sub, _ = eval_norms_ok2(a_el, b_el, d1=(1, 0), d2=(1, 0))
         sublat_g_bits.append(ng_sub.bit_length())
-        if t == 0:
+        if ex is None:
             ex = (na_bits, max(abs(x).bit_length() for x in vec), ng_naive.bit_length(), ng_sub.bit_length())
     med_n = sorted(naive_g_bits)[len(naive_g_bits) // 2]
     med_s = sorted(sublat_g_bits)[len(sublat_g_bits) // 2]
     print(f"=== MNT4-298 Sublattice Initial Splitting (Al Aswad-Pierrot / F_{{p^2}}, {len(sublat_g_bits)} targets) ===")
-    print(f"  Example target#0: coord {ex[0]}b -> {ex[1]}b | g-norm {ex[2]}b -> {ex[3]}b")
+    if ex is not None:
+        print(f"  Example target#0: coord {ex[0]}b -> {ex[1]}b | g-norm {ex[2]}b -> {ex[3]}b")
     print(f"  Median g-norm: naive {med_n}b -> sublattice-reduced {med_s}b ({med_n - med_s}b reduction, 100% verified mod p)")
 
 

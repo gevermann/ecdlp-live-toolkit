@@ -21,6 +21,7 @@ on:
       - 'solvers/bwc_gfr/**'
       - 'solvers/cp3_240/**'
       - 'solvers/**/*.h'
+      - 'solvers/**/*.hpp'
       - 'solvers/bn128/**'
       - 'solvers/bn128_cc/**'
       - 'tests/test_cuda_e2e.sh'
@@ -36,6 +37,7 @@ on:
       - 'solvers/bwc_gfr/**'
       - 'solvers/cp3_240/**'
       - 'solvers/**/*.h'
+      - 'solvers/**/*.hpp'
       - 'solvers/bn128/**'
       - 'solvers/bn128_cc/**'
       - 'tests/test_cuda_e2e.sh'
@@ -68,55 +70,57 @@ jobs:
 
       - run: nvcc --version
 
-      - name: '[1/12] solvers/small/pre64.cu'
+      - name: '[1/15] solvers/small/pre64.cu'
         run: nvcc -O3 -std=c++17 -arch=sm_${{ matrix.sm }} solvers/small/pre64.cu -o "$RUNNER_TEMP/pre64" -lpthread
 
-      - name: '[2/12] solvers/pre80/pre80.cu'
+      - name: '[2/15] solvers/pre80/pre80.cu'
         run: nvcc -O3 -std=c++17 -arch=sm_${{ matrix.sm }} -I solvers/pre80 solvers/pre80/pre80.cu -o "$RUNNER_TEMP/pre80" -lpthread
 
-      - name: '[3/12] solvers/pre96/pre96.cu'
+      - name: '[3/15] solvers/pre96/pre96.cu'
         run: nvcc -O3 -std=c++17 -arch=sm_${{ matrix.sm }} -I solvers/pre96 solvers/pre96/pre96.cu -o "$RUNNER_TEMP/pre96" -lpthread
 
-      - name: '[4/12] solvers/bn96/src/rho109.cu (-DW109_R96)'
+      - name: '[4/15] solvers/bn96/src/rho109.cu (-DW109_R96)'
         run: |
           nvcc -O3 -std=c++17 -arch=sm_${{ matrix.sm }} -DW109_R96 -I solvers/bn96/src \
                solvers/bn96/src/rho109.cu -o "$RUNNER_TEMP/rho96" -lpthread
 
-      - name: '[5/12] solvers/eccp109/src/rho109.cu (-DW109_R116) + mkfilter109'
+      - name: '[5/15] solvers/eccp109/src/rho109.cu (-DW109_R116) + mkfilter109'
         run: |
           nvcc -O3 -std=c++17 -arch=sm_${{ matrix.sm }} -DW109_R116 -I solvers/eccp109/src \
                solvers/eccp109/src/rho109.cu -o "$RUNNER_TEMP/rho109" -lpthread
           cc -O3 -std=gnu11 -DW109_R116 -pthread -o "$RUNNER_TEMP/mkfilter109" \
              solvers/eccp109/src/mkfilter109.c -lm
 
-      - name: '[6/12] solvers/mnt6_124 (USE_CUDA=1 SM=${{ matrix.sm }})'
+      - name: '[6/15] solvers/mnt6_124 (USE_CUDA=1 SM=${{ matrix.sm }})'
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq libgmp-dev
           export CUDA_HOME="${CUDA_HOME:-${CUDA_PATH:-$(dirname "$(dirname "$(command -v nvcc)")")}}"
           make -C solvers/mnt6_124 USE_CUDA=1 SM=${{ matrix.sm }}
 
-      - name: '[7/12] solvers/cp3_240/las_gpu.cu (SM=${{ matrix.sm }})'
+      - name: '[7/15] solvers/cp3_240/las_gpu.cu (SM=${{ matrix.sm }})'
         run: make -C solvers/cp3_240 las_gpu SM=${{ matrix.sm }}
 
-      - name: '[8/12] solvers/bn128 + solvers/bn128_cc (SM=${{ matrix.sm }})'
+      - name: '[8/15] solvers/bn128 + solvers/bn128_cc (SM=${{ matrix.sm }})'
         run: |
           make -C solvers/bn128 gpu gpu_e2e multi_gpu solinas SM=${{ matrix.sm }}
           make -C solvers/bn128_cc gpu SM=${{ matrix.sm }}
 
-      - name: '[9/12] solvers/mnt6_159 (sieve6d_sq_159 + sieve6d_bucket_159 + sieve6d_h32_159 + cofac128_159, SM=${{ matrix.sm }})'
+      - name: '[9/15] solvers/mnt6_159 (sieve6d_sq_159 + sieve6d_bucket_159 + sieve6d_h32_159 + cofac128_159, SM=${{ matrix.sm }})'
         run: make -C solvers/mnt6_159 gpu SM=${{ matrix.sm }}
 
-      - name: '[10/12] solvers/bwc_gfr/bwc_phi6_192.cu (SM=${{ matrix.sm }})'
+      - name: '[10/15] solvers/bwc_gfr/bwc_phi6_192.cu (SM=${{ matrix.sm }})'
         run: make -C solvers/bwc_gfr bwc_phi6_192 SM=${{ matrix.sm }}
 
-      - name: '[11/12] solvers/bwc_gfr/bwc_phi6_slab_192.cu (SM=${{ matrix.sm }})'
+      - name: '[11/15] solvers/bwc_gfr/bwc_phi6_slab_192.cu (SM=${{ matrix.sm }})'
         run: make -C solvers/bwc_gfr bwc_phi6_slab_192 SM=${{ matrix.sm }}
 
       - name: '[12/15] solvers/bwc_gfr/bwc_u384.cu (SM=${{ matrix.sm }})'
         run: make -C solvers/bwc_gfr bwc_u384 SM=${{ matrix.sm }}
 
-      - name: '[13/15] solvers/prime_mid/curve125_ws.cu (SM=${{ matrix.sm }})'
-        run: nvcc -O3 -std=c++20 -arch=sm_${{ matrix.sm }} solvers/prime_mid/curve125_ws.cu -o "$RUNNER_TEMP/curve125_ws" -lpthread
+      - name: '[13/15] solvers/prime_mid/curve125_ws.cu (SM=${{ matrix.sm }}, default + C125_V8/GUARD=0)'
+        run: |
+          nvcc -O3 -std=c++20 -arch=sm_${{ matrix.sm }} solvers/prime_mid/curve125_ws.cu -o "$RUNNER_TEMP/curve125_ws" -lpthread
+          nvcc -O3 -std=c++20 -arch=sm_${{ matrix.sm }} -DC125_V8=1 -DC125_GUARD=0 solvers/prime_mid/curve125_ws.cu -o "$RUNNER_TEMP/curve125_ws_v8" -lpthread
 
       - name: '[14/15] solvers/mnt4_126 (USE_CUDA=1 SM=${{ matrix.sm }})'
         run: |

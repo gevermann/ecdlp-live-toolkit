@@ -13,7 +13,7 @@ CXXFLAGS ?= -O3 $(ARCH_FLAGS) -std=c++20 -Wall -Wextra -Werror
 
 all: prime_mid_host curve125_replay
 
-prime_mid_host: prime_mid_host.cpp prime_mid.hpp
+prime_mid_host: prime_mid_host.cpp prime_mid.hpp fp64_modmul.hpp
 	$(CXX) $(CXXFLAGS) prime_mid_host.cpp -o prime_mid_host
 
 curve125_replay: curve125_replay.cpp curve125_dp.hpp

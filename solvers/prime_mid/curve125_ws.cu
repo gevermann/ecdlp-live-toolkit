@@ -46,10 +46,14 @@ static constexpr uint32_t P0 = 0xfffffff7u;
 static constexpr uint32_t P1 = 0xffffffffu;
 static constexpr uint32_t P2 = 0xffffffffu;
 static constexpr uint32_t P3 = 0x1fffffffu;
+[[maybe_unused]] static constexpr uint64_t P_LO64 = 0xfffffffffffffff7ULL;
+[[maybe_unused]] static constexpr uint64_t P_HI64 = 0x1fffffffffffffffULL;
 
 // Opt-in tuning knobs (defaults keep strict parity & baseline uint4 layout):
-//   -DC125_GUARD=0 : error-accepting hot loop (ePrint 2009/389, skips dx_zero check in walker warps)
-//   -DC125_V8=1    : L1::no_allocate + L2::evict_last streaming global hints for sm_120
+//   -DC125_GUARD=0 : production-only error-accepting hot loop (ePrint 2009/389; skips dx_zero branch bump,
+//                    still substitutes dx=1 so batch inversion is uncorrupted; incompatible with selftest/dptest
+//                    if a seeded table entry has (hrx[k].x & 255) == k)
+//   -DC125_V8=1    : L1::no_allocate + createpolicy L2::evict_last streaming global hints for sm_80/sm_89/sm_120
 #ifndef C125_GUARD
 #define C125_GUARD 1
 #endif
@@ -60,13 +64,17 @@ static constexpr uint32_t P3 = 0x1fffffffu;
 #if defined(__CUDA_ARCH__) && C125_V8
 __device__ __forceinline__ uint4 c125_load_u4(const uint4* ptr) {
     uint4 r;
-    asm volatile("ld.global.L1::no_allocate.L2::evict_last.v4.u32 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(ptr));
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+    asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(ptr), "l"(policy));
     return r;
 }
 __device__ __forceinline__ void c125_store_u4(uint4* ptr, uint4 v) {
-    asm volatile("st.global.L1::no_allocate.L2::evict_last.v4.u32 [%0], {%1,%2,%3,%4};"
-                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+    asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(policy));
 }
 #else
 __device__ __forceinline__ uint4 c125_load_u4(const uint4* ptr) { return *ptr; }
@@ -857,7 +865,6 @@ void k_curve125_ws(
     }
 
     // Note: DP emissions already incremented dp_hits atomically in the hot loop (zero double-count).
-    (void)local_dps;
 }
 
 // Separate zero-hot-path-overhead cycle-escape kernel (invoked between even-step batches).

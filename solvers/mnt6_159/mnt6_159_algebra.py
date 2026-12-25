@@ -1231,23 +1231,21 @@ def _lll_int_159(basis):
 
 
 def init_split_bench(trials=12, seed=159):
-    """Compare naive F_{p^6} lift vs Al Aswad-Pierrot (2023) / Zhu et al. (2025)
-    multi-subfield (F_{p^3} sublattice) initial splitting for MNT6-159 (K_{3,7}).
-
-    For target z = u + v*Z in F_{p^6} = F_{p^3}[Z]/(Z^2 - xi), scaling by v^{-1} gives
-    w = u * v^{-1} in F_{p^3} = F_p[t]/(t^3 - ...). LLL-reducing the 6D lattice of
-    (a(t), b(t)) in O_{K_3}^2 with a(t) - b(t)*w(t) == 0 (mod p) (det = p^3) drops
-    coefficients from ~159b to ~80b (~sqrt(p)), verified exact mod p.
+    """Benchmark Al Aswad-Pierrot (2023) / Zhu et al. (2025) F_{p^3}-sublattice reduction
+    for MNT6-159 (K_{3,7}, Mp2d14): given a random ratio w = u * v^{-1} in F_{p^3} =
+    F_p[t]/(t^3 + t^2 - 2t - 1), LLL-reduce the 6D lattice of (a(t), b(t)) in O_{K_3}^2
+    with a(t) - b(t)*w(t) == 0 (mod p) (det = p^3), dropping coeffs from ~158b to ~79b
+    (~sqrt(p)) and reporting actual Mp2d14 g-side norm reduction via eval_norms_d14.
     """
     rng = random.Random(seed)
     naive_bits, sublat_bits = [], []
+    naive_g_bits, sublat_g_bits = [], []
     # Representation in F_p[w]/(w^3 + w^2 - 2w - 1): w^3 = 1 + 2w - w^2
     def f3_mul(x, y):
         c = [0] * 5
         for i in range(3):
             for j in range(3):
                 c[i + j] = (c[i + j] + x[i] * y[j]) % P
-        # Reduce degree 4 and 3 using w^3 = 1 + 2w - w^2
         for deg in (4, 3):
             coef = c[deg]
             if coef:
@@ -1257,12 +1255,11 @@ def init_split_bench(trials=12, seed=159):
                 c[sh + 2] = (c[sh + 2] - coef) % P
         return (c[0] % P, c[1] % P, c[2] % P)
 
-    def f3_add(x, y):
-        return ((x[0] + y[0]) % P, (x[1] + y[1]) % P, (x[2] + y[2]) % P)
-
     for _ in range(trials):
         w = (rng.randrange(1, P), rng.randrange(1, P), rng.randrange(1, P))
-        naive_bits.append(max(x.bit_length() for x in w))
+        w_ctr = tuple(x - P if x > P // 2 else x for x in w)
+        naive_bits.append(max(abs(x).bit_length() for x in w_ctr))
+        naive_g_bits.append(eval_norms_d14(w_ctr, (1, 0, 0))[0].bit_length())
         w1 = f3_mul((0, 1, 0), w)
         w2 = f3_mul((0, 0, 1), w)
         lat = [
@@ -1274,15 +1271,19 @@ def init_split_bench(trials=12, seed=159):
             [w2[0], w2[1], w2[2], 0, 0, 1],
         ]
         red = _lll_int_159(lat)
-        vec = next((v for v in red if (v[3] or v[4] or v[5])), red[0])
+        vec = next((v for v in red if any(x % P for x in v[3:])), red[0])
         a_el = (vec[0] % P, vec[1] % P, vec[2] % P)
         b_el = (vec[3] % P, vec[4] % P, vec[5] % P)
         assert a_el == f3_mul(b_el, w), "sublattice lift congruence failed mod p"
         sublat_bits.append(max(abs(x).bit_length() for x in vec))
+        sublat_g_bits.append(eval_norms_d14((vec[0], vec[1], vec[2]), (vec[3], vec[4], vec[5]))[0].bit_length())
     med_n = sorted(naive_bits)[len(naive_bits) // 2]
     med_s = sorted(sublat_bits)[len(sublat_bits) // 2]
+    med_gn = sorted(naive_g_bits)[len(naive_g_bits) // 2]
+    med_gs = sorted(sublat_g_bits)[len(sublat_g_bits) // 2]
     print(f"=== MNT6-159 Multi-Subfield (F_{{p^3}}) Sublattice Initial Splitting ({len(sublat_bits)} targets) ===")
-    print(f"  Median coeff: naive {med_n}b -> sublattice-reduced {med_s}b ({med_n - med_s}b cut, ~sqrt(p), 100% verified mod p)")
+    print(f"  Median coeff: naive {med_n}b -> sublattice-reduced {med_s}b ({med_n - med_s}b cut, ~sqrt(p))")
+    print(f"  Median Mp2d14 g-norm: naive {med_gn}b -> sublattice-reduced {med_gs}b ({med_gn - med_gs}b cut, 100% verified mod p)")
 
 
 if __name__ == "__main__":

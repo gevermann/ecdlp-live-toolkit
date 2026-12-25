@@ -82,7 +82,10 @@ inline void from_fp64_limbs(const FeFP64& x, uint64_t& w0, uint64_t& w1, uint64_
 }
 
 // Exact CIOS Montgomery multiply a * b * 2^(-132) mod p using IEEE-754 FP64 FMAs.
-// Every intermediate accumulator fits strictly below 2^52 (exact integer arithmetic).
+// Preconditions:
+//   - p is odd and strictly < 2^132 (bits >= 132 are ignored by make_fp64_mont_ctx)
+//   - a, b are canonical in [0, p) (so (a*b + Q*p)/2^132 < 2p and one final sub suffices)
+// Every intermediate accumulator fits strictly below 2^46 << 2^53 (exact integer arithmetic).
 inline FeFP64 fp64_mont_mul(const FeFP64& a, const FeFP64& b, const MontFP64Ctx& ctx) {
     double t[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     for (int i = 0; i < 6; ++i) {

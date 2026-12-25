@@ -289,9 +289,9 @@ int main() {
         Fe192 r132_sq = reduce_384(sq6, c.p);
         FeFP64 r2_fp = to_fp64_limbs(r132_sq.v[0], r132_sq.v[1], r132_sq.v[2]);
         FeFP64 one_fp = to_fp64_limbs(1ULL, 0ULL, 0ULL);
-        for (int i = 0; i < 10000; ++i) {
-            Fe192 a = rand_fe(rng, c.p);
-            Fe192 b = rand_fe(rng, c.p);
+        for (int i = 0; i < 10002; ++i) {
+            Fe192 a = (i == 10000) ? fe_zero() : (i == 10001) ? fe_sub(c.p, fe_one(), c.p) : rand_fe(rng, c.p);
+            Fe192 b = (i == 10000) ? rand_fe(rng, c.p) : (i == 10001) ? fe_sub(c.p, fe_one(), c.p) : rand_fe(rng, c.p);
             uint64_t prod6[6];
             mul3x3(a, b, prod6);
             Fe192 exp_p = reduce_384(prod6, c.p);
@@ -306,7 +306,7 @@ int main() {
                 return 1;
             }
         }
-        printf("[PASS] %-10s fp64_6x22b exact-mantissa CIOS: 10000/10000 bit-exact\n", c.name);
+        printf("[PASS] %-10s fp64_6x22b exact-mantissa CIOS: 10002/10002 bit-exact (incl. 0, p-1)\n", c.name);
     }
     return 0;
 }
