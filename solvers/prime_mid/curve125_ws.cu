@@ -46,9 +46,43 @@ static constexpr uint32_t P0 = 0xfffffff7u;
 static constexpr uint32_t P1 = 0xffffffffu;
 static constexpr uint32_t P2 = 0xffffffffu;
 static constexpr uint32_t P3 = 0x1fffffffu;
-static constexpr uint64_t P_LO64 = 0xfffffffffffffff7ULL;
-static constexpr uint64_t P_HI64 = 0x1fffffffffffffffULL;
-static constexpr uint32_t CRANDALL_128 = 72u; // 2^128 mod (2^125 - 9) = 8 * 9 = 72
+[[maybe_unused]] static constexpr uint64_t P_LO64 = 0xfffffffffffffff7ULL;
+[[maybe_unused]] static constexpr uint64_t P_HI64 = 0x1fffffffffffffffULL;
+
+// Opt-in tuning knobs (defaults keep strict parity & baseline uint4 layout):
+//   -DC125_GUARD=0 : production-only error-accepting hot loop (ePrint 2009/389; skips dx_zero branch bump,
+//                    still substitutes dx=1 so batch inversion is uncorrupted; incompatible with selftest/dptest
+//                    if a seeded table entry has (hrx[k].x & 255) == k)
+//   -DC125_V8=1    : L1::no_allocate + createpolicy L2::evict_last streaming global hints for sm_80/sm_89/sm_120
+#ifndef C125_GUARD
+#define C125_GUARD 1
+#endif
+#ifndef C125_V8
+#define C125_V8 0
+#endif
+
+#if defined(__CUDA_ARCH__) && C125_V8
+__device__ __forceinline__ uint4 c125_load_u4(const uint4* ptr) {
+    uint4 r;
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+    asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(ptr), "l"(policy)
+                 : "memory");
+    return r;
+}
+__device__ __forceinline__ void c125_store_u4(uint4* ptr, uint4 v) {
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+    asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "l"(policy)
+                 : "memory");
+}
+#else
+__device__ __forceinline__ uint4 c125_load_u4(const uint4* ptr) { return *ptr; }
+__device__ __forceinline__ void c125_store_u4(uint4* ptr, uint4 v) { *ptr = v; }
+#endif
 
 static constexpr uint32_t WS_W_WALK = 15u;
 static constexpr uint32_t WS_N_GRP  = 5u;
@@ -652,7 +686,6 @@ void k_curve125_ws(
 
     const fe125 one = {{1u, 0u, 0u, 0u}};
     fe125 pp0 = one, pp1 = one;
-    unsigned long long local_dps = 0ULL;
 
     auto pref_at = [&](uint32_t bank, uint32_t slot) -> uint4& {
         return sh_pref[((bank * SH_PREF + slot) * WS_W_WALK + wid) * 32u + lane];
@@ -737,8 +770,8 @@ void k_curve125_ws(
             #pragma unroll
             for (int i = int(B_BANK) - 1; i >= 0; --i) {
                 const uint32_t idx = b_off + uint32_t(i) * n_walk_threads + wtid;
-                fe125 x = u4_to_fe(wx_buf[idx]);
-                fe125 y = u4_to_fe(wy_buf[idx]);
+                fe125 x = u4_to_fe(c125_load_u4(&wx_buf[idx]));
+                fe125 y = u4_to_fe(c125_load_u4(&wy_buf[idx]));
                 uint32_t j = branch_buf[idx];
                 fe125 sx = u4_to_fe(sh_rx[j]);
                 fe125 sy = u4_to_fe(sh_ry[j]);
@@ -750,6 +783,7 @@ void k_curve125_ws(
                 inv = fmul125(inv, dx);
 
                 fe125 x3, y3;
+#if C125_GUARD
                 if (__builtin_expect(dx_zero, 0)) {
                     // Never call __noinline__ finv125() inside walker warps (preserves WarpSpec
                     // register/ABI isolation and avoids 2-torsion y==0 doubling). Bump branch j.
@@ -763,13 +797,16 @@ void k_curve125_ws(
                     }
                     continue;
                 }
+#endif
                 fe125 dy = fsub125(sy, y);
                 fe125 lam = fmul125(dy, inv_dx);
                 x3 = fsub125(fsub125(fsqr125(lam), x), sx);
                 y3 = fsub125(fmul125(lam, fsub125(x, x3)), y);
-                if (y3.v[0] & 1u) y3 = fneg125(y3);
+                // Wiener-Zuccherato / BLS 2011/003 App. A: only negate-induced nj==j forms a 2-cycle!
+                const bool neg = (y3.v[0] & 1u) != 0u;
+                if (neg) y3 = fneg125(y3);
                 uint32_t nj = x3.v[0] & (TAB_SZ - 1u);
-                if (__builtin_expect(nj == j, 0)) {
+                if (__builtin_expect(neg && nj == j, 0)) {
                     uint32_t alt_j = (j + 1u) & (TAB_SZ - 1u);
                     branch_buf[idx] = uint8_t(alt_j);
                     if (need_fwd) {
@@ -796,8 +833,8 @@ void k_curve125_ws(
                     }
                 }
 
-                wx_buf[idx] = fe_to_u4(x3);
-                wy_buf[idx] = fe_to_u4(y3);
+                c125_store_u4(&wx_buf[idx], fe_to_u4(x3));
+                c125_store_u4(&wy_buf[idx], fe_to_u4(y3));
                 branch_buf[idx] = uint8_t(nj);
 
                 // Fuse forward prefix accumulation directly on the new (x3, nj) in registers!
@@ -831,7 +868,6 @@ void k_curve125_ws(
     }
 
     // Note: DP emissions already incremented dp_hits atomically in the hot loop (zero double-count).
-    (void)local_dps;
 }
 
 // Separate zero-hot-path-overhead cycle-escape kernel (invoked between even-step batches).
@@ -1402,9 +1438,10 @@ int main(int argc, char** argv) {
                             continue;
                         }
                         h_ec_add(px, py, mx, my, nx, ny);
-                        if (ny.v[0] & 1u) ny = fneg125(ny);
+                        const bool neg = (ny.v[0] & 1u) != 0u;
+                        if (neg) ny = fneg125(ny);
                         uint32_t nj = nx.v[0] & (TAB_SZ - 1u);
-                        if (nj == bj) { bj = (bj + 1u) & (TAB_SZ - 1u); continue; }
+                        if (neg && nj == bj) { bj = (bj + 1u) & (TAB_SZ - 1u); continue; }
                         px = nx; py = ny;
                         bj = nj;
                     }

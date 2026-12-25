@@ -18,7 +18,7 @@
 namespace c125_dp {
 
 static constexpr uint32_t C125_MAGIC   = 0x35323143u; // "C125"
-static constexpr uint32_t C125_VERSION = 2u;          // v2: random c_j*G table + nj!=j look-ahead
+static constexpr uint32_t C125_VERSION = 3u;          // v3: random c_j*G table + neg&&nj==j 2-cycle rejection
 static constexpr uint32_t C125_TAB_SZ  = 256u;
 
 static constexpr uint32_t FLAG_ESCAPED = 1u << 0; // walk hit & escaped >= 1 cycle

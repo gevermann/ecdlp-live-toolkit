@@ -641,6 +641,103 @@ def cmd_bench_lll(args: argparse.Namespace) -> int:
     return 0
 
 
+def find_random_vector_descent(
+    z: Tuple[int, int],
+    g: Tuple[int, int],
+    dh: int = 3,
+    max_tries: int = 16,
+    rand_vecs: int = 24,
+    seed: int = 0,
+    m: Tuple[int, int] | None = None,
+) -> Dict[str, object]:
+    """Robinson (2024, arXiv:2306.10593) "descent using random vectors" fallback for ss-384.
+
+    Instead of only taking the single shortest LLL basis vector b_0, samples short random
+    integer combinations sum_i c_i * b_i (c_i in {-2,-1,0,1,2}) from the LLL-reduced
+    (dh+1)-dim lattice and picks the candidate minimizing |Res(c, h)| (verified exact mod p).
+    """
+    if dh < 3 or (dh % 2) == 0:
+        raise ValueError("dh must be an odd integer >= 3")
+    if max_tries <= 0:
+        raise ValueError("max_tries must be > 0")
+    if m is None:
+        m = find_common_root_m()
+    s2 = (-m[1] * m[1]) % SS384_P
+    c_poly = [SS384_C0, 0, SS384_C2, 0, SS384_C4]
+    rng = random.Random(seed)
+    rng_comb = random.Random(seed ^ 0x517cc1b727220a95)
+    dim = dh + 1
+    half_d = (dh + 1) // 2
+    s2_pows = [pow(s2, k, SS384_P) for k in range(half_d)]
+    best: Dict[str, object] | None = None
+    for idx in range(max_tries):
+        k_exp = 0 if idx == 0 else rng.randrange(1, SS384_N)
+        zk = z if k_exp == 0 else fp2_mul(z, fp2_pow(g, k_exp))
+        u0, v0 = fp2_to_m_basis(zk, m)
+        if v0 == 0:
+            continue
+        w = (u0 * pow(v0, -1, SS384_P)) % SS384_P
+        lat = [[SS384_P] + [0] * (dim - 1)]
+        for j in range(1, dim):
+            row = [0] * dim
+            pw = s2_pows[j >> 1]
+            if j & 1:
+                row[0] = (pw * w) % SS384_P
+            else:
+                row[0] = (-pw) % SS384_P
+            row[j] = 1
+            lat.append(row)
+        red = int_lll_nd(lat)
+        cands = list(red)
+        for _ in range(rand_vecs):
+            comb = [0] * dim
+            for r_i, basis_v in enumerate(red):
+                coeff = rng_comb.randint(-2, 2) if r_i < 2 else rng_comb.randint(-1, 1)
+                if coeff:
+                    for t_i in range(dim):
+                        comb[t_i] += coeff * basis_v[t_i]
+            if any(comb):
+                cands.append(comb)
+        for h_vec in cands:
+            val_o = sum(h_vec[2 * j + 1] * s2_pows[j] for j in range(half_d)) % SS384_P
+            if val_o == 0:
+                continue  # multiple of c(x) or Y(x), unrelated to target z
+            if dh == 3 and h_vec[3] != 0:
+                res = fast_res_even4_deg3(SS384_C0, SS384_C2, SS384_C4, h_vec[0], h_vec[1], h_vec[2], h_vec[3])
+            else:
+                res = sylvester_resultant(c_poly, h_vec)
+            res_abs = abs(res)
+            if res_abs == 0:
+                continue
+            rb = res_abs.bit_length()
+            if best is None or rb < int(best["res_bits"]):
+                best = {
+                    "k": k_exp,
+                    "h": list(h_vec),
+                    "res_bits": rb,
+                    "max_coeff_bits": max(abs(x).bit_length() for x in h_vec),
+                    "is_basis_0": (h_vec == red[0]),
+                }
+    if best is None:
+        raise RuntimeError("find_random_vector_descent failed to find non-zero resultant")
+    return best
+
+
+def cmd_rand_desc(args: argparse.Namespace) -> int:
+    m = find_common_root_m()
+    g = fp2_pow((2, 1), 4 * (SS384_P - 1))
+    rng = random.Random(args.seed)
+    for idx in range(args.targets):
+        z = fp2_pow(g, rng.randrange(2, SS384_N))
+        base = find_side1_lll_split(z, g, dh=3, max_tries=args.tries, seed=idx, m=m)
+        rv = find_random_vector_descent(z, g, dh=3, max_tries=args.tries, rand_vecs=args.rand_vecs, seed=idx, m=m)
+        print(
+            f"target#{idx}: LLL-b0 res={base['res_bits']}b | "
+            f"rand-vec res={rv['res_bits']}b (basis0={rv['is_basis_0']}, delta={rv['res_bits']-base['res_bits']:+d}b)"
+        )
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -681,6 +778,12 @@ def main() -> int:
     p_bl.add_argument("--dhs", default="3,5,7,9")
     p_bl.add_argument("--seed", type=int, default=42)
 
+    p_rv = sub.add_parser("rand-desc")
+    p_rv.add_argument("--targets", type=int, default=4)
+    p_rv.add_argument("--tries", type=int, default=8)
+    p_rv.add_argument("--rand-vecs", type=int, default=24)
+    p_rv.add_argument("--seed", type=int, default=42)
+
     args = ap.parse_args()
     if args.cmd == "selftest":
         return cmd_selftest()
@@ -692,6 +795,8 @@ def main() -> int:
         return cmd_split(args)
     if args.cmd == "bench-lll":
         return cmd_bench_lll(args)
+    if args.cmd == "rand-desc":
+        return cmd_rand_desc(args)
     return 1
 
 

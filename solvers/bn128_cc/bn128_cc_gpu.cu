@@ -59,7 +59,7 @@ static uint64_t shoup_precomp(uint64_t w, uint64_t q) {
     return static_cast<uint64_t>((static_cast<unsigned __int128>(w) << 64) / q);
 }
 
-static Prime62CC make_prime(uint64_t q, uint64_t w_root_std) {
+[[maybe_unused]] static Prime62CC make_prime(uint64_t q, uint64_t w_root_std) {
     uint64_t inv = 1ULL;
     for (int i = 0; i < 6; ++i) inv *= (2ULL - q * inv);
     const uint64_t one_m = static_cast<uint64_t>((static_cast<unsigned __int128>(1) << 64) % q);
