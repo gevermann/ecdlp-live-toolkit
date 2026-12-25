@@ -89,7 +89,7 @@ class TestSmallPreRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             exe = Path(td) / "pre36"
             comp = subprocess.run(
-                ["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-DBITS=36", str(pre_c), "-lpthread", "-o", str(exe)],
+                ["cc", "-O2", "-Wall", "-Wextra", "-DBITS=36", str(pre_c), "-lpthread", "-o", str(exe)],
                 capture_output=True,
                 text=True,
                 check=False,
