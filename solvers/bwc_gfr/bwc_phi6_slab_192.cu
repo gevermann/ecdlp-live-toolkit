@@ -19,11 +19,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "gfr_field_n.hpp"
+#include "bm_hgcd.hpp"
 
 #define CUDA_CHECK(x) do { \
     cudaError_t _e = (x); \
@@ -216,7 +219,304 @@ static bool verify_all_rows(const U192* d_ref, const U192* d_got, u32 n, const c
     return true;
 }
 
+// Exact Z[omega_6] + dense SM GPU SpMV over U192 mod R (handles arbitrary int32 multiplicity val
+// and omega_6^j = c0 + c1*M with omega_6 = -M mod R, matching merge_mnt6_159.py / collect_mnt6_159.py).
+__global__ void k_phi6_spmv_sm(
+    MontCtx192 f, U192 m_mont, u32 nrows, u32 ncols, u32 nsm,
+    const u32* __restrict__ rp, const u32* __restrict__ cols,
+    const u8* __restrict__ jexp, const int32_t* __restrict__ vals,
+    const U192* __restrict__ sm_mont, const U192* __restrict__ x, U192* __restrict__ y
+) {
+    const u32 r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= nrows) return;
+    static const int8_t C0[6] = {1, 0, -1, -1, 0, 1};
+    static const int8_t C1[6] = {0, -1, -1, 0, 1, 1};
+    U192 a0 = U192::zero(), a1 = U192::zero();
+    for (u32 i = rp[r], e = rp[r + 1]; i < e; ++i) {
+        const u32 c = cols[i];
+        const u32 j = jexp[i];
+        const int32_t v = vals[i];
+        const U192 xv = x[c];
+        const int8_t c0 = C0[j], c1 = C1[j];
+        if (v == 1) {
+            if (c0 == 1) a0 = f.add(a0, xv); else if (c0 == -1) a0 = f.sub(a0, xv);
+            if (c1 == 1) a1 = f.add(a1, xv); else if (c1 == -1) a1 = f.sub(a1, xv);
+        } else if (v == -1) {
+            if (c0 == 1) a0 = f.sub(a0, xv); else if (c0 == -1) a0 = f.add(a0, xv);
+            if (c1 == 1) a1 = f.sub(a1, xv); else if (c1 == -1) a1 = f.add(a1, xv);
+        } else if (v != 0) {
+            const U192 t0 = f.mul(f.from_i64_mont(static_cast<int64_t>(v) * c0), xv);
+            const U192 t1 = f.mul(f.from_i64_mont(static_cast<int64_t>(v) * c1), xv);
+            a0 = f.add(a0, t0);
+            a1 = f.add(a1, t1);
+        }
+    }
+    U192 sum = f.add(a0, f.mul(m_mont, a1));
+    if (nsm > 0u && sm_mont != nullptr) {
+        const size_t base = static_cast<size_t>(r) * nsm;
+        for (u32 s = 0u; s < nsm; ++s) {
+            sum = f.add(sum, f.mul(sm_mont[base + s], x[ncols + s]));
+        }
+    }
+    y[r] = sum;
+}
+
+__global__ void k_dot_partial_192(
+    MontCtx192 f, const U192* __restrict__ u, const U192* __restrict__ v,
+    u32 n, U192* __restrict__ partials
+) {
+    U192 acc = U192::zero();
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+        acc = f.add(acc, f.mul(u[i], v[i]));
+    }
+    __shared__ u64 sw[3][8];
+    for (int off = 16; off > 0; off >>= 1) {
+        U192 o;
+        o.w[0] = __shfl_down_sync(0xffffffffu, acc.w[0], off);
+        o.w[1] = __shfl_down_sync(0xffffffffu, acc.w[1], off);
+        o.w[2] = __shfl_down_sync(0xffffffffu, acc.w[2], off);
+        acc = f.add(acc, o);
+    }
+    if ((threadIdx.x & 31u) == 0u) {
+        const u32 warp = threadIdx.x >> 5;
+        sw[0][warp] = acc.w[0]; sw[1][warp] = acc.w[1]; sw[2][warp] = acc.w[2];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        U192 sum = U192::zero();
+        for (u32 w = 0u; w < 8u; ++w) {
+            U192 t; t.w[0] = sw[0][w]; t.w[1] = sw[1][w]; t.w[2] = sw[2][w];
+            sum = f.add(sum, t);
+        }
+        partials[blockIdx.x] = sum;
+    }
+}
+
+__global__ void k_dot_finalize_192(
+    MontCtx192 f, const U192* __restrict__ partials, u32 nblocks,
+    U192* __restrict__ seq_out, size_t idx
+) {
+    if (threadIdx.x != 0u || blockIdx.x != 0u) return;
+    U192 sum = U192::zero();
+    for (u32 i = 0u; i < nblocks; ++i) sum = f.add(sum, partials[i]);
+    seq_out[idx] = sum;
+}
+
+__global__ void k_axpy_192(MontCtx192 f, U192 coef, const U192* __restrict__ x, u32 n, U192* __restrict__ y) {
+    const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = f.add(y[i], f.mul(coef, x[i]));
+}
+
+static void cpu_phi6_spmv_sm(
+    const MontCtx192& f, const U192& m_mont, const Phi6CsrMatrix& m,
+    const DenseSmMatrix<3>* sm_mont, const U192* x, U192* y
+) {
+    static const int8_t C0[6] = {1, 0, -1, -1, 0, 1};
+    static const int8_t C1[6] = {0, -1, -1, 0, 1, 1};
+    for (u32 r = 0u; r < m.nrows; ++r) {
+        U192 a0 = U192::zero(), a1 = U192::zero();
+        for (u32 i = m.row_ptr[r], e = m.row_ptr[r + 1]; i < e; ++i) {
+            const U192& xv = x[m.cols[i]];
+            const u32 j = m.j_exp[i];
+            const int64_t v = m.vals[i];
+            if (v == 0) continue;
+            const int64_t w0 = v * C0[j], w1 = v * C1[j];
+            if (w0 == 1) a0 = f.add(a0, xv);
+            else if (w0 == -1) a0 = f.sub(a0, xv);
+            else if (w0 != 0) a0 = f.add(a0, f.mul(f.from_i64_mont(w0), xv));
+            if (w1 == 1) a1 = f.add(a1, xv);
+            else if (w1 == -1) a1 = f.sub(a1, xv);
+            else if (w1 != 0) a1 = f.add(a1, f.mul(f.from_i64_mont(w1), xv));
+        }
+        U192 sum = f.add(a0, f.mul(m_mont, a1));
+        if (sm_mont && sm_mont->nsm > 0u) {
+            const size_t base = static_cast<size_t>(r) * sm_mont->nsm;
+            for (u32 s = 0u; s < sm_mont->nsm; ++s) {
+                sum = f.add(sum, f.mul(sm_mont->data[base + s], x[m.ncols + s]));
+            }
+        }
+        y[r] = sum;
+    }
+}
+
+static int cmd_solve_phi6(const std::string& phi6_path, const std::string& sm_path,
+                          const std::string& out_path, u64 seed, bool use_hgcd) {
+    const U192 mnt_r = U192::from_hex("0x248abc9cebcc918727469694bc7f6b835b34c6fd");
+    const U192 mnt_m = U192::from_hex("0xa7861529d98d1433ef32");
+    const MontCtx192 f = MontCtx192::make(mnt_r);
+    const U192 m_mont = f.to_mont(mnt_m);
+
+    const Phi6CsrMatrix m = Phi6CsrMatrix::load_phi6_text(phi6_path);
+    const DenseSmMatrix<3> sm = sm_path.empty() ? DenseSmMatrix<3>{} : DenseSmMatrix<3>::load_sm_text(sm_path);
+    if (!sm_path.empty()) {
+        if (!sm.mod.eq(mnt_r)) {
+            std::fprintf(stderr, "ERROR: SM modulus does not match MNT6-159 R\n");
+            return 1;
+        }
+        if (sm.nrows != m.nrows) {
+            std::fprintf(stderr, "ERROR: SM nrows (%u) != phi6 nrows (%u)\n", sm.nrows, m.nrows);
+            return 1;
+        }
+    }
+    const u32 nsm = sm_path.empty() ? 0u : sm.nsm;
+    if (m.nrows == 0u || static_cast<u64>(m.ncols) + nsm != static_cast<u64>(m.nrows)) {
+        std::fprintf(stderr, "ERROR: solve requires square augmented [Phi6 | SM] (nrows=%u ncols=%u nsm=%u)\n",
+                     m.nrows, m.ncols, nsm);
+        return 1;
+    }
+    const DenseSmMatrix<3> sm_mont = sm_path.empty() ? DenseSmMatrix<3>{} : sm.to_mont_copy(f);
+    const u32 dim = m.nrows;
+    const size_t seq_len = 2u * static_cast<size_t>(dim);
+    const u32 grid = (dim + 255u) / 256u;
+    const u32 dot_blocks = std::min<u32>(256u, grid);
+
+    u32 *d_rp = nullptr, *d_cols = nullptr;
+    u8* d_jexp = nullptr;
+    int32_t* d_vals = nullptr;
+    U192 *d_sm = nullptr, *d_u = nullptr, *d_v = nullptr, *d_cur = nullptr, *d_nxt = nullptr, *d_w = nullptr;
+    U192 *d_part = nullptr, *d_seq = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_rp, m.row_ptr.size() * sizeof(u32)));
+    CUDA_CHECK(cudaMalloc(&d_cols, std::max<size_t>(1u, m.cols.size()) * sizeof(u32)));
+    CUDA_CHECK(cudaMalloc(&d_jexp, std::max<size_t>(1u, m.j_exp.size()) * sizeof(u8)));
+    CUDA_CHECK(cudaMalloc(&d_vals, std::max<size_t>(1u, m.vals.size()) * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemcpy(d_rp, m.row_ptr.data(), m.row_ptr.size() * sizeof(u32), cudaMemcpyHostToDevice));
+    if (!m.cols.empty()) {
+        CUDA_CHECK(cudaMemcpy(d_cols, m.cols.data(), m.cols.size() * sizeof(u32), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_jexp, m.j_exp.data(), m.j_exp.size() * sizeof(u8), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_vals, m.vals.data(), m.vals.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
+    if (nsm > 0u) {
+        CUDA_CHECK(cudaMalloc(&d_sm, sm_mont.data.size() * sizeof(U192)));
+        CUDA_CHECK(cudaMemcpy(d_sm, sm_mont.data.data(), sm_mont.data.size() * sizeof(U192), cudaMemcpyHostToDevice));
+    }
+    CUDA_CHECK(cudaMalloc(&d_u, size_t(dim) * sizeof(U192)));
+    CUDA_CHECK(cudaMalloc(&d_v, size_t(dim) * sizeof(U192)));
+    CUDA_CHECK(cudaMalloc(&d_cur, size_t(dim) * sizeof(U192)));
+    CUDA_CHECK(cudaMalloc(&d_nxt, size_t(dim) * sizeof(U192)));
+    CUDA_CHECK(cudaMalloc(&d_w, size_t(dim) * sizeof(U192)));
+    CUDA_CHECK(cudaMalloc(&d_part, size_t(dot_blocks) * sizeof(U192)));
+    CUDA_CHECK(cudaMalloc(&d_seq, seq_len * sizeof(U192)));
+
+    std::vector<U192> hu(dim), hv(dim), h_seq(seq_len), hw(dim), sol;
+    std::mt19937_64 rng(seed);
+    auto vec_nz = [&](const std::vector<U192>& vec) {
+        for (const auto& e : vec) if (!e.is_zero()) return true;
+        return false;
+    };
+
+    bool found = false;
+    for (int trial = 0; trial < 8 && !found; ++trial) {
+        for (u32 i = 0u; i < dim; ++i) {
+            hu[i] = rand_elem_mont_n(f, rng);
+            hv[i] = rand_elem_mont_n(f, rng);
+        }
+        CUDA_CHECK(cudaMemcpy(d_u, hu.data(), size_t(dim) * sizeof(U192), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_v, hv.data(), size_t(dim) * sizeof(U192), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_cur, d_v, size_t(dim) * sizeof(U192), cudaMemcpyDeviceToDevice));
+        U192 *p_cur = d_cur, *p_nxt = d_nxt;
+        for (size_t k = 0u; k < seq_len; ++k) {
+            k_dot_partial_192<<<dot_blocks, 256u>>>(f, d_u, p_cur, dim, d_part);
+            k_dot_finalize_192<<<1, 1>>>(f, d_part, dot_blocks, d_seq, k);
+            if (k + 1u < seq_len) {
+                k_phi6_spmv_sm<<<grid, 256u>>>(f, m_mont, dim, m.ncols, nsm, d_rp, d_cols, d_jexp, d_vals, d_sm, p_cur, p_nxt);
+                std::swap(p_cur, p_nxt);
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpy(h_seq.data(), d_seq, seq_len * sizeof(U192), cudaMemcpyDeviceToHost));
+        const std::vector<U192> C = use_hgcd ? bm_hgcd_gfr_n(f, h_seq) : berlekamp_massey_gfr_n(f, h_seq);
+        const size_t L = C.size() - 1u;
+        if (L == 0u) continue;
+        size_t d = 0u;
+        while (d <= L && C[L - d].is_zero()) ++d;
+        if (d > L) continue;
+        CUDA_CHECK(cudaMemset(d_w, 0, size_t(dim) * sizeof(U192)));
+        CUDA_CHECK(cudaMemcpy(d_cur, d_v, size_t(dim) * sizeof(U192), cudaMemcpyDeviceToDevice));
+        p_cur = d_cur; p_nxt = d_nxt;
+        for (size_t j = d; j <= L; ++j) {
+            const U192 coef = C[L - j];
+            if (!coef.is_zero()) k_axpy_192<<<grid, 256u>>>(f, coef, p_cur, dim, d_w);
+            if (j < L) {
+                k_phi6_spmv_sm<<<grid, 256u>>>(f, m_mont, dim, m.ncols, nsm, d_rp, d_cols, d_jexp, d_vals, d_sm, p_cur, p_nxt);
+                std::swap(p_cur, p_nxt);
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpy(hw.data(), d_w, size_t(dim) * sizeof(U192), cudaMemcpyDeviceToHost));
+        if (!vec_nz(hw)) continue;
+        U192 *p_w = d_w, *p_tmp = d_nxt;
+        for (size_t step = 0u; step <= d; ++step) {
+            k_phi6_spmv_sm<<<grid, 256u>>>(f, m_mont, dim, m.ncols, nsm, d_rp, d_cols, d_jexp, d_vals, d_sm, p_w, p_tmp);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaMemcpy(hv.data(), p_tmp, size_t(dim) * sizeof(U192), cudaMemcpyDeviceToHost));
+            if (!vec_nz(hv)) {
+                sol.resize(dim);
+                CUDA_CHECK(cudaMemcpy(sol.data(), p_w, size_t(dim) * sizeof(U192), cudaMemcpyDeviceToHost));
+                found = true;
+                break;
+            }
+            std::swap(p_w, p_tmp);
+        }
+    }
+
+    cudaFree(d_rp); cudaFree(d_cols); cudaFree(d_jexp); cudaFree(d_vals);
+    if (d_sm) cudaFree(d_sm);
+    cudaFree(d_u); cudaFree(d_v); cudaFree(d_cur); cudaFree(d_nxt); cudaFree(d_w);
+    cudaFree(d_part); cudaFree(d_seq);
+
+    if (!found || !vec_nz(sol)) {
+        std::fprintf(stderr, "ERROR: Wiedemann failed to find a nontrivial nullspace vector\n");
+        return 1;
+    }
+    std::vector<U192> res(dim);
+    cpu_phi6_spmv_sm(f, m_mont, m, nsm ? &sm_mont : nullptr, sol.data(), res.data());
+    for (u32 r = 0u; r < dim; ++r) {
+        if (!res[r].is_zero()) {
+            std::fprintf(stderr, "ERROR: CPU verification residual nonzero at row %u\n", r);
+            return 1;
+        }
+    }
+    std::printf("[PASS] bwc_phi6_slab_192 solve (%s): dim=%u (%u+%uSM) nnz=%zu (M*x == 0 mod R verified!)\n",
+                use_hgcd ? "hgcd-ntt" : "scalar", dim, m.ncols, nsm, m.nnz());
+    if (!out_path.empty()) {
+        std::ofstream out(out_path);
+        if (!out) { std::fprintf(stderr, "ERROR: cannot write %s\n", out_path.c_str()); return 1; }
+        out << "# mnt6-159 bwc_phi6_slab_192 nullspace vector (dim=" << dim << ")\n";
+        for (const auto& v : sol) out << f.from_mont(v).to_hex() << "\n";
+        out.flush();
+        if (!out.good()) { std::fprintf(stderr, "ERROR: I/O error writing %s\n", out_path.c_str()); return 1; }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::string(argv[1]) == "solve") {
+        try {
+            std::string phi6_p, sm_p, out_p, bm_mode = "hgcd";
+            u64 seed = 0x159ULL;
+            for (int i = 2; i < argc; ++i) {
+                std::string a = argv[i];
+                if (a == "--phi6" && i + 1 < argc) phi6_p = argv[++i];
+                else if (a == "--sm" && i + 1 < argc) sm_p = argv[++i];
+                else if (a == "--out" && i + 1 < argc) out_p = argv[++i];
+                else if (a == "--seed" && i + 1 < argc) seed = std::strtoull(argv[++i], nullptr, 0);
+                else if (a == "--bm" && i + 1 < argc) bm_mode = argv[++i];
+                else {
+                    std::fprintf(stderr, "Usage: %s solve --phi6 <m.phi6> [--sm <m.sm>] [--out <x.txt>] [--seed S] [--bm hgcd|scalar]\n", argv[0]);
+                    return 2;
+                }
+            }
+            if (phi6_p.empty() || (bm_mode != "hgcd" && bm_mode != "scalar")) {
+                std::fprintf(stderr, "Usage: %s solve --phi6 <m.phi6> [--sm <m.sm>] [--out <x.txt>] [--seed S] [--bm hgcd|scalar]\n", argv[0]);
+                return 2;
+            }
+            return cmd_solve_phi6(phi6_p, sm_p, out_p, seed, bm_mode == "hgcd");
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "ERROR: %s\n", ex.what());
+            return 1;
+        }
+    }
     u32 n = 12000000u;
     u32 avg_deg = 40u;
     u32 n_slabs = 6u;

@@ -2,13 +2,10 @@
 """End-to-end production pipeline driver for MNT6-159 SexTNFS (Mp2d14 + H=32 3-tier).
 
 Stages:
-  1. sieve   : invoke sieve6d_h32_159 (CUDA H=32 3-tier u16 emitter + Minkowski special-Q)
+  1. sieve   : invoke sieve6d_h32_159 (CUDA H=32 3-tier real-lg emitter + Minkowski special-Q)
   2. cofac   : invoke cofac_ipc_159 (MNT6C159 binary IPC consumer -> GMP smooth factorizer)
   3. merge   : invoke merge_mnt6_159.py (C_6/Phi_6 folding, purge, Z[omega_6] deg-2 merge, .phi6 + .sm)
-  4. la      : bwc_phi6_slab_192 (benchmark CLI: --n N --deg D --slabs 6; .phi6/.sm loader WIP)
-
-Stages 1-3 execute a single-slice, single-special-Q candidate-proof flow; stage 4 prints the
-exact bwc_phi6_slab_192 benchmark command until file-backed .phi6/.sm loading is added.
+  4. la      : invoke bwc_phi6_slab_192 solve --phi6 <m.phi6> --sm <m.sm> --out <x.txt> --bm hgcd
 """
 import argparse
 import os
@@ -49,12 +46,13 @@ def build_stage_cmds(args):
         sieve_cmd.extend(["--q-ell", str(args.q_ell)])
     sieve_cmd.extend(["--x5-lo", str(args.x5_lo), "--emit-lg", str(args.emit_lg),
                       "--emit-tg", str(args.emit_tg), "--max-cands", str(args.max_cands)])
+    x_out = os.path.join(work, f"mnt6_159_{args.poly}.x")
     return [
         ("sieve", sieve_cmd),
         ("cofac", [cofac_bin, "run", "--in", cands_out, "--out", rels_out, "--lpb-g", "34", "--lpb-f", "33"]),
         ("merge", [sys.executable, merge_py, "build", rels_out,
                    "--poly", args.poly, "--phi6-out", phi6_out, "--sm-out", sm_out, "--col-map-out", cm_out]),
-        ("la_bench", [bwc_bin, "--n", "12000000", "--deg", "40", "--slabs", "6"]),
+        ("la", [bwc_bin, "solve", "--phi6", phi6_out, "--sm", sm_out, "--out", x_out, "--bm", "hgcd"]),
     ]
 
 
@@ -149,9 +147,6 @@ def main():
     for name, cmd in cmds:
         print(f"[{name}] {' '.join(cmd)}")
         if args.dry_run:
-            continue
-        if name == "la_bench":
-            print("[la_bench] skipped automatically (bwc_phi6_slab_192 has benchmark CLI only; pass --n/--deg/--slabs explicitly).")
             continue
         subprocess.run(cmd, check=True)
 

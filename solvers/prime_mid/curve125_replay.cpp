@@ -316,17 +316,64 @@ static int cmd_selftest() {
     return 0;
 }
 
-static int cmd_verify(const std::string& path) {
+// Bit-exact replay using explicit GPU escape-boundary log (extra P -> 2P doubling after step == batch_step).
+static bool replay_walk_with_escapes(uint64_t seed, const Pt& Q, const std::vector<StepEntry>& tab,
+                                     uint32_t target_step, const std::vector<uint32_t>& esc_steps,
+                                     u128& a_out, u128& b_out, Pt& P_out) {
+    u128 a, b;
+    Pt cur;
+    derive_start(seed, Q, a, b, cur);
+    size_t ei = 0u;
+    for (uint32_t s = 1u; s <= target_step; ++s) {
+        uint32_t j = uint32_t(cur.x) & (c125_dp::C125_TAB_SZ - 1u);
+        cur = ec_add(cur, tab[j].pt);
+        a = add_mod(a, tab[j].sa, N_ORD);
+        if (cur.inf) return false;
+        if (uint64_t(cur.y) & 1ULL) {
+            cur.y = neg_mod(cur.y, P);
+            a = neg_mod(a, N_ORD);
+            b = neg_mod(b, N_ORD);
+        }
+        // Apply any logged extra post-batch escape doubling(s) occurring AFTER step s.
+        while (ei < esc_steps.size() && esc_steps[ei] == s) {
+            cur = ec_add(cur, cur);
+            a = add_mod(a, a, N_ORD);
+            b = add_mod(b, b, N_ORD);
+            if (cur.inf) return false;
+            if (uint64_t(cur.y) & 1ULL) {
+                cur.y = neg_mod(cur.y, P);
+                a = neg_mod(a, N_ORD);
+                b = neg_mod(b, N_ORD);
+            }
+            ++ei;
+        }
+    }
+    a_out = a; b_out = b; P_out = cur;
+    return true;
+}
+
+static int cmd_verify(const std::string& path, const std::string& esc_path, size_t spot_n) {
     c125_dp::DpFileHeader hdr{};
     std::vector<c125_dp::DpRec> recs;
     c125_dp::read_dp_file(path, hdr, recs);
+    std::unordered_map<uint64_t, std::vector<uint32_t>> esc_map;
+    size_t esc_tot = 0u;
+    if (!esc_path.empty()) {
+        std::vector<c125_dp::EscRec> er;
+        c125_dp::read_esc_file(esc_path, er);
+        esc_tot = er.size();
+        for (const auto& e : er) esc_map[e.seed].push_back(e.batch_step);
+        for (auto& kv : esc_map) std::sort(kv.second.begin(), kv.second.end());
+    }
     std::unordered_map<uint64_t, std::vector<size_t>> seen;
     size_t collisions = 0;
     size_t non_canon = 0;
+    size_t off_curve = 0;
     for (size_t i = 0; i < recs.size(); ++i) {
         u128 x = u32x4_to_u128(recs[i].x);
         u128 y = u32x4_to_u128(recs[i].y);
         if (x >= P || y >= P || (uint64_t(y) & 1ULL) != 0ULL) ++non_canon;
+        if (!ec_on_curve({x, y, false})) ++off_curve;
         uint64_t k = uint64_t(recs[i].x[0]) | (uint64_t(recs[i].x[1]) << 32);
         auto& bucket = seen[k];
         for (size_t prev : bucket) {
@@ -337,9 +384,29 @@ static int cmd_verify(const std::string& path) {
         }
         bucket.push_back(i);
     }
-    std::printf("[verify] %s: %zu records, dp_bits=%u, tab_sz=%u, CRC-32 OK, non_canon=%zu, full_x_collisions=%zu\n",
-                path.c_str(), recs.size(), hdr.dp_bits, hdr.tab_sz, non_canon, collisions);
-    return non_canon ? 1 : 0;
+    size_t spot_checked = 0, spot_bad = 0;
+    if (spot_n > 0 && !recs.empty()) {
+        auto tab = build_step_table();
+        const u128 demo_d = (u128(0x0314159265358979ULL) << 64) | 0x3238462643383279ULL;
+        const Pt Q = ec_mul(demo_d, {GX, GY, false});
+        const size_t step = std::max<size_t>(1u, recs.size() / spot_n);
+        for (size_t i = 0; i < recs.size() && spot_checked < spot_n; i += step) {
+            u128 a, b; Pt pr;
+            auto it = esc_map.find(recs[i].seed);
+            const std::vector<uint32_t> empty_v;
+            const auto& es = (it != esc_map.end()) ? it->second : empty_v;
+            if (!replay_walk_with_escapes(recs[i].seed, Q, tab, recs[i].step, es, a, b, pr) ||
+                pr.x != u32x4_to_u128(recs[i].x) || pr.y != u32x4_to_u128(recs[i].y)) {
+                ++spot_bad;
+            }
+            ++spot_checked;
+        }
+    }
+    std::printf("[verify] %s: %zu records, dp_bits=%u, tab_sz=%u, CRC-32 OK, non_canon=%zu, off_curve=%zu, "
+                "full_x_collisions=%zu, esc_recs=%zu, replay_spot=%zu/%zu OK\n",
+                path.c_str(), recs.size(), hdr.dp_bits, hdr.tab_sz, non_canon, off_curve,
+                collisions, esc_tot, spot_checked - spot_bad, spot_checked);
+    return (non_canon || off_curve || spot_bad) ? 1 : 0;
 }
 
 } // namespace
@@ -347,8 +414,18 @@ static int cmd_verify(const std::string& path) {
 int main(int argc, char** argv) {
     try {
         if (argc < 2 || std::string(argv[1]) == "selftest") return cmd_selftest();
-        if (std::string(argv[1]) == "verify" && argc == 3) return cmd_verify(argv[2]);
-        std::fprintf(stderr, "Usage: %s [selftest | verify <file.dpbin>]\n", argv[0]);
+        if (std::string(argv[1]) == "verify" && argc >= 3) {
+            std::string path = argv[2], esc_path;
+            size_t spot = 0u;
+            for (int i = 3; i < argc; ++i) {
+                std::string a = argv[i];
+                if (a == "--esc" && i + 1 < argc) esc_path = argv[++i];
+                else if (a == "--spot" && i + 1 < argc) spot = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
+                else { std::fprintf(stderr, "Unknown verify option: %s\n", a.c_str()); return 2; }
+            }
+            return cmd_verify(path, esc_path, spot);
+        }
+        std::fprintf(stderr, "Usage: %s [selftest | verify <file.dpbin> [--esc <file.esc>] [--spot N]]\n", argv[0]);
         return 2;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ERROR: %s\n", e.what());

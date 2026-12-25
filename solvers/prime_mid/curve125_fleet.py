@@ -126,7 +126,9 @@ def main():
                 continue
             cmd = build_worker_cmd(ws_bin, dp_path, args.dp_bits, args.steps, args.blocks,
                                    args.batches, sb, dev, args.dp_cap, args.qx, args.qy, args.no_escape)
-            vcmd = [str(rep_bin), "verify", str(dp_path)]
+            vcmd = [str(rep_bin), "verify", str(dp_path), "--spot", "32"]
+            if not args.no_escape:
+                vcmd.extend(["--esc", str(dp_path) + ".esc"])
             print(f"[shard {sid:04d} dev {dev}] {' '.join(cmd)}", flush=True)
             subprocess.run(cmd, check=True)
             subprocess.run(vcmd, check=True)

@@ -820,7 +820,11 @@ __global__ void k_curve125_escape(
     uint32_t* __restrict__ esc_flags,
     uint32_t total_walks,
     uint32_t take_snapshot,
-    unsigned long long* __restrict__ esc_count
+    unsigned long long* __restrict__ esc_count,
+    const uint64_t* __restrict__ seed_buf = nullptr,
+    uint32_t batch_step = 0u,
+    c125_dp::EscRec* __restrict__ esc_log_buf = nullptr,
+    uint32_t esc_log_cap = 0u
 ) {
     const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total_walks) return;
@@ -841,7 +845,12 @@ __global__ void k_curve125_escape(
         wy_buf[idx] = fe_to_u4(y3);
         branch_buf[idx] = uint8_t(x3.v[0] & (TAB_SZ - 1u));
         if (esc_flags) esc_flags[idx] |= c125_dp::FLAG_ESCAPED;
-        if (esc_count) atomicAdd(esc_count, 1ULL);
+        if (esc_count) {
+            unsigned long long slot = atomicAdd(esc_count, 1ULL);
+            if (esc_log_buf && seed_buf && slot < static_cast<unsigned long long>(esc_log_cap)) {
+                esc_log_buf[slot] = {seed_buf[idx], batch_step, 0u};
+            }
+        }
     }
     if (take_snapshot) snap_fp_buf[idx] = fp;
 }
@@ -1035,7 +1044,7 @@ int main(int argc, char** argv) {
     };
 
     // Parse `run` options before cudaSetDevice / cudaMalloc so --device is respected cleanly.
-    std::string run_out_path;
+    std::string run_out_path, run_esc_path;
     uint32_t r_dp_bits = 12u, r_steps = 2048u, r_blocks = 170u, r_batches = 1u, r_dp_cap = 65536u;
     uint64_t r_seed_base = 1000000ULL;
     int run_dev = 0;
@@ -1046,6 +1055,7 @@ int main(int argc, char** argv) {
             std::string a = argv[i];
             uint64_t uval = 0ULL;
             if (a == "--out" && i + 1 < argc) run_out_path = argv[++i];
+            else if (a == "--out-esc" && i + 1 < argc) run_esc_path = argv[++i];
             else if (a == "--dp-bits" && i + 1 < argc && parse_u64_strict(argv[i + 1], uval) && uval <= 30u) { r_dp_bits = uint32_t(uval); ++i; }
             else if (a == "--steps" && i + 1 < argc && parse_u64_strict(argv[i + 1], uval) && uval <= 0x7fffffffULL) { r_steps = uint32_t(uval); ++i; }
             else if (a == "--blocks" && i + 1 < argc && parse_u64_strict(argv[i + 1], uval) && uval <= 0x7fffffffULL) { r_blocks = uint32_t(uval); ++i; }
@@ -1175,6 +1185,8 @@ int main(int argc, char** argv) {
         }
         uint4 *dx, *dy; uint8_t* db; uint64_t *dseed, *dsnap; uint32_t* def;
         unsigned long long *ddps, *desc; c125_dp::DpRec* ddp;
+        const uint32_t esc_cap = static_cast<uint32_t>(std::min<size_t>(nw, 1048576u));
+        c125_dp::EscRec* desc_buf = nullptr;
         CUDA_CHECK(cudaMalloc(&dx, nw * sizeof(uint4)));
         CUDA_CHECK(cudaMalloc(&dy, nw * sizeof(uint4)));
         CUDA_CHECK(cudaMalloc(&db, nw));
@@ -1184,6 +1196,7 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMalloc(&ddps, sizeof(unsigned long long)));
         CUDA_CHECK(cudaMalloc(&desc, sizeof(unsigned long long)));
         CUDA_CHECK(cudaMalloc(&ddp, size_t(r_dp_cap) * sizeof(c125_dp::DpRec)));
+        if (!r_no_escape) CUDA_CHECK(cudaMalloc(&desc_buf, size_t(esc_cap) * sizeof(c125_dp::EscRec)));
         CUDA_CHECK(cudaMemset(def, 0, nw * sizeof(uint32_t)));
         CUDA_CHECK(cudaMemset(desc, 0, sizeof(unsigned long long)));
 
@@ -1210,6 +1223,9 @@ int main(int argc, char** argv) {
         uint64_t saved_dps = 0ULL;
         unsigned long long total_hits = 0ULL;
         unsigned long long total_dropped = 0ULL;
+        unsigned long long total_esc = 0ULL;
+        bool esc_overflow = false;
+        std::vector<c125_dp::EscRec> all_escs;
         for (uint32_t bt = 0u; bt < r_batches && io_ok; ++bt) {
             CUDA_CHECK(cudaMemset(ddps, 0, sizeof(unsigned long long)));
             k_curve125_ws<<<r_blocks, WS_THREADS, smem_bytes>>>(
@@ -1232,15 +1248,27 @@ int main(int argc, char** argv) {
                 }
             }
             step_off += (r_steps >> 1);
-            if (!r_no_escape) {
-                // Note: extra post-batch doubling (production requires escape-boundary logging for replay).
-                k_curve125_escape<<<(nw + 255u) / 256u, 256u>>>(dx, dy, db, dsnap, def, uint32_t(nw), (bt & 1u) == 0u ? 1u : 0u, desc);
+            if (!r_no_escape && bt + 1u < r_batches) {
+                CUDA_CHECK(cudaMemset(desc, 0, sizeof(unsigned long long)));
+                k_curve125_escape<<<(nw + 255u) / 256u, 256u>>>(
+                    dx, dy, db, dsnap, def, uint32_t(nw), (bt & 1u) == 0u ? 1u : 0u, desc,
+                    dseed, step_off, desc_buf, esc_cap);
                 CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(cudaDeviceSynchronize());
+                unsigned long long bt_esc = 0ULL;
+                CUDA_CHECK(cudaMemcpy(&bt_esc, desc, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+                total_esc += bt_esc;
+                if (bt_esc > esc_cap) esc_overflow = true;
+                uint32_t ne = static_cast<uint32_t>(std::min<unsigned long long>(bt_esc, esc_cap));
+                if (ne) {
+                    size_t base_e = all_escs.size();
+                    all_escs.resize(base_e + ne);
+                    CUDA_CHECK(cudaMemcpy(all_escs.data() + base_e, desc_buf,
+                                          size_t(ne) * sizeof(c125_dp::EscRec), cudaMemcpyDeviceToHost));
+                }
             }
         }
-        CUDA_CHECK(cudaDeviceSynchronize());
-        unsigned long long got_esc = 0ULL;
-        CUDA_CHECK(cudaMemcpy(&got_esc, desc, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
+        unsigned long long got_esc = total_esc;
         hdr.count = saved_dps;
         if (io_ok) {
             if (::fseeko(fp, 0, SEEK_SET) != 0 || std::fwrite(&hdr, sizeof(hdr), 1, fp) != 1) io_ok = false;
@@ -1248,22 +1276,33 @@ int main(int argc, char** argv) {
         if (std::fclose(fp) != 0) io_ok = false;
         cudaFree(dx); cudaFree(dy); cudaFree(db); cudaFree(dseed); cudaFree(dsnap);
         cudaFree(def); cudaFree(ddps); cudaFree(desc); cudaFree(ddp);
+        if (desc_buf) cudaFree(desc_buf);
         cudaFree(drx); cudaFree(dry);
         if (!io_ok) {
             std::remove(tmp_path.c_str());
             std::fprintf(stderr, "ERROR: I/O failure writing %s\n", tmp_path.c_str());
             return 1;
         }
-        if (total_dropped > 0ULL) {
+        if (total_dropped > 0ULL || esc_overflow) {
             std::remove(tmp_path.c_str());
-            std::fprintf(stderr, "ERROR: DP buffer overflow (hits=%llu > dp_cap=%u, dropped=%llu); increase --dp-cap or reduce --steps/--batches\n",
-                         total_hits, r_dp_cap, total_dropped);
+            std::fprintf(stderr, "ERROR: buffer overflow (dp_dropped=%llu esc_overflow=%d)\n",
+                         total_dropped, esc_overflow ? 1 : 0);
             return 1;
         }
         if (std::rename(tmp_path.c_str(), run_out_path.c_str()) != 0) {
             std::remove(tmp_path.c_str());
             std::fprintf(stderr, "ERROR: rename %s -> %s failed\n", tmp_path.c_str(), run_out_path.c_str());
             return 1;
+        }
+        if (!r_no_escape) {
+            const std::string esc_out = run_esc_path.empty() ? (run_out_path + ".esc") : run_esc_path;
+            const std::string esc_tmp = esc_out + "." + std::to_string(static_cast<unsigned long>(::getpid())) + ".tmp";
+            c125_dp::write_esc_file(esc_tmp, all_escs);
+            if (std::rename(esc_tmp.c_str(), esc_out.c_str()) != 0) {
+                std::remove(esc_tmp.c_str());
+                std::fprintf(stderr, "ERROR: rename %s -> %s failed\n", esc_tmp.c_str(), esc_out.c_str());
+                return 1;
+            }
         }
         std::printf("[run] curve125_ws dev=%d walks=%zu batches=%u steps/batch=%u dp_bits=%u "
                     "hits=%llu saved=%llu dropped=0 esc=%llu -> %s\n",
