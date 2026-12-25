@@ -518,13 +518,34 @@ def interpolate_resultant_poly(h0, h1, f_poly):
     """Interpolate exact degree-6 integer polynomial R(t) = Res(h0(x) + t * h1(x), f_poly(x)).
 
     Returns integer coefficients [c0, c1, ..., c6] (low-to-high) so that
-    v^6 * R(u/v) = Res(v * h0(x) + u * h1(x), f_poly(x)).
+    v^6 * R(u/v) = Res_{d_h, deg_f}(v * h0(x) + u * h1(x), f_poly(x)),
+    accounting for leading-coefficient scaling when f_poly is non-monic and
+    a specialization h0 + t * h1 drops degree below d_h = max(len(h0), len(h1)) - 1.
     """
+    f_trim = list(f_poly)
+    while len(f_trim) > 1 and f_trim[-1] == 0:
+        f_trim.pop()
+    lc_f = f_trim[-1]
+    n_h = max(len(h0), len(h1))
+    d_h = n_h - 1
+    h0_pad = list(h0) + [0] * (n_h - len(h0))
+    h1_pad = list(h1) + [0] * (n_h - len(h1))
     xs = [-3, -2, -1, 0, 1, 2, 3]
     ys = []
     for t in xs:
-        ht = [a + t * b for a, b in zip(h0, h1)]
-        ys.append(poly_resultant(ht, f_poly))
+        ht = [a + t * b for a, b in zip(h0_pad, h1_pad)]
+        while len(ht) > 1 and ht[-1] == 0:
+            ht.pop()
+        if len(ht) == 1 and ht[0] == 0:
+            ys.append(0)
+        else:
+            da_act = len(ht) - 1
+            res = poly_resultant(ht, f_trim)
+            if da_act < d_h:
+                d_f = len(f_trim) - 1
+                sign_lc = -lc_f if (d_f & 1) else lc_f
+                res *= sign_lc ** (d_h - da_act)
+            ys.append(res)
     # Exact Lagrange interpolation over Q (always yields exact integers)
     n = len(xs)
     coeffs = [Fraction(0)] * n
@@ -1339,6 +1360,13 @@ def selftest(poly_path=None):
     assert g_res_bits < 510, f"unexpectedly large Guillevic Res(H, f): {g_res_bits} bits"
     rz = interpolate_resultant_poly(g_lifts[0], g_lifts[1], f)
     assert eval_poly_homog(rz, 5, 3) == poly_resultant([3 * a + 5 * b for a, b in zip(g_lifts[0], g_lifts[1])], f)
+    # Regression test: non-monic f_poly with degree drop at interpolation point t=0 (h0[-1]==0)
+    rz_nm = interpolate_resultant_poly([1, 2, 3, 4, 5, 0], [1, 0, 1, 0, 1, 1], [1, 1, 0, 1, 0, 1, 2])
+    assert eval_poly_homog(rz_nm, 0, 1) == 2 * poly_resultant([1, 2, 3, 4, 5], [1, 1, 0, 1, 0, 1, 2])
+    assert eval_poly_homog(rz_nm, 5, 3) == poly_resultant(
+        [3 * a + 5 * b for a, b in zip([1, 2, 3, 4, 5, 0], [1, 0, 1, 0, 1, 1])],
+        [1, 1, 0, 1, 0, 1, 2],
+    )
     # Verify decompose_side0_poly on a small synthetic polynomial H(x) = 3*(x - 17) (tests content stripping)
     dec = decompose_side0_poly([-51, 3], f, max_prime_bits=62)
     assert dec is not None and len(dec) > 0, "decompose_side0_poly failed on linear test"

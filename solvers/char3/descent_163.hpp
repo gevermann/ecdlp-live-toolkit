@@ -212,6 +212,26 @@ struct Poly6_163 {
         return {q, rem};
     }
 
+    static Poly6_163 mod(const Poly6_163& a, const Poly6_163& m) {
+        CHAR3_REQUIRE(m.deg >= 0 && m.deg < MAX_CAP,
+                      "Poly6_163::mod: division by zero or invalid degree");
+        const auto& F = GF729::instance();
+        Poly6_163 rem = a;
+        int db = m.deg;
+        if (rem.deg < db) return rem;
+        uint16_t inv_lc = (m.c[db] == GF729::ONE) ? GF729::ONE : GF729::inv(m.c[db]);
+        while (rem.deg >= db) {
+            int sh = rem.deg - db;
+            uint16_t co = (inv_lc == GF729::ONE) ? rem.c[rem.deg] : GF729::mul(rem.c[rem.deg], inv_lc);
+            for (int i = 0; i <= db; ++i) {
+                uint16_t bi = m.c[i];
+                if (bi != GF729::ZERO) rem.c[sh + i] = F.sub(rem.c[sh + i], GF729::mul(co, bi));
+            }
+            rem.trim();
+        }
+        return rem;
+    }
+
     static Poly6_163 cube_mod(const Poly6_163& a, const Poly6_163& m) {
         CHAR3_REQUIRE(m.deg >= 0 && m.deg < MAX_CAP, "Poly6_163::cube_mod: invalid modulus degree");
         if (a.deg < 0) return zero();
@@ -406,6 +426,30 @@ public:
             for (uint32_t v : k.c) h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
             return static_cast<size_t>(h);
         }
+    };
+
+    static std::vector<PolyKey>& active_promote_orbits() {
+        thread_local std::vector<PolyKey> active;
+        return active;
+    }
+    static bool is_active_promote_orbit(const PolyKey& k) {
+        for (const auto& ak : active_promote_orbits()) {
+            if (ak == k) return true;
+        }
+        return false;
+    }
+    struct ActiveOrbitGuard {
+        size_t prev_sz;
+        explicit ActiveOrbitGuard(const PolyKey& k) : prev_sz(active_promote_orbits().size()) {
+            active_promote_orbits().push_back(k);
+        }
+        explicit ActiveOrbitGuard(const std::vector<PolyKey>& ks) : prev_sz(active_promote_orbits().size()) {
+            auto& v = active_promote_orbits();
+            v.insert(v.end(), ks.begin(), ks.end());
+        }
+        ~ActiveOrbitGuard() { active_promote_orbits().resize(prev_sz); }
+        ActiveOrbitGuard(const ActiveOrbitGuard&) = delete;
+        ActiveOrbitGuard& operator=(const ActiveOrbitGuard&) = delete;
     };
 
     static constexpr size_t CACHE_SHARDS = 64;
@@ -880,6 +924,8 @@ public:
             return true;
         }
         if (lookup_cache(P, out_log)) return true;
+        const PolyKey p_key = canonical_key(P).first;
+        if (is_active_promote_orbit(p_key)) return false;
         stat_deg2_calls.fetch_add(1, std::memory_order_relaxed);
 
         // 1. Direct projective 2->1 (q = 81)
@@ -891,7 +937,6 @@ public:
 
         // 2. Fallback 1: Frobenius flip h1(Y)^2 * P(X) == Q'(Y)
         //   Q'(Y) = p0*Y^4 + (2*p0)*Y^3 + (p0 + p1*sigma)*Y^2 + (p1*sigma)*Y + 2
-        const PolyKey p_key = canonical_key(P).first;
         uint32_t flip_lin[5];
         std::pair<uint32_t, uint32_t> flip_d2[2];
         int flip_nlin = 0, flip_nd2 = 0;
@@ -976,6 +1021,9 @@ public:
         thread_local std::mt19937_64 rng_p(
             0x1639182736455667ULL ^ (prom_tid.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL));
         Poly12 Pm = P_in.monic();
+        const PolyKey pm_key = canonical_key(Pm).first;
+        if (is_active_promote_orbit(pm_key)) return false;
+        ActiveOrbitGuard orbit_guard(pm_key);
         for (int att = 0; att < max_attempts; ++att) {
             uint32_t r = static_cast<uint32_t>(rng_p() % GF3_12::Q);
             Poly12 P3 = Poly12::mul(Pm, Poly12::linear(GF3_12::neg(r)));
@@ -1030,14 +1078,16 @@ public:
 
             uint32_t yi_modQ[D][D];
             uint32_t hi_modQ[D][D];
-            Poly12 hi_polys[D];
+            SmallPoly12 hi_sm[D];
             for (int i = 0; i < D; ++i) {
                 for (int k = 0; k < D; ++k) yi_modQ[i][k] = GF3_12::ZERO;
                 yi_modQ[i][i] = GF3_12::ONE;
-                hi_polys[i] = Poly12::scalar_mul(h1_pows[M_DEG - i], sigma_pows[i]);
-                Poly12 hm = Poly12::mod(hi_polys[i], Q);
+                Poly12 hi_p = Poly12::scalar_mul(h1_pows[M_DEG - i], sigma_pows[i]);
+                hi_sm[i] = SmallPoly12::from_poly12(hi_p);
+                Poly12 hm = Poly12::mod(hi_p, Q);
                 for (int k = 0; k < D; ++k) hi_modQ[i][k] = (k <= hm.deg()) ? hm.c[k] : GF3_12::ZERO;
             }
+            SmallPoly12 Q_sm = SmallPoly12::from_poly12(Q);
 
             uint32_t eb_arr[3] = {B.e81[0], B.e81[1], B.e81[2]};
             uint32_t eb81_arr[3] = {
@@ -1081,31 +1131,35 @@ public:
                 int nb = Char3_97Descent::nullspace_gf81_fixed<DIM>(B, mat, basis);
                 if (nb < 2) continue;
 
-                Poly12 Gp({g_param, g_param2, GF3_12::ONE});
+                SmallPoly12 Gp_sm;
+                Gp_sm.deg = 2;
+                Gp_sm.c[0] = g_param; Gp_sm.c[1] = g_param2; Gp_sm.c[2] = GF3_12::ONE;
+                SmallPoly12 Gp_81 = Gp_sm.coeff_frob81();
+                SmallPoly12 Gp_tilde = SmallPoly12::zero();
+                for (int i = 0; i <= 2; ++i) {
+                    if (Gp_sm.c[i] != GF3_12::ZERO) Gp_tilde.add_scaled_inplace(hi_sm[i], Gp_sm.c[i]);
+                }
+
                 for (int bi = 0; bi < nb; ++bi) {
-                    std::vector<uint32_t> fc(D);
+                    SmallPoly12 Fp_sm;
+                    Fp_sm.deg = D - 1;
                     for (int i = 0; i < D; ++i) {
-                        fc[i] = B.from81(basis[bi][3 * i], basis[bi][3 * i + 1], basis[bi][3 * i + 2]);
+                        Fp_sm.c[i] = B.from81(basis[bi][3 * i], basis[bi][3 * i + 1], basis[bi][3 * i + 2]);
                     }
-                    Poly12 Fp(std::move(fc));
-                    auto make_tilde = [&](const Poly12& A) {
-                        Poly12 res = Poly12::zero();
-                        for (int i = 0; i <= M_DEG && i <= A.deg(); ++i) {
-                            if (A.c[i] != GF3_12::ZERO) {
-                                res = Poly12::add(res, Poly12::scalar_mul(hi_polys[i], A.c[i]));
-                            }
-                        }
-                        return res;
-                    };
-                    Poly12 Rnum = Poly12::sub(
-                        Poly12::mul(Fp.coeff_frob(4), make_tilde(Gp)),
-                        Poly12::mul(make_tilde(Fp), Gp.coeff_frob(4)));
+                    Fp_sm.trim();
+                    SmallPoly12 Fp_tilde = SmallPoly12::zero();
+                    for (int i = 0; i <= M_DEG && i <= Fp_sm.deg; ++i) {
+                        if (Fp_sm.c[i] != GF3_12::ZERO) Fp_tilde.add_scaled_inplace(hi_sm[i], Fp_sm.c[i]);
+                    }
+                    SmallPoly12 Rnum = SmallPoly12::sub(
+                        SmallPoly12::mul(Fp_sm.coeff_frob81(), Gp_tilde),
+                        SmallPoly12::mul(Fp_tilde, Gp_81));
                     if (Rnum.is_zero()) continue;
 
-                    auto [cof, rem] = Poly12::divmod(Rnum, Q);
+                    auto [cof, rem] = SmallPoly12::divmod(Rnum, Q_sm);
                     CHAR3_REQUIRE(rem.is_zero(), "try_log_degD_over12 (163): Q did not divide Rnum");
 
-                    SmallPoly12 cof_x = SmallPoly12::from_poly12(cof).coeff_inv_frob81();
+                    SmallPoly12 cof_x = cof.coeff_inv_frob81();
                     uint32_t cof_lin[3];
                     int cof_nlin = 0;
                     std::pair<uint32_t, uint32_t> cof_d2{};
@@ -1148,9 +1202,9 @@ public:
                             lhs_lin_roots[n_lhs_lin++] = GF3_12::neg(GF3_12::div(c0, c1));
                         }
                     };
-                    uint32_t f0 = (Fp.deg() >= 0) ? Fp.c[0] : GF3_12::ZERO;
-                    uint32_t f1 = (Fp.deg() >= 1) ? Fp.c[1] : GF3_12::ZERO;
-                    uint32_t f2 = (Fp.deg() >= 2) ? Fp.c[2] : GF3_12::ZERO;
+                    uint32_t f0 = (Fp_sm.deg >= 0) ? Fp_sm.c[0] : GF3_12::ZERO;
+                    uint32_t f1 = (Fp_sm.deg >= 1) ? Fp_sm.c[1] : GF3_12::ZERO;
+                    uint32_t f2 = (Fp_sm.deg >= 2) ? Fp_sm.c[2] : GF3_12::ZERO;
                     add_quad(g_param, g_param2, GF3_12::ONE);
                     for (int ai = 0; ai < 81; ++ai) {
                         uint32_t alpha = (ai == 80) ? GF3_12::ZERO : (uint32_t(ai) * GF3_12::STEP_GF81);
@@ -1172,8 +1226,10 @@ public:
                         std::vector<std::thread> workers;
                         workers.reserve(nt);
                         ThreadJoinGuard join_guard{workers, &failed_any};
+                        const auto parent_active = active_promote_orbits();
                         for (int t = 0; t < nt; ++t) {
                             workers.emplace_back([&, t]() {
+                                ActiveOrbitGuard worker_orbit_guard(parent_active);
                                 try {
                                     U320 loc(0);
                                     while (!failed_any.load(std::memory_order_relaxed)) {
@@ -1353,14 +1409,16 @@ public:
 
         uint32_t yi_modQ[D][D];
         uint32_t hi_modQ[D][D];
-        Poly12 hi_polys[D];
+        SmallPoly12 hi_sm[D];
         for (int i = 0; i < D; ++i) {
             for (int k = 0; k < D; ++k) yi_modQ[i][k] = GF3_12::ZERO;
             yi_modQ[i][i] = GF3_12::ONE;
-            hi_polys[i] = Poly12::scalar_mul(h1_pows[M_DEG - i], sigma_pows[i]);
-            Poly12 hm = Poly12::mod(hi_polys[i], Q);
+            Poly12 hi_p = Poly12::scalar_mul(h1_pows[M_DEG - i], sigma_pows[i]);
+            hi_sm[i] = SmallPoly12::from_poly12(hi_p);
+            Poly12 hm = Poly12::mod(hi_p, Q);
             for (int k = 0; k < D; ++k) hi_modQ[i][k] = (k <= hm.deg()) ? hm.c[k] : GF3_12::ZERO;
         }
+        SmallPoly12 Q_sm = SmallPoly12::from_poly12(Q);
         uint32_t eb_arr[3] = {B.e81[0], B.e81[1], B.e81[2]};
         uint32_t eb81_arr[3] = {
             GF3_12::frob81(B.e81[0]), GF3_12::frob81(B.e81[1]), GF3_12::frob81(B.e81[2])
@@ -1397,36 +1455,39 @@ public:
             int nb = Char3_97Descent::nullspace_gf81_fixed<DIM>(B, mat, basis);
             if (nb < 2) continue;
 
-            Poly12 Gp({GF3_12::ZERO, g_param, GF3_12::ONE});
+            SmallPoly12 Gp_sm;
+            Gp_sm.deg = 2;
+            Gp_sm.c[0] = GF3_12::ZERO; Gp_sm.c[1] = g_param; Gp_sm.c[2] = GF3_12::ONE;
+            SmallPoly12 Gp_81 = Gp_sm.coeff_frob81();
+            SmallPoly12 Gp_tilde = SmallPoly12::zero();
+            Gp_tilde.add_scaled_inplace(hi_sm[2], GF3_12::ONE);
+            Gp_tilde.add_scaled_inplace(hi_sm[1], g_param);
+
             for (int bi = 0; bi < nb; ++bi) {
-                std::vector<uint32_t> fc(D);
+                SmallPoly12 Fp_sm;
+                Fp_sm.deg = D - 1;
                 for (int i = 0; i < D; ++i) {
-                    fc[i] = B.from81(basis[bi][3 * i], basis[bi][3 * i + 1], basis[bi][3 * i + 2]);
+                    Fp_sm.c[i] = B.from81(basis[bi][3 * i], basis[bi][3 * i + 1], basis[bi][3 * i + 2]);
                 }
-                Poly12 Fp(std::move(fc));
-                auto make_tilde = [&](const Poly12& A) {
-                    Poly12 res = Poly12::zero();
-                    for (int i = 0; i <= M_DEG && i <= A.deg(); ++i) {
-                        if (A.c[i] != GF3_12::ZERO) {
-                            res = Poly12::add(res, Poly12::scalar_mul(hi_polys[i], A.c[i]));
-                        }
-                    }
-                    return res;
-                };
-                Poly12 Rnum = Poly12::sub(
-                    Poly12::mul(Fp.coeff_frob(4), make_tilde(Gp)),
-                    Poly12::mul(make_tilde(Fp), Gp.coeff_frob(4)));
+                Fp_sm.trim();
+                SmallPoly12 Fp_tilde = SmallPoly12::zero();
+                for (int i = 0; i <= M_DEG && i <= Fp_sm.deg; ++i) {
+                    if (Fp_sm.c[i] != GF3_12::ZERO) Fp_tilde.add_scaled_inplace(hi_sm[i], Fp_sm.c[i]);
+                }
+                SmallPoly12 Rnum = SmallPoly12::sub(
+                    SmallPoly12::mul(Fp_sm.coeff_frob81(), Gp_tilde),
+                    SmallPoly12::mul(Fp_tilde, Gp_81));
                 if (Rnum.is_zero()) continue;
 
-                auto [cof, rem] = Poly12::divmod(Rnum, Q);
+                auto [cof, rem] = SmallPoly12::divmod(Rnum, Q_sm);
                 CHAR3_REQUIRE(rem.is_zero(), "find_deg4_relation (163): Q did not divide Rnum");
-                SmallPoly12 cof_x_sm = SmallPoly12::from_poly12(cof).coeff_inv_frob81();
+                SmallPoly12 cof_x_sm = cof.coeff_inv_frob81();
                 if (!SmallPoly12::is_deg4_3smooth(cof_x_sm)) {
                     if (nb == 2) break;
                     continue;
                 }
-                out_F = std::move(Fp);
-                out_G = std::move(Gp);
+                out_F = Fp_sm.to_poly12();
+                out_G = Gp_sm.to_poly12();
                 out_cof_x = cof_x_sm.to_poly12();
                 return true;
             }
@@ -1782,7 +1843,8 @@ public:
         }
 
         // 20-smooth check + empirical tree-cost estimate (in ~ms)
-        auto score_layer1_poly = [&](const Poly6_163& f, int& out_cost) -> bool {
+        auto score_layer1_poly = [&](const Poly6_163& f, int& out_cost,
+                                     std::vector<std::pair<Poly12, int>>& out_fac) -> bool {
             static constexpr std::array<int, 10> L1_CHECK = {11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
             if (!Poly6_163::fast_smooth_test(f, L1_CHECK)) return false;
             auto fac = Poly12::factor_over_subfield(f.to_poly12(), 6);
@@ -1797,6 +1859,7 @@ public:
                 cost += DEG_COST[df];
             }
             out_cost = cost;
+            out_fac = std::move(fac);
             return true;
         };
 
@@ -1807,6 +1870,7 @@ public:
         std::mutex res_mtx;
         std::exception_ptr worker_exc = nullptr;
         Poly6_163 win_r, win_t;
+        std::vector<std::pair<Poly12, int>> win_fac_r, win_fac_t;
         U320 win_shift_log(0);
         int best_cost = 1 << 30;
         constexpr int FAST_ACCEPT_COST = 3500;
@@ -1865,33 +1929,44 @@ public:
 
                     if (cur.deg <= 0) continue;
 
+                    // Lazy half-XGCD: track only remainder r1 during search; replay t1 only on smooth r1 hits!
                     Poly6_163 r0 = I6, r1 = cur;
-                    Poly6_163 t0 = Poly6_163::zero(), t1 = Poly6_163::constant(GF729::ONE);
                     while (r1.deg > 81) {
-                        auto [q, r2] = Poly6_163::divmod(r0, r1);
-                        Poly6_163 t2 = Poly6_163::sub(t0, Poly6_163::mul(q, t1));
-                        r0 = r1; r1 = r2;
-                        t0 = t1; t1 = t2;
+                        r0 = Poly6_163::mod(r0, r1);
+                        std::swap(r0, r1);
                     }
                     int cr = 0, ct = 0;
-                    if (r1.deg > 0 && t1.deg >= 0 && score_layer1_poly(r1, cr) && score_layer1_poly(t1, ct)) {
-                        int tot_cost = cr + ct;
-                        int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - t_l1).count();
-                        if (now_ms <= 0) now_ms = 1;
-                        std::lock_guard<std::mutex> lk(res_mtx);
-                        if (first_hit_ms.load(std::memory_order_relaxed) == 0) {
-                            first_hit_ms.store(now_ms, std::memory_order_relaxed);
+                    std::vector<std::pair<Poly12, int>> fac_r_cand, fac_t_cand;
+                    if (r1.deg > 0 && score_layer1_poly(r1, cr, fac_r_cand)) {
+                        Poly6_163 rr0 = I6, rr1 = cur;
+                        Poly6_163 t0 = Poly6_163::zero(), t1 = Poly6_163::constant(GF729::ONE);
+                        while (rr1.deg > 81) {
+                            auto [q, rr2] = Poly6_163::divmod(rr0, rr1);
+                            Poly6_163 t2 = Poly6_163::sub(t0, Poly6_163::mul(q, t1));
+                            rr0 = rr1; rr1 = rr2;
+                            t0 = t1; t1 = t2;
                         }
-                        if (tot_cost < best_cost) {
-                            best_cost = tot_cost;
-                            win_r = r1;
-                            win_t = t1;
-                            win_shift_log = cur_log;
-                        }
-                        if (best_cost <= FAST_ACCEPT_COST) {
-                            stop_flag.store(true, std::memory_order_relaxed);
-                            break;
+                        if (t1.deg >= 0 && score_layer1_poly(t1, ct, fac_t_cand)) {
+                            int tot_cost = cr + ct;
+                            int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t_l1).count();
+                            if (now_ms <= 0) now_ms = 1;
+                            std::lock_guard<std::mutex> lk(res_mtx);
+                            if (first_hit_ms.load(std::memory_order_relaxed) == 0) {
+                                first_hit_ms.store(now_ms, std::memory_order_relaxed);
+                            }
+                            if (tot_cost < best_cost) {
+                                best_cost = tot_cost;
+                                win_r = r1;
+                                win_t = t1;
+                                win_fac_r = std::move(fac_r_cand);
+                                win_fac_t = std::move(fac_t_cand);
+                                win_shift_log = cur_log;
+                            }
+                            if (best_cost <= FAST_ACCEPT_COST) {
+                                stop_flag.store(true, std::memory_order_relaxed);
+                                break;
+                            }
                         }
                     }
                 }
@@ -1911,8 +1986,8 @@ public:
         CHAR3_REQUIRE(best_cost < (1 << 30), "Char3_163Descent::individual_log: Layer 1 failed to find split");
 
         double l1_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_l1).count();
-        auto fac_r = Poly12::factor_over_subfield(win_r.to_poly12(), 6);
-        auto fac_t = Poly12::factor_over_subfield(win_t.to_poly12(), 6);
+        const auto& fac_r = win_fac_r;
+        const auto& fac_t = win_fac_t;
 
         if (verbose) {
             std::printf("  [Layer 1] CF split found in %.2fs (%llu trials, %d threads, cost=%d): deg(r)=%d, deg(t)=%d\n",

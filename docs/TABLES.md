@@ -224,7 +224,7 @@ Once all 12 sessions exit with status `0`:
 ./runner/bin/pre80 selftest runner/tables/pre80_24gb.bin --devs 0,1,2,3,4,5 --T 87040 --W 4 && \
 rm -rf /dev/shm/pre80_shards
 ```
-Expected `selftest` output on 8× RTX 5090 with the sidecar present: **`mean ~67.5 ms`** over 40 random solves (`init ~0.1 ms`, `gpu ~50–250 ms`, `replay ~3–5 ms`). Without a sidecar the mean roughly doubles: host-side serial replay becomes the floor. Live solves are slower (beacon, derivation and network add to this). Point `daily.py` at the table with `PRE80_TABLE=/path/to/pre80_24gb.bin` (or `PRE80_TABLE=tables/pre80_24gb.bin` when running from `runner/`), or save it as `runner/tables/pre80.bin`.
+Expected `selftest` output on 8× RTX 5090 with the sidecar present: **`mean ~67.5 ms`** over 40 random solves (`init ~0.1 ms`, `gpu ~50–250 ms`, `replay ~3–5 ms`). Without a sidecar the mean roughly doubles: host-side serial replay becomes the floor. Live solves are slower (beacon, derivation and network add to this). Point `daily.py` at the table with `PRE80_TABLE=/path/to/pre80_24gb.bin` (or `PRE80_TABLE=tables/pre80_24gb.bin` when running from `runner/`; `refresh_table80()` also honors `PRE80_TABLE`), or save it as `runner/tables/pre80.bin`.
 
 ---
 
@@ -235,7 +235,7 @@ Expected `selftest` output on 8× RTX 5090 with the sidecar present: **`mean ~67
 - **`bn-96` (`solvers/bn96/`):**
   Compile the CUDA walker with `-DW109_R96` (`nvcc -O3 -std=c++17 -arch=sm_120 -DW109_R96 -I solvers/bn96/src solvers/bn96/src/rho109.cu -o solvers/bn96/rho109 -lpthread`) and `make -C solvers/bn96 dpserver109` (the bn96 Makefile defaults to `W109_R96=1`; the server and walkers **must** use the same radix, because it changes the walk). Collect `.dp` shards with `./solvers/bn96/rho109 walk solvers/bn96/params/bn96.txt - - --node 0 --seed 0x424e3936 --dpb 20 --epoch 1 --out shard0.dp --table-mode` and compact with `./solvers/bn96/dpserver109 convert solvers/bn96/params/bn96.txt - - --d - --seed 0x424e3936 --dpb 20 --out bn96.tbl shard0.dp ...` (add `--fast` to skip the per-record EC check once a run is trusted).
 - **`eccp-109` (`solvers/eccp109/`):**
-  1. Build the CUDA walker (`nvcc -O3 -std=c++17 -arch=sm_120 -DW109_R116 -I solvers/eccp109/src solvers/eccp109/src/rho109.cu -o solvers/eccp109/rho109 -lpthread`) and host tools (`make -C solvers/eccp109 all`).
+  1. Build the CUDA walker (`nvcc -O3 -std=c++17 -arch=sm_120 -DW109_R116 -I solvers/eccp109/src solvers/eccp109/src/rho109.cu -o solvers/eccp109/rho109 -lpthread`) and host tools (`make -C solvers/eccp109 all`). Note: `W109_R116` (`R=2^116`) and non-default `R=2^128` builds emit distinct `w109_step_digest` values in `walk109.h` so incompatible manifests/filters are rejected rather than colliding silently.
   2. Create the shard directory and collect precompute `.dp` shards (`mkdir -p dp_dir` first, otherwise `--out dp_dir` writes a single file):
      ```bash
      mkdir -p dp_dir

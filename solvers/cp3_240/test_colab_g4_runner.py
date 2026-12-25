@@ -329,6 +329,93 @@ class TestEndToEndMockWorker(unittest.TestCase):
                         uploaded_shards.append((parsed[2], parsed[3]))
             self.assertEqual(worker.merge_intervals(uploaded_shards), [(1300, 2000)])
             self.assertEqual(list((out_dir / "shards").glob("*.rels.gz")), [])
+            status_paths = [
+                rp
+                for paths, _msg in committed_batches
+                for rp in paths
+                if rp.endswith(".json")
+            ]
+            self.assertTrue(status_paths)
+            for sp in status_paths:
+                self.assertEqual(sp, "raw_canonical_i16/sq1/status/testw.json")
+
+    def test_custom_hf_subdir_status_upload_and_cpu_srcs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            fake_gpu = p / "fake_las_gpu"
+            self._make_stub(
+                fake_gpu,
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "q0 = int(args[args.index('--q0') + 1])\n"
+                "out = args[args.index('--out') + 1]\n"
+                "open(out, 'w').write(f'{q0},1:2:3\\n')\n"
+                "sys.stderr.write('# Done GPU: 1 rels from 1 sqs (1.00 rel/sq, 10.0M pts, surv=5) in 0.01s wall\\n')\n",
+            )
+            committed_paths = []
+
+            class FakeStore:
+                def __init__(self, repo_id, token, enabled=True):
+                    pass
+
+                def fetch_sieved_q_ranges(self):
+                    return None
+
+                def list_uploaded_shards(self, subdir):
+                    return set()
+
+                def commit_files(self, files, msg, max_retries=6, cancel_event=None):
+                    committed_paths.extend(rp for _, rp in files)
+
+            with mock.patch.object(worker, "HFDatasetStore", FakeStore):
+                rc = worker.main(
+                    [
+                        "--poly", str(HERE / "cp3_240.poly"),
+                        "--out-dir", str(p / "work"),
+                        "--gpu-bin", str(fake_gpu),
+                        "--no-hybrid",
+                        "--no-sieved-ranges",
+                        "--heartbeat-sec", "0",
+                        "--hf-subdir", "custom_band/sq0",
+                        "--sqside", "0",
+                        "--q-start", "1000",
+                        "--q-end", "1100",
+                        "--gpu-chunk-q", "100",
+                        "--worker-id", "wcustom",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("custom_band/sq0/status/wcustom.json", committed_paths)
+            self.assertFalse(any("raw_canonical_i" in rp for rp in committed_paths))
+
+            # Also verify ensure_binaries triggers las_cpu rebuild when cofac_u192.hpp is newer
+            src_dir = p / "src"
+            build_dir = p / "build"
+            src_dir.mkdir()
+            build_dir.mkdir()
+            for name in ("las_gpu.cu", "las_gpu_kernels.h", "las_common.h", "las_cpu.cpp", "cofac_u192.hpp"):
+                (src_dir / name).write_text("// stub\n", encoding="utf-8")
+            gpu_bin = build_dir / "las_gpu"
+            cpu_bin = build_dir / "las_cpu"
+            gpu_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            cpu_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            gpu_bin.chmod(0o755)
+            cpu_bin.chmod(0o755)
+            import os
+            now = 2_000_000_000.0
+            for f in src_dir.iterdir():
+                os.utime(f, (now - 100.0, now - 100.0))
+            os.utime(gpu_bin, (now, now))
+            os.utime(cpu_bin, (now, now))
+            os.utime(src_dir / "cofac_u192.hpp", (now + 50.0, now + 50.0))
+            hw = worker.GpuHardware("mock", 32768, 8, 9, 12, 4, 8, 32.0)
+            with mock.patch.object(worker.subprocess, "run") as mrun:
+                worker.ensure_binaries(src_dir, build_dir, hw, device=0, build_cpu=True, run_self_test=False)
+            self.assertTrue(
+                any("las_cpu.cpp" in " ".join(str(x) for x in call.args[0]) for call in mrun.call_args_list),
+                "cofac_u192.hpp mtime update must trigger las_cpu rebuild",
+            )
 
     def test_mismatched_rel_count_rejected_and_not_uploaded(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -425,6 +512,7 @@ class TestColabSupervisor(unittest.TestCase):
             with tarfile.open(tar_path, "r:gz") as tf:
                 names = set(tf.getnames())
             self.assertEqual(names, set(sup.BUNDLE_FILES))
+            self.assertIn("cofac_u192.hpp", names)
 
         boot = sup.generate_remote_bootstrap_script(["--dry-run"])
         self.assertIn("sys.stdout.write(line)", boot)

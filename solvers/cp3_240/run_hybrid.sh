@@ -23,6 +23,8 @@ GPU_SHARE="0.85"
 STREAMS="8"
 CPU_THREADS=""
 EXTRA_ARGS=()
+GPU_EXTRA=()
+CPU_EXTRA=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -33,8 +35,41 @@ while [[ $# -gt 0 ]]; do
         --gpu-share) GPU_SHARE="$2"; shift 2 ;;
         --streams|-s) STREAMS="$2"; shift 2 ;;
         --cpu-threads|-t) CPU_THREADS="$2"; shift 2 ;;
+        --gpu-extra) _tmp_extra=(); read -r -a _tmp_extra <<< "${2:-}" || true; GPU_EXTRA+=(${_tmp_extra[@]+"${_tmp_extra[@]}"}); shift 2 ;;
+        --cpu-extra) _tmp_extra=(); read -r -a _tmp_extra <<< "${2:-}" || true; CPU_EXTRA+=(${_tmp_extra[@]+"${_tmp_extra[@]}"}); shift 2 ;;
         --) shift; EXTRA_ARGS+=("$@"); break ;;
         *) EXTRA_ARGS+=("$1"); shift ;;
+    esac
+done
+
+# Route GPU-only and CPU-only flags cleanly so neither worker errors on peer-only options.
+i=0
+while (( i < ${#EXTRA_ARGS[@]} )); do
+    arg="${EXTRA_ARGS[$i]}"
+    case "$arg" in
+        --med-lim|--device|-d)
+            GPU_EXTRA+=("$arg")
+            if (( i + 1 < ${#EXTRA_ARGS[@]} )); then
+                GPU_EXTRA+=("${EXTRA_ARGS[$((i + 1))]}")
+                i=$((i + 2))
+            else
+                echo "Error: $arg requires a value" >&2
+                exit 1
+            fi
+            ;;
+        --med-lim=*|--device=*)
+            GPU_EXTRA+=("$arg")
+            i=$((i + 1))
+            ;;
+        --profile)
+            CPU_EXTRA+=("$arg")
+            i=$((i + 1))
+            ;;
+        *)
+            GPU_EXTRA+=("$arg")
+            CPU_EXTRA+=("$arg")
+            i=$((i + 1))
+            ;;
     esac
 done
 
@@ -68,11 +103,11 @@ fi
 
 echo "# Hybrid sieve: GPU(streams=$STREAMS) q=[$Q0,$Q_MID) + CPU(t=$CPU_THREADS, nice=5) q=[$Q_MID,$Q1)" >&2
 "$LAS_GPU" --poly "$POLY" --q0 "$Q0" --q1 "$Q_MID" --streams "$STREAMS" \
-    --out "${OUT_PREFIX}_gpu.rels" "${EXTRA_ARGS[@]}" 2> "${OUT_PREFIX}_gpu.log" &
+    --out "${OUT_PREFIX}_gpu.rels" ${GPU_EXTRA[@]+"${GPU_EXTRA[@]}"} 2> "${OUT_PREFIX}_gpu.log" &
 PID_G=$!
 
 nice -n 5 "$LAS_CPU" --poly "$POLY" --q0 "$Q_MID" --q1 "$Q1" -t "$CPU_THREADS" \
-    --out "${OUT_PREFIX}_cpu.rels" "${EXTRA_ARGS[@]}" 2> "${OUT_PREFIX}_cpu.log" &
+    --out "${OUT_PREFIX}_cpu.rels" ${CPU_EXTRA[@]+"${CPU_EXTRA[@]}"} 2> "${OUT_PREFIX}_cpu.log" &
 PID_C=$!
 
 RC_G=0

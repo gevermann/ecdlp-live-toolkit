@@ -264,7 +264,8 @@ def load_col_map(col_map_path: Path, sol_path: Path) -> Tuple[Dict[Tuple[int, in
             raise ValueError(f"bad col_map entry (expected 4 fields): {s}")
         idx_s, side_s, p_s, r_s = parts
         idx, side, p, r = int(idx_s), int(side_s), int(p_s), int(r_s)
-        if idx < 0 or side not in (0, 1) or p <= 2 or (p % 2 == 0) or not (1 <= r <= p // 2):
+        is_valid_p2 = (side == 0 and p == 2 and r == 0)
+        if idx < 0 or side not in (0, 1) or (not is_valid_p2 and (p <= 2 or (p % 2 == 0) or not (1 <= r <= p // 2))):
             raise ValueError(f"bad or unfolded C_2 col_map entry: {s}")
         if idx >= n_ideal_cols:
             raise ValueError(f"col_map idx {idx} out of range for sol len {len(sol)}")
@@ -281,6 +282,173 @@ def load_col_map(col_map_path: Path, sol_path: Path) -> Tuple[Dict[Tuple[int, in
         raise ValueError(f"col_map has {len(seen_idx)} ideal cols, expected {n_ideal_cols}")
     sm_logs = (sol[-3], sol[-2], sol[-1])
     return col_logs, sm_logs
+
+
+def int_lll_nd(basis: Sequence[Sequence[int]]) -> List[List[int]]:
+    """Exact integer-scaled Bareiss LLL reduction for arbitrary modest dimension (delta = 0.99)."""
+    B = [list(map(int, r)) for r in basis]
+    n = len(B)
+    if n <= 1:
+        return B
+    dim = len(B[0])
+
+    def gs(rows: List[List[int]]) -> Tuple[List[List[int]], List[int]]:
+        mu = [[0] * n for _ in range(n)]
+        d = [1] * (n + 1)
+        for i in range(n):
+            ri = rows[i]
+            for j in range(i + 1):
+                rj = rows[j]
+                u = sum(ri[t] * rj[t] for t in range(dim))
+                for k in range(j):
+                    u = (d[k + 1] * u - mu[i][k] * mu[j][k]) // d[k]
+                if j < i:
+                    mu[i][j] = u
+                else:
+                    d[i + 1] = u
+        return mu, d
+
+    mu, d = gs(B)
+    k = 1
+    while k < n:
+        for j in range(k - 1, -1, -1):
+            if 2 * abs(mu[k][j]) > d[j + 1]:
+                if mu[k][j] >= 0:
+                    q = (2 * mu[k][j] + d[j + 1]) // (2 * d[j + 1])
+                else:
+                    q = -((2 * (-mu[k][j]) + d[j + 1]) // (2 * d[j + 1]))
+                if q:
+                    for t in range(dim):
+                        B[k][t] -= q * B[j][t]
+                    mu, d = gs(B)
+        if 100 * (d[k + 1] * d[k - 1] + mu[k][k - 1] * mu[k][k - 1]) >= 99 * d[k] * d[k]:
+            k += 1
+        else:
+            B[k], B[k - 1] = B[k - 1], B[k]
+            mu, d = gs(B)
+            k = max(k - 1, 1)
+    B.sort(key=lambda r: sum(x * x for x in r))
+    return B
+
+
+def fast_res_even4_deg3(c0: int, c2: int, c4: int, h0: int, h1: int, h2: int, h3: int) -> int:
+    """Exact Res(c4*x^4 + c2*x^2 + c0, h3*x^3 + h2*x^2 + h1*x + h0) via y = x^2 substitution."""
+    q0 = h0 * h0
+    q1 = 2 * h0 * h2 - h1 * h1
+    q2 = h2 * h2 - 2 * h1 * h3
+    q3 = -h3 * h3
+    t2 = c4 * q2 - c2 * q3
+    t1 = c4 * q1 - c0 * q3
+    t0 = c4 * q0
+    u1 = c4 * t1 - c2 * t2
+    u0 = c4 * t0 - c0 * t2
+    return (c4 * u0 * u0 - c2 * u0 * u1 + c0 * u1 * u1) // (c4 * c4)
+
+
+def sylvester_resultant(f_asc: Sequence[int], g_asc: Sequence[int]) -> int:
+    """Exact Bareiss resultant Res(f, g) for arbitrary-degree ascending polynomials."""
+    df = len(f_asc) - 1
+    dg = len(g_asc) - 1
+    while df > 0 and f_asc[df] == 0:
+        df -= 1
+    while dg > 0 and g_asc[dg] == 0:
+        dg -= 1
+    if df == 0:
+        return f_asc[0] ** dg
+    if dg == 0:
+        return g_asc[0] ** df
+    n = df + dg
+    f_desc = [f_asc[i] for i in range(df, -1, -1)]
+    g_desc = [g_asc[i] for i in range(dg, -1, -1)]
+    M: List[List[int]] = []
+    for r in range(dg):
+        M.append([0] * r + f_desc + [0] * (dg - 1 - r))
+    for r in range(df):
+        M.append([0] * r + g_desc + [0] * (df - 1 - r))
+    sign = 1
+    prev = 1
+    for k in range(n):
+        if M[k][k] == 0:
+            sw = next((i for i in range(k + 1, n) if M[i][k] != 0), None)
+            if sw is None:
+                return 0
+            M[k], M[sw] = M[sw], M[k]
+            sign = -sign
+        piv = M[k][k]
+        for i in range(k + 1, n):
+            mik = M[i][k]
+            for j in range(k + 1, n):
+                M[i][j] = (M[i][j] * piv - mik * M[k][j]) // prev
+        prev = piv
+    return sign * M[n - 1][n - 1]
+
+
+def find_side1_lll_split(
+    z: Tuple[int, int],
+    g: Tuple[int, int],
+    dh: int = 3,
+    max_tries: int = 32,
+    seed: int = 0,
+    m: Tuple[int, int] | None = None,
+) -> Dict[str, object]:
+    """Find short degree-dh polynomial h(x) with h(m) == V * (w + m) mod P (V != 0 mod P)
+    for randomized z * g^k via (dh + 1)-dim exact integer LLL, minimizing |Res(c, h)|.
+    """
+    if dh < 3 or (dh % 2) == 0:
+        raise ValueError("dh must be an odd integer >= 3")
+    if max_tries <= 0:
+        raise ValueError("max_tries must be > 0")
+    if m is None:
+        m = find_common_root_m()
+    s2 = (-m[1] * m[1]) % SS384_P
+    c_poly = [SS384_C0, 0, SS384_C2, 0, SS384_C4]
+    rng = random.Random(seed)
+    dim = dh + 1
+    half_d = (dh + 1) // 2
+    s2_pows = [pow(s2, k, SS384_P) for k in range(half_d)]
+    best: Dict[str, object] | None = None
+    for idx in range(max_tries):
+        k_exp = 0 if idx == 0 else rng.randrange(1, SS384_N)
+        zk = z if k_exp == 0 else fp2_mul(z, fp2_pow(g, k_exp))
+        u0, v0 = fp2_to_m_basis(zk, m)
+        if v0 == 0:
+            continue
+        w = (u0 * pow(v0, -1, SS384_P)) % SS384_P
+        lat = [[SS384_P] + [0] * (dim - 1)]
+        for j in range(1, dim):
+            row = [0] * dim
+            pw = s2_pows[j >> 1]
+            row[0] = ((-pw) % SS384_P) if (j & 1) == 0 else ((w * pw) % SS384_P)
+            row[j] = 1
+            lat.append(row)
+        B = int_lll_nd(lat)
+        for hv in B:
+            val_o = sum(hv[2 * j + 1] * s2_pows[j] for j in range(half_d)) % SS384_P
+            if val_o == 0:
+                continue  # multiple of c(x) or Y(x)
+            val_e = sum(hv[2 * j] * s2_pows[j] for j in range(half_d)) % SS384_P
+            if (val_e - w * val_o) % SS384_P != 0:
+                raise RuntimeError("LLL vector failed h(m) == V*(w+m) mod P congruence")
+            if dh == 3 and hv[3] != 0:
+                rn = abs(fast_res_even4_deg3(SS384_C0, SS384_C2, SS384_C4, hv[0], hv[1], hv[2], hv[3]))
+            else:
+                rn = abs(sylvester_resultant(c_poly, hv))
+            if rn == 0:
+                continue
+            r_bits = rn.bit_length()
+            if best is None or r_bits < int(best["res_bits"]):  # type: ignore[arg-type]
+                best = {
+                    "k": k_exp,
+                    "w": w,
+                    "V": val_o,
+                    "hv": hv,
+                    "res_abs": rn,
+                    "res_bits": r_bits,
+                    "max_coeff_bits": max(abs(x).bit_length() for x in hv),
+                }
+    if best is None:
+        raise RuntimeError("find_side1_lll_split: no nontrivial vector found")
+    return best
 
 
 def cmd_selftest() -> int:
@@ -324,11 +492,19 @@ def cmd_selftest() -> int:
         cmap_p.write_text("0 0 7 2\n1 1 11 1\n", encoding="utf-8")
         cl, sml = load_col_map(cmap_p, sol_p)
         assert cl == {(0, 7, 2): 888, (1, 11, 1): 999} and sml == (101, 202, 303)
+        # Regression test: canonical p == 2 column (0, 2, 0) accepted in col_map and antisymmetric in eval_virtual_log_rel
+        cmap_p.write_text("0 0 2 0\n1 1 11 1\n", encoding="utf-8")
+        cl2, _ = load_col_map(cmap_p, sol_p)
+        assert cl2 == {(0, 2, 0): 888, (1, 11, 1): 999}
+        v2_pos = eval_virtual_log_rel(1, 8, [2], [], {(0, 2, 0): 888, (1, 11, 1): 999}, sm_logs)
+        v2_neg = eval_virtual_log_rel(-1, 8, [2], [], {(0, 2, 0): 888, (1, 11, 1): 999}, sm_logs)
+        assert (v2_pos + v2_neg) % SS384_N == 0 and v2_pos != 0
         for bad_txt in (
             "# only comment\n",
             "0 0 7 2\n",           # missing col 1
             "0 0 7 5\n1 1 11 1\n", # unfolded r > p//2
-            "0 0 2 1\n1 1 11 1\n", # even p == 2
+            "0 0 2 1\n1 1 11 1\n", # invalid p == 2 with r != 0
+            "0 1 2 0\n1 1 11 1\n", # invalid p == 2 on side 1
         ):
             cmap_p.write_text(bad_txt, encoding="utf-8")
             try:
@@ -383,7 +559,23 @@ def cmd_selftest() -> int:
         raise AssertionError("expected ValueError for composite modulus")
     except ValueError:
         pass
-    print("[PASS] descend_ss384 selftest: F_{p^2} m-basis, half-GCD split, sigma=-1 virtual-log antisym & dlog OK!")
+    # 7. Side-1 4D integer LLL split check: exact h(m) == V*(w + m) mod P & Res(c, h) ~ 390b < side-0 ~576b
+    s1 = find_side1_lll_split(h, g, dh=3, max_tries=4, seed=7, m=m)
+    hv = s1["hv"]
+    assert isinstance(hv, list) and len(hv) == 4
+    assert abs(fast_res_even4_deg3(SS384_C0, SS384_C2, SS384_C4, hv[0], hv[1], hv[2], hv[3])) == s1["res_abs"]
+    assert abs(sylvester_resultant([SS384_C0, 0, SS384_C2, 0, SS384_C4], hv)) == s1["res_abs"]
+    # Evaluate h(m) in F_{p^2} directly and verify h(m)^{4*(P-1)} == (w + m)^{4*(P-1)}
+    hm = (0, 0)
+    mpw = (1, 0)
+    for coeff in hv:
+        cm = coeff % SS384_P
+        hm = ((hm[0] + cm * mpw[0]) % SS384_P, (hm[1] + cm * mpw[1]) % SS384_P)
+        mpw = fp2_mul(mpw, m)
+    wm = (int(s1["w"]), m[1])
+    assert fp2_pow(hm, 4 * (SS384_P - 1)) == fp2_pow(wm, 4 * (SS384_P - 1))
+    assert int(s1["res_bits"]) <= 400
+    print("[PASS] descend_ss384 selftest: F_{p^2} m-basis, half-GCD split, side-1 LLL, (0,2,0) p=2, antisym & dlog OK!")
     return 0
 
 
@@ -428,6 +620,27 @@ def cmd_split(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bench_lll(args: argparse.Namespace) -> int:
+    import time
+    m = find_common_root_m()
+    g = fp2_pow((2, 1), 4 * (SS384_P - 1))
+    rng = random.Random(args.seed)
+    dhs = [int(x) for x in args.dhs.split(",") if x.strip()]
+    for idx in range(args.targets):
+        sec = rng.randrange(2, SS384_N)
+        z = fp2_pow(g, sec)
+        s0 = find_rational_split(z, g, max_tries=1, seed=idx, m=m)
+        f0_norm = abs(SS384_Y2 * s0["u"] * s0["u"] + SS384_Y0 * s0["v"] * s0["v"])
+        row_parts = [f"target#{idx} side0_norm={f0_norm.bit_length()}b"]
+        for dh in dhs:
+            t0 = time.perf_counter()
+            s1 = find_side1_lll_split(z, g, dh=dh, max_tries=1, seed=idx, m=m)
+            dt_ms = (time.perf_counter() - t0) * 1e3
+            row_parts.append(f"dh={dh}(res={s1['res_bits']}b,c={s1['max_coeff_bits']}b,{dt_ms:.1f}ms)")
+        print(" | ".join(row_parts))
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -463,6 +676,11 @@ def main() -> int:
     p_sp.add_argument("--tries", type=int, default=256)
     p_sp.add_argument("--seed", type=int, default=0)
 
+    p_bl = sub.add_parser("bench-lll")
+    p_bl.add_argument("--targets", type=int, default=3)
+    p_bl.add_argument("--dhs", default="3,5,7,9")
+    p_bl.add_argument("--seed", type=int, default=42)
+
     args = ap.parse_args()
     if args.cmd == "selftest":
         return cmd_selftest()
@@ -472,6 +690,8 @@ def main() -> int:
         return cmd_eval_dlog(args)
     if args.cmd == "split":
         return cmd_split(args)
+    if args.cmd == "bench-lll":
+        return cmd_bench_lll(args)
     return 1
 
 

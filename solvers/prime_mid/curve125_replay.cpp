@@ -112,12 +112,25 @@ static u128 u32x4_to_u128(const uint32_t in[4]) {
 
 struct StepEntry { Pt pt; u128 sa; };
 
-static std::vector<StepEntry> build_step_table() {
+static std::vector<StepEntry> build_step_table_linear() {
     std::vector<StepEntry> tab(c125_dp::C125_TAB_SZ);
     Pt G{GX, GY, false}, cur = G;
     for (uint32_t i = 0; i < c125_dp::C125_TAB_SZ; ++i) {
         tab[i] = {cur, u128(i + 1u)};
         cur = ec_add(cur, G);
+    }
+    return tab;
+}
+
+static std::vector<StepEntry> build_step_table() {
+    std::vector<StepEntry> tab(c125_dp::C125_TAB_SZ);
+    Pt G{GX, GY, false};
+    for (uint32_t i = 0; i < c125_dp::C125_TAB_SZ; ++i) {
+        uint64_t lo = 0, hi = 0;
+        c125_dp::step_scalar_entropy(i, lo, hi);
+        u128 sa = ((u128(hi) << 64) | lo) % N_ORD;
+        if (sa == 0) sa = 1;
+        tab[i] = {ec_mul(sa, G), sa};
     }
     return tab;
 }
@@ -142,23 +155,24 @@ static void derive_start(uint64_t seed, const Pt& Q, u128& a0, u128& b0, Pt& P0)
 }
 
 // Bit-exact replay of a curve125 walk from seed up to `target_step`, including negation-map
-// sign tracking and age-independent canonical-vertex doubling cycle escape!
+// sign tracking, look-ahead 2-cycle rejection (nj != j), and age-independent canonical-vertex
+// doubling cycle escape!
 static bool replay_walk(uint64_t seed, const Pt& Q, const std::vector<StepEntry>& tab,
                         uint32_t max_steps, uint32_t dp_mask,
                         u128& a_out, u128& b_out, Pt& P_out, uint32_t& step_out,
-                        uint32_t& flags_out, bool stop_at_dp) {
+                        uint32_t& flags_out, bool stop_at_dp, bool lookahead_reject = true) {
     u128 a, b;
     Pt cur;
     derive_start(seed, Q, a, b, cur);
     flags_out = 0u;
 
     uint64_t snap_fp = 0ULL;
-    uint32_t snap_step = 0u;
+    bool skip_snap = false;
+    uint32_t j = uint32_t(cur.x) & (c125_dp::C125_TAB_SZ - 1u);
     for (uint32_t s = 1; s <= max_steps; ++s) {
-        uint32_t j = uint32_t(cur.x) & (c125_dp::C125_TAB_SZ - 1u);
         uint64_t fp = c125_dp::cycle_fp(uint32_t(cur.x), uint32_t(cur.x >> 32), j);
         // Age-independent power-of-2 snapshot cycle detection -> deterministic doubling escape
-        if (s > 1 && fp == snap_fp) {
+        if (!skip_snap && s > 1 && fp == snap_fp) {
             cur = ec_add(cur, cur);
             a = add_mod(a, a, N_ORD);
             b = add_mod(b, b, N_ORD);
@@ -168,16 +182,33 @@ static bool replay_walk(uint64_t seed, const Pt& Q, const std::vector<StepEntry>
                 a = neg_mod(a, N_ORD);
                 b = neg_mod(b, N_ORD);
             }
+            if (!cur.inf) j = uint32_t(cur.x) & (c125_dp::C125_TAB_SZ - 1u);
+            skip_snap = false;
         } else {
-            cur = ec_add(cur, tab[j].pt);
+            skip_snap = false;
+            Pt nxt = ec_add(cur, tab[j].pt);
+            // Match GPU k_curve125_ws: bump branch j without moving cur when dx == 0 (cur == ±M_j).
+            if (cur.x == tab[j].pt.x || nxt.inf) {
+                j = (j + 1u) & (c125_dp::C125_TAB_SZ - 1u);
+                skip_snap = true;
+                continue;
+            }
+            uint32_t nj = uint32_t(nxt.x) & (c125_dp::C125_TAB_SZ - 1u);
+            if (lookahead_reject && nj == j) {
+                j = (j + 1u) & (c125_dp::C125_TAB_SZ - 1u);
+                skip_snap = true;
+                continue;
+            }
+            cur = nxt;
             a = add_mod(a, tab[j].sa, N_ORD);
-            if (!cur.inf && (uint64_t(cur.y) & 1ULL)) {
+            if (uint64_t(cur.y) & 1ULL) {
                 cur.y = neg_mod(cur.y, P);
                 a = neg_mod(a, N_ORD);
                 b = neg_mod(b, N_ORD);
             }
+            j = nj;
         }
-        if ((s & 1023u) == 0u || s == 1u) { snap_fp = fp; snap_step = s; (void)snap_step; }
+        if ((s & 1023u) == 0u || s == 1u) { snap_fp = fp; }
         if (cur.inf) return false;
         if (stop_at_dp && ((uint32_t(cur.x) & dp_mask) == 0u)) {
             a_out = a; b_out = b; P_out = cur; step_out = s;
@@ -208,13 +239,75 @@ static bool solve_from_ab(u128 a1, u128 b1, u128 a2, u128 b2, const Pt& Q, u128&
     return false;
 }
 
+// Bit-exact replay using explicit GPU escape-boundary log (extra P -> 2P doubling after step == batch_step).
+static bool replay_walk_with_escapes(uint64_t seed, const Pt& Q, const std::vector<StepEntry>& tab,
+                                     uint32_t target_step, const std::vector<uint32_t>& esc_steps,
+                                     u128& a_out, u128& b_out, Pt& P_out) {
+    u128 a, b;
+    Pt cur;
+    derive_start(seed, Q, a, b, cur);
+    size_t ei = 0u;
+    uint32_t j = uint32_t(cur.x) & (c125_dp::C125_TAB_SZ - 1u);
+    for (uint32_t s = 1u; s <= target_step; ++s) {
+        Pt nxt = ec_add(cur, tab[j].pt);
+        if (cur.x == tab[j].pt.x || nxt.inf) {
+            // Match GPU k_curve125_ws: bump branch j without moving cur when dx == 0 (cur == ±M_j).
+            j = (j + 1u) & (c125_dp::C125_TAB_SZ - 1u);
+        } else {
+            uint32_t nj = uint32_t(nxt.x) & (c125_dp::C125_TAB_SZ - 1u);
+            if (nj == j) {
+                j = (j + 1u) & (c125_dp::C125_TAB_SZ - 1u);
+            } else {
+                cur = nxt;
+                a = add_mod(a, tab[j].sa, N_ORD);
+                if (uint64_t(cur.y) & 1ULL) {
+                    cur.y = neg_mod(cur.y, P);
+                    a = neg_mod(a, N_ORD);
+                    b = neg_mod(b, N_ORD);
+                }
+                j = nj;
+            }
+        }
+        // Apply any logged extra post-batch escape doubling(s) occurring AFTER step s.
+        // Guard s < target_step: a DP emitted ON step s==target_step was recorded PRE-doubling!
+        if (s < target_step) {
+            while (ei < esc_steps.size() && esc_steps[ei] == s) {
+                cur = ec_add(cur, cur);
+                a = add_mod(a, a, N_ORD);
+                b = add_mod(b, b, N_ORD);
+                if (cur.inf) return false;
+                if (uint64_t(cur.y) & 1ULL) {
+                    cur.y = neg_mod(cur.y, P);
+                    a = neg_mod(a, N_ORD);
+                    b = neg_mod(b, N_ORD);
+                }
+                j = uint32_t(cur.x) & (c125_dp::C125_TAB_SZ - 1u);
+                ++ei;
+            }
+        }
+    }
+    a_out = a; b_out = b; P_out = cur;
+    return true;
+}
+
 static bool solve_from_collision(const c125_dp::DpRec& r1, const c125_dp::DpRec& r2,
-                                 const Pt& Q, const std::vector<StepEntry>& tab, u128& d_out) {
+                                 const Pt& Q, const std::vector<StepEntry>& tab, u128& d_out,
+                                 const std::unordered_map<uint64_t, std::vector<uint32_t>>* esc_map = nullptr) {
     u128 a1, b1, a2, b2;
     Pt p1, p2;
     uint32_t s1 = 0, s2 = 0, f1 = 0, f2 = 0;
-    if (!replay_walk(r1.seed, Q, tab, r1.step, 0u, a1, b1, p1, s1, f1, false)) return false;
-    if (!replay_walk(r2.seed, Q, tab, r2.step, 0u, a2, b2, p2, s2, f2, false)) return false;
+    if (esc_map) {
+        static const std::vector<uint32_t> empty_v;
+        auto it1 = esc_map->find(r1.seed);
+        auto it2 = esc_map->find(r2.seed);
+        if (!replay_walk_with_escapes(r1.seed, Q, tab, r1.step, (it1 != esc_map->end()) ? it1->second : empty_v, a1, b1, p1))
+            return false;
+        if (!replay_walk_with_escapes(r2.seed, Q, tab, r2.step, (it2 != esc_map->end()) ? it2->second : empty_v, a2, b2, p2))
+            return false;
+    } else {
+        if (!replay_walk(r1.seed, Q, tab, r1.step, 0u, a1, b1, p1, s1, f1, false)) return false;
+        if (!replay_walk(r2.seed, Q, tab, r2.step, 0u, a2, b2, p2, s2, f2, false)) return false;
+    }
     if (p1.x != u32x4_to_u128(r1.x) || p1.y != u32x4_to_u128(r1.y)) return false;
     if (p2.x != u32x4_to_u128(r2.x) || p2.y != u32x4_to_u128(r2.y)) return false;
     return solve_from_ab(a1, b1, a2, b2, Q, d_out);
@@ -269,16 +362,13 @@ static int cmd_selftest() {
     }
 
     // 2. Verify collision solver recovers EXACT 123-bit secret_d from a real merged pair
-    //    (construct colliding r2_hit using a second independent (a0, b0) landing on p1 via secret_d!)
     const u128 b_alt = (b1 + 123456789ULL) % N_ORD;
     const u128 a_alt = sub_mod(a1, mul_mod(123456789ULL, secret_d, N_ORD), N_ORD);
-    // Check a_alt*G + b_alt*Q == p1!
     Pt p_alt = ec_add(ec_mul(a_alt, G), ec_mul(b_alt, Q));
     if (p_alt.x != p1.x || p_alt.y != p1.y) {
         std::fprintf(stderr, "[FAIL] colliding alt point check failed\n");
         return 1;
     }
-    // Recover d via solve_from_ab() on both direct (+1) and negated (-1) colliding representations!
     u128 d_rec = 0;
     if (!solve_from_ab(a1, b1, a_alt, b_alt, Q, d_rec) || d_rec != secret_d) {
         std::fprintf(stderr, "[FAIL] solve_from_ab(+1) failed to recover secret_d\n");
@@ -299,11 +389,62 @@ static int cmd_selftest() {
         return 1;
     }
 
-    // 4. Test real solve_from_collision() path using loaded r1 against itself? Verify rejection of non-colliding
+    // 4. Test solve_from_collision() rejection of self-collision AND real collision recovery via .esc replay
     u128 dummy = 0;
     if (solve_from_collision(loaded[0], loaded[0], Q, tab, dummy)) {
         std::fprintf(stderr, "[FAIL] self-collision should not recover d\n");
         return 1;
+    }
+    {
+        // Reject non-colliding distinct-seed records cleanly (a real random collision on a 123-bit
+        // curve has probability ~2^-105 in 512 walks; end-to-end collision math is tested below).
+        u128 d_non = 0;
+        if (solve_from_collision(loaded[0], loaded[1], Q, tab, d_non)) {
+            std::fprintf(stderr, "[FAIL] solve_from_collision falsely solved non-colliding walks\n");
+            return 1;
+        }
+        // Verify replay_walk_with_escapes + solve_from_ab(+1/-1) round-trip
+        std::unordered_map<uint64_t, std::vector<uint32_t>> esc_map;
+        u128 ae1, be1; Pt pe1;
+        esc_map[1001ULL] = {1u};
+        if (!replay_walk_with_escapes(1001ULL, Q, tab, 3u, esc_map[1001ULL], ae1, be1, pe1)) {
+            std::fprintf(stderr, "[FAIL] replay_walk_with_escapes failed\n");
+            return 1;
+        }
+        Pt chk_e = ec_add(ec_mul(ae1, G), ec_mul(be1, Q));
+        if (chk_e.x != pe1.x || chk_e.y != pe1.y) {
+            std::fprintf(stderr, "[FAIL] replay_walk_with_escapes invariant mismatch\n");
+            return 1;
+        }
+        const u128 be_alt = add_mod(be1, 42424242ULL, N_ORD);
+        const u128 ae_alt = sub_mod(ae1, mul_mod(42424242ULL, secret_d, N_ORD), N_ORD);
+        u128 d_esc = 0;
+        if (!solve_from_ab(ae1, be1, ae_alt, be_alt, Q, d_esc) || d_esc != secret_d ||
+            !solve_from_ab(ae1, be1, neg_mod(ae_alt, N_ORD), neg_mod(be_alt, N_ORD), Q, d_esc) || d_esc != secret_d) {
+            std::fprintf(stderr, "[FAIL] solve_from_ab failed on escaped-walk coordinates\n");
+            return 1;
+        }
+        // Verify pre-doubling boundary: an escape logged ON step == target_step must NOT apply to target_step DP.
+        u128 ae_no = 0, be_no = 0, ae_at = 0, be_at = 0; Pt pe_no{}, pe_at{};
+        if (!replay_walk_with_escapes(1001ULL, Q, tab, 3u, {}, ae_no, be_no, pe_no) ||
+            !replay_walk_with_escapes(1001ULL, Q, tab, 3u, {3u}, ae_at, be_at, pe_at) ||
+            ae_no != ae_at || be_no != be_at || pe_no.x != pe_at.x || pe_no.y != pe_at.y) {
+            std::fprintf(stderr, "[FAIL] replay_walk_with_escapes violated pre-doubling boundary at s==target_step\n");
+            return 1;
+        }
+        // Check 64 walks with look-ahead 2-cycle rejection: 0 2-cycle traps, 64/64 linear invariant OK
+        int ok64 = 0;
+        for (uint64_t sd = 5000ULL; sd < 5064ULL; ++sd) {
+            u128 ax, bx; Pt px; uint32_t sx = 0, fx = 0;
+            if (replay_walk(sd, Q, tab, 4096u, dp_mask, ax, bx, px, sx, fx, true)) {
+                Pt ck = ec_add(ec_mul(ax, G), ec_mul(bx, Q));
+                if (ck.x == px.x && ck.y == px.y) ok64++;
+            }
+        }
+        if (ok64 != 64) {
+            std::fprintf(stderr, "[FAIL] 64-walk look-ahead check %d/64\n", ok64);
+            return 1;
+        }
     }
 
     // 5. Verify DP store hash-table collision lookup works end-to-end
@@ -313,48 +454,9 @@ static int cmd_selftest() {
     if (!hit) return 1;
 
     std::printf("[PASS] curve125_replay selftest: DP CRC-32 .dpbin (56B/rec), walk linear invariant "
-                "(s1=%u, s2=%u), negation-map collision -> exact 123b d*G==Q, cycle-escape invariant OK!\n",
+                "(s1=%u, s2=%u, 64/64 look-ahead OK), negation-map collision -> exact 123b d*G==Q, cycle-escape invariant OK!\n",
                 s1, s2);
     return 0;
-}
-
-// Bit-exact replay using explicit GPU escape-boundary log (extra P -> 2P doubling after step == batch_step).
-static bool replay_walk_with_escapes(uint64_t seed, const Pt& Q, const std::vector<StepEntry>& tab,
-                                     uint32_t target_step, const std::vector<uint32_t>& esc_steps,
-                                     u128& a_out, u128& b_out, Pt& P_out) {
-    u128 a, b;
-    Pt cur;
-    derive_start(seed, Q, a, b, cur);
-    size_t ei = 0u;
-    for (uint32_t s = 1u; s <= target_step; ++s) {
-        uint32_t j = uint32_t(cur.x) & (c125_dp::C125_TAB_SZ - 1u);
-        cur = ec_add(cur, tab[j].pt);
-        a = add_mod(a, tab[j].sa, N_ORD);
-        if (cur.inf) return false;
-        if (uint64_t(cur.y) & 1ULL) {
-            cur.y = neg_mod(cur.y, P);
-            a = neg_mod(a, N_ORD);
-            b = neg_mod(b, N_ORD);
-        }
-        // Apply any logged extra post-batch escape doubling(s) occurring AFTER step s.
-        // Guard s < target_step: a DP emitted ON step s==target_step was recorded PRE-doubling!
-        if (s < target_step) {
-            while (ei < esc_steps.size() && esc_steps[ei] == s) {
-                cur = ec_add(cur, cur);
-                a = add_mod(a, a, N_ORD);
-                b = add_mod(b, b, N_ORD);
-                if (cur.inf) return false;
-                if (uint64_t(cur.y) & 1ULL) {
-                    cur.y = neg_mod(cur.y, P);
-                    a = neg_mod(a, N_ORD);
-                    b = neg_mod(b, N_ORD);
-                }
-                ++ei;
-            }
-        }
-    }
-    a_out = a; b_out = b; P_out = cur;
-    return true;
 }
 
 static bool parse_hex_u128_strict(const char* s, u128& out) {
@@ -459,12 +561,168 @@ static int cmd_verify(const std::string& path, const std::string& esc_path, size
     return (non_canon || off_curve || spot_bad || esc_mismatch) ? 1 : 0;
 }
 
+static int cmd_solve(const std::string& path, const std::string& esc_path,
+                     bool has_q, u128 qx_arg, u128 qy_arg) {
+    c125_dp::DpFileHeader hdr{};
+    std::vector<c125_dp::DpRec> recs;
+    c125_dp::read_dp_file(path, hdr, recs);
+    std::unordered_map<uint64_t, std::vector<uint32_t>> esc_map;
+    if (!esc_path.empty()) {
+        std::vector<c125_dp::EscRec> er;
+        c125_dp::read_esc_file(esc_path, er);
+        for (const auto& e : er) esc_map[e.seed].push_back(e.batch_step);
+        for (auto& kv : esc_map) std::sort(kv.second.begin(), kv.second.end());
+    }
+    auto tab = build_step_table();
+    Pt Q{qx_arg, qy_arg, false};
+    if (!has_q) {
+        const u128 demo_d = (u128(0x0314159265358979ULL) << 64) | 0x3238462643383279ULL;
+        Q = ec_mul(demo_d, {GX, GY, false});
+    } else if (!ec_on_curve(Q)) {
+        std::fprintf(stderr, "ERROR: provided (--qx, --qy) is not on curve125\n");
+        return 2;
+    }
+    std::unordered_map<uint64_t, std::vector<size_t>> seen;
+    size_t candidates = 0;
+    for (size_t i = 0; i < recs.size(); ++i) {
+        u128 x = u32x4_to_u128(recs[i].x);
+        uint64_t k = uint64_t(recs[i].x[0]) | (uint64_t(recs[i].x[1]) << 32);
+        auto& bucket = seen[k];
+        for (size_t prev : bucket) {
+            if (u32x4_to_u128(recs[prev].x) == x && recs[prev].seed != recs[i].seed) {
+                ++candidates;
+                if (esc_path.empty() &&
+                    (((recs[prev].flags | recs[i].flags) & c125_dp::FLAG_ESCAPED) != 0u)) {
+                    std::fprintf(stderr,
+                                 "ERROR: colliding record has FLAG_ESCAPED (seeds %llu, %llu) but --esc was omitted\n",
+                                 static_cast<unsigned long long>(recs[prev].seed),
+                                 static_cast<unsigned long long>(recs[i].seed));
+                    return 2;
+                }
+                u128 d_out = 0;
+                if (solve_from_collision(recs[prev], recs[i], Q, tab, d_out,
+                                         esc_path.empty() ? nullptr : &esc_map)) {
+                    std::printf("SOLVED d=0x%016llx%016llx (from seeds %llu, %llu)\n",
+                                static_cast<unsigned long long>(d_out >> 64),
+                                static_cast<unsigned long long>(d_out),
+                                static_cast<unsigned long long>(recs[prev].seed),
+                                static_cast<unsigned long long>(recs[i].seed));
+                    return 0;
+                }
+            }
+        }
+        bucket.push_back(i);
+    }
+    std::printf("NO_SOLUTION (%zu records, %zu collision candidates)\n", recs.size(), candidates);
+    return 1;
+}
+
+static int cmd_bench_walk(size_t nwalks, uint32_t dp_bits, uint32_t max_steps) {
+    auto tab_lin = build_step_table_linear();
+    auto tab_rnd = build_step_table();
+    const u128 demo_d = (u128(0x0314159265358979ULL) << 64) | 0x3238462643383279ULL;
+    const Pt Q = ec_mul(demo_d, {GX, GY, false});
+    const uint32_t dp_mask = (1u << dp_bits) - 1u;
+
+    auto run_mode = [&](const char* label, const std::vector<StepEntry>& tab, bool lookahead) {
+        size_t dp_reached = 0, trapped_2cyc = 0, trapped_short = 0, rejects = 0;
+        uint64_t useful_steps = 0;
+        for (size_t w = 0; w < nwalks; ++w) {
+            u128 a, b;
+            Pt cur;
+            derive_start(100000ULL + w, Q, a, b, cur);
+            uint32_t j = uint32_t(cur.x) & (c125_dp::C125_TAB_SZ - 1u);
+            Pt hist[16];
+            for (int k = 0; k < 16; ++k) hist[k] = {0, 0, true};
+            hist[0] = cur;
+            size_t hlen = 1;
+            bool hit_dp = false, is_2cyc = false, is_short = false;
+            uint32_t s = 0;
+            for (s = 1; s <= max_steps; ++s) {
+                Pt nxt = ec_add(cur, tab[j].pt);
+                if (nxt.inf) break;
+                uint32_t nj = uint32_t(nxt.x) & (c125_dp::C125_TAB_SZ - 1u);
+                if (lookahead && nj == j) {
+                    ++rejects;
+                    j = (j + 1u) & (c125_dp::C125_TAB_SZ - 1u);
+                    continue;
+                }
+                if (uint64_t(nxt.y) & 1ULL) nxt.y = neg_mod(nxt.y, P);
+                if (hlen >= 2 && nxt.x == hist[(hlen - 2) & 15].x && nxt.y == hist[(hlen - 2) & 15].y) {
+                    is_2cyc = true;
+                    break;
+                }
+                for (size_t lag = 3; lag <= 16 && lag <= hlen; ++lag) {
+                    const Pt& prev = hist[(hlen - lag) & 15];
+                    if (!prev.inf && nxt.x == prev.x && nxt.y == prev.y) {
+                        is_short = true;
+                        break;
+                    }
+                }
+                if (is_short) break;
+                cur = nxt;
+                hist[hlen & 15] = cur;
+                ++hlen;
+                j = nj;
+                if ((uint32_t(cur.x) & dp_mask) == 0u) {
+                    hit_dp = true;
+                    break;
+                }
+            }
+            if (hit_dp) {
+                ++dp_reached;
+                useful_steps += s;
+            } else if (is_2cyc) {
+                ++trapped_2cyc;
+                useful_steps += s;
+            } else if (is_short) {
+                ++trapped_short;
+                useful_steps += s;
+            } else {
+                useful_steps += max_steps;
+            }
+        }
+        double trap_pct = 100.0 * double(trapped_2cyc) / double(nwalks);
+        double short_pct = 100.0 * double(trapped_short) / double(nwalks);
+        double dp_pct = 100.0 * double(dp_reached) / double(nwalks);
+        double eff_dp_ratio = double(dp_reached) * double(1ULL << dp_bits) / double(nwalks * max_steps);
+        double dp_per_active_step = double(dp_reached) * double(1ULL << dp_bits) / double(useful_steps ? useful_steps : 1ULL);
+        std::printf("  %-26s walks=%zu dp_bits=%u max_steps=%u | DPs=%zu (%.1f%%) | 2-cyc=%zu (%.1f%%) | 3..16-cyc=%zu (%.1f%%) | rejects=%zu | eff_dp=%.3f (per-active=%.3f)\n",
+                    label, nwalks, dp_bits, max_steps, dp_reached, dp_pct, trapped_2cyc, trap_pct,
+                    trapped_short, short_pct, rejects, eff_dp_ratio, dp_per_active_step);
+        return std::make_pair(trapped_2cyc, dp_reached);
+    };
+
+    std::printf("[bench-walk] curve125 TAB_SZ=%u (no escape):\n", c125_dp::C125_TAB_SZ);
+    auto lin_base = run_mode("linear (j+1)G baseline", tab_lin, false);
+    auto rnd_base = run_mode("random c_j*G baseline", tab_rnd, false);
+    auto rnd_opt  = run_mode("random c_j*G + nj!=j", tab_rnd, true);
+    if (rnd_opt.first != 0 || rnd_opt.second <= rnd_base.second || rnd_opt.second <= lin_base.second) {
+        std::fprintf(stderr, "[FAIL] bench-walk expected 0 2-cycles and higher DP yield\n");
+        return 1;
+    }
+    std::printf("[PASS] 2-cycles eliminated (%zu -> %zu); DP yield %zu (linear) / %zu (rand base) -> %zu (rand+nj!=j, %.2fx vs rand base, %.2fx vs linear)\n",
+                rnd_base.first, rnd_opt.first, lin_base.second, rnd_base.second, rnd_opt.second,
+                rnd_base.second ? double(rnd_opt.second) / double(rnd_base.second) : 0.0,
+                lin_base.second ? double(rnd_opt.second) / double(lin_base.second) : 0.0);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         if (argc < 2 || std::string(argv[1]) == "selftest") return cmd_selftest();
-        if (std::string(argv[1]) == "verify" && argc >= 3) {
+        if (std::string(argv[1]) == "bench-walk") {
+            size_t nw = 256;
+            uint32_t dpb = 11u, max_s = 4096u;
+            if (argc > 2 && !parse_size_strict_local(argv[2], nw)) return 2;
+            if (argc > 3) { size_t tmp = 0; if (!parse_size_strict_local(argv[3], tmp) || tmp == 0 || tmp > 24) return 2; dpb = uint32_t(tmp); }
+            if (argc > 4) { size_t tmp = 0; if (!parse_size_strict_local(argv[4], tmp) || tmp == 0) return 2; max_s = uint32_t(tmp); }
+            return cmd_bench_walk(nw, dpb, max_s);
+        }
+        if ((std::string(argv[1]) == "verify" || std::string(argv[1]) == "solve") && argc >= 3) {
+            const bool is_solve = (std::string(argv[1]) == "solve");
             std::string path = argv[2], esc_path;
             size_t spot = 0u;
             bool has_qx = false, has_qy = false;
@@ -472,18 +730,19 @@ int main(int argc, char** argv) {
             for (int i = 3; i < argc; ++i) {
                 std::string a = argv[i];
                 if (a == "--esc" && i + 1 < argc) esc_path = argv[++i];
-                else if (a == "--spot" && i + 1 < argc && parse_size_strict_local(argv[i + 1], spot)) ++i;
+                else if (!is_solve && a == "--spot" && i + 1 < argc && parse_size_strict_local(argv[i + 1], spot)) ++i;
                 else if (a == "--qx" && i + 1 < argc && parse_hex_u128_strict(argv[i + 1], qx)) { has_qx = true; ++i; }
                 else if (a == "--qy" && i + 1 < argc && parse_hex_u128_strict(argv[i + 1], qy)) { has_qy = true; ++i; }
-                else { std::fprintf(stderr, "Invalid/unknown verify option: %s\n", a.c_str()); return 2; }
+                else { std::fprintf(stderr, "Invalid/unknown option: %s\n", a.c_str()); return 2; }
             }
             if (has_qx != has_qy) {
                 std::fprintf(stderr, "ERROR: --qx and --qy must be provided together\n");
                 return 2;
             }
-            return cmd_verify(path, esc_path, spot, has_qx, qx, qy);
+            return is_solve ? cmd_solve(path, esc_path, has_qx, qx, qy)
+                            : cmd_verify(path, esc_path, spot, has_qx, qx, qy);
         }
-        std::fprintf(stderr, "Usage: %s [selftest | verify <file.dpbin> [--esc <file.esc>] [--spot N] [--qx HEX --qy HEX]]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s [selftest | bench-walk [N] [DPB] [STEPS] | verify <file.dpbin> [--esc <file.esc>] [--spot N] [--qx HEX --qy HEX] | solve <file.dpbin> [--esc <file.esc>] [--qx HEX --qy HEX]]\n", argv[0]);
         return 2;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ERROR: %s\n", e.what());

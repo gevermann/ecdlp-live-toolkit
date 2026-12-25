@@ -1906,7 +1906,7 @@ LAS_HD bool cofac_split_u128(u128 n, u64 lpb_lim, int mfb, int ncurves, u32 ecm_
     if (n == 0) return false;
     if (n == 1) return true;
     while ((n & 1) == 0) {
-        if (out.count >= 12) return false;
+        if (lpb_lim < 2ULL || out.count >= 12) return false;
         out.primes[out.count++] = 2;
         n >>= 1;
     }
@@ -2003,26 +2003,73 @@ struct QBasis {
 
 // Skewed 2D Lagrange/Gauss reduction of lattice (q, 0), (rho, 1) matching CADO-NFS skew metric.
 // When rho == q (projective root inf), initializes the exact q | b lattice (1, 0), (0, q).
+// Uses exact i128 arithmetic for skew == 1.0 (and scaled i128 fixed-point for general skew when
+// coordinates fit safely), avoiding 53-bit double precision loss for q > 2^26.5 (including arm64
+// where long double == double).
 LAS_HD QBasis reduce_q_lattice(u64 q, u64 rho, double skew = 1.0) {
     i64 a0 = (rho == q) ? 1LL : (i64)q;
     i64 b0 = 0LL;
     i64 a1 = (rho == q) ? 0LL : (i64)rho;
     i64 b1 = (rho == q) ? (i64)q : 1LL;
-    double s2 = skew * skew;
+    if (skew == 1.0) {
+        for (int it = 0; it < 500; it++) {
+            i128 n0 = (i128)a0 * a0 + (i128)b0 * b0;
+            i128 n1 = (i128)a1 * a1 + (i128)b1 * b1;
+            if (n0 > n1) {
+                i64 ta = a0, tb = b0; a0 = a1; b0 = b1; a1 = ta; b1 = tb;
+                i128 tn = n0; n0 = n1; n1 = tn;
+            }
+            if (n0 == 0) break;
+            i128 dot = (i128)a0 * a1 + (i128)b0 * b1;
+            i128 half_n0 = n0 >> 1;
+            i64 mu = (dot >= 0) ? (i64)((dot + half_n0) / n0) : -(i64)((-dot + half_n0) / n0);
+            if (mu == 0) break;
+            i64 na = a1 - mu * a0;
+            i64 nb = b1 - mu * b0;
+            i128 nn = (i128)na * na + (i128)nb * nb;
+            if (nn >= n1) break;
+            a1 = na; b1 = nb;
+        }
+        return {a0, b0, a1, b1};
+    }
+    long double s2 = (long double)skew * (long double)skew;
+    if (q < (1ULL << 45) && s2 >= (long double)1e-4 && s2 <= (long double)64.0) {
+        // Exact 24-bit fractional fixed-point i128: (a^2 << 24) + s2_fp * b^2 < 2^122 < 2^127
+        const i128 s2_fp = (i128)llround((double)s2 * (double)(1ULL << 24));
+        for (int it = 0; it < 500; it++) {
+            i128 n0 = (((i128)a0 * a0) << 24) + s2_fp * ((i128)b0 * b0);
+            i128 n1 = (((i128)a1 * a1) << 24) + s2_fp * ((i128)b1 * b1);
+            if (n0 > n1) {
+                i64 ta = a0, tb = b0; a0 = a1; b0 = b1; a1 = ta; b1 = tb;
+                i128 tn = n0; n0 = n1; n1 = tn;
+            }
+            if (n0 == 0) break;
+            i128 dot = (((i128)a0 * a1) << 24) + s2_fp * ((i128)b0 * b1);
+            i128 half_n0 = n0 >> 1;
+            i64 mu = (dot >= 0) ? (i64)((dot + half_n0) / n0) : -(i64)((-dot + half_n0) / n0);
+            if (mu == 0) break;
+            i64 na = a1 - mu * a0;
+            i64 nb = b1 - mu * b0;
+            i128 nn = (((i128)na * na) << 24) + s2_fp * ((i128)nb * nb);
+            if (nn >= n1) break;
+            a1 = na; b1 = nb;
+        }
+        return {a0, b0, a1, b1};
+    }
     for (int it = 0; it < 500; it++) {
-        double n0 = (double)a0 * a0 + s2 * (double)b0 * b0;
-        double n1 = (double)a1 * a1 + s2 * (double)b1 * b1;
+        long double n0 = (long double)a0 * a0 + s2 * (long double)b0 * b0;
+        long double n1 = (long double)a1 * a1 + s2 * (long double)b1 * b1;
         if (n0 > n1) {
             i64 ta = a0, tb = b0; a0 = a1; b0 = b1; a1 = ta; b1 = tb;
-            double tn = n0; n0 = n1; n1 = tn;
+            long double tn = n0; n0 = n1; n1 = tn;
         }
-        if (n0 == 0.0) break;
-        double dot = (double)a0 * a1 + s2 * (double)b0 * b1;
+        if (n0 == 0.0L) break;
+        long double dot = (long double)a0 * a1 + s2 * (long double)b0 * b1;
         i64 mu = (i64)llround(dot / n0);
         if (mu == 0) break;
         i64 na = a1 - mu * a0;
         i64 nb = b1 - mu * b0;
-        double nn = (double)na * na + s2 * (double)nb * nb;
+        long double nn = (long double)na * na + s2 * (long double)nb * nb;
         if (nn >= n1) break;
         a1 = na; b1 = nb;
     }
@@ -2839,7 +2886,7 @@ inline double max_log2_norm_upper_bound(const PolyPair &pp, int side, const QBas
 }
 
 // Shared helper: overflow-safe small prime/power transform (uses unsigned mulmod64, zero i64 overflow!)
-// Returns: 1 = normal (r_lat set), 0 = horizontal (c0==0, c1!=0), -1 = always/non-coprime
+// Returns: 1 = normal (r_lat set), 0 = horizontal (c0==0, c1!=0), 2 = always (c0==0, c1==0), -1 = non-coprime
 inline int transform_small_root_mod(u32 m, u32 r, const QBasis &qb, u32 &r_lat) {
     auto mod_i64_u = [](i64 v, u64 mu) -> u64 {
         if (v >= 0) return (u64)v % mu;
@@ -2860,7 +2907,7 @@ inline int transform_small_root_mod(u32 m, u32 r, const QBasis &qb, u32 &r_lat) 
         u64 rb1 = mulmod64((u64)r, b1m, mu);
         c1 = (a1m >= rb1) ? (a1m - rb1) : (a1m + (mu - rb1));
     }
-    if (c0 == 0) return (c1 != 0) ? 0 : -1;
+    if (c0 == 0) return (c1 != 0) ? 0 : 2;
     u64 inv_c0 = invmod64(c0, mu);
     if (inv_c0 == 0) return -1;
     u64 neg_c1 = c1 ? (mu - c1) : 0ULL;

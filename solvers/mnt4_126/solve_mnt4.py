@@ -1090,9 +1090,14 @@ def _sync_known_primes_c(lib, logs):
         lib.mnt4_set_known_primes(s_arr, e_arr, n)
 
 
-def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=None, deadline=None, nthreads=None, cancel_ev=None, learned_out=None, big_box=False):
-    if rk in logs:
-        return logs[rk]
+def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=None, deadline=None, nthreads=None, cancel_ev=None, learned_out=None, big_box=False, state_lock=None):
+    if state_lock is not None:
+        with state_lock:
+            cached = logs.get(rk)
+    else:
+        cached = logs.get(rk)
+    if cached is not None:
+        return cached
     if cancel_ev is not None and cancel_ev.is_set():
         raise RuntimeError(f"cancelled at {rk}")
     if deadline is not None and time.time() > deadline:
@@ -1103,7 +1108,12 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
         visiting = set()
     if failed is None:
         failed = set()
-    if rk in visiting or rk in failed:
+    if state_lock is not None:
+        with state_lock:
+            is_bad = (rk in visiting) or (rk in failed)
+    else:
+        is_bad = (rk in visiting) or (rk in failed)
+    if is_bad:
         raise RuntimeError(f"skip/cycle at {rk}")
     visiting.add(rk)
     side, q, wq, rq = rk
@@ -1169,16 +1179,29 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
     tried_keys = set()
 
     def _finish(c0, c1, d0, d1, g_id, f_id, missing):
-        gl = sum(exp * W4_POW[jp] * logs[k] for k, jp, exp in g_id) % R
-        fl = sum(exp * W4_POW[jp] * logs[k] for k, jp, exp in f_id) % R
+        if state_lock is not None:
+            with state_lock:
+                gl = sum(exp * W4_POW[jp] * logs[k] for k, jp, exp in g_id) % R
+                fl = sum(exp * W4_POW[jp] * logs[k] for k, jp, exp in f_id) % R
+        else:
+            gl = sum(exp * W4_POW[jp] * logs[k] for k, jp, exp in g_id) % R
+            fl = sum(exp * W4_POW[jp] * logs[k] for k, jp, exp in f_id) % R
         s2, s6 = sm_lf_26(c0, c1, d0, d1)
         sm = (s2 * sm_w2 + s6 * sm_w6) % R
         val = ((fl + sm - gl) % R) if side == 0 else ((gl - fl - sm) % R)
-        logs[rk] = val
-        if hasattr(lib, "mnt4_add_known_prime") and rk[1] <= 0xFFFFFFFF:
-            lib.mnt4_add_known_prime(rk[0], rk[1])
-        if learned_out is not None:
-            learned_out.append((rk, val))
+        if state_lock is not None:
+            with state_lock:
+                logs[rk] = val
+                if hasattr(lib, "mnt4_add_known_prime") and rk[1] <= 0xFFFFFFFF:
+                    lib.mnt4_add_known_prime(rk[0], rk[1])
+                if learned_out is not None:
+                    learned_out.append((rk, val))
+        else:
+            logs[rk] = val
+            if hasattr(lib, "mnt4_add_known_prime") and rk[1] <= 0xFFFFFFFF:
+                lib.mnt4_add_known_prime(rk[0], rk[1])
+            if learned_out is not None:
+                learned_out.append((rk, val))
         visiting.remove(rk)
         print(f"{'  ' * depth}[5B] solved side={side} q={q} (2^{math.log2(q):.1f}) via {len(missing)} child(ren)", file=sys.stderr, flush=True)
         return val
@@ -1240,10 +1263,16 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
                 continue
             if side == 0 and any(k == rk for k, _, _ in g_id):
                 continue
-            missing = [k for k, _, _ in g_id + f_id if k not in logs]
+            if state_lock is not None:
+                with state_lock:
+                    missing = [k for k, _, _ in g_id + f_id if k not in logs]
+                    has_bad = any(m in failed or m in visiting for m in missing)
+            else:
+                missing = [k for k, _, _ in g_id + f_id if k not in logs]
+                has_bad = any(m in failed or m in visiting for m in missing)
             if len(missing) == 0:
                 return _finish(c0, c1, d0, d1, g_id, f_id, missing)
-            if len(missing) <= max_miss and not any(m in failed or m in visiting for m in missing):
+            if len(missing) <= max_miss and not has_bad:
                 mkey = tuple(sorted(missing))
                 if mkey in seen_sets:
                     continue
@@ -1268,19 +1297,28 @@ def descend_ideal(rk, logs, sm_w2, sm_w6, lib, depth=0, visiting=None, failed=No
                 break
             if mkey in tried_keys:
                 continue
-            if any(m in failed or m in visiting for m in missing):
+            if state_lock is not None:
+                with state_lock:
+                    has_bad = any(m in failed or m in visiting for m in missing)
+            else:
+                has_bad = any(m in failed or m in visiting for m in missing)
+            if has_bad:
                 continue
             tried_keys.add(mkey)
             tried_now += 1
             try:
                 for mk in sorted(missing, key=lambda m: m[1], reverse=True):
-                    descend_ideal(mk, logs, sm_w2, sm_w6, lib, depth + 1, visiting, failed, deadline, nthreads, cancel_ev, learned_out=learned_out)
+                    descend_ideal(mk, logs, sm_w2, sm_w6, lib, depth + 1, visiting, failed, deadline, nthreads, cancel_ev, learned_out=learned_out, state_lock=state_lock)
             except RuntimeError:
                 continue
             return _finish(c0, c1, d0, d1, g_id, f_id, missing)
     visiting.remove(rk)
     if depth <= 2 and (deadline is None or time.time() <= deadline):
-        failed.add(rk)
+        if state_lock is not None:
+            with state_lock:
+                failed.add(rk)
+        else:
+            failed.add(rk)
     raise RuntimeError(f"failed to descend {rk}")
 
 
@@ -1383,6 +1421,7 @@ def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True, 
                     n_workers = min(len(missing_roots), 4 if avail_5b >= 24 else 2)
                     thr_per_worker = max(4, avail_5b // n_workers)
                     shared_failed = set()
+                    shared_lock = threading.Lock()
                     first_err = None
 
                     def _run_root(rk_target):
@@ -1391,6 +1430,7 @@ def log_in_gt(h, gamma, logs, sm_w2, sm_w6, lib, max_p_bits=45, use_metal=True, 
                             rk_target, logs, sm_w2, sm_w6, lib,
                             failed=shared_failed,
                             deadline=dl, nthreads=thr_per_worker, cancel_ev=root_cancel,
+                            state_lock=shared_lock,
                         )
 
                     with ThreadPoolExecutor(max_workers=n_workers) as pool:
@@ -1478,6 +1518,8 @@ def solve_target(qx, qy, table_path: Path, max_p_bits=45, use_metal=True, use_me
 def _parse_gpus(gpus_arg):
     if gpus_arg:
         return [g.strip() for g in gpus_arg.split(",") if g.strip()]
+    if "CUDA_VISIBLE_DEVICES" in os.environ:
+        return [g.strip() for g in os.environ["CUDA_VISIBLE_DEVICES"].split(",") if g.strip()]
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
@@ -1841,7 +1883,7 @@ class _CoopCoordinator:
             env["MNT4_THREADS"] = str(w_thr)
             if w_aff:
                 env["MNT4_CPU_AFFINITY"] = ",".join(str(c) for c in w_aff)
-            if self.gpus:
+            if self.gpus and (self.a.gpus or "CUDA_VISIBLE_DEVICES" not in os.environ):
                 env["CUDA_VISIBLE_DEVICES"] = self.gpus[wi % len(self.gpus)]
             wb = self.pbits_list[wi % len(self.pbits_list)]
             cmd = _worker_base_cmd(self.a, "serve", w_thr, wb) + ["--coop-worker"]
@@ -2260,8 +2302,15 @@ def _run_coop_serve(a):
             parts = line.strip().split()
             if len(parts) < 2:
                 continue
-            d = coord.solve(parts[0], parts[1])
-            print(f"{d:032x}", flush=True)
+            try:
+                qx, qy = int(parts[0], 16), int(parts[1], 16)
+                if (qy * qy - (qx**3 + A * qx + B)) % P != 0:
+                    print("ERR Q not on MNT4-126", flush=True)
+                    continue
+                d = coord.solve(parts[0], parts[1])
+                print(f"{d:032x}", flush=True)
+            except Exception as ex:
+                print(f"ERR {ex}", flush=True)
     finally:
         coord.close()
 
@@ -2297,7 +2346,7 @@ def _run_portfolio_solve(a):
         env["MNT4_THREADS"] = str(w_thr)
         if w_aff:
             env["MNT4_CPU_AFFINITY"] = ",".join(str(c) for c in w_aff)
-        if gpus:
+        if gpus and (a.gpus or "CUDA_VISIBLE_DEVICES" not in os.environ):
             env["CUDA_VISIBLE_DEVICES"] = gpus[wi % len(gpus)]
         wb = pbits_list[wi % len(pbits_list)]
         cmd = _worker_base_cmd(a, "solve", w_thr, wb) + [a.qx, a.qy]
@@ -2385,7 +2434,7 @@ def _serve_worker_protocol(a):
                 ev = threading.Event()
                 with cancel_lock:
                     cancel_events[rid] = ev
-                req_q.put((rid, int(qx_s, 16), int(qy_s, 16), ev))
+                req_q.put((rid, qx_s, qy_s, ev))
         with cancel_lock:
             for ev in cancel_events.values():
                 ev.set()
@@ -2398,14 +2447,25 @@ def _serve_worker_protocol(a):
         item = req_q.get()
         if item is None:
             break
-        rid, qx, qy, ev = item
+        rid, qx_s, qy_s, ev = item
         if ev.is_set():
             print(f"CANCELLED {rid}", flush=True)
             with cancel_lock:
                 cancel_events.pop(rid, None)
             continue
-        Q = (qx, qy)
-        assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
+        try:
+            qx, qy = int(qx_s, 16), int(qy_s, 16)
+            Q = (qx, qy)
+            if (qy * qy - (qx**3 + A * qx + B)) % P != 0:
+                print(f"ERR {rid} Q not on MNT4-126", flush=True)
+                with cancel_lock:
+                    cancel_events.pop(rid, None)
+                continue
+        except ValueError:
+            print(f"ERR {rid} invalid hex target", flush=True)
+            with cancel_lock:
+                cancel_events.pop(rid, None)
+            continue
         tau = tate_pairing(Q, T_pair)
         try:
             e1, lp1 = log_in_gt(
@@ -2415,9 +2475,10 @@ def _serve_worker_protocol(a):
                 root_budget_sec=a.root_budget,
             )
             d = ((lp1 * pow(lg_gamma, -1, R)) - e1) % R
-            assert ec_mul(d, (GX, GY)) == Q, "recovered d failed d*G == Q!"
+            if ec_mul(d, (GX, GY)) != Q:
+                raise RuntimeError("recovered d failed d*G == Q!")
             print(f"OK {rid} {d:032x}", flush=True)
-        except RuntimeError as ex:
+        except Exception as ex:
             if str(ex) == "cancelled" or ev.is_set():
                 print(f"CANCELLED {rid}", flush=True)
             else:
@@ -2445,7 +2506,7 @@ def _run_portfolio_serve(a):
         env["MNT4_THREADS"] = str(w_thr)
         if w_aff:
             env["MNT4_CPU_AFFINITY"] = ",".join(str(c) for c in w_aff)
-        if gpus:
+        if gpus and (a.gpus or "CUDA_VISIBLE_DEVICES" not in os.environ):
             env["CUDA_VISIBLE_DEVICES"] = gpus[wi % len(gpus)]
         wb = pbits_list[wi % len(pbits_list)]
         cmd = _worker_base_cmd(a, "serve", w_thr, wb) + ["--worker-protocol"]
@@ -2485,9 +2546,15 @@ def _run_portfolio_serve(a):
             if len(parts) < 2:
                 continue
             qx_s, qy_s = parts[0], parts[1]
-            qx, qy = int(qx_s, 16), int(qy_s, 16)
-            Q = (qx, qy)
-            assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
+            try:
+                qx, qy = int(qx_s, 16), int(qy_s, 16)
+                Q = (qx, qy)
+                if (qy * qy - (qx**3 + A * qx + B)) % P != 0:
+                    print("ERR Q not on MNT4-126", flush=True)
+                    continue
+            except ValueError:
+                print("ERR invalid hex target", flush=True)
+                continue
             req_seq += 1
             rid = str(req_seq)
             t0 = time.time()
@@ -2615,18 +2682,25 @@ def main():
             parts = line.strip().split()
             if len(parts) < 2:
                 continue
-            qx, qy = int(parts[0], 16), int(parts[1], 16)
-            Q = (qx, qy)
-            assert (qy * qy - (qx**3 + A * qx + B)) % P == 0, "Q not on MNT4-126"
-            tau = tate_pairing(Q, T_pair)
-            e1, lp1 = log_in_gt(
-                tau, gamma, logs, sm_w2, sm_w6, lib,
-                max_p_bits=a.max_p_bits, use_metal=a.metal_5a, split_candidates=a.split_candidates,
-                root_budget_sec=a.root_budget,
-            )
-            d = ((lp1 * pow(lg_gamma, -1, R)) - e1) % R
-            assert ec_mul(d, (GX, GY)) == Q, "recovered d failed d*G == Q!"
-            print(f"{d:032x}", flush=True)
+            try:
+                qx, qy = int(parts[0], 16), int(parts[1], 16)
+                Q = (qx, qy)
+                if (qy * qy - (qx**3 + A * qx + B)) % P != 0:
+                    print("ERR Q not on MNT4-126", flush=True)
+                    continue
+                tau = tate_pairing(Q, T_pair)
+                e1, lp1 = log_in_gt(
+                    tau, gamma, logs, sm_w2, sm_w6, lib,
+                    max_p_bits=a.max_p_bits, use_metal=a.metal_5a, split_candidates=a.split_candidates,
+                    root_budget_sec=a.root_budget,
+                )
+                d = ((lp1 * pow(lg_gamma, -1, R)) - e1) % R
+                if ec_mul(d, (GX, GY)) != Q:
+                    print("ERR recovered d failed d*G == Q!", flush=True)
+                    continue
+                print(f"{d:032x}", flush=True)
+            except Exception as ex:
+                print(f"ERR {ex}", flush=True)
         return
 
     if a.portfolio > 1:

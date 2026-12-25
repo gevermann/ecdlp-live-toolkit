@@ -56,10 +56,13 @@ def fetch_drand(round):
             with urllib.request.urlopen(req, timeout=20) as r:
                 d = json.loads(r.read())
             sig = d["signature"]
+            got_round = int(d["round"])
+            if got_round != round:
+                raise ValueError("round mismatch: got %d, want %d" % (got_round, round))
             rnd = hashlib.sha256(bytes.fromhex(sig)).hexdigest()
             if d.get("randomness") and d["randomness"].lower() != rnd:
                 raise ValueError("randomness != sha256(signature)")
-            return {"round": int(d["round"]), "randomness": rnd, "signature": sig}
+            return {"round": got_round, "randomness": rnd, "signature": sig}
         except Exception as e:  # try next relay
             last = e
     raise RuntimeError("all drand relays failed: %r" % (last,))
@@ -75,19 +78,33 @@ def round_for_date(iso_date):
 
 
 # ---------------- RFC 9380 helpers ----------------
-def expand_message_xmd(msg, dst, len_in_bytes):
-    b_in, r_in = 32, 64
-    ell = -(-len_in_bytes // b_in)
-    if ell > 255 or len(dst) > 255:
+_R_IN_PAD = bytes(64)
+
+
+def _expand_message_xmd_prime(msg, dst_prime, len_in_bytes):
+    ell = -(-len_in_bytes // 32)
+    if ell > 255:
         raise ValueError("expand_message_xmd: bad sizes")
-    dst_prime = dst + bytes([len(dst)])
-    b0 = hashlib.sha256(bytes(r_in) + msg + len_in_bytes.to_bytes(2, "big") + b"\x00" + dst_prime).digest()
+    b0 = hashlib.sha256(_R_IN_PAD + msg + len_in_bytes.to_bytes(2, "big") + b"\x00" + dst_prime).digest()
     b1 = hashlib.sha256(b0 + b"\x01" + dst_prime).digest()
-    out, prev = b1, b1
+    if ell == 1:
+        return b1[:len_in_bytes]
+    b0_int = int.from_bytes(b0, "big")
+    if ell == 2:
+        b2 = hashlib.sha256((b0_int ^ int.from_bytes(b1, "big")).to_bytes(32, "big") + b"\x02" + dst_prime).digest()
+        return (b1 + b2)[:len_in_bytes]
+    out = [b1]
+    prev = b1
     for i in range(2, ell + 1):
-        prev = hashlib.sha256(bytes(x ^ y for x, y in zip(b0, prev)) + bytes([i]) + dst_prime).digest()
-        out += prev
-    return out[:len_in_bytes]
+        prev = hashlib.sha256((b0_int ^ int.from_bytes(prev, "big")).to_bytes(32, "big") + bytes([i]) + dst_prime).digest()
+        out.append(prev)
+    return b"".join(out)[:len_in_bytes]
+
+
+def expand_message_xmd(msg, dst, len_in_bytes):
+    if len(dst) > 255:
+        raise ValueError("expand_message_xmd: bad sizes")
+    return _expand_message_xmd_prime(msg, dst + bytes([len(dst)]), len_in_bytes)
 
 
 def _sqrt(a, p):
@@ -167,45 +184,83 @@ def _map_sswu(p, a, b, z, u):
     return (xnum * _inv(tv4, p) % p, y)
 
 
-def _map_svdw(p, a, b, z, u):
-    g = lambda x: (x * x * x + a * x + b) % p
-    inv0 = lambda x: 0 if x % p == 0 else _inv(x, p)
-    is_sq = lambda x: x % p == 0 or pow(x % p, (p - 1) >> 1, p) == 1
-    c1 = g(z)
-    c2 = -z * _inv(2, p) % p
+def _svdw_consts(p, a, b, z):
+    c1 = (z * z * z + a * z + b) % p
+    c2 = (-z * _inv(2, p)) % p
     t = (3 * z * z + 4 * a) % p
     c3 = _sqrt(-c1 * t, p)
     if c3 & 1:
         c3 = -c3 % p
-    c4 = -4 * c1 % p * _inv(t, p) % p
+    c4 = (-4 * c1 % p * _inv(t, p)) % p
+    return (c1, c2, c3, c4)
+
+
+def _map_svdw(p, a, b, z, u, consts=None):
+    if consts is None:
+        c1, c2, c3, c4 = _svdw_consts(p, a, b, z)
+    else:
+        c1, c2, c3, c4 = consts
+    half_p = (p - 1) >> 1
     tv1i = u * u % p * c1 % p
     tv2 = (1 + tv1i) % p
     tv1 = (1 - tv1i) % p
-    tv3 = inv0(tv1 * tv2)
+    tv12 = (tv1 * tv2) % p
+    tv3 = 0 if tv12 == 0 else _inv(tv12, p)
     tv4 = u * tv1 % p * tv3 % p * c3 % p
     x1 = (c2 - tv4) % p
-    e1 = is_sq(g(x1))
-    x2 = (c2 + tv4) % p
-    e2 = is_sq(g(x2)) and not e1
-    x3 = ((tv2 * tv2 % p * tv3) % p) ** 2 % p * c4 % p
-    x3 = (x3 + z) % p
-    x = x1 if e1 else x2 if e2 else x3
-    y = _sqrt(g(x), p)
+    gx1 = (x1 * x1 * x1 + a * x1 + b) % p
+    if gx1 == 0 or pow(gx1, half_p, p) == 1:
+        x, gx = x1, gx1
+    else:
+        x2 = (c2 + tv4) % p
+        gx2 = (x2 * x2 * x2 + a * x2 + b) % p
+        if gx2 == 0 or pow(gx2, half_p, p) == 1:
+            x, gx = x2, gx2
+        else:
+            t3 = (tv2 * tv2 % p * tv3) % p
+            x = (t3 * t3 % p * c4 + z) % p
+            gx = (x * x * x + a * x + b) % p
+    y = _sqrt(gx, p)
     if (u & 1) != (y & 1):
         y = -y % p
     return (x, y)
 
 
-def derive_q(curve_id, round, signature_hex, check=True):
-    p, a, b, n, h, gx, gy, mp, L, zs = CURVES[curve_id]
+def _build_precomp():
+    pre = {}
+    for cid, (p, a, b, n, h, _gx, _gy, mp, L, zs) in CURVES.items():
+        dst = _dst(cid)
+        dst_prime = dst + bytes([len(dst)])
+        z = zs % p
+        consts = _svdw_consts(p, a, b, z) if mp == "svdw" else None
+        pre[cid] = (p, a, b, n, h, mp, L, 2 * L, z, dst_prime, consts)
+    return pre
+
+
+_PRECOMP = _build_precomp()
+_LAST_MSG = None
+
+
+def round_message(round, signature_hex):
+    key = (round, signature_hex)
+    cached = _LAST_MSG
+    if cached is not None and cached[0] == key:
+        return cached[1]
     randomness = hashlib.sha256(bytes.fromhex(signature_hex)).digest()
     msg = b"ecdlp.live:v1:round:" + str(round).encode() + b":" + randomness
-    uni = expand_message_xmd(msg, _dst(curve_id), 2 * L)
+    globals()["_LAST_MSG"] = (key, msg)
+    return msg
+
+
+def derive_q_from_msg(curve_id, msg, check=True):
+    p, a, b, n, h, mp, L, two_L, z, dst_prime, consts = _PRECOMP[curve_id]
+    uni = _expand_message_xmd_prime(msg, dst_prime, two_L)
     u0 = int.from_bytes(uni[:L], "big") % p
     u1 = int.from_bytes(uni[L:], "big") % p
-    z = zs % p
-    f = _map_sswu if mp == "sswu" else _map_svdw
-    Q = _add(f(p, a, b, z, u0), f(p, a, b, z, u1), p, a)
+    if mp == "sswu":
+        Q = _add(_map_sswu(p, a, b, z, u0), _map_sswu(p, a, b, z, u1), p, a)
+    else:
+        Q = _add(_map_svdw(p, a, b, z, u0, consts), _map_svdw(p, a, b, z, u1, consts), p, a)
     if h > 1 and Q is not None:
         Q = _mul(Q, h, p, a)
     if Q is None:
@@ -217,6 +272,16 @@ def derive_q(curve_id, round, signature_hex, check=True):
         assert (y * y - (x ** 3 + a * x + b)) % p == 0, "Q not on curve"
         assert _mul(Q, n, p, a) is None, "n*Q != O"
     return x, y
+
+
+def derive_all_curves(round, signature_hex, curves=None, check=False):
+    msg = round_message(round, signature_hex)
+    targets = CURVES if curves is None else curves
+    return {cid: derive_q_from_msg(cid, msg, check=check) for cid in targets}
+
+
+def derive_q(curve_id, round, signature_hex, check=True):
+    return derive_q_from_msg(curve_id, round_message(round, signature_hex), check=check)
 
 
 if __name__ == "__main__":

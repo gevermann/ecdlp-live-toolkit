@@ -57,6 +57,7 @@ from sieve_gpu_hf import (  # noqa: E402
 
 BUNDLE_FILES = (
     "las_common.h",
+    "cofac_u192.hpp",
     "las_gpu_kernels.h",
     "las_gpu.cu",
     "las_cpu.cpp",

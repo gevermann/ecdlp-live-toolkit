@@ -138,6 +138,8 @@ class SsK2Curve:
             return True
         p = self.p
         x, y = pt
+        if not (0 <= x < p and 0 <= y < p):
+            return False
         return (y * y - (x * x * x + self.a * x + self.b)) % p == 0
 
     def ec_add(self, p1: Point, p2: Point) -> Point:
@@ -168,6 +170,12 @@ class SsK2Curve:
             k >>= 1
         return acc
 
+    def in_subgroup(self, pt: Point) -> bool:
+        """Return True iff pt is an affine point on E(F_p) of exact prime order n."""
+        if pt is None or not self.on_curve(pt):
+            return False
+        return self.ec_add(self.ec_mul(self.n - 1, pt), pt) is None
+
     def distort(self, pt: Tuple[int, int]) -> Tuple[Fp2, Fp2]:
         p = self.p
         return (((-pt[0]) % p, 0), (0, pt[1] % p))
@@ -190,15 +198,26 @@ class SsK2Curve:
         f_num: Fp2 = (1, 0)
         f_den: Fp2 = (1, 0)
         for bit in bin(self.n)[3:]:
-            assert t_pt is not None
-            x1, y1 = t_pt
-            lam = ((3 * x1 * x1 + self.a) * pow(2 * y1, -1, p)) % p
-            x3 = (lam * lam - 2 * x1) % p
-            y3 = (lam * (x1 - x3) - y1) % p
-            f_num = self.fp2_mul(self.fp2_sqr(f_num), self._line_eval(x1, y1, lam, qx2, qy2))
-            f_den = self.fp2_mul(self.fp2_sqr(f_den), ((qx2[0] - x3) % p, qx2[1]))
-            t_pt = (x3, y3)
+            if t_pt is None:
+                f_num = self.fp2_sqr(f_num)
+                f_den = self.fp2_sqr(f_den)
+            else:
+                x1, y1 = t_pt
+                if y1 % p == 0:
+                    f_num = self.fp2_mul(self.fp2_sqr(f_num), ((qx2[0] - x1) % p, qx2[1]))
+                    f_den = self.fp2_sqr(f_den)
+                    t_pt = None
+                else:
+                    lam = ((3 * x1 * x1 + self.a) * pow(2 * y1, -1, p)) % p
+                    x3 = (lam * lam - 2 * x1) % p
+                    y3 = (lam * (x1 - x3) - y1) % p
+                    f_num = self.fp2_mul(self.fp2_sqr(f_num), self._line_eval(x1, y1, lam, qx2, qy2))
+                    f_den = self.fp2_mul(self.fp2_sqr(f_den), ((qx2[0] - x3) % p, qx2[1]))
+                    t_pt = (x3, y3)
             if bit == "1":
+                if t_pt is None:
+                    t_pt = p_pt
+                    continue
                 px, py = p_pt
                 if t_pt[0] == px:
                     if (t_pt[1] + py) % p == 0:
@@ -270,6 +289,11 @@ class SsK2Curve:
         assert _is_prime(self.n), f"{self.id}: bad n"
         assert self.p + 1 == self.h * self.n, f"{self.id}: p+1 != h*n"
         assert self.on_curve(self.G), f"{self.id}: G not on curve"
+        assert self.in_subgroup(self.G), f"{self.id}: G not in prime subgroup"
+        assert not self.on_curve((self.G[0] + self.p, self.G[1])), f"{self.id}: unreduced x >= p must fail on_curve"
+        assert not self.in_subgroup((self.G[0] + self.p, self.G[1])), f"{self.id}: unreduced x >= p must fail in_subgroup"
+        assert not self.in_subgroup((0, 0)), f"{self.id}: (0,0) must not be in subgroup"
+        assert self.tate_pairing((0, 0)) == (1, 0), f"{self.id}: tate_pairing((0,0)) failed"
         assert self.ec_mul(self.n, self.G) is None, f"{self.id}: n*G != O"
         g_t = self.tate_pairing(self.G)
         assert g_t != (1, 0) and self.fp2_pow(g_t, self.n) == (1, 0), f"{self.id}: g_t order"

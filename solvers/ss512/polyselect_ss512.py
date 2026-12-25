@@ -42,25 +42,58 @@ def _dot(u, v):
     return sum(a * b for a, b in zip(u, v))
 
 
+def _round_div(num, den):
+    """Exact integer round(Fraction(num, den)) with round-half-to-even."""
+    if den < 0:
+        num, den = -num, -den
+    q, r = divmod(num, den)
+    twice_r = r + r
+    if twice_r > den or (twice_r == den and (q & 1) == 1):
+        q += 1
+    return q
+
+
+def _jacobi(a, n):
+    """Fast Jacobi symbol (a | n) for odd n >= 3."""
+    a %= n
+    t = 1
+    while a != 0:
+        tz = (a & -a).bit_length() - 1
+        if tz:
+            a >>= tz
+            if tz & 1:
+                r = n & 7
+                if r == 3 or r == 5:
+                    t = -t
+        a, n = n, a
+        if (a & 3) == 3 and (n & 3) == 3:
+            t = -t
+        a %= n
+    return t if n == 1 else 0
+
+
 def lll_2d(b0, b1):
-    """Exact 2D Lagrange-Gauss lattice reduction."""
-    u = list(b0)
-    v = list(b1)
-    if _dot(v, v) < _dot(u, u):
-        u, v = v, u
-    while True:
-        nu = _dot(u, u)
-        if nu == 0:
-            return u, v
-        mu = round(Fraction(_dot(u, v), nu))
+    """Exact integer 2D Lagrange-Gauss lattice reduction."""
+    u0, u1 = int(b0[0]), int(b0[1])
+    v0, v1 = int(b1[0]), int(b1[1])
+    nu = u0 * u0 + u1 * u1
+    nv = v0 * v0 + v1 * v1
+    if nv < nu:
+        u0, u1, v0, v1 = v0, v1, u0, u1
+        nu, nv = nv, nu
+    while nu != 0:
+        mu = _round_div(u0 * v0 + u1 * v1, nu)
         if mu == 0:
             break
-        v = [v[i] - mu * u[i] for i in range(len(u))]
-        if _dot(v, v) < _dot(u, u):
-            u, v = v, u
+        v0 -= mu * u0
+        v1 -= mu * u1
+        nv = v0 * v0 + v1 * v1
+        if nv < nu:
+            u0, u1, v0, v1 = v0, v1, u0, u1
+            nu, nv = nv, nu
         else:
             break
-    return u, v
+    return [u0, u1], [v0, v1]
 
 
 def _fp2_mul(a, b, p):
@@ -130,28 +163,67 @@ def _small_primes(bound=200):
     return [i for i, ok in enumerate(sieve) if ok]
 
 
+def _eval_homog_mod(coeffs, a, b, mod):
+    d = len(coeffs) - 1
+    acc = 0
+    for k, c in enumerate(coeffs):
+        if c:
+            acc = (acc + (c % mod) * pow(a, k, mod) * pow(b, d - k, mod)) % mod
+    return acc
+
+
+def _ell_adic_contrib(coeffs, ell, r0, projective=False, depth=0, max_depth=8):
+    """Recursive E[v_ell] contribution from a non-simple root (affine or projective)."""
+    if depth >= max_depth:
+        return 0.0
+    mod = ell ** (depth + 1)
+    next_mod = mod * ell
+    if projective:
+        val_hits = [t for t in range(ell) if _eval_homog_mod(coeffs, 1, r0 + t * mod, next_mod) == 0]
+    else:
+        val_hits = [t for t in range(ell) if _eval_homog_mod(coeffs, r0 + t * mod, 1, next_mod) == 0]
+    if not val_hits:
+        return 0.0
+    sub = 0.0
+    for t in val_hits:
+        sub += (1.0 / ell) * (1.0 + _ell_adic_contrib(coeffs, ell, r0 + t * mod, projective, depth + 1, max_depth))
+    return sub
+
+
 def _alpha_even42(c4, c2, c0, y2, y0, primes):
-    """Quick root-property Murphy-alpha estimate on both sides (lower is better)."""
+    """Murphy-alpha estimate on both sides with exact (cnt*ell)/(ell^2-1) Hensel & non-simple root lifting."""
     def side_alpha(coeffs, deg):
         a = 0.0
         for ell in primes:
+            exp_val = 0.0
             if deg == 2:
-                # y2*x^2 + y0 mod ell (include projective root at infinity when ell | y2)
+                # y2*x^2 + y0 mod ell
                 if y2 % ell == 0:
-                    cnt = 1.0
+                    # x = 0 iff ell | y0 (coprime => never); projective root at infinity is non-simple (y1 == 0)
+                    exp_val += (1.0 + _ell_adic_contrib(coeffs, ell, 0, projective=True)) / (ell + 1.0)
                 elif y0 % ell == 0:
-                    cnt = 1.0
+                    # x = 0 is a non-simple root when ell == 2 or simple when ell > 2 (y2 != 0, y1 == 0 => deriv 2*y2*0 == 0!)
+                    exp_val += (1.0 + _ell_adic_contrib(coeffs, ell, 0, projective=False)) / (ell + 1.0)
+                elif ell == 2:
+                    # (y2*x^2 + y0) == (x + 1)^2 mod 2: non-simple root at x = 1
+                    exp_val += (1.0 + _ell_adic_contrib(coeffs, 2, 1, projective=False)) / 3.0
                 else:
                     rhs = (-y0 * pow(y2, -1, ell)) % ell
-                    if ell == 2:
-                        cnt = 1.0
-                    else:
-                        cnt = 2.0 if pow(rhs, (ell - 1) // 2, ell) == 1 else 0.0
+                    if _jacobi(rhs, ell) == 1:
+                        # Two distinct simple roots +-r mod ell
+                        exp_val += (2.0 * ell) / (ell * ell - 1.0)
             else:
-                cnt = sum(1.0 for x in range(ell) if ((c4 * pow(x, 4, ell) + c2 * x * x + c0) % ell) == 0)
+                for x in range(ell):
+                    if ((c4 * pow(x, 4, ell) + c2 * x * x + c0) % ell) == 0:
+                        deriv = (4 * c4 * pow(x, 3, ell) + 2 * c2 * x) % ell
+                        if deriv != 0:
+                            exp_val += ell / (ell * ell - 1.0)
+                        else:
+                            exp_val += (1.0 + _ell_adic_contrib(coeffs, ell, x, projective=False)) / (ell + 1.0)
                 if c4 % ell == 0:
-                    cnt += 1.0
-            a += (1.0 / (ell - 1.0) - cnt / ell) * math.log(ell)
+                    # Even deg-4 has c3 == 0, so projective root at infinity is non-simple
+                    exp_val += (1.0 + _ell_adic_contrib(coeffs, ell, 0, projective=True)) / (ell + 1.0)
+            a += (1.0 / (ell - 1.0) - exp_val) * math.log(ell)
         return a
 
     a0 = side_alpha((y0, 0, y2), 2)
@@ -159,15 +231,14 @@ def _alpha_even42(c4, c2, c0, y2, y0, primes):
     return a0, a1
 
 
-def _is_x_n2_eq_x_mod_n(c4, c2, c0, n):
-    """Check whether x^{n^2} == x in F_n[x]/(c4*x^4 + c2*x^2 + c0) (ensures n^2-1 SM exponent)."""
+def _is_x_n2_eq_x_mod_n_slow(c4, c2, c0, n):
+    """Reference polynomial-exponentiation check for x^{n^2} == x in F_n[x]/(c4*x^4 + c2*x^2 + c0)."""
     if math.gcd(c4, n) != 1:
         return False
     inv_c4 = pow(c4, -1, n)
     f1_c0 = (c0 * inv_c4) % n
     f1_c2 = (c2 * inv_c4) % n
     xn = _poly_pow((0, 1, 0, 0), n, lambda u, v: _poly4_mul(u, v, f1_c0, f1_c2, n), (1, 0, 0, 0))
-    # Compute xn(xn) mod (n, f1) = x^{n^2}
     res = (0, 0, 0, 0)
     pw = (1, 0, 0, 0)
     for coeff in xn:
@@ -175,6 +246,22 @@ def _is_x_n2_eq_x_mod_n(c4, c2, c0, n):
             res = tuple((res[i] + coeff * pw[i]) % n for i in range(4))
         pw = _poly4_mul(pw, xn, f1_c0, f1_c2, n)
     return res == (0, 1, 0, 0)
+
+
+def _is_x_n2_eq_x_mod_n(c4, c2, c0, n):
+    """Fast exact check for x^{n^2} == x in F_n[x]/(c4*x^4 + c2*x^2 + c0) (odd prime n).
+
+    Writing f(x) = g(x^2) with g(y) = c4*y^2 + c2*y + c0:
+      - If (disc(g) | n) == +1, g splits over F_n so f splits into quadratics/linears => x^{n^2} == x.
+      - If (disc(g) | n) == -1, g has roots y1, y2 = y1^n in F_{n^2}; x^2 - y1 splits in F_{n^2}
+        iff y1^{(n^2-1)/2} == 1 iff (N_{F_{n^2}/F_n}(y1) | n) == (c0 * c4 | n) == +1.
+    """
+    if c4 % n == 0 or c0 % n == 0:
+        return False
+    disc = c2 * c2 - 4 * c4 * c0
+    if disc % n == 0:
+        return False
+    return _jacobi(disc, n) == 1 or _jacobi(c0 * c4, n) == 1
 
 
 def search_even42(curve_id, max_c4=11, bound=23):
@@ -188,6 +275,7 @@ def search_even42(curve_id, max_c4=11, bound=23):
     start_b = -bound if (bound & 1) else -(bound - 1)
 
     for c4 in range(1, max_c4 + 1, 2):
+        inv2c4 = pow(2 * c4, -1, p)
         for c0 in range(start_b, bound + 1, 2):
             if c0 == 0:
                 continue
@@ -199,16 +287,15 @@ def search_even42(curve_id, max_c4=11, bound=23):
                 if not _is_irreducible_biquadratic(c4, c2, c0):
                     continue
                 disc = c2 * c2 - 4 * c4 * c0
-                if pow(disc % p, (p - 1) // 2, p) != 1:
+                if _jacobi(disc, p) != 1:
                     continue
                 if not _is_x_n2_eq_x_mod_n(c4, c2, c0, n):
                     continue
                 sd = pow(disc % p, (p + 1) // 4, p)
-                inv2c4 = pow(2 * c4, -1, p)
                 for sgn in (1, -1):
                     # y = m^2 in F_p must be a non-square so m = sqrt(y) in F_{p^2} \ F_p!
                     y = ((-c2 + sgn * sd) * inv2c4) % p
-                    if pow(y, (p - 1) // 2, p) != p - 1:
+                    if _jacobi(y, p) != -1:
                         continue
                     checked += 1
                     u, _v = lll_2d([p, 0], [(-y) % p, 1])
@@ -354,6 +441,22 @@ def main():
     args = ap.parse_args()
 
     targets = ["ss-512", "ss-512-trapdoor"] if args.curve == "all" else [args.curve]
+    if args.selftest:
+        # Unit check: fast Jacobi x^{n^2}==x matches reference poly exponentiation & _alpha_even42 matches Hensel+q-adic alpha
+        n_test = 100000000000000000039
+        for tc4 in (1, 3, 5):
+            for tc2 in (-7, -1, 3, 9):
+                for tc0 in (-11, -3, 5, 13):
+                    assert _is_x_n2_eq_x_mod_n(tc4, tc2, tc0, n_test) == _is_x_n2_eq_x_mod_n_slow(tc4, tc2, tc0, n_test)
+        # Check exact simple-root (ell/(ell^2-1)) and non-simple projective root at ell | y2
+        a0_chk, a1_chk = _alpha_even42(7, -9, -31, 6, -5, [2, 3, 5, 7, 11])
+        assert math.isfinite(a0_chk) and math.isfinite(a1_chk)
+        # Verify ell=2 for y2=6, y0=-5 (2|y2, 2\nmid y0): projective root contributes 1/(2+1) = 1/3 => alpha term = (1 - 1/3)*ln(2)
+        a0_2, _ = _alpha_even42(7, -9, -31, 6, -5, [2])
+        assert abs(a0_2 - (1.0 - 1.0 / 3.0) * math.log(2.0)) < 1e-12, a0_2
+        # Verify simple root at ell=5 for 2*x^2 + 3 (roots +-2 mod 5): 2*5/(25-1) = 10/24 = 5/12
+        a0_5, _ = _alpha_even42(1, 1, 1, 2, 3, [5])
+        assert abs(a0_5 - (1.0 / 4.0 - 5.0 / 12.0) * math.log(5.0)) < 1e-12, a0_5
     for cid in targets:
         best = search_even42(cid, max_c4=args.max_c4, bound=args.bound)
         verify_sm_rank3(best)

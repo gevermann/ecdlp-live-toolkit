@@ -179,9 +179,16 @@ async function load() {
   const st = document.getElementById("status");
   st.textContent = "Fetching live leaderboards from ecdlp.live...";
   try {
+    const fetchJson = async (url) => {
+      const r = await fetch(url);
+      if (!r.ok) {
+        throw new Error(`HTTP ${r.status} ${r.statusText || ""}`.trim() + ` (${url})`);
+      }
+      return r.json();
+    };
     const [at, dy] = await Promise.all([
-      fetch("https://ecdlp.live/api/leaderboard?scope=alltime&curve=all").then(r => r.json()),
-      fetch("https://ecdlp.live/api/leaderboard?scope=daily&curve=all").then(r => r.json()),
+      fetchJson("https://ecdlp.live/api/leaderboard?scope=alltime&curve=all"),
+      fetchJson("https://ecdlp.live/api/leaderboard?scope=daily&curve=all"),
     ]);
     state.alltime = at; state.daily = dy;
     st.textContent = `Updated ${new Date().toLocaleTimeString()} · ${at.entries.length} all-time entries, ${dy.entries.length} daily entries (${dy.utcDate})`;

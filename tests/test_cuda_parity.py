@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
-"""CPU-vs-CUDA parity and fast-cancellation smoke tests for MNT4-126."""
+"""CPU-vs-CUDA parity, M3 correctness, and fast-cancellation smoke tests for MNT4-126."""
 import ctypes
+import json
+import os
+import struct
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -112,11 +117,137 @@ def test_cuda_sieve4d_parity(lib):
     print(f"[PASS] CUDA sieve4d parity: {nc} candidates, {checked}/{checked} verified divisible by q")
 
 
+def _find_test_special_q():
+    q = 33554467
+    while True:
+        if q % 4 == 3 and pow(2, q - 1, q) == 1 and pow(3, q - 1, q) == 1 and pow(29, (q - 1) // 2, q) == 1:
+            s29 = pow(29, (q + 1) // 4, q)
+            wq = ((1 + s29) * pow(2, -1, q)) % q
+            rhs = (m4.X_PARAM * (17 - 5 * wq)) % q
+            if pow(rhs, (q - 1) // 2, q) == 1:
+                rq = pow(rhs, (q + 1) // 4, q)
+                return q, wq, rq
+        q += 2
+
+
+def test_cpu_sieve4d_eval_norms_and_rho(lib):
+    q, wq, rq = _find_test_special_q()
+    bf = (ctypes.c_int64 * 16)()
+    assert lib.mnt4_lll_4d_q(ctypes.c_uint64(q), ctypes.c_uint64(wq), ctypes.c_uint64(rq), ctypes.c_double(16.0), bf) == 1
+    out_buf = (ctypes.c_int64 * (4 * 512))()
+    nc = lib.mnt4_sieve_4d(bf, 64, 32, 32, 24, 38, 8, 512, 2, out_buf)
+    assert nc > 0, "CPU sieve_4d returned 0 candidates"
+    for i in range(min(nc, 64)):
+        c0, c1, d0, d1 = out_buf[i * 4], out_buf[i * 4 + 1], out_buf[i * 4 + 2], out_buf[i * 4 + 3]
+        ng, _ = m4.eval_norms(c0, c1, d0, d1)
+        assert ng % q == 0, f"CPU candidate {i} norm not divisible by q={q}"
+
+    # Verify >= 2^26 eval_norms_u256 GMP exact fallback (was i128 overflow before M3)
+    if hasattr(lib, "mnt4_eval_norms_u256"):
+        lib.mnt4_eval_norms_u256.argtypes = [
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+            ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+        ]
+        for vec in [
+            (12345, -6789, 23456, 7890),
+            (1 << 26, -(1 << 26), (1 << 26) + 7, -(1 << 26) - 3),
+            (1 << 28, -((1 << 27) + 12345), (1 << 28) - 99, 1 << 27),
+        ]:
+            ng_b = (ctypes.c_uint64 * 4)()
+            nf_b = (ctypes.c_uint64 * 4)()
+            lib.mnt4_eval_norms_u256(*vec, ng_b, nf_b)
+            c_ng = sum(int(ng_b[i]) << (64 * i) for i in range(4))
+            c_nf = sum(int(nf_b[i]) << (64 * i) for i in range(4))
+            py_ng, py_nf = m4.eval_norms(*vec)
+            assert (c_ng, c_nf) == (py_ng, py_nf), f"eval_norms mismatch for {vec}"
+
+    # Verify Pollard rho 128 and 256 correctness and max_steps bounds
+    lib.mnt4_pollard_rho128.argtypes = [
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.mnt4_pollard_rho128.restype = ctypes.c_int
+    n128 = 1099511627791 * 1099511627807
+    fl, fh = ctypes.c_uint64(), ctypes.c_uint64()
+    assert lib.mnt4_pollard_rho128(n128 & ((1 << 64) - 1), n128 >> 64, 500000, ctypes.byref(fl), ctypes.byref(fh)) == 1
+    f128 = int(fl.value) | (int(fh.value) << 64)
+    assert 1 < f128 < n128 and n128 % f128 == 0
+    assert lib.mnt4_pollard_rho128(n128 & ((1 << 64) - 1), n128 >> 64, 1, ctypes.byref(fl), ctypes.byref(fh)) == 0
+    for small_n in (35, 391):
+        assert lib.mnt4_pollard_rho128(small_n, 0, 500000, ctypes.byref(fl), ctypes.byref(fh)) == 1, (
+            f"mnt4_pollard_rho128 failed to split {small_n}"
+        )
+        f_sm = int(fl.value) | (int(fh.value) << 64)
+        assert 1 < f_sm < small_n and small_n % f_sm == 0, f"invalid factor {f_sm} for {small_n}"
+
+    lib.mnt4_pollard_rho256.argtypes = [
+        ctypes.POINTER(ctypes.c_uint64), ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.mnt4_pollard_rho256.restype = ctypes.c_int
+    n256 = 1073741827 * 1267650600228229401496703205653  # 30b * 100b prime = 130b
+    n_arr = (ctypes.c_uint64 * 4)(*[(n256 >> (64 * i)) & ((1 << 64) - 1) for i in range(4)])
+    f_arr = (ctypes.c_uint64 * 4)()
+    assert lib.mnt4_pollard_rho256(n_arr, 500000, f_arr) == 1
+    f256 = sum(int(f_arr[i]) << (64 * i) for i in range(4))
+    assert 1 < f256 < n256 and n256 % f256 == 0
+    assert lib.mnt4_pollard_rho256(n_arr, 1, f_arr) == 0
+    print(f"[PASS] CPU sieve4d ({nc} cands), eval_norms_u256 (>2^26 GMP exact), and rho128/256 bounds OK")
+
+
+def test_solve_mnt4_serve_and_cuda_env():
+    # _parse_gpus preserves CUDA_VISIBLE_DEVICES when --gpus is omitted
+    old_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    try:
+        os.environ["CUDA_VISIBLE_DEVICES"] = "2,3"
+        assert m4._parse_gpus(None) == ["2", "3"]
+        assert m4._parse_gpus("0") == ["0"]
+    finally:
+        if old_cvd is None:
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        else:
+            os.environ["CUDA_VISIBLE_DEVICES"] = old_cvd
+
+    # serve and --worker-protocol must return ERR on invalid/off-curve targets without crashing
+    with tempfile.TemporaryDirectory() as td:
+        tbl = Path(td) / "tiny.bin"
+        tbl.write_bytes(struct.pack("<I4Q", 0, 1, 0, 1, 0))
+        tbl.with_suffix(".gamma.json").write_text(json.dumps({"log_gamma": "1"}))
+        script = str(ROOT / "solvers" / "mnt4_126" / "solve_mnt4.py")
+        p = subprocess.Popen(
+            [sys.executable, script, "serve", "--table", str(tbl)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        out, err = p.communicate(input="1 1\nnot_hex not_hex\n1 2\n", timeout=30)
+        assert p.returncode == 0, f"serve exited with {p.returncode}: stderr={err}"
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        assert lines[0] == "ready", f"unexpected serve header: {lines}"
+        assert sum(1 for ln in lines if ln.startswith("ERR ")) == 3, f"expected 3 ERR responses, got: {lines}"
+
+        p2 = subprocess.Popen(
+            [sys.executable, script, "serve", "--table", str(tbl), "--worker-protocol"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+        )
+        hdr = p2.stdout.readline().strip()
+        assert hdr == "ready", f"unexpected worker-protocol header: {hdr!r}"
+        p2.stdin.write("REQ 7 1 1\nREQ 8 zz zz\n")
+        p2.stdin.flush()
+        r1 = p2.stdout.readline().strip()
+        r2 = p2.stdout.readline().strip()
+        p2.stdin.close()
+        rc2 = p2.wait(timeout=15)
+        assert rc2 == 0, f"worker-protocol serve exited with {rc2}: stderr={p2.stderr.read()}"
+        assert r1.startswith("ERR 7 "), f"expected ERR 7, got: {r1!r}"
+        assert r2.startswith("ERR 8 "), f"expected ERR 8, got: {r2!r}"
+    print("[PASS] solve_mnt4 serve ERR protocol and CUDA_VISIBLE_DEVICES preservation OK")
+
+
 def main():
     lib = m4.load_sieve_lib(use_metal=False)
     test_cancelable_stage5a(lib)
     test_cuda_rho128_parity(lib)
     test_cuda_sieve4d_parity(lib)
+    test_cpu_sieve4d_eval_norms_and_rho(lib)
+    test_solve_mnt4_serve_and_cuda_env()
 
 
 if __name__ == "__main__":

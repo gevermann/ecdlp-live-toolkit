@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -31,6 +32,20 @@ const (
 	quicknetGenesis = int64(1692803367)
 	quicknetPeriod  = int64(3)
 )
+
+func loadQuicknetKeys() (bls.G2Affine, bls.G2Affine, error) {
+	var pkAff, negG2Gen bls.G2Affine
+	pkBytes, err := hex.DecodeString(quicknetPubKey)
+	if err != nil {
+		return pkAff, negG2Gen, fmt.Errorf("bad quicknet pubkey hex: %w", err)
+	}
+	if _, err := pkAff.SetBytes(pkBytes); err != nil || !pkAff.IsInSubGroup() {
+		return pkAff, negG2Gen, fmt.Errorf("invalid quicknet G2 pubkey: %v", err)
+	}
+	_, _, _, g2Gen := bls.Generators()
+	negG2Gen.Neg(&g2Gen)
+	return pkAff, negG2Gen, nil
+}
 
 // verifyQuicknetSig cryptographically verifies a drand quicknet (bls-unchained-g1-rfc9380)
 // 48-byte G1 signature against the official quicknet G2 public key.
@@ -138,35 +153,68 @@ func filterNonEmpty(hosts []string) []string {
 	return out
 }
 
-func resolveDNSAddrs(ctx context.Context, hosts []string) []peer.AddrInfo {
+type txtLookupFn func(ctx context.Context, name string) ([]string, error)
+
+func resolveDNSAddrsWith(ctx context.Context, hosts []string, lookup txtLookupFn, errOut io.Writer) []peer.AddrInfo {
+	clean := filterNonEmpty(hosts)
+	if len(clean) == 0 {
+		return nil
+	}
+	perHost := make([][]peer.AddrInfo, len(clean))
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	for idx, h := range clean {
+		wg.Add(1)
+		go func(i int, host string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			dctx, dcancel := context.WithTimeout(ctx, 5*time.Second)
+			txts, err := lookup(dctx, "_dnsaddr."+host)
+			dcancel()
+			if err != nil {
+				if errOut != nil {
+					fmt.Fprintf(errOut, "[pubsub] TXT _dnsaddr.%s err: %v\n", host, err)
+				}
+				return
+			}
+			var parsed []peer.AddrInfo
+			for _, txt := range txts {
+				if !strings.HasPrefix(txt, "dnsaddr=") {
+					continue
+				}
+				addrStr := strings.TrimPrefix(txt, "dnsaddr=")
+				maddr, err := ma.NewMultiaddr(addrStr)
+				if err != nil {
+					continue
+				}
+				ai, err := peer.AddrInfoFromP2pAddr(maddr)
+				if err != nil {
+					continue
+				}
+				parsed = append(parsed, *ai)
+			}
+			perHost[i] = parsed
+		}(idx, h)
+	}
+	wg.Wait()
+
 	var out []peer.AddrInfo
 	seen := map[peer.ID]bool{}
-	for _, h := range filterNonEmpty(hosts) {
-		dctx, dcancel := context.WithTimeout(ctx, 5*time.Second)
-		txts, err := net.DefaultResolver.LookupTXT(dctx, "_dnsaddr."+h)
-		dcancel()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "[pubsub] TXT _dnsaddr.%s err: %v\n", h, err)
-			continue
-		}
-		for _, txt := range txts {
-			if !strings.HasPrefix(txt, "dnsaddr=") {
-				continue
-			}
-			addrStr := strings.TrimPrefix(txt, "dnsaddr=")
-			maddr, err := ma.NewMultiaddr(addrStr)
-			if err != nil {
-				continue
-			}
-			ai, err := peer.AddrInfoFromP2pAddr(maddr)
-			if err != nil || seen[ai.ID] {
+	for _, list := range perHost {
+		for _, ai := range list {
+			if seen[ai.ID] {
 				continue
 			}
 			seen[ai.ID] = true
-			out = append(out, *ai)
+			out = append(out, ai)
 		}
 	}
 	return out
+}
+
+func resolveDNSAddrs(ctx context.Context, hosts []string) []peer.AddrInfo {
+	return resolveDNSAddrsWith(ctx, hosts, net.DefaultResolver.LookupTXT, os.Stderr)
 }
 
 type beaconOut struct {
@@ -176,6 +224,203 @@ type beaconOut struct {
 	Source     string  `json:"source"`
 	RxMs       int64   `json:"rx_ms"`
 	OffsetMs   float64 `json:"offset_ms"`
+	Verified   *bool   `json:"verified,omitempty"`
+}
+
+type beaconProcessor struct {
+	pkAff       *bls.G2Affine
+	negG2Gen    *bls.G2Affine
+	targetRound uint64
+	count       int
+	optimistic  bool
+	out         io.Writer
+	errOut      io.Writer
+
+	mu        sync.Mutex
+	rw        *roundWindow
+	optSeen   map[string]uint64
+	optRing   []string
+	optHead   int
+	emitted   int
+	verifyWG  sync.WaitGroup
+	verifySem chan struct{}
+	doneCh    chan struct{}
+	doneOnce  sync.Once
+}
+
+const (
+	optSeenCap     = 4096
+	optVerifySlots = 8
+)
+
+func newBeaconProcessor(pkAff, negG2Gen *bls.G2Affine, targetRound uint64, count int, optimistic bool, out, errOut io.Writer) *beaconProcessor {
+	return &beaconProcessor{
+		pkAff:       pkAff,
+		negG2Gen:    negG2Gen,
+		targetRound: targetRound,
+		count:       count,
+		optimistic:  optimistic,
+		out:         out,
+		errOut:      errOut,
+		rw:          newRoundWindow(),
+		optSeen:     map[string]uint64{},
+		optRing:     make([]string, 0, optSeenCap),
+		verifySem:   make(chan struct{}, optVerifySlots),
+		doneCh:      make(chan struct{}),
+	}
+}
+
+func (bp *beaconProcessor) markDone() {
+	bp.doneOnce.Do(func() {
+		close(bp.doneCh)
+	})
+}
+
+func (bp *beaconProcessor) waitAsync() {
+	bp.verifyWG.Wait()
+}
+
+func (bp *beaconProcessor) emitJSON(b beaconOut) {
+	enc, _ := json.Marshal(b)
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+	fmt.Fprintln(bp.out, string(enc))
+	if f, ok := bp.out.(*os.File); ok {
+		_ = f.Sync()
+	}
+}
+
+// handlePacket processes one raw beacon payload. Returns true when target/count stop criteria are reached.
+func (bp *beaconProcessor) handlePacket(data []byte, source string, rx time.Time) bool {
+	rnd, sig, err := decodeBeaconPacket(data)
+	if err != nil {
+		return false
+	}
+	if bp.targetRound > 0 && rnd != bp.targetRound {
+		return false
+	}
+	bp.mu.Lock()
+	if bp.rw.maxRound > 128 && rnd < bp.rw.maxRound-128 {
+		bp.mu.Unlock()
+		return false
+	}
+	if bp.rw.seen[rnd] {
+		bp.mu.Unlock()
+		return false
+	}
+	if bp.optimistic {
+		sigKey := string(sig)
+		if _, dup := bp.optSeen[sigKey]; dup {
+			bp.mu.Unlock()
+			return false
+		}
+		// Bound concurrent BLS12-381 verifications BEFORE mutating optSeen so a saturated
+		// verifier never poisons dedup and suppresses a genuine beacon retry.
+		select {
+		case bp.verifySem <- struct{}{}:
+		default:
+			bp.mu.Unlock()
+			if bp.errOut != nil {
+				fmt.Fprintf(bp.errOut, "[pubsub] DROPPED unverified packet for round %d from %s (verifier busy)\n", rnd, source)
+			}
+			return false
+		}
+		if len(bp.optSeen) >= optSeenCap && len(bp.optRing) > 0 {
+			// Fixed-size FIFO ring eviction preserves recent dedup entries under single-round floods.
+			oldest := bp.optRing[bp.optHead]
+			bp.optRing[bp.optHead] = sigKey
+			bp.optHead = (bp.optHead + 1) % len(bp.optRing)
+			if oldest != sigKey {
+				delete(bp.optSeen, oldest)
+			}
+		} else {
+			bp.optRing = append(bp.optRing, sigKey)
+		}
+		bp.optSeen[sigKey] = rnd
+		bp.mu.Unlock()
+
+		sigHex := hex.EncodeToString(sig)
+		hsum := sha256.Sum256(sig)
+		randHex := hex.EncodeToString(hsum[:])
+		t0 := quicknetGenesis + int64(rnd-1)*quicknetPeriod
+		offMs := float64(rx.UnixNano()-t0*1e9) / 1e6
+		f := false
+		bp.emitJSON(beaconOut{
+			Round:      rnd,
+			Signature:  sigHex,
+			Randomness: randHex,
+			Source:     source,
+			RxMs:       rx.UnixMilli(),
+			OffsetMs:   offMs,
+			Verified:   &f,
+		})
+
+		bp.verifyWG.Add(1)
+		go func() {
+			defer bp.verifyWG.Done()
+			defer func() { <-bp.verifySem }()
+			if !verifyQuicknetSig(rnd, sig, bp.pkAff, bp.negG2Gen) {
+				if bp.errOut != nil {
+					fmt.Fprintf(bp.errOut, "[pubsub] REJECTED invalid BLS signature (async) for round %d from %s\n", rnd, source)
+				}
+				return
+			}
+			bp.mu.Lock()
+			accepted := bp.rw.accept(rnd)
+			done := false
+			if accepted {
+				bp.emitted++
+				done = (bp.targetRound > 0 && rnd == bp.targetRound) || (bp.count > 0 && bp.emitted >= bp.count)
+			}
+			bp.mu.Unlock()
+			if !accepted {
+				return
+			}
+			t := true
+			bp.emitJSON(beaconOut{
+				Round:      rnd,
+				Signature:  sigHex,
+				Randomness: randHex,
+				Source:     source,
+				RxMs:       rx.UnixMilli(),
+				OffsetMs:   offMs,
+				Verified:   &t,
+			})
+			if done {
+				bp.markDone()
+			}
+		}()
+		return false
+	}
+	bp.mu.Unlock()
+
+	if !verifyQuicknetSig(rnd, sig, bp.pkAff, bp.negG2Gen) {
+		if bp.errOut != nil {
+			fmt.Fprintf(bp.errOut, "[pubsub] REJECTED invalid BLS signature for round %d from %s\n", rnd, source)
+		}
+		return false
+	}
+	bp.mu.Lock()
+	if !bp.rw.accept(rnd) {
+		bp.mu.Unlock()
+		return false
+	}
+	bp.emitted++
+	done := (bp.targetRound > 0 && rnd == bp.targetRound) || (bp.count > 0 && bp.emitted >= bp.count)
+	bp.mu.Unlock()
+
+	hsum := sha256.Sum256(sig)
+	t0 := quicknetGenesis + int64(rnd-1)*quicknetPeriod
+	offMs := float64(rx.UnixNano()-t0*1e9) / 1e6
+	bp.emitJSON(beaconOut{
+		Round:      rnd,
+		Signature:  hex.EncodeToString(sig),
+		Randomness: hex.EncodeToString(hsum[:]),
+		Source:     source,
+		RxMs:       rx.UnixMilli(),
+		OffsetMs:   offMs,
+	})
+	return done
 }
 
 // newHost creates a client-only libp2p host restricted to TCP so unused
@@ -189,26 +434,19 @@ func newHost() (host.Host, error) {
 	)
 }
 
-func main() {
+func run() int {
 	targetRound := flag.Uint64("round", 0, "exit immediately after emitting this specific round (0 = stream)")
 	count := flag.Int("count", 0, "stop after emitting N beacons (0 = unlimited)")
 	relays := flag.String("relays", "api2.drand.sh,api.drand.sh,api3.drand.sh", "comma-separated dnsaddr relay hosts")
 	timeout := flag.Duration("timeout", 0, "optional max runtime before exiting (e.g. 60s)")
+	optimistic := flag.Bool("optimistic", false, "opt-in: emit decoded beacon immediately with verified=false and verify BLS12-381 asynchronously")
 	flag.Parse()
 
-	pkBytes, err := hex.DecodeString(quicknetPubKey)
+	pkAff, negG2Gen, err := loadQuicknetKeys()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[pubsub] bad quicknet pubkey hex: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(os.Stderr, "[pubsub] %v\n", err)
+		return 1
 	}
-	var pkAff bls.G2Affine
-	if _, err := pkAff.SetBytes(pkBytes); err != nil || !pkAff.IsInSubGroup() {
-		fmt.Fprintf(os.Stderr, "[pubsub] invalid quicknet G2 pubkey: %v\n", err)
-		os.Exit(1)
-	}
-	_, _, _, g2Gen := bls.Generators()
-	var negG2Gen bls.G2Affine
-	negG2Gen.Neg(&g2Gen)
 
 	var ctx context.Context
 	var cancel context.CancelFunc
@@ -222,7 +460,7 @@ func main() {
 	h, err := newHost()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[pubsub] libp2p.New: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer h.Close()
 
@@ -234,26 +472,26 @@ func main() {
 	ps, err := pubsub.NewGossipSub(ctx, h, pubsub.WithGossipSubParams(gsParams))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[pubsub] NewGossipSub: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	topicName := "/drand/pubsub/v0.0.0/" + quicknetChain
 	topic, err := ps.Join(topicName)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[pubsub] Join: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	sub, err := topic.Subscribe()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[pubsub] Subscribe: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 
 	hosts := strings.Split(*relays, ",")
 	peers := resolveDNSAddrs(ctx, hosts)
 	if len(peers) == 0 {
 		fmt.Fprintf(os.Stderr, "[pubsub] no peers resolved from %s\n", *relays)
-		os.Exit(2)
+		return 2
 	}
 	go func() {
 		var wg sync.WaitGroup
@@ -279,53 +517,34 @@ func main() {
 		fmt.Fprintf(os.Stderr, "[pubsub] ready: %d/%d relays connected, topic=%s\n", connected, len(peers), topicName)
 	}()
 
-	emitted := 0
-	rw := newRoundWindow()
+	bp := newBeaconProcessor(&pkAff, &negG2Gen, *targetRound, *count, *optimistic, os.Stdout, os.Stderr)
+	defer bp.waitAsync()
+	// Wake sub.Next when async optimistic verification satisfies target/count.
+	go func() {
+		select {
+		case <-bp.doneCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 	for {
 		msg, err := sub.Next(ctx)
 		if err != nil {
+			select {
+			case <-bp.doneCh:
+				return 0
+			default:
+			}
 			fmt.Fprintf(os.Stderr, "[pubsub] sub.Next: %v\n", err)
-			return
+			return 0
 		}
 		rx := time.Now()
-		rnd, sig, err := decodeBeaconPacket(msg.Data)
-		if err != nil {
-			continue
-		}
-		if *targetRound > 0 && rnd != *targetRound {
-			continue
-		}
-		if rw.maxRound > 128 && rnd < rw.maxRound-128 {
-			continue
-		}
-		if rw.seen[rnd] {
-			continue
-		}
-		if !verifyQuicknetSig(rnd, sig, &pkAff, &negG2Gen) {
-			fmt.Fprintf(os.Stderr, "[pubsub] REJECTED invalid BLS signature for round %d from %s\n",
-				rnd, msg.ReceivedFrom.ShortString())
-			continue
-		}
-		if !rw.accept(rnd) {
-			continue
-		}
-		hsum := sha256.Sum256(sig)
-		t0 := quicknetGenesis + int64(rnd-1)*quicknetPeriod
-		offMs := float64(rx.UnixNano()-t0*1e9) / 1e6
-		out := beaconOut{
-			Round:      rnd,
-			Signature:  hex.EncodeToString(sig),
-			Randomness: hex.EncodeToString(hsum[:]),
-			Source:     "pubsub/" + msg.ReceivedFrom.ShortString(),
-			RxMs:       rx.UnixMilli(),
-			OffsetMs:   offMs,
-		}
-		enc, _ := json.Marshal(out)
-		fmt.Println(string(enc))
-		os.Stdout.Sync()
-		emitted++
-		if (*targetRound > 0 && rnd == *targetRound) || (*count > 0 && emitted >= *count) {
-			return
+		if bp.handlePacket(msg.Data, "pubsub/"+msg.ReceivedFrom.ShortString(), rx) {
+			return 0
 		}
 	}
+}
+
+func main() {
+	os.Exit(run())
 }

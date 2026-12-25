@@ -379,7 +379,7 @@ inline EcPt ec_add(const EcPt& P1, const EcPt& P2, const CurveSpec& c) {
     return {x3, y3, false};
 }
 
-inline EcPt ec_mul(const EcPt& P, const Fe192& k, uint64_t k_hi, const CurveSpec& c) {
+inline EcPt ec_mul_affine(const EcPt& P, const Fe192& k, uint64_t k_hi, const CurveSpec& c) {
     EcPt acc = {fe_zero(), fe_zero(), true};
     EcPt b = P;
     for (int i = 0; i < 192; ++i) {
@@ -391,6 +391,97 @@ inline EcPt ec_mul(const EcPt& P, const Fe192& k, uint64_t k_hi, const CurveSpec
         b = ec_add(b, b, c);
     }
     return acc;
+}
+
+struct JacPt {
+    Fe192 x, y, z;
+    bool inf;
+};
+
+inline JacPt jac_dbl(const JacPt& P, const CurveSpec& c) {
+    if (P.inf || fe_is_zero(P.y)) return {fe_zero(), fe_zero(), fe_zero(), true};
+    Fe192 xx = fe_mul(P.x, P.x, c);
+    Fe192 yy = fe_mul(P.y, P.y, c);
+    Fe192 yyyy = fe_mul(yy, yy, c);
+    Fe192 zz = fe_mul(P.z, P.z, c);
+    Fe192 x_yy = fe_add(P.x, yy, c.p);
+    Fe192 s = fe_sub(fe_sub(fe_mul(x_yy, x_yy, c), xx, c.p), yyyy, c.p);
+    s = fe_add(s, s, c.p);
+    Fe192 m = fe_add(fe_add(xx, xx, c.p), xx, c.p);
+    if (!fe_is_zero(c.a)) {
+        Fe192 zzzz = fe_mul(zz, zz, c);
+        m = fe_add(m, fe_mul(c.a, zzzz, c), c.p);
+    }
+    Fe192 x3 = fe_sub(fe_mul(m, m, c), fe_add(s, s, c.p), c.p);
+    Fe192 y8 = fe_add(yyyy, yyyy, c.p);
+    y8 = fe_add(y8, y8, c.p);
+    y8 = fe_add(y8, y8, c.p);
+    Fe192 y3 = fe_sub(fe_mul(m, fe_sub(s, x3, c.p), c), y8, c.p);
+    Fe192 y_z = fe_add(P.y, P.z, c.p);
+    Fe192 z3 = fe_sub(fe_sub(fe_mul(y_z, y_z, c), yy, c.p), zz, c.p);
+    return {x3, y3, z3, false};
+}
+
+inline JacPt jac_add_mixed(const JacPt& P, const EcPt& Q, const CurveSpec& c) {
+    if (Q.inf) return P;
+    if (P.inf) return {Q.x, Q.y, fe_one(), false};
+    Fe192 z1z1 = fe_mul(P.z, P.z, c);
+    Fe192 u2 = fe_mul(Q.x, z1z1, c);
+    Fe192 s2 = fe_mul(Q.y, fe_mul(P.z, z1z1, c), c);
+    Fe192 h = fe_sub(u2, P.x, c.p);
+    if (fe_is_zero(h)) {
+        if (fe_eq(s2, P.y)) return jac_dbl(P, c);
+        return {fe_zero(), fe_zero(), fe_zero(), true};
+    }
+    Fe192 hh = fe_mul(h, h, c);
+    Fe192 i = fe_add(hh, hh, c.p);
+    i = fe_add(i, i, c.p);
+    Fe192 j = fe_mul(h, i, c);
+    Fe192 r = fe_sub(s2, P.y, c.p);
+    r = fe_add(r, r, c.p);
+    Fe192 v = fe_mul(P.x, i, c);
+    Fe192 x3 = fe_sub(fe_sub(fe_mul(r, r, c), j, c.p), fe_add(v, v, c.p), c.p);
+    Fe192 y1j = fe_mul(P.y, j, c);
+    Fe192 y3 = fe_sub(fe_mul(r, fe_sub(v, x3, c.p), c), fe_add(y1j, y1j, c.p), c.p);
+    Fe192 z1_h = fe_add(P.z, h, c.p);
+    Fe192 z3 = fe_sub(fe_sub(fe_mul(z1_h, z1_h, c), z1z1, c.p), hh, c.p);
+    return {x3, y3, z3, false};
+}
+
+inline EcPt jac_to_aff(const JacPt& P, const CurveSpec& c) {
+    if (P.inf || fe_is_zero(P.z)) return {fe_zero(), fe_zero(), true};
+    Fe192 zi = fe_inv(P.z, c);
+    Fe192 zi2 = fe_mul(zi, zi, c);
+    Fe192 zi3 = fe_mul(zi2, zi, c);
+    return {fe_mul(P.x, zi2, c), fe_mul(P.y, zi3, c), false};
+}
+
+inline EcPt ec_mul_jac(const EcPt& P, const Fe192& k, uint64_t k_hi, const CurveSpec& c) {
+    if (P.inf) return {fe_zero(), fe_zero(), true};
+    int top = -1;
+    if (k_hi != 0ULL) {
+        top = 192 + (63 - __builtin_clzll(k_hi));
+    } else {
+        for (int limb = 2; limb >= 0; --limb) {
+            if (k.v[limb] != 0ULL) {
+                top = (limb << 6) + (63 - __builtin_clzll(k.v[limb]));
+                break;
+            }
+        }
+    }
+    if (top < 0) return {fe_zero(), fe_zero(), true};
+    JacPt acc = {P.x, P.y, fe_one(), false};
+    for (int i = top - 1; i >= 0; --i) {
+        acc = jac_dbl(acc, c);
+        uint64_t bit = (i >= 192) ? ((k_hi >> (i - 192)) & 1ULL)
+                                  : ((k.v[i >> 6] >> (i & 63)) & 1ULL);
+        if (bit) acc = jac_add_mixed(acc, P, c);
+    }
+    return jac_to_aff(acc, c);
+}
+
+inline EcPt ec_mul(const EcPt& P, const Fe192& k, uint64_t k_hi, const CurveSpec& c) {
+    return ec_mul_jac(P, k, k_hi, c);
 }
 
 inline bool ec_on_curve(const EcPt& P, const CurveSpec& c) {
@@ -424,8 +515,15 @@ inline void init_mont_constants(CurveSpec& c) {
     Fe192 r = fe_one();
     for (int i = 0; i < 384; ++i) r = fe_add(r, r, c.p);
     c.r2 = r;
-    c.lam2 = fe_zero();
-    if (c.has_glv6) c.beta2 = fe_mul(c.beta, c.beta, c);
+    if (c.has_glv6) {
+        c.beta2 = fe_mul(c.beta, c.beta, c);
+        uint64_t t[6];
+        mul3x3(c.lam, c.lam, t);
+        c.lam2 = reduce_384(t, c.n);
+    } else {
+        c.beta2 = fe_zero();
+        c.lam2 = fe_zero();
+    }
 }
 
 } // namespace prime_mid

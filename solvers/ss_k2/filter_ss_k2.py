@@ -374,20 +374,24 @@ def purge_singletons(
 
 
 def merge_deg2(
-    rels: List[Tuple[int, int, Dict[Tuple[int, int, int], int]]], max_weight: int = 80
+    rels: List[Tuple[int, int, Dict[Tuple[int, int, int], int]]],
+    max_weight: int = 80,
+    max_coeff_mag: int = 1000,
 ) -> Tuple[List[Dict[Tuple[int, int, int], int]], List[Dict[int, int]]]:
     """Iterative unit-weight (+/-1) degree-2 column merge, tracking exact original-relation combos."""
     rows = [dict(r[2]) for r in rels]
     combos: List[Dict[int, int]] = [{i: 1} for i in range(len(rels))]
     alive = [True] * len(rows)
-    by_col: Dict[Tuple[int, int, int], List[int]] = {}
+    by_col: Dict[Tuple[int, int, int], set] = {}
     for i, row in enumerate(rows):
         for k in row:
-            by_col.setdefault(k, []).append(i)
+            by_col.setdefault(k, set()).add(i)
 
-    queue = [k for k, lst in by_col.items() if len(lst) == 2]
+    queue = [k for k, s in by_col.items() if len(s) == 2]
+    in_queue = set(queue)
     while queue:
         col = queue.pop()
+        in_queue.discard(col)
         live = [i for i in by_col.get(col, ()) if alive[i] and col in rows[i]]
         if len(live) != 2:
             continue
@@ -404,7 +408,9 @@ def merge_deg2(
                 merged.pop(k, None)
             else:
                 merged[k] = nw
-        if len(merged) > max_weight:
+        if not merged or len(merged) > max_weight:
+            continue
+        if any(abs(v) > max_coeff_mag for v in merged.values()):
             continue
         cmerged = dict(combos[i])
         for orig_i, cw in combos[j].items():
@@ -413,17 +419,32 @@ def merge_deg2(
                 cmerged.pop(orig_i, None)
             else:
                 cmerged[orig_i] = nw
+        old_i = rows[i]
+        old_j = rows[j]
         alive[j] = False
         rows[i] = merged
         combos[i] = cmerged
-        for k in merged:
-            by_col.setdefault(k, []).append(i)
-            # Deduplicate lazily only when small
-            if len(by_col[k]) <= 4:
-                live_k = [idx for idx in dict.fromkeys(by_col[k]) if alive[idx] and k in rows[idx]]
-                by_col[k] = live_k
-                if len(live_k) == 2:
+        for k in old_j:
+            s = by_col.get(k)
+            if s is not None:
+                s.discard(j)
+                if len(s) == 2 and k not in in_queue:
+                    in_queue.add(k)
                     queue.append(k)
+        for k in old_i:
+            if k not in merged:
+                s = by_col.get(k)
+                if s is not None:
+                    s.discard(i)
+                    if len(s) == 2 and k not in in_queue:
+                        in_queue.add(k)
+                        queue.append(k)
+        for k in merged:
+            s = by_col.setdefault(k, set())
+            s.add(i)
+            if len(s) == 2 and k not in in_queue:
+                in_queue.add(k)
+                queue.append(k)
     out_rows = [rows[i] for i in range(len(rows)) if alive[i] and rows[i]]
     out_combos = [combos[i] for i in range(len(rows)) if alive[i] and rows[i]]
     return out_rows, out_combos
@@ -535,7 +556,8 @@ def export_mat_sm(
                 s2 = (s2 + cw * v2) % N
             fs.write(f"{s0:x} {s1:x} {s2:x}\n")
 
-    # Write col_map (side p r)
+    # Write col_map (ss_k2 3-field format: header `<cid> <ncols> <nsm>`, then `<side> <p> <r>`).
+    # Note: distinct from ss384's 4-field `--col-map-out` (`col_idx side p r`); consumed by solve_ss_k2.py:load_col_map.
     with open(col_map_out, "w", encoding="utf-8") as fc:
         fc.write(f"{cid} {len(cols)} {sm_ctx.nsm}\n")
         for side, p, r in cols:
@@ -556,19 +578,86 @@ def export_mat_sm(
     return stats
 
 
+def selftest() -> int:
+    # 1. Regression test: merge_deg2 weight magnitude cap prevents int32 / exponential blowup
+    c_piv = [(0, p, 1) for p in range(11, 60, 2)]
+    c_acc = (0, 101, 1)
+    # Chain of 12 doubling merges on c_acc: coeff would hit 2^12 = 4096 > 1000 without cap!
+    chain_rels = [(i, 1, {c_piv[i]: 1, c_acc: 1 << 0}) for i in range(12)]
+    # Make each c_piv[i] deg 2 connecting row i to row i+1 with c_acc doubling
+    chain_rels = []
+    # Row 0: {p0: 1, c_acc: 1}
+    # Row i (1..11): {p_{i-1}: 1, p_i: 1, c_acc: -1} -> wait: to double c_acc, row 0 = {p0:1, c_acc:1}, row 1 = {p0:-1, p1:1, c_acc:1}
+    # => row0 + row1 = {p1: 1, c_acc: 2}; row2 = {p1:-1, p2:1, c_acc:2} ...
+    chain_rels.append((1, 1, {c_piv[0]: 1, c_acc: 1}))
+    for i in range(1, 12):
+        chain_rels.append((i + 1, 1, {c_piv[i - 1]: -1, c_piv[i]: 1, c_acc: 1}))
+    # Force repeated doubling by merging rows in pairs:
+    # Actually simplest: 12 rows where row[i] has c_piv[i]:1 and c_piv[i-1]:-1, plus c_acc doubling via tree:
+    # Let us test direct cap: row 0 = {p0:1, c_acc:600}, row 1 = {p0:-1, c_acc:600, c_piv[1]:1} -> sum = 1200 > 1000 -> MUST NOT merge!
+    cap_rels = [
+        (1, 1, {c_piv[0]: 1, c_acc: 600}),
+        (2, 1, {c_piv[0]: -1, c_piv[1]: 1, c_acc: 600}),
+        (3, 1, {c_piv[1]: 1, c_acc: -600}),
+    ]
+    m_cap, _ = merge_deg2(cap_rels, max_weight=80, max_coeff_mag=1000)
+    assert all(abs(w) <= 1000 for r in m_cap for w in r.values()), m_cap
+    assert len(m_cap) == 3, f"expected cap to block 600+600=1200 merge, got {m_cap}"
+
+    # 2. Regression test: cascade trigger works even when column initial degree > 4
+    c_hi = (0, 211, 1)
+    d_cols = [(0, p, 1) for p in (223, 227, 229, 233)]
+    c_extra = (0, 239, 1)
+    # c_hi starts in 6 rows (deg 6 > 4!). Four of those rows each touch a deg-2 column d_cols[0..3]
+    # paired with rows that do NOT contain c_hi, so merging d_cols[0..3] drops c_hi from deg 6 -> deg 2,
+    # which MUST trigger a cascade merge on c_hi!
+    casc_rels = []
+    for j in range(4):
+        casc_rels.append((2 * j + 1, 1, {d_cols[j]: 1, c_hi: 1, c_extra: j + 1}))
+        casc_rels.append((2 * j + 2, 1, {d_cols[j]: -1, (0, 241 + 2 * j, 1): 1}))
+        # Wait: row 2j+1 + row 2j+2 still keeps c_hi! To drop c_hi's deg, cancel c_hi on 2 pairs:
+    casc_rels = [
+        # Pairs 0 and 1 cancel c_hi when merged with pair_partner!
+        (1, 1, {d_cols[0]: 1, c_hi: 1, c_extra: 1}),
+        (2, 1, {d_cols[0]: -1, c_hi: -1, (0, 251, 1): 1}),  # deg 2 d_cols[0]: merge cancels c_hi (-2 from c_hi deg!)
+        (3, 1, {d_cols[1]: 1, c_hi: 1, c_extra: 2}),
+        (4, 1, {d_cols[1]: -1, c_hi: -1, (0, 257, 1): 1}),  # deg 2 d_cols[1]: merge cancels c_hi (-2 from c_hi deg!)
+        (5, 1, {c_hi: 1, (0, 251, 1): 1, (0, 263, 1): 1}),  # keeps c_hi
+        (6, 1, {c_hi: -1, (0, 257, 1): 1, (0, 269, 1): 1}), # keeps c_hi
+        (7, 1, {(0, 263, 1): 1, (0, 269, 1): 1}),
+    ]
+    # Initially c_hi is in rows 0..5 (deg 6 > 4!). After d_cols[0] & d_cols[1] merge, c_hi drops to deg 2 (rows 4 & 5) -> MUST cascade!
+    m_casc, _ = merge_deg2(casc_rels, max_weight=80)
+    assert all(c_hi not in r for r in m_casc), f"c_hi failed to cascade from deg 6 -> deg 2: {m_casc}"
+
+    # 3. Verify Even42SmCtx loads ss-192 & computes antisymmetric rank-3 SMs
+    p192 = HERE / "polys" / "ss192_conj42_even.poly"
+    ctx192 = Even42SmCtx("ss-192", p192)
+    sm_a = ctx192.compute_sm_odd(17, 5)
+    sm_na = ctx192.compute_sm_odd(-17, 5)
+    assert all((sm_a[k] + sm_na[k]) % ctx192.N == 0 for k in range(3))
+    print("[PASS] filter_ss_k2 selftest: merge_deg2 coeff cap, deg>4 cascade & Even42SmCtx OK!")
+    return 0
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="C_2-folded filter + exact odd-SM exporter for ss-k2 Even(4,2)")
-    ap.add_argument("--curve", required=True)
-    ap.add_argument("--poly", required=True)
-    ap.add_argument("--rels", nargs="+", required=True)
-    ap.add_argument("--mat-out", required=True)
-    ap.add_argument("--sm-out", required=True)
-    ap.add_argument("--col-map-out", required=True)
+    ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--curve", default="")
+    ap.add_argument("--poly", default="")
+    ap.add_argument("--rels", nargs="*", default=[])
+    ap.add_argument("--mat-out", default="")
+    ap.add_argument("--sm-out", default="")
+    ap.add_argument("--col-map-out", default="")
     ap.add_argument("--max-rels", type=int, default=0)
     ap.add_argument("--max-weight", type=int, default=80)
     ap.add_argument("--no-merge", action="store_true")
     ap.add_argument("--threads", type=int, default=8)
     args = ap.parse_args()
+    if args.selftest:
+        raise SystemExit(selftest())
+    if not (args.curve and args.poly and args.rels and args.mat_out and args.sm_out and args.col_map_out):
+        ap.error("--curve, --poly, --rels, --mat-out, --sm-out, and --col-map-out are required unless --selftest")
     export_mat_sm(
         args.curve,
         Path(args.poly),

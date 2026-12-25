@@ -131,7 +131,7 @@ def canon_ab6(ab):
     return ab
 
 
-def fold_relation_phi6(ab, pg_list, pf_list, poly="mp2d14", strict=True):
+def fold_relation_phi6(ab, pg_list, pf_list, poly="mp2d14", strict=True, root_cache=None, ideal_cache=None):
     """Fold a single 6D relation into a sparse Z[omega_6] dict {col_key: (a0, a1)}."""
     if poly not in ("phi8", "mp2d14"):
         raise ValueError(f"unsupported poly: {poly}")
@@ -145,7 +145,7 @@ def fold_relation_phi6(ab, pg_list, pf_list, poly="mp2d14", strict=True):
         for p in plist:
             counts[p] = counts.get(p, 0) + 1
         for ell, exp_e in counts.items():
-            matched = col_mod._match_dividing_ideal(side, ell, a, b, exp_e, poly=poly)
+            matched = col_mod._match_dividing_ideal(side, ell, a, b, exp_e, poly=poly, root_cache=root_cache)
             if matched is None:
                 if is_free_lin(side, ell):
                     continue
@@ -153,7 +153,17 @@ def fold_relation_phi6(ab, pg_list, pf_list, poly="mp2d14", strict=True):
                     raise ValueError(f"unmatched non-free prime {ell} on side {side} for ab={ab}")
                 continue
             for wl, rl, mult in matched:
-                ck, oj, _c0c1, is_free, _meta = ideal_map(side, ell, wl, rl)
+                if ideal_cache is not None:
+                    ik = (poly, side, ell, wl, rl)
+                    im = ideal_cache.get(ik)
+                    if im is None:
+                        ck, oj, _c0c1, is_free, _meta = ideal_map(side, ell, wl, rl)
+                        im = (ck, oj, is_free)
+                        ideal_cache[ik] = im
+                    else:
+                        ck, oj, is_free = im
+                else:
+                    ck, oj, _c0c1, is_free, _meta = ideal_map(side, ell, wl, rl)
                 if is_free:
                     continue
                 term = zphi6_mul_unit((sgn * mult, 0), 1, oj)
@@ -215,8 +225,8 @@ def purge_singletons(rows):
     return [i for i, a in enumerate(alive) if a]
 
 
-def merge_deg2_phi6(rows, sms, max_weight=120, max_coeff=1000):
-    """Exact unit-weight degree-2 merge over Z[omega_6], preserving both sparse and dense SM invariants.
+def merge_deg2_phi6(rows, sms, max_weight=120, max_coeff=1000, max_passes=64):
+    """Iterative multi-pass unit-weight degree-2 merge over Z[omega_6], preserving both sparse and dense SM invariants.
 
     For column k appearing in exactly 2 live rows (i0, i1) with unit Z[omega_6] coefficients
     (s0 * w^{j0}) and (s1 * w^{j1}):
@@ -230,60 +240,69 @@ def merge_deg2_phi6(rows, sms, max_weight=120, max_coeff=1000):
             for c in r:
                 col_rows.setdefault(c, set()).add(i)
     merges = 0
-    for k in sorted(col_rows.keys()):
-        live = sorted(i for i in col_rows[k] if alive[i])
-        if len(live) != 2:
-            continue
-        i0, i1 = live[0], live[1]
-        u0 = zphi6_as_unit(rows[i0][k])
-        u1 = zphi6_as_unit(rows[i1][k])
-        if u0 is None or u1 is None:
-            continue
-        s0, j0 = u0
-        s1, j1 = u1
-        s = s1 * s0
-        dj = (j1 - j0) % 6
-        # Compute candidate row_i1' = row_i1 - s * w^{dj} * row_i0
-        cand = dict(rows[i1])
-        ok = True
-        for c, v0 in rows[i0].items():
-            sub_v = zphi6_mul_unit(v0, s, dj)
-            nv = zphi6_sub(cand.get(c, (0, 0)), sub_v)
-            if abs(nv[0]) > max_coeff or abs(nv[1]) > max_coeff:
-                ok = False
-                break
-            if nv == (0, 0):
-                cand.pop(c, None)
-            else:
-                cand[c] = nv
-        if not ok or len(cand) > max_weight:
-            continue
-        # Empty cancellation (cand == {}) retires both linearly dependent rows cleanly.
-        if not cand:
+    for _ in range(max_passes):
+        pass_merges = 0
+        for k in sorted(col_rows.keys()):
+            s_set = col_rows.get(k)
+            if not s_set or len(s_set) != 2:
+                continue
+            live = sorted(s_set)
+            i0, i1 = live[0], live[1]
+            if not (alive[i0] and alive[i1]):
+                continue
+            u0 = zphi6_as_unit(rows[i0][k])
+            u1 = zphi6_as_unit(rows[i1][k])
+            if u0 is None or u1 is None:
+                continue
+            s0, j0 = u0
+            s1, j1 = u1
+            s = s1 * s0
+            dj = (j1 - j0) % 6
+            # Compute candidate row_i1' = row_i1 - s * w^{dj} * row_i0
+            cand = dict(rows[i1])
+            ok = True
+            for c, v0 in rows[i0].items():
+                sub_v = zphi6_mul_unit(v0, s, dj)
+                nv = zphi6_sub(cand.get(c, (0, 0)), sub_v)
+                if abs(nv[0]) > max_coeff or abs(nv[1]) > max_coeff:
+                    ok = False
+                    break
+                if nv == (0, 0):
+                    cand.pop(c, None)
+                else:
+                    cand[c] = nv
+            if not ok or len(cand) > max_weight:
+                continue
+            # Empty cancellation (cand == {}) retires both linearly dependent rows cleanly.
+            if not cand:
+                for c in rows[i1]:
+                    col_rows[c].discard(i1)
+                for c in rows[i0]:
+                    col_rows[c].discard(i0)
+                rows[i1] = {}
+                rows[i0] = {}
+                alive[i1] = False
+                alive[i0] = False
+                merges += 1
+                pass_merges += 1
+                continue
+            # Update SM vector identically mod R
+            fac = (s * OMEGA6_POWS[dj]) % alg.R
+            sms[i1] = tuple((sms[i1][t] - fac * sms[i0][t]) % alg.R for t in range(3))
+            # Update incidence lists and retire i0
             for c in rows[i1]:
                 col_rows[c].discard(i1)
             for c in rows[i0]:
                 col_rows[c].discard(i0)
-            rows[i1] = {}
+            for c in cand:
+                col_rows.setdefault(c, set()).add(i1)
+            rows[i1] = cand
             rows[i0] = {}
-            alive[i1] = False
             alive[i0] = False
             merges += 1
-            continue
-        # Update SM vector identically mod R
-        fac = (s * OMEGA6_POWS[dj]) % alg.R
-        sms[i1] = tuple((sms[i1][t] - fac * sms[i0][t]) % alg.R for t in range(3))
-        # Update incidence lists and retire i0
-        for c in rows[i1]:
-            col_rows[c].discard(i1)
-        for c in rows[i0]:
-            col_rows[c].discard(i0)
-        for c in cand:
-            col_rows.setdefault(c, set()).add(i1)
-        rows[i1] = cand
-        rows[i0] = {}
-        alive[i0] = False
-        merges += 1
+            pass_merges += 1
+        if pass_merges == 0:
+            break
     return [i for i, a in enumerate(alive) if a], merges
 
 
@@ -333,6 +352,8 @@ def build_and_export(inputs, phi6_out, sm_out, col_map_out=None, poly="mp2d14",
     sms = []
     raw_cnt = 0
     dup_cnt = 0
+    root_cache = {}
+    ideal_cache = {}
 
     for path in inputs:
         with _open_maybe_gz(path) as fp:
@@ -351,7 +372,10 @@ def build_and_export(inputs, phi6_out, sm_out, col_map_out=None, poly="mp2d14",
                     dup_cnt += 1
                     continue
                 seen_ab.add(cab)
-                folded = fold_relation_phi6(ab, pg, pf, poly=poly, strict=strict)
+                folded = fold_relation_phi6(
+                    ab, pg, pf, poly=poly, strict=strict,
+                    root_cache=root_cache, ideal_cache=ideal_cache,
+                )
                 if not folded:
                     continue
                 sm_triple = compute_sm_triple(ab, poly=poly)
@@ -374,13 +398,18 @@ def build_and_export(inputs, phi6_out, sm_out, col_map_out=None, poly="mp2d14",
 
     merges = 0
     if do_merge:
-        keep, merges = merge_deg2_phi6(rows, sms, max_weight=max_weight)
-        rows = [rows[i] for i in keep]
-        sms = [sms[i] for i in keep]
-        if do_purge and rows:
-            keep = purge_singletons(rows)
+        while rows:
+            keep, pass_m = merge_deg2_phi6(rows, sms, max_weight=max_weight)
+            merges += pass_m
             rows = [rows[i] for i in keep]
             sms = [sms[i] for i in keep]
+            if do_purge and rows:
+                keep_p = purge_singletons(rows)
+                if len(keep_p) < len(rows):
+                    rows = [rows[i] for i in keep_p]
+                    sms = [sms[i] for i in keep_p]
+                    continue
+            break
     if not rows:
         raise RuntimeError(f"after_merge=0 (raw={raw_cnt}, dups={dup_cnt}, merges={merges})")
 
@@ -498,7 +527,38 @@ def selftest():
         lhs = sum(zphi6_to_mod_r(val) * vlogs[c] for c, val in rows[i].items()) % alg.R
         assert sms[i] == (lhs, (2 * lhs) % alg.R, (3 * lhs) % alg.R), "SM conservation violated!"
 
-    # 3. Real mp2d14 ideal folding + export round-trip smoke test
+    # 3. Regression checks for strict=True folding on P1^2*P2 and K_3 f-side ideals,
+    #    plus multi-pass merge_deg2_phi6 conservation.
+    ab_p1p2 = (-20, -3, 0, 6, 1, 0)
+    rc_fold = {}
+    f1 = fold_relation_phi6(ab_p1p2, [13, 13, 13], [], poly="mp2d14", strict=True, root_cache=rc_fold)
+    assert len(f1) >= 1, f"expected non-empty fold for P1^2*P2: {f1}"
+    ab_k3f = (-7, 1, 0, -49, 0, 1)
+    f2 = fold_relation_phi6(ab_k3f, [], [13] * 5, poly="mp2d14", strict=True, root_cache=rc_fold)
+    # Note: (13, w-7, 6) + (13, w-7, 7) with mults (2, 1) or (1, 2) differ by Z -> -Z (omega_6^3 = -1), leaving net coeff +-1
+    assert len(f2) == 1, f"expected 1 net C_6 column for K_3 f-side ideal: {f2}"
+
+    # Multi-pass cascade test: col 1 starts at deg 4 (skipped before col 5 in pass 1);
+    # merging col 5 (deg 2, rows 0 & 1) cancels col 1 in row 1 and retires row 0 -> col 1 drops to deg 2 (rows 2 & 3) and merges in pass 2!
+    mp_rows = [
+        {5: j_exp_to_zphi6(0, 1), 1: j_exp_to_zphi6(0, 1), 2: j_exp_to_zphi6(0, 1)},
+        {5: j_exp_to_zphi6(0, 1), 1: j_exp_to_zphi6(0, 1), 3: j_exp_to_zphi6(0, 1)},
+        {1: j_exp_to_zphi6(1, 1), 2: j_exp_to_zphi6(0, 1), 4: j_exp_to_zphi6(0, 1)},
+        {1: j_exp_to_zphi6(2, 1), 3: j_exp_to_zphi6(1, 1), 4: j_exp_to_zphi6(2, 1)},
+        {2: j_exp_to_zphi6(1, 1), 3: j_exp_to_zphi6(2, 1), 4: j_exp_to_zphi6(1, 1)},
+    ]
+    mp_vlogs = [rng.randrange(alg.R) for _ in range(6)]
+    mp_sms = []
+    for r in mp_rows:
+        s = sum(zphi6_to_mod_r(v) * mp_vlogs[c] for c, v in r.items()) % alg.R
+        mp_sms.append((s, (2 * s) % alg.R, (3 * s) % alg.R))
+    mp_keep, mp_merges = merge_deg2_phi6(mp_rows, mp_sms, max_weight=120)
+    assert mp_merges >= 2, f"expected >= 2 multi-pass merges (col 5 in pass 1, col 1 in pass 2), got {mp_merges}"
+    for i in mp_keep:
+        lhs = sum(zphi6_to_mod_r(v) * mp_vlogs[c] for c, v in mp_rows[i].items()) % alg.R
+        assert mp_sms[i] == (lhs, (2 * lhs) % alg.R, (3 * lhs) % alg.R), "multi-pass SM conservation violated!"
+
+    # 4. Real mp2d14 ideal folding + export round-trip smoke test
     with tempfile.TemporaryDirectory() as td:
         ig, inf = col_mod.build_split_ideals(200, 200, poly="mp2d14")
         q_ell = ig[-1][0]

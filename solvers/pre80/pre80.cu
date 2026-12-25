@@ -132,7 +132,7 @@ static int fstep(u128 *x, u128 *y, u128 *a, u128 *b) {
 static int replay(u128 a, u128 b, u128 *xo, u128 *ao, u128 *bo) {
   pt S = b ? add(mul(a, G), Q) : mul(a, G); if (S.inf) return 0;
   u128 x = S.x, y = S.y; canon(&y, &a, &b);
-  for (u64 s = 0; s <= MAXLEN; s++) {
+  for (u64 s = 0; s < MAXLEN; s++) {
     if (!fstep(&x, &y, &a, &b)) return 0;
     if (((u64)x & dpmask) == 0) { *xo = x; *ao = a; *bo = b; return 1; }
   }

@@ -236,6 +236,7 @@ int main(int argc, char** argv) try {
     int nthreads = 0;
     int block_size = 4;
     bool test_only = false;
+    bool run_tests = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -270,9 +271,11 @@ int main(int argc, char** argv) try {
             ++i;
         } else if (arg == "--test-only") {
             test_only = true;
+        } else if (arg == "--run-tests") {
+            run_tests = true;
         } else {
             std::fprintf(stderr, "ERROR: Unknown argument '%s'\n", arg.c_str());
-            std::fprintf(stderr, "Usage: %s [--out <path>] [--algo bw|cg] [--block 1|2|4|8|16] [--threads N] [--test-only]\n", argv[0]);
+            std::fprintf(stderr, "Usage: %s [--out <path>] [--algo bw|cg] [--block 1|2|4|8|16] [--threads N] [--test-only] [--run-tests]\n", argv[0]);
             return 1;
         }
     }
@@ -284,10 +287,12 @@ int main(int argc, char** argv) try {
                 rep.num_orbits, rep.n_mod.bit_length(),
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 
-    test_ntt_poly_matmul(ctx, rep.n_mod);
-    test_pm_basis(ctx, rep.n_mod);
-    test_block_wiedemann_synthetic(rep, ctx);
-    if (test_only) return 0;
+    if (test_only || run_tests) {
+        test_ntt_poly_matmul(ctx, rep.n_mod);
+        test_pm_basis(ctx, rep.n_mod);
+        test_block_wiedemann_synthetic(rep, ctx);
+        if (test_only) return 0;
+    }
 
     // Collect R = num_orbits + 64 distinct non-conjugate relations
     const uint32_t target_rels = rep.num_orbits + 64;

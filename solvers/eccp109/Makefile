@@ -29,6 +29,7 @@ VARIANT_DEFS :=
 ifdef W109_STEP_BITS
   VARIANT_DEFS += -DW109_STEP_BITS=$(W109_STEP_BITS)
 endif
+DEFS_R128 := $(VARIANT_DEFS) $(DEFS)
 ifneq ($(W109_R116),0)
   VARIANT_DEFS += -DW109_R116
   RBITS := 116
@@ -59,6 +60,9 @@ all: $(BINS)
 hosttest: src/hosttest.c $(HDR)
 	$(CC) $(ALLCFLAGS) -o $@ src/hosttest.c $(LDLIBS)
 
+hosttest_r128: src/hosttest.c $(HDR)
+	$(CC) $(CFLAGS) $(ARCHFLAGS) $(DEFS_R128) -pthread -o $@ src/hosttest.c $(LDLIBS)
+
 rho109cpu: src/rho109cpu.c $(HDR)
 	$(CC) $(ALLCFLAGS) -o $@ src/rho109cpu.c $(LDLIBS)
 
@@ -72,12 +76,14 @@ mkfilter109: src/mkfilter109.c src/dpfilter109.h $(HDR)
 cxxcheck: src/hosttest.c $(HDR)
 	$(CXX) -std=c++17 -x c++ -Wall $(VARIANT_DEFS) $(DEFS) -fsyntax-only src/hosttest.c
 
-test: hosttest cxxcheck
+test: hosttest hosttest_r128 cxxcheck
 	mkdir -p build
 	./hosttest params build/hosttest_ops.txt
 	W109_RBITS=$(RBITS) $(PYTHON) tools/check_field.py build/hosttest_ops.txt
-	rm -f build/hosttest_ops.txt
+	./hosttest_r128 params build/hosttest_r128_ops.txt
+	W109_RBITS=128 $(PYTHON) tools/check_field.py build/hosttest_r128_ops.txt
+	rm -f build/hosttest_ops.txt build/hosttest_r128_ops.txt
 
 clean:
-	rm -f hosttest rho109cpu dpserver109 mkfilter109
+	rm -f hosttest hosttest_r128 rho109cpu dpserver109 mkfilter109
 	rm -rf build

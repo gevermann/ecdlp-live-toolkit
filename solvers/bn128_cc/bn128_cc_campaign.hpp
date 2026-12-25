@@ -141,7 +141,7 @@ inline std::vector<U128> evaluate_tile_mt_disk(
     bool persist_prime_files)
 {
     const size_t t = prime_plans.size();
-    const uint32_t d_ord = prime_plans[0].d_ord;
+    const uint64_t d_ord = prime_plans[0].d_ord;
     std::vector<std::vector<uint64_t>> res_q(t);
     std::atomic<bool> io_ok{true};
     std::atomic<bool> abort_flag{false};
@@ -153,7 +153,7 @@ inline std::vector<U128> evaluate_tile_mt_disk(
         if (persist_prime_files) {
             const std::string ppath = scratch_dir + "/prime_" + std::to_string(s) + ".bin";
             if (!write_packed_prime_file(ppath, res_q[s])) io_ok.store(false);
-            else if (!read_packed_prime_file(ppath, d_ord, res_q[s])) io_ok.store(false);
+            else if (!read_packed_prime_file(ppath, static_cast<size_t>(d_ord), res_q[s])) io_ok.store(false);
         }
     };
 
@@ -184,11 +184,11 @@ inline std::vector<U128> evaluate_tile_mt_disk(
     if (first_err) std::rethrow_exception(first_err);
     if (!io_ok.load()) throw std::runtime_error("Option-A packed prime scratch I/O failed");
 
-    std::vector<U128> out(d_ord);
+    std::vector<U128> out(static_cast<size_t>(d_ord));
     uint64_t col[16];
-    for (uint32_t j = 0; j < d_ord; ++j) {
-        for (size_t s = 0; s < t; ++s) col[s] = res_q[s][j];
-        out[j] = crt.reconstruct(col);
+    for (uint64_t j = 0; j < d_ord; ++j) {
+        for (size_t s = 0; s < t; ++s) col[s] = res_q[s][static_cast<size_t>(j)];
+        out[static_cast<size_t>(j)] = crt.reconstruct(col);
     }
     return out;
 }
@@ -279,7 +279,7 @@ inline SolveCCResult run_campaign_disk_e2e(
         size_t operator()(const Hash87& h) const noexcept { return static_cast<size_t>(h.lo ^ (uint64_t{h.hi} * 0x9e3779b9ULL)); }
     };
     std::unordered_map<Hash87, std::vector<uint32_t>, Hash87Hasher> gcs_tile_index;
-    std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, uint32_t>>> fz_index;
+    std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, uint64_t>>> fz_index;
     std::vector<TileSpec> history;
 
     const uint32_t bkt_bits = 10u; // 1024 buckets for test preset (24 for full 1.31T campaign)
@@ -294,26 +294,30 @@ inline SolveCCResult run_campaign_disk_e2e(
         if (use_gcs) {
             GCSTileHeader hdr{};
             const auto loaded = load_gcs87_tile(path, &hdr);
-            for (const auto& h : loaded) gcs_tile_index[h].push_back(m);
+            for (const auto& h : loaded) {
+                auto& vec = gcs_tile_index[h];
+                if (vec.empty() || vec.back() != m) vec.push_back(m);
+            }
         } else {
             DirectStripeFile f;
             if (!f.open_file(path, false, false)) throw std::runtime_error("missing fz10 tile " + path);
-            std::vector<FrozenRec10> recs(d_ord);
+            std::vector<FrozenRec10> recs(static_cast<size_t>(d_ord));
             if (!f.read_all(0, reinterpret_cast<uint8_t*>(recs.data()), recs.size() * sizeof(FrozenRec10))) {
                 throw std::runtime_error("fz10 read failed");
             }
             for (const auto& r : recs) {
                 uint64_t h39 = 0, j41 = 0;
                 unpack_frozen10(r, h39, j41);
-                fz_index[h39].push_back({m, static_cast<uint32_t>(j41)});
+                fz_index[h39].push_back({m, j41});
             }
         }
     }
 
     SolveCCResult res{};
     res.tiles_evaluated = start_m;
-    const size_t min_ab = std::min(alphas.size(), betas.size());
-    const uint32_t limit_tiles = (min_ab == 0) ? 0u : static_cast<uint32_t>(min_ab * 2u - 1u);
+    const uint32_t limit_tiles = (alphas.empty() || betas.empty())
+        ? 0u
+        : static_cast<uint32_t>(std::min(size_t{2} * alphas.size() - 1u, size_t{2} * betas.size()));
     const uint32_t end_m = opt.max_tiles == 0 ? limit_tiles : std::min(limit_tiles, start_m + opt.max_tiles);
 
     for (uint32_t m = start_m; m < end_m; ++m) {
@@ -327,8 +331,8 @@ inline SolveCCResult run_campaign_disk_e2e(
         ++res.tiles_evaluated;
 
         // 1. Zero-entry sentinel check
-        for (uint32_t j = 0; j < d_ord; ++j) {
-            if (vals[j] == sentinel) {
+        for (uint64_t j = 0; j < d_ord; ++j) {
+            if (vals[static_cast<size_t>(j)] == sentinel) {
                 const U128 den = modr.mul_std(ts.beta, modr.pow_std(omega, U128{j, 0}));
                 if (!den.is_zero()) {
                     const U128 a_cand = modr.mul_std(modr.neg(ts.alpha), modr.inv_std(den));
@@ -348,23 +352,47 @@ inline SolveCCResult run_campaign_disk_e2e(
             }
         }
 
-        // 2. Match against prior frozen disk shards
+        // 2. Match against prior frozen disk shards AND earlier entries in the current tile
+        history.push_back(ts);
         std::vector<Hash87> tile_hashes;
         if (use_gcs) {
-            tile_hashes.resize(d_ord);
-            for (uint32_t j = 0; j < d_ord; ++j) {
-                const Hash87 h = hash_fp128_87(vals[j]);
-                tile_hashes[j] = h;
+            tile_hashes.resize(static_cast<size_t>(d_ord));
+            for (uint64_t j = 0; j < d_ord; ++j) {
+                const Hash87 h = hash_fp128_87(vals[static_cast<size_t>(j)]);
+                tile_hashes[static_cast<size_t>(j)] = h;
                 auto it = gcs_tile_index.find(h);
                 if (it != gcs_tile_index.end()) {
                     for (uint32_t hit_tile : it->second) {
+                        if (hit_tile == m) {
+                            for (uint64_t j1 = 0; j1 < j; ++j1) {
+                                if (tile_hashes[static_cast<size_t>(j1)] == h) {
+                                    ++res.bsgs_checks;
+                                    const BSGSResult128 br = run_comb_frob_bsgs128(
+                                        ctx, modr, combG, combZ, g_base, z_target, omega, d_ord, p_mod_r,
+                                        ts.alpha, ts.beta, j1, ts.alpha, ts.beta, j);
+                                    if (br.found) {
+                                        res.found = true;
+                                        res.secret_a = br.secret_a;
+                                        st.solved = true;
+                                        st.tiles_done = m + 1u;
+                                        st.secret_a_hex = u128_to_hex(br.secret_a);
+                                        if (!save_campaign_state(state_path, st)) {
+                                            throw std::runtime_error("run_campaign_disk_e2e: failed to save checkpoint");
+                                        }
+                                        return res;
+                                    }
+                                    ++res.false_positives;
+                                }
+                            }
+                            continue;
+                        }
                         // Single-pass GCS-87b: recompute ONLY the single colliding frozen tile to recover j1!
                         const TileSpec& ts1 = history[hit_tile];
                         const auto v1 = evaluate_tile_mt_disk(
                             plans, crt, get_row(ts1.u_idx), get_col(ts1.v_idx),
                             nthreads, scratch_dir, /*persist_prime_files=*/false);
-                        for (uint32_t j1 = 0; j1 < d_ord; ++j1) {
-                            if (hash_fp128_87(v1[j1]) == h) {
+                        for (uint64_t j1 = 0; j1 < d_ord; ++j1) {
+                            if (hash_fp128_87(v1[static_cast<size_t>(j1)]) == h) {
                                 ++res.bsgs_checks;
                                 const BSGSResult128 br = run_comb_frob_bsgs128(
                                     ctx, modr, combG, combZ, g_base, z_target, omega, d_ord, p_mod_r,
@@ -385,6 +413,8 @@ inline SolveCCResult run_campaign_disk_e2e(
                         }
                     }
                 }
+                auto& vec = gcs_tile_index[h];
+                if (vec.empty() || vec.back() != m) vec.push_back(m);
             }
             // Persist GCS-87b tile to disk + update checkpoint
             char fname[64];
@@ -392,13 +422,12 @@ inline SolveCCResult run_campaign_disk_e2e(
             const std::string tpath = tile_dir + fname;
             const double bpe = save_gcs87_tile(tpath, m, u, v, tile_hashes, bkt_bits);
             res.avg_bits_per_entry = bpe;
-            for (const auto& h : tile_hashes) gcs_tile_index[h].push_back(m);
             st.tile_files.push_back(tpath);
         } else {
-            std::vector<FrozenRec10> recs(d_ord);
-            for (uint32_t j = 0; j < d_ord; ++j) {
-                const uint64_t h39 = hash_fp128_64(vals[j]) & ((1ULL << 39) - 1ULL);
-                recs[j] = pack_frozen10(h39, j);
+            std::vector<FrozenRec10> recs(static_cast<size_t>(d_ord));
+            for (uint64_t j = 0; j < d_ord; ++j) {
+                const uint64_t h39 = hash_fp128_64(vals[static_cast<size_t>(j)]) & ((1ULL << 39) - 1ULL);
+                recs[static_cast<size_t>(j)] = pack_frozen10(h39, j);
                 auto it = fz_index.find(h39);
                 if (it != fz_index.end()) {
                     for (auto [hit_tile, j1] : it->second) {
@@ -421,6 +450,7 @@ inline SolveCCResult run_campaign_disk_e2e(
                         ++res.false_positives;
                     }
                 }
+                fz_index[h39].push_back({m, j});
             }
             char fname[64];
             std::snprintf(fname, sizeof(fname), "/tile_%04u.fz10", m);
@@ -431,14 +461,9 @@ inline SolveCCResult run_campaign_disk_e2e(
                 throw std::runtime_error("fz10 write failed");
             }
             f.close();
-            for (uint32_t j = 0; j < d_ord; ++j) {
-                const uint64_t h39 = hash_fp128_64(vals[j]) & ((1ULL << 39) - 1ULL);
-                fz_index[h39].push_back({m, j});
-            }
             st.tile_files.push_back(tpath);
         }
 
-        history.push_back(ts);
         st.tiles_done = m + 1u;
         if (!save_campaign_state(state_path, st)) {
             throw std::runtime_error("run_campaign_disk_e2e: failed to save checkpoint");

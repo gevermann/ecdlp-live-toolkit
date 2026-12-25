@@ -537,21 +537,25 @@ inline SolveResult184 solve_bls12_184_cc_zigzag(
                 auto it = table.find(h);
                 if (it != table.end()) {
                     for (const auto& ref : it->second) {
-                        // Candidate collision: alpha[u] + beta[v]*omega^j*a == alpha[ref.u] + beta[ref.v]*omega^{ref.j}*a
-                        // Check Frobenius orbit shifts s = 0..11 (and exact difference)
-                        const Fr d_alpha = fr_sub_std(c, alphas[ref.u], va.coeff);
+                        // Candidate collision: alpha[u] + beta[v]*omega^j*a vs alpha[ref.u] + beta[ref.v]*omega^{ref.j}*a
+                        // Check all Frobenius orbit shifts s = 0..11:
+                        //   alphas[ref.u] + t2*a == omega^{s*n_orb} * (va.coeff + t1*a) (mod r).
                         const Fr t1 = fr_mul_std(c, vb.coeff, omega_pows[static_cast<size_t>(j)]);
                         const Fr t2 = fr_mul_std(c, betas[ref.v], omega_pows[static_cast<size_t>(ref.j)]);
-                        const Fr denom = fr_sub_std(c, t1, t2);
-                        if (bls12_184::fr_is_zero(denom)) continue;
-                        const Fr cand = fr_mul_std(c, d_alpha, fr_inv_std(c, denom));
-                        res.bsgs_checks++;
-                        if (frob_check_candidate(c, g_base, z_target, cand)) {
-                            res.found = true;
-                            res.secret_a = cand;
-                            return res;
+                        for (uint64_t s = 0; s < 12ULL; ++s) {
+                            const Fr ps = omega_pows[static_cast<size_t>(s * n_orb)];
+                            const Fr d_alpha = fr_sub_std(c, alphas[ref.u], fr_mul_std(c, ps, va.coeff));
+                            const Fr denom = fr_sub_std(c, fr_mul_std(c, ps, t1), t2);
+                            if (bls12_184::fr_is_zero(denom)) continue;
+                            const Fr cand = fr_mul_std(c, d_alpha, fr_inv_std(c, denom));
+                            res.bsgs_checks++;
+                            if (frob_check_candidate(c, g_base, z_target, cand)) {
+                                res.found = true;
+                                res.secret_a = cand;
+                                return res;
+                            }
+                            res.false_positives++;
                         }
-                        res.false_positives++;
                     }
                 }
                 table[h].push_back(EntryRef{static_cast<uint32_t>(u), static_cast<uint32_t>(v), j});

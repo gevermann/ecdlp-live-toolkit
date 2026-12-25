@@ -25,48 +25,112 @@ assert P % 4 == 3
 assert P + 1 == 4 * N
 
 
-# ---------------- Pure-Python Exact LLL (delta = 0.99) ----------------
+# ---------------- Pure-Python Exact Integer LLL & Jacobi (delta = 0.99) ----------------
 def _dot(u, v):
     return sum(a * b for a, b in zip(u, v))
 
 
+def _round_div(num, den):
+    """Exact integer round(Fraction(num, den)) with round-half-to-even."""
+    if den < 0:
+        num, den = -num, -den
+    q, r = divmod(num, den)
+    twice_r = r + r
+    if twice_r > den or (twice_r == den and (q & 1) == 1):
+        q += 1
+    return q
+
+
+def _jacobi(a, n):
+    """Fast Jacobi symbol (a | n) for odd n >= 3 (avoids 384-bit modpow)."""
+    a %= n
+    t = 1
+    while a != 0:
+        tz = (a & -a).bit_length() - 1
+        if tz:
+            a >>= tz
+            if tz & 1:
+                r = n & 7
+                if r == 3 or r == 5:
+                    t = -t
+        a, n = n, a
+        if (a & 3) == 3 and (n & 3) == 3:
+            t = -t
+        a %= n
+    return t if n == 1 else 0
+
+
+def _lll_2d_exact(b0, b1):
+    """Exact integer 2D LLL matching round(Fraction) tie-breaking."""
+    u0, u1 = int(b0[0]), int(b0[1])
+    v0, v1 = int(b1[0]), int(b1[1])
+    nu = u0 * u0 + u1 * u1
+    nv = v0 * v0 + v1 * v1
+    if nv < nu:
+        u0, u1, v0, v1 = v0, v1, u0, u1
+        nu, nv = nv, nu
+    while True:
+        if nu == 0:
+            break
+        mu = _round_div(u0 * v0 + u1 * v1, nu)
+        if mu == 0:
+            break
+        v0 -= mu * u0
+        v1 -= mu * u1
+        nv = v0 * v0 + v1 * v1
+        if nv < nu:
+            u0, u1, v0, v1 = v0, v1, u0, u1
+            nu, nv = nv, nu
+        else:
+            break
+    return [[u0, u1], [v0, v1]]
+
+
 def lll_reduce(basis, delta=Fraction(99, 100)):
-    """Exact Lenstra-Lenstra-Lovasz reduction for modest dimensions (d <= 10)."""
+    """Exact integer Bareiss Lenstra-Lenstra-Lovasz reduction (delta = 0.99)."""
     B = [list(map(int, row)) for row in basis if any(x != 0 for x in row)]
     if len(B) <= 1:
         return B
     n = len(B)
     m = len(B[0])
+    if n == 2 and m == 2 and delta == Fraction(99, 100):
+        return _lll_2d_exact(B[0], B[1])
+    if isinstance(delta, Fraction):
+        d_num, d_den = delta.numerator, delta.denominator
+    else:
+        f_d = Fraction(delta).limit_denominator(1000000)
+        d_num, d_den = f_d.numerator, f_d.denominator
 
     def gram_schmidt(rows):
-        ortho = []
-        mu = [[Fraction(0)] * n for _ in range(n)]
-        norm2 = [Fraction(0)] * n
+        mu = [[0] * n for _ in range(n)]
+        d = [1] * (n + 1)
         for i in range(n):
-            v = [Fraction(x) for x in rows[i]]
-            for j in range(i):
-                if norm2[j] == 0:
-                    mu[i][j] = Fraction(0)
+            ri = rows[i]
+            for j in range(i + 1):
+                rj = rows[j]
+                u = sum(ri[t] * rj[t] for t in range(m))
+                for t in range(j):
+                    u = (d[t + 1] * u - mu[i][t] * mu[j][t]) // d[t]
+                if j < i:
+                    mu[i][j] = u
                 else:
-                    mu[i][j] = sum(v[k] * ortho[j][k] for k in range(m)) / norm2[j]
-                    v = [v[k] - mu[i][j] * ortho[j][k] for k in range(m)]
-            ortho.append(v)
-            norm2[i] = sum(x * x for x in v)
-        return mu, norm2
+                    d[i + 1] = u
+        return mu, d
 
-    mu, norm2 = gram_schmidt(B)
+    mu, d = gram_schmidt(B)
     k = 1
     while k < n:
         for j in range(k - 1, -1, -1):
-            c = round(mu[k][j])
-            if c != 0:
-                B[k] = [B[k][i] - c * B[j][i] for i in range(m)]
-                mu, norm2 = gram_schmidt(B)
-        if norm2[k] >= (delta - mu[k][k - 1] ** 2) * norm2[k - 1]:
+            if d[j + 1] != 0 and 2 * abs(mu[k][j]) >= d[j + 1]:
+                c = _round_div(mu[k][j], d[j + 1])
+                if c != 0:
+                    B[k] = [B[k][i] - c * B[j][i] for i in range(m)]
+                    mu, d = gram_schmidt(B)
+        if d_den * (d[k + 1] * d[k - 1] + mu[k][k - 1] * mu[k][k - 1]) >= d_num * d[k] * d[k]:
             k += 1
         else:
             B[k], B[k - 1] = B[k - 1], B[k]
-            mu, norm2 = gram_schmidt(B)
+            mu, d = gram_schmidt(B)
             k = max(k - 1, 1)
     B.sort(key=lambda r: _dot(r, r))
     return B
@@ -429,6 +493,7 @@ def build_even_conj42(max_a2=4, max_a1=12, max_a0=12, w0=1.0):
     best = None
     checked = 0
     for a2 in range(1, max_a2 + 1):
+        inv2a2 = pow(2 * a2, -1, P)
         for a1 in range(-max_a1, max_a1 + 1):
             for a0 in range(-max_a0, max_a0 + 1):
                 if a0 == 0 or math.gcd(a2, math.gcd(abs(a1), abs(a0))) != 1:
@@ -438,16 +503,17 @@ def build_even_conj42(max_a2=4, max_a1=12, max_a0=12, w0=1.0):
                 if not _is_irreducible_biquadratic(a2, a1, a0):
                     continue
                 disc = a1 * a1 - 4 * a2 * a0
-                if pow(disc % P, (P - 1) // 2, P) != 1:
+                if _jacobi(disc, P) != 1:
                     continue
                 checked += 1
                 sd = pow(disc % P, (P + 1) // 4, P)
-                inv2a2 = pow(2 * a2, -1, P)
+                f0 = [a0, 0, a1, 0, a2]
+                al0 = None
                 for sgn in (1, -1):
                     y0 = ((-a1 + sgn * sd) * inv2a2) % P
-                    if pow(y0, (P - 1) // 2, P) != P - 1:
+                    if _jacobi(y0, P) != -1:
                         continue
-                    red = lll_reduce([[P, 0], [(-y0) % P, 1]])
+                    red = _lll_2d_exact((P, 0), ((-y0) % P, 1))
                     u0, u2 = red[0]
                     if u0 == 0 or u2 == 0:
                         continue
@@ -461,13 +527,13 @@ def build_even_conj42(max_a2=4, max_a1=12, max_a0=12, w0=1.0):
                     res_g = a2 * u0 * u0 - a1 * u0 * u2 + a0 * u2 * u2
                     if res_g % P != 0:
                         continue
-                    f0 = [a0, 0, a1, 0, a2]
                     f1 = [u0, 0, u2]
                     skew = math.sqrt(abs(u0) / abs(u2))
                     skew_bits = 0.5 * math.log2(max(1.0, abs(u0) * abs(u2)))
                     f0_s = max(abs(a2) * skew * skew, abs(a1), abs(a0) / (skew * skew))
                     f0_bits = math.log2(max(f0_s, 1.0))
-                    al0 = _murphy_alpha(f0)
+                    if al0 is None:
+                        al0 = _murphy_alpha(f0)
                     al1 = _murphy_alpha(f1)
                     eff = skew_bits + al1 / math.log(2) + w0 * (f0_bits + al0 / math.log(2))
                     # Mild preference for imaginary quadratic side 1 (unit_rank_1 == 0, 0 SMs on g!)
@@ -500,6 +566,7 @@ def build_autom22g_conj42(max_a0=4, max_a1=8, max_a2=8):
     inv2 = pow(2, -1, P)
     best = None
     for a0 in range(1, max_a0 + 1):
+        inv2a0 = pow(2 * a0, -1, P)
         for a1 in range(-max_a1, max_a1 + 1):
             for a2 in range(-max_a2, max_a2 + 1):
                 if math.gcd(a0, math.gcd(abs(a1), abs(a2))) != 1:
@@ -508,18 +575,19 @@ def build_autom22g_conj42(max_a0=4, max_a1=8, max_a2=8):
                 disc_z = a1 * a1 - 4 * a0 * c_z
                 if disc_z == 0 or (disc_z > 0 and math.isqrt(disc_z) ** 2 == disc_z):
                     continue
-                if pow(disc_z % P, (P - 1) // 2, P) != 1:
+                if _jacobi(disc_z, P) != 1:
                     continue
                 sd = pow(disc_z % P, (P + 1) // 4, P)
-                inv2a0 = pow(2 * a0, -1, P)
+                f0 = [a0, -a1, a2, a1, a0]
+                al0 = None
                 for sgn in (1, -1):
                     z = ((-a1 + sgn * sd) * inv2a0) % P
                     # For prime P > 2*a0 with P \nmid disc_z, disc_x = z^2 + 4 non-square mod P also guarantees f0 is irreducible over Q
                     # (if f0 split into two quadratics over Q, Q(x) = Q(z) forces z^2 + 4 to be a square mod P).
                     disc_x = (z * z + 4) % P
-                    if pow(disc_x, (P - 1) // 2, P) != P - 1:
+                    if _jacobi(disc_x, P) != -1:
                         continue
-                    red = lll_reduce([[P, 0], [(-z) % P, 1]])
+                    red = _lll_2d_exact((P, 0), ((-z) % P, 1))
                     u1, u0 = red[0]
                     if u0 == 0 or u1 == 0:
                         continue
@@ -530,11 +598,11 @@ def build_autom22g_conj42(max_a0=4, max_a1=8, max_a2=8):
                     d1 = u1 * u1 + 4 * u0 * u0
                     if math.isqrt(d1) ** 2 == d1:
                         continue  # f1 reducible over Q
-                    f0 = [a0, -a1, a2, a1, a0]
                     f1 = [-u0, u1, u0]
                     f0_bits = math.log2(max(abs(c) for c in f0))
                     norm_bits = 0.5 * math.log2(2 * u0 * u0 + u1 * u1)
-                    al0 = _murphy_alpha(f0)
+                    if al0 is None:
+                        al0 = _murphy_alpha(f0)
                     al1 = _murphy_alpha(f1)
                     eff_f1 = norm_bits + (al0 + al1) / math.log(2)
                     eff = eff_f1 + f0_bits

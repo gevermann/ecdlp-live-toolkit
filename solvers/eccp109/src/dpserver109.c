@@ -655,6 +655,10 @@ static int load_table(server *s, const char *path) {
     fprintf(stderr, "dpserver109: table %s: integrity sample %llu/%llu entries OK\n", path,
             (unsigned long long)nsamp, (unsigned long long)total);
   }
+  if (s->ntbl >= MAX_TABLES) {
+    fprintf(stderr, "dpserver109: too many tables (max %d)\n", MAX_TABLES);
+    close(fd); return -1;
+  }
   buf = (uint8_t *)malloc((size_t)CHUNK * W109_TBLENT_SIZE);
   if (!buf) { close(fd); return -1; }
   s->tblpath[ti] = path;
@@ -666,7 +670,7 @@ static int load_table(server *s, const char *path) {
     size_t k, nent;
     if (want > CHUNK) want = CHUNK;
     got = pread_full(fd, buf, (size_t)want * W109_TBLENT_SIZE, idx * W109_TBLENT_SIZE);
-    if (got < 0) { perror(path); free(buf); return -1; }
+    if (got < 0) { perror(path); free(buf); close(fd); s->ntbl--; s->tblfd[ti] = -1; return -1; }
     nent = (size_t)got / W109_TBLENT_SIZE;
     if (nent == 0) break;
     for (k = 0; k < nent; k++) {
@@ -815,6 +819,7 @@ static u64 poll_file(server *s, size_t fi, uint8_t *buf, size_t bufrecs) {
             "dpserver109: stored record locations no longer match the file.  Fix the transport (e.g. rsync\n"
             "dpserver109: --append-verify), give the file a new name, and restart the server (it rebuilds from the files).\n",
             f->path, (unsigned long long)stt.st_size, (unsigned long long)f->off);
+    close(fd);
     exit(4);
   }
   const size_t rsz = f->is16 ? W109_DPREC16_SIZE : W109_DPREC_SIZE;
@@ -976,6 +981,7 @@ static int cmd_serve(const opts *o) {
   if (!mem || !buf) {
     fprintf(stderr, "dpserver109: cannot allocate the hash table (2^%u slots, %.3f GiB)\n", s.cap,
             (double)bytes / 1073741824.0);
+    free(mem); free(buf);
     return 1;
   }
 #ifdef MADV_HUGEPAGE

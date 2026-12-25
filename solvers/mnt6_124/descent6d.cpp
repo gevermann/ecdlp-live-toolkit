@@ -571,14 +571,40 @@ static void init_ecm_powers(u32 B1 = 10000) {
         for (u32 p : g_small_primes) {
             if (p > B1) break;
             u64 pe = p;
-            while (pe * p <= B1) pe *= p;
+            while (pe <= B1 / p) pe *= p;
             g_ecm_stage1_powers.push_back(pe);
         }
     });
 }
 
 static int gmp_ecm_split(const mpz_t n, mpz_t factor, int n_curves = 4, u32 B1_limit = 2000) {
+    if (mpz_cmp_ui(n, 3) <= 0 || B1_limit < 2u || n_curves <= 0) return 0;
+    if (mpz_even_p(n)) { mpz_set_ui(factor, 2u); return 1; }
+    init_small_primes(32768);
     init_ecm_powers(10000);
+    // Build exact prime-power list p^e <= B1_limit for every p <= B1_limit (do not skip p when 10000-capped p^e > B1_limit).
+    std::vector<u64> stage1_powers;
+    if (B1_limit <= 32768u) {
+        stage1_powers.reserve(std::min<size_t>(g_small_primes.size(), (size_t)B1_limit));
+        for (u32 p : g_small_primes) {
+            if (p > B1_limit) break;
+            u64 pe = p;
+            while (pe <= (u64)B1_limit / p) pe *= p;
+            stage1_powers.push_back(pe);
+        }
+    } else {
+        std::vector<u8> is_comp((size_t)B1_limit + 1u, 0);
+        for (u32 p = 2; p <= B1_limit; p++) {
+            if (!is_comp[p]) {
+                if ((u64)p * p <= B1_limit) {
+                    for (u32 j = p * p; j <= B1_limit; j += p) is_comp[j] = 1;
+                }
+                u64 pe = p;
+                while (pe <= (u64)B1_limit / p) pe *= p;
+                stage1_powers.push_back(pe);
+            }
+        }
+    }
     mpz_t u, v, d, t1, t2, t3, t4, a24, x1, z1, x2, z2, rx, rz, sx, sz;
     mpz_inits(u, v, d, t1, t2, t3, t4, a24, x1, z1, x2, z2, rx, rz, sx, sz, nullptr);
 
@@ -622,8 +648,7 @@ static int gmp_ecm_split(const mpz_t n, mpz_t factor, int n_curves = 4, u32 B1_l
         mpz_mul(a24, t1, t4); mpz_mod(a24, a24, n);
 
         int step = 0;
-        for (u64 pe : g_ecm_stage1_powers) {
-            if (pe > B1_limit) continue;
+        for (u64 pe : stage1_powers) {
             // Montgomery ladder: (x1, z1) <- pe * (x1, z1)
             mpz_set(rx, x1); mpz_set(rz, z1);
             xdbl(sx, sz, x1, z1);
@@ -1040,6 +1065,21 @@ static bool check_deg3_f_ideals_valid(const std::vector<u128> &primes, int max_b
         }
     }
     return true;
+}
+
+extern "C" int mnt6_ecm_split_str(const char *dec_str, int n_curves, u32 B1_limit, char *out_buf, int out_cap) {
+    if (!dec_str || !out_buf || out_cap <= 1) return -1;
+    mpz_t n, fac;
+    mpz_init(fac);
+    if (mpz_init_set_str(n, dec_str, 10) != 0) { mpz_clears(n, fac, nullptr); return -1; }
+    int ok = gmp_ecm_split(n, fac, n_curves, B1_limit);
+    if (ok) {
+        size_t need = mpz_sizeinbase(fac, 10) + 2;
+        if ((int)need > out_cap) { mpz_clears(n, fac, nullptr); return -2; }
+        mpz_get_str(out_buf, 10, fac);
+    }
+    mpz_clears(n, fac, nullptr);
+    return ok;
 }
 
 extern "C" int mnt6_factor_str(const char *dec_str, int max_bits, u64 *lo_out, u64 *hi_out, int max_out) {

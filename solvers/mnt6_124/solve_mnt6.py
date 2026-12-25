@@ -76,6 +76,11 @@ def get_descent_lib():
         ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64), ctypes.c_int,
     ]
     lib.mnt6_factor_str.restype = ctypes.c_int
+    if hasattr(lib, "mnt6_ecm_split_str"):
+        lib.mnt6_ecm_split_str.argtypes = [
+            ctypes.c_char_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_int,
+        ]
+        lib.mnt6_ecm_split_str.restype = ctypes.c_int
     lib.mnt6_stage5a_search.argtypes = [
         ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
         ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
@@ -1111,6 +1116,21 @@ def selftest(table_dir: Path):
     hit6 = om6.add(ck, (4 * W6_POW[3]) % R, (zt - 4 * W6_POW[3] * lrt) % R)
     assert hit6 == (zt, lrt), f"OneMissTableC6 mismatch: {hit6} != {(zt, lrt)}"
     print("[PASS] Batch product-tree smoothness screen & OneMissTableC6 verified!")
+    # Verify gmp_ecm_split includes all prime powers p^e <= B1_limit at B1_limit=1500
+    # (regression: previously skipped 2^13, 3^8, 5^5, 7^4, 13^3 > 1500)
+    try:
+        lib = get_descent_lib()
+    except RuntimeError:
+        lib = None
+    if lib is not None and hasattr(lib, "mnt6_ecm_split_str"):
+        p_ecm1 = 1125899911766017  # 2^13 || (p_ecm1 - 1)
+        p_ecm2 = 1125899906842679
+        buf = ctypes.create_string_buffer(256)
+        rc_ecm = lib.mnt6_ecm_split_str(str(p_ecm1 * p_ecm2).encode(), 4, 1500, buf, 256)
+        assert rc_ecm == 1, f"mnt6_ecm_split_str failed at B1_limit=1500 (rc={rc_ecm})"
+        fac_ecm = int(buf.value.decode())
+        assert fac_ecm in (p_ecm1, p_ecm2), f"unexpected ECM factor {fac_ecm}"
+        print(f"[PASS] C++ gmp_ecm_split B1_limit=1500 prime-power regression verified (split {fac_ecm})")
     if (table_dir / "vlogs.bin").exists() and (table_dir / "verify_rels.bin").exists():
         verify_rels_from_scratch(table_dir, limit=25)
 

@@ -214,6 +214,62 @@ static int cmd_selftest() {
                static_cast<unsigned long long>(sres.bsgs_checks),
                static_cast<unsigned long long>(sres.false_positives),
                sres.avg_bits_per_entry);
+
+        // 7b. Regression test: within-tile (tile == m, j1 != j2) collision on a single tile (0,0)
+        //     in both in-memory Zig-Zag and disk-backed opta-gcs87 / opta-fz10 modes.
+        const U128 a_self = modr.mul_std(
+            modr.mul_std(modr.sub(h, U128{1ULL, 0ULL}), alphas[0]),
+            modr.inv_std(modr.sub(be1, modr.mul_std(h, be2))));
+        const Fp12 z_self = ctx.pow12(g, a_self);
+        const SolveCCResult sself = solve_bn128_cc_zigzag(
+            ctx, modr, pr, p50, g, z_self, {alphas[0]}, {betas[0]}, true);
+        CHECK(sself.found && sself.secret_a == a_self,
+              "within-tile collision (tile==m, j1!=j2) exact in solve_bn128_cc_zigzag");
+        for (const char* mode_name : {"opta-gcs87", "opta-fz10"}) {
+            const std::string wdir = "/tmp/bn128_cc_selftest_self_" + std::string(mode_name) + "_" + std::to_string(::getpid());
+            ensure_dir(wdir);
+            CampaignOptions co{};
+            co.preset = "test"; co.mode = mode_name; co.work_dir = wdir;
+            co.threads = 2; co.max_tiles = 1; co.resume = false; co.quiet = true;
+            const SolveCCResult dself = run_campaign_disk_e2e(
+                co, ctx, modr, g, z_self, {alphas[0]}, {betas[0]});
+            CHECK(dself.found && dself.secret_a == a_self,
+                  "within-tile collision (tile==m, j1!=j2) exact in run_campaign_disk_e2e");
+            ::unlink((wdir + "/campaign_state.json").c_str());
+            ::unlink((wdir + "/tiles/tile_0000.gcs87").c_str());
+            ::unlink((wdir + "/tiles/tile_0000.fz10").c_str());
+            for (int s = 0; s < 6; ++s) ::unlink((wdir + "/scratch/prime_" + std::to_string(s) + ".bin").c_str());
+            ::rmdir((wdir + "/tiles").c_str());
+            ::rmdir((wdir + "/scratch").c_str());
+            ::rmdir(wdir.c_str());
+        }
+        printf("  [ok] Within-tile (tile==m, j1!=j2) collision recovery exact (in-mem + gcs87 + fz10)\n");
+
+        // 7c. Regression test: asymmetric alphas.size() == B + 1 = 2, betas.size() == B = 1
+        //     must still visit tile (1, 0) at m = 1 (2*B = 2 tiles total).
+        {
+            const SolveCCResult sasym = solve_bn128_cc_zigzag(
+                ctx, modr, pr, p50, g, z, {alphas[0], alphas[1]}, {betas[0]}, true);
+            CHECK(sasym.found && sasym.secret_a == a_true && sasym.tiles_evaluated == 2u,
+                  "asymmetric (alphas=2, betas=1) visited tile (1,0) in solve_bn128_cc_zigzag");
+
+            const std::string wdir = "/tmp/bn128_cc_selftest_asym_" + std::to_string(::getpid());
+            ensure_dir(wdir);
+            CampaignOptions co{};
+            co.preset = "test"; co.mode = "opta-gcs87"; co.work_dir = wdir;
+            co.threads = 2; co.max_tiles = 0; co.resume = false; co.quiet = true;
+            const SolveCCResult dasym = run_campaign_disk_e2e(
+                co, ctx, modr, g, z, {alphas[0], alphas[1]}, {betas[0]});
+            CHECK(dasym.found && dasym.secret_a == a_true && dasym.tiles_evaluated == 2u,
+                  "asymmetric (alphas=2, betas=1) visited tile (1,0) in run_campaign_disk_e2e");
+            ::unlink((wdir + "/campaign_state.json").c_str());
+            ::unlink((wdir + "/tiles/tile_0000.gcs87").c_str());
+            for (int s = 0; s < 6; ++s) ::unlink((wdir + "/scratch/prime_" + std::to_string(s) + ".bin").c_str());
+            ::rmdir((wdir + "/tiles").c_str());
+            ::rmdir((wdir + "/scratch").c_str());
+            ::rmdir(wdir.c_str());
+            printf("  [ok] Asymmetric (alphas=2, betas=1) tile (1,0) recovery exact (in-mem + disk)\n");
+        }
     }
 
     // 8. IFMA52 Shoup 52-bit scalar/SIMD formula exactness across all 6 BN128_PRIMES50

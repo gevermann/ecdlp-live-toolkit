@@ -1131,6 +1131,10 @@ static inline u64 w109_step_digest(const w109_ctx *c) {
   u64 h = 0xCBF29CE484222325ULL;
   unsigned k;
   h = w109_digest_mix(h, (u128)W109_NSTEPS);
+#ifndef W109_R116
+  /* Separate R=2^128 limb-mode digest from default W109_R116 (R=2^116) without altering W109_R116 manifests. */
+  h = w109_digest_mix(h, (u128)0x128128ULL);
+#endif
   for (k = 0; k < W109_NSTEPS; k++) {
     h = w109_digest_mix(h, w109_from_mont(c, c->Mx[k]));
     h = w109_digest_mix(h, w109_from_mont(c, c->My[k]));

@@ -336,32 +336,128 @@ def _fp_roots(coeffs, ell):
     return sorted(set(roots))
 
 
-def _match_dividing_ideal(side, ell, a, b, val_exp, poly="phi8"):
-    """Find degree-1 prime ideal(s) (ell, wl, rl) dividing a + bZ mod ell in O(log ell).
+def _hensel_lift_root(coeffs, r0, ell, target_exp):
+    """Hensel-lift a simple root r0 mod ell of poly coeffs (ascending) to mod ell^target_exp."""
+    if target_exp <= 1:
+        return r0 % ell
+    dcoeffs = [i * coeffs[i] for i in range(1, len(coeffs))]
+    df0 = sum(c * pow(r0, i, ell) for i, c in enumerate(dcoeffs)) % ell
+    if df0 == 0:
+        return None
+    x = r0 % ell
+    cur_exp = 1
+    while cur_exp < target_exp:
+        nxt_exp = min(target_exp, cur_exp * 2)
+        nxt_mod = ell ** nxt_exp
+        fx = 0
+        px = 1
+        for c in coeffs:
+            fx = (fx + c * px) % nxt_mod
+            px = (px * x) % nxt_mod
+        dfx = 0
+        px = 1
+        for c in dcoeffs:
+            dfx = (dfx + c * px) % nxt_mod
+            px = (px * x) % nxt_mod
+        inv_dfx = pow(dfx, -1, nxt_mod)
+        x = (x - fx * inv_dfx) % nxt_mod
+        cur_exp = nxt_exp
+    return x
 
-    Handles single-ideal powers (exact val_exp) and multiplicity-1 splits cleanly;
-    higher-order multi-ideal splits and degree-2 ideals require CRT/p-adic valuation
-    and return None.
+
+def _padic_val(val, ell, cap):
+    if val == 0:
+        return cap
+    v = 0
+    while v < cap and val % ell == 0:
+        val //= ell
+        v += 1
+    return v
+
+
+def _match_dividing_ideal(side, ell, a, b, val_exp, poly="phi8", root_cache=None):
+    """Find degree-1 prime ideal(s) (ell, wl, rl, mult) dividing a + bZ mod ell.
+
+    Uses F_ell root finding for simple cases and exact p-adic Hensel lifting when
+    val_exp >= 2 with multiple distinct degree-1 ideals (e.g., P_1^2 * P_2) or K_3
+    ideal factors dividing (a, b) on f-side (e.g., Mp2d14 split2_quad2_fixed).
     """
     if poly not in ("phi8", "mp2d14"):
         raise ValueError(f"unsupported poly: {poly}")
+    if val_exp <= 0:
+        return []
     k_g = alg.M_PARAM if poly == "phi8" else alg.K_D14
-    hits = []
-    ws = _fp_roots([-1, -2, 1, 1], ell)
-    if side == 0:
-        rs = _fp_roots([-k_g, 0, 1], ell)
-    elif poly == "phi8":
-        rs = _fp_roots([1, 0, 0, 0, 1], ell)
+    cache_key = (poly, side, ell)
+    cached = root_cache.get(cache_key) if root_cache is not None else None
+    if cached is not None:
+        ws, rs = cached
     else:
-        rs = _fp_roots([alg.D14_F_E, 0, alg.D14_F_B, 0, alg.D14_F_A], ell)
+        ws = _fp_roots([-1, -2, 1, 1], ell)
+        if side == 0:
+            rs = _fp_roots([-k_g, 0, 1], ell)
+        elif poly == "phi8":
+            rs = _fp_roots([1, 0, 0, 0, 1], ell)
+        else:
+            rs = _fp_roots([alg.D14_F_E, 0, alg.D14_F_B, 0, alg.D14_F_A], ell)
+        if root_cache is not None:
+            root_cache[cache_key] = (ws, rs)
+    if not ws or not rs:
+        return None
     ab = (a[0], a[1], a[2], b[0], b[1], b[2])
+    hits = []
     for wl in ws:
         for rl in rs:
             if _eval_vec_mod(ab, wl, rl, ell) == 0:
                 hits.append((wl, rl))
+    if not hits:
+        return None
     if len(hits) == 1:
         return [(hits[0][0], hits[0][1], val_exp)]
-    return [(wl, rl, 1) for wl, rl in hits] if len(hits) == val_exp else None
+    if len(hits) == val_exp and val_exp <= 2:
+        return [(wl, rl, 1) for wl, rl in hits]
+
+    # Ramified primes are always free; do not attempt simple-root Hensel lifting on them.
+    if ell == 2 or ell == 7 or (side == 0 and (k_g % ell) == 0) or (poly == "mp2d14" and side == 1 and ell == 5):
+        return None
+
+    w_poly = [-1, -2, 1, 1]
+    if side == 0:
+        z_poly = [-k_g, 0, 1]
+    elif poly == "phi8":
+        z_poly = [1, 0, 0, 0, 1]
+    else:
+        z_poly = [alg.D14_F_E, 0, alg.D14_F_B, 0, alg.D14_F_A]
+
+    target_exp = val_exp + 1
+    mod_e = ell ** target_exp
+    by_w = {}
+    for wl, rl in hits:
+        by_w.setdefault(wl, []).append(rl)
+
+    out = []
+    total_accounted = 0
+    for wl, rls in by_w.items():
+        W = _hensel_lift_root(w_poly, wl, ell, target_exp)
+        if W is None:
+            return None
+        aW = (a[0] + a[1] * W + a[2] * W * W) % mod_e
+        bW = (b[0] + b[1] * W + b[2] * W * W) % mod_e
+        # On Mp2d14 split2_quad2_fixed (len(rs)==2), a K_3 ideal (ell, w-wl)^t dividing (a,b)
+        # contributes 2*t to v_ell(N_f) from its free degree-2 quadratic factor.
+        if side == 1 and poly == "mp2d14" and len(rs) == 2:
+            tw = min(_padic_val(aW, ell, target_exp), _padic_val(bW, ell, target_exp))
+            total_accounted += 2 * tw
+        for rl in rls:
+            Rl = _hensel_lift_root(z_poly, rl, ell, target_exp)
+            if Rl is None:
+                return None
+            vp = _padic_val((aW + bW * Rl) % mod_e, ell, target_exp)
+            if vp > 0:
+                out.append((wl, rl, vp))
+                total_accounted += vp
+    if total_accounted != val_exp:
+        return None
+    return out
 
 
 def _canon_ab(ab):
@@ -722,6 +818,22 @@ def collect_relations_demo(q_ell=337, Bg=500, Bf=500, H0=64, H1=6, strict_smooth
 
 
 def selftest():
+    # Regression checks for Hensel p-adic _match_dividing_ideal:
+    # 1) P_1^2 * P_2 (val_exp=3 with 2 distinct deg-1 ideals)
+    ab_p1p2 = (-20, -3, 0, 6, 1, 0)
+    ng_t, _ = alg.eval_norms_d14(ab_p1p2[:3], ab_p1p2[3:])
+    v13 = _padic_val(ng_t, 13, 20)
+    assert v13 == 3
+    m1 = _match_dividing_ideal(0, 13, ab_p1p2[:3], ab_p1p2[3:], 3, poly="mp2d14")
+    assert m1 is not None and sum(m[2] for m in m1) == 3 and sorted(m[2] for m in m1) == [1, 2], f"unexpected P1^2*P2 match: {m1}"
+    # 2) K_3 ideal dividing (a, b) on Mp2d14 f-side (split2_quad2_fixed ell=13: deg-2 free + 2 linear roots)
+    ab_k3f = (-7, 1, 0, -49, 0, 1)
+    _, nf_t = alg.eval_norms_d14(ab_k3f[:3], ab_k3f[3:])
+    v13_f = _padic_val(nf_t, 13, 20)
+    assert v13_f == 5
+    m2 = _match_dividing_ideal(1, 13, ab_k3f[:3], ab_k3f[3:], 5, poly="mp2d14")
+    assert m2 is not None and len(m2) == 3 and m2 == [(7, 6, 1), (7, 7, 1), (8, 6, 1)], f"unexpected K3 f-side match: {m2}"
+
     ig_d14, _ = build_split_ideals(500, 500, poly="mp2d14")
     q_d14 = next(ell for ell, _, _ in reversed(ig_d14) if ell >= 200)
     for poly, q_ell in (("phi8", 337), ("mp2d14", q_d14)):

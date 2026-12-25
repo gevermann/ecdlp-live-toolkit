@@ -27,7 +27,10 @@ class Curve:
         self.p, self.a, self.b, self.n, self.G, self.nb = c['p'], c.get('a', c['p'] - 3) % c['p'], c['b'], c['n'], c['G'], c['nb']
 
     def on_curve(self, P):
-        x, y = P; return (y * y - x * x * x - self.a * x - self.b) % self.p == 0
+        if P is None:
+            return True
+        x, y = P
+        return (y * y - x * x * x - self.a * x - self.b) % self.p == 0
 
     def add(self, P, Q):
         p = self.p

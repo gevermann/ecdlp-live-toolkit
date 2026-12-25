@@ -44,15 +44,21 @@ struct Ntt60 {
     static constexpr uint64_t ROOTS[NUM_PRIMES] = {17, 3, 5, 11, 10, 14, 7, 11, 3, 7};
 
     // Precomputed helpers per prime
-    uint64_t pow2_64[NUM_PRIMES][5]{}; // 2^(64*k) mod p_i
+    static constexpr int MAX_LOG_CAP = 20;
+    uint64_t pow2_64[NUM_PRIMES][5]{};             // 2^(64*k) mod p_i
+    uint64_t mu_120[NUM_PRIMES]{};                 // floor(2^120 / p_i)
     uint64_t garner_inv[NUM_PRIMES][NUM_PRIMES]{}; // p_j^(-1) mod p_i for j < i
+    uint64_t garner_inv_shoup[NUM_PRIMES][NUM_PRIMES]{};
+    uint64_t inv_n_tbl[NUM_PRIMES][MAX_LOG_CAP + 1]{};
+    uint64_t inv_n_shoup[NUM_PRIMES][MAX_LOG_CAP + 1]{};
     M259 prefix_2_64_mod_n[NUM_PRIMES]{};          // ((prod_{j<i} p_j) * 2^64) mod n  (standard form < n)
 
     // Precomputed twiddle tables up to 2^cur_max_log (supports up to 2^20 = 1,048,576)
-    static constexpr int MAX_LOG_CAP = 20;
     int cur_max_log = 15;
     std::vector<uint64_t> fwd_roots[NUM_PRIMES]; // length 1 << cur_max_log
+    std::vector<uint64_t> fwd_shoup[NUM_PRIMES];
     std::vector<uint64_t> inv_roots[NUM_PRIMES];
+    std::vector<uint64_t> inv_shoup[NUM_PRIMES];
 
     static inline uint64_t add_p(uint64_t a, uint64_t b, uint64_t p) {
         uint64_t s = a + b;
@@ -63,6 +69,31 @@ struct Ntt60 {
     }
     static inline uint64_t mul_p(uint64_t a, uint64_t b, uint64_t p) {
         return static_cast<uint64_t>((static_cast<unsigned __int128>(a) * b) % p);
+    }
+    static inline uint64_t make_shoup(uint64_t w, uint64_t p) {
+        return static_cast<uint64_t>((static_cast<unsigned __int128>(w) << 64) / p);
+    }
+    static inline uint64_t mul_p_shoup_lazy(uint64_t x, uint64_t w, uint64_t w_shoup, uint64_t p) {
+        uint64_t q = static_cast<uint64_t>((static_cast<unsigned __int128>(x) * w_shoup) >> 64);
+        return x * w - q * p; // strictly in [0, 2*p) for any x < 2^64, w < p, 2*p < 2^64
+    }
+    static inline uint64_t mul_p_shoup(uint64_t x, uint64_t w, uint64_t w_shoup, uint64_t p) {
+        uint64_t r = mul_p_shoup_lazy(x, w, w_shoup, p);
+        return r >= p ? r - p : r;
+    }
+    inline uint64_t barrett_u128(unsigned __int128 acc, int pi) const {
+        const uint64_t p = PRIMES[pi];
+        // Since p = 2^60 - delta with delta < 2^29, pow2_64[pi][1] < 2^33,
+        // so t < 2^64 * 2^33 + 2^64 < 2^98 < 2^120 for any u128 acc.
+        unsigned __int128 t = static_cast<unsigned __int128>(static_cast<uint64_t>(acc >> 64)) * pow2_64[pi][1]
+                            + static_cast<uint64_t>(acc);
+        uint64_t q = static_cast<uint64_t>(
+            (static_cast<unsigned __int128>(static_cast<uint64_t>(t >> 60)) * mu_120[pi]) >> 60);
+        uint64_t r = static_cast<uint64_t>(t) - q * p;
+        const uint64_t p2 = p + p;
+        if (r >= p2) r -= p2;
+        if (r >= p) r -= p;
+        return r;
     }
     static uint64_t pow_p(uint64_t a, uint64_t e, uint64_t p) {
         uint64_t r = 1;
@@ -80,22 +111,35 @@ struct Ntt60 {
                       "Ntt60: max_log must be in [1, 20]");
         for (int i = 0; i < NUM_PRIMES; ++i) {
             uint64_t p = PRIMES[i];
+            mu_120[i] = static_cast<uint64_t>((static_cast<unsigned __int128>(1) << 120) / p);
             pow2_64[i][0] = 1;
             uint64_t b64 = static_cast<uint64_t>((static_cast<unsigned __int128>(1) << 64) % p);
+            CHAR3_REQUIRE(b64 < (uint64_t(1) << 34), "Ntt60: barrett_u128 requires 2^64 mod p < 2^34");
             for (int k = 1; k < 5; ++k) pow2_64[i][k] = mul_p(pow2_64[i][k - 1], b64, p);
-            for (int j = 0; j < i; ++j) garner_inv[i][j] = inv_p(PRIMES[j] % p, p);
+            for (int j = 0; j < i; ++j) {
+                garner_inv[i][j] = inv_p(PRIMES[j] % p, p);
+                garner_inv_shoup[i][j] = make_shoup(garner_inv[i][j], p);
+            }
+            for (int lg = 0; lg <= MAX_LOG_CAP; ++lg) {
+                inv_n_tbl[i][lg] = inv_p((uint64_t(1) << lg) % p, p);
+                inv_n_shoup[i][lg] = make_shoup(inv_n_tbl[i][lg], p);
+            }
 
-            // Build bit-ordered roots for iterative Cooley-Tukey NTT up to 2^cur_max_log
+            // Build bit-ordered roots + Shoup quotients for iterative Cooley-Tukey NTT up to 2^cur_max_log
             size_t N = size_t(1) << cur_max_log;
             fwd_roots[i].assign(N, 1);
+            fwd_shoup[i].assign(N, make_shoup(1, p));
             inv_roots[i].assign(N, 1);
+            inv_shoup[i].assign(N, make_shoup(1, p));
             for (size_t len = 1; len < N; len <<= 1) {
                 uint64_t w_f = pow_p(ROOTS[i], (p - 1) / (2 * len), p);
                 uint64_t w_i = inv_p(w_f, p);
                 uint64_t cf = 1, ci = 1;
                 for (size_t k = 0; k < len; ++k) {
                     fwd_roots[i][len + k] = cf;
+                    fwd_shoup[i][len + k] = make_shoup(cf, p);
                     inv_roots[i][len + k] = ci;
+                    inv_shoup[i][len + k] = make_shoup(ci, p);
                     cf = mul_p(cf, w_f, p);
                     ci = mul_p(ci, w_i, p);
                 }
@@ -111,16 +155,14 @@ struct Ntt60 {
     }
 
     inline uint64_t reduce_m259_mod_p(const M259& x, int pi) const {
-        uint64_t p = PRIMES[pi];
-        unsigned __int128 acc = x.w[0];
-        acc += static_cast<unsigned __int128>(x.w[1]) * pow2_64[pi][1];
-        acc = acc % p;
-        acc += static_cast<unsigned __int128>(x.w[2]) * pow2_64[pi][2];
-        acc = acc % p;
-        acc += static_cast<unsigned __int128>(x.w[3]) * pow2_64[pi][3];
-        acc = acc % p;
-        acc += static_cast<unsigned __int128>(x.w[4]) * pow2_64[pi][4];
-        return static_cast<uint64_t>(acc % p);
+        unsigned __int128 acc = static_cast<unsigned __int128>(x.w[0])
+                              + static_cast<unsigned __int128>(x.w[1]) * pow2_64[pi][1]
+                              + static_cast<unsigned __int128>(x.w[2]) * pow2_64[pi][2];
+        uint64_t r0 = barrett_u128(acc, pi);
+        acc = static_cast<unsigned __int128>(r0)
+            + static_cast<unsigned __int128>(x.w[3]) * pow2_64[pi][3]
+            + static_cast<unsigned __int128>(x.w[4]) * pow2_64[pi][4];
+        return barrett_u128(acc, pi);
     }
 
     // 1-limb Montgomery multiply: (a * d60) * 2^-64 mod n, for a < n and d60 < 2^60
@@ -160,7 +202,7 @@ struct Ntt60 {
             // Compute v[i] = (...((r[i] - v[0])*p0^-1 - v[1])*p1^-1 ... - v[i-1])*p_{i-1}^-1 mod p_i
             for (int j = 0; j < i; ++j) {
                 uint64_t vj = v[j] >= pi ? v[j] - pi : v[j];
-                val = mul_p(sub_p(val, vj, pi), garner_inv[i][j], pi);
+                val = mul_p_shoup(sub_p(val, vj, pi), garner_inv[i][j], garner_inv_shoup[i][j], pi);
             }
             v[i] = val;
         }
@@ -175,7 +217,9 @@ struct Ntt60 {
 
     void ntt(uint64_t* a, size_t n, int pi, bool invert) const {
         const uint64_t p = PRIMES[pi];
+        const uint64_t p2 = p + p;
         const uint64_t* roots = invert ? inv_roots[pi].data() : fwd_roots[pi].data();
+        const uint64_t* shoup = invert ? inv_shoup[pi].data() : fwd_shoup[pi].data();
         // Bit-reversal permutation
         for (size_t i = 1, j = 0; i < n; ++i) {
             size_t bit = n >> 1;
@@ -185,18 +229,29 @@ struct Ntt60 {
         }
         for (size_t len = 1; len < n; len <<= 1) {
             const uint64_t* w = roots + len;
+            const uint64_t* ws = shoup + len;
             for (size_t i = 0; i < n; i += (len << 1)) {
                 for (size_t j = 0; j < len; ++j) {
                     uint64_t u = a[i + j];
-                    uint64_t v = mul_p(a[i + j + len], w[j], p);
-                    a[i + j] = add_p(u, v, p);
-                    a[i + j + len] = sub_p(u, v, p);
+                    if (u >= p2) u -= p2;
+                    uint64_t v = mul_p_shoup_lazy(a[i + j + len], w[j], ws[j], p);
+                    a[i + j] = u + v;
+                    a[i + j + len] = u + p2 - v;
                 }
             }
         }
         if (invert) {
-            uint64_t inv_n = inv_p(n, p);
-            for (size_t i = 0; i < n; ++i) a[i] = mul_p(a[i], inv_n, p);
+            const int lg = __builtin_ctzll(static_cast<unsigned long long>(n));
+            const uint64_t inv_n = inv_n_tbl[pi][lg];
+            const uint64_t inv_n_s = inv_n_shoup[pi][lg];
+            for (size_t i = 0; i < n; ++i) a[i] = mul_p_shoup(a[i], inv_n, inv_n_s, p);
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                uint64_t x = a[i];
+                if (x >= p2) x -= p2;
+                if (x >= p) x -= p;
+                a[i] = x;
+            }
         }
     }
 };
@@ -299,7 +354,6 @@ inline PolyMat poly_mat_mul_slice(
     std::vector<std::vector<uint64_t>> res_mod(Ntt60::NUM_PRIMES);
 
     auto run_prime = [&](int pi) {
-        const uint64_t p = Ntt60::PRIMES[pi];
         // Transform A[r][k] of length n_ntt
         std::vector<uint64_t> At(size_t(R) * K * n_ntt, 0);
         for (int r = 0; r < R; ++r) {
@@ -354,7 +408,7 @@ inline PolyMat poly_mat_mul_slice(
                         for (int k = 0; k < K; ++k) {
                             acc += static_cast<unsigned __int128>(ar[k]) * bc[k];
                         }
-                        Ct[(size_t(r) * C + c) * n_ntt + pt0 + q] = static_cast<uint64_t>(acc % p);
+                        Ct[(size_t(r) * C + c) * n_ntt + pt0 + q] = ntt.barrett_u128(acc, pi);
                     }
                 }
             }
@@ -556,7 +610,7 @@ inline std::pair<PolyMat, std::vector<int>> pm_basis(
     const std::vector<int>& delta,
     int nthreads = 10,
     int depth = 0) {
-    if (sigma <= 8) {
+    if (sigma <= 32) {
         return m_basis_base(ctx, E, sigma, delta);
     }
     int h = sigma / 2;

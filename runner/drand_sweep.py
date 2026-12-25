@@ -34,26 +34,28 @@ def main():
     def probe(host, off):
         w = Warm(host)
         try:
-            w.open(); w.call("GET", "/%s/info" % derive_q.CHAIN)   # warm the socket
-        except Exception as e:
-            with lk: rows.append([host, off, "connfail", None, None, repr(e)[:40]])
-            return
-        dt = t0 + off - time.time()
-        if dt > 0: time.sleep(dt)
-        ts = time.time()
-        try:
-            st, data, hd = w.call("GET", path)
-        except Exception as e:
-            with lk: rows.append([host, off, "err", round((ts - t0) * 1e3), None, repr(e)[:40]])
-            return
-        te = time.time()
-        ok = False
-        try: ok = (st == 200 and int(json.loads(data).get("round", -1)) == rnd)
-        except Exception: pass
-        note = "OK" if ok else ((hd.get("cf-cache-status") or "") if hd else "")
-        with lk: rows.append([host, off, st, round((ts - t0) * 1e3), round((te - t0) * 1e3), note])
-        try: w.close()
-        except Exception: pass
+            try:
+                w.open(); w.call("GET", "/%s/info" % derive_q.CHAIN)   # warm the socket
+            except Exception as e:
+                with lk: rows.append([host, off, "connfail", None, None, repr(e)[:40]])
+                return
+            dt = t0 + off - time.time()
+            if dt > 0: time.sleep(dt)
+            ts = time.time()
+            try:
+                st, data, hd = w.call("GET", path)
+            except Exception as e:
+                with lk: rows.append([host, off, "err", round((ts - t0) * 1e3), None, repr(e)[:40]])
+                return
+            te = time.time()
+            ok = False
+            try: ok = (st == 200 and int(json.loads(data).get("round", -1)) == rnd)
+            except Exception: pass
+            note = "OK" if ok else ((hd.get("cf-cache-status") or "") if hd else "")
+            with lk: rows.append([host, off, st, round((ts - t0) * 1e3), round((te - t0) * 1e3), note])
+        finally:
+            try: w.close()
+            except Exception: pass
 
     ths = []
     for host in relays:

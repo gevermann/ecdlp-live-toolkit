@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import gzip
+import math
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -47,6 +48,20 @@ _F0 = [(SS384_Y0 * pow(SS384_Y2, -1, SS384_N2)) % SS384_N2, 0, 1]
 _INV3 = pow(SS384_C4, -1, SS384_N2)
 _F1 = [(SS384_C0 * _INV3) % SS384_N2, 0, (SS384_C2 * _INV3) % SS384_N2, 0, 1]
 _EXP_N2M1 = SS384_N2 - 1
+
+# Exact O_{K_0} squarefree decomposition -Y0 * Y2 = d0 * s0^2 for p=2 splitting (d0 == 1 mod 8)
+def _init_side0_ok_params(y0: int, y2: int) -> Tuple[int, int, int, bool]:
+    d0 = -y0 * y2
+    s0 = 1
+    for q in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97):
+        while d0 % (q * q) == 0:
+            d0 //= q * q
+            s0 *= q
+    return d0, s0, (1 - d0) // 4, (d0 % 8 == 1)
+
+_D0, _S0_SCALE, _D0_C, _D0_SPLITS_2 = _init_side0_ok_params(SS384_Y0, SS384_Y2)
+_V2_Y2 = (abs(SS384_Y2) & -abs(SS384_Y2)).bit_length() - 1 if SS384_Y2 != 0 else 0
+_V2_S0 = (_S0_SCALE & -_S0_SCALE).bit_length() - 1
 
 
 def _poly_mul_mod(a: List[int], b: List[int], f: List[int], mod: int) -> List[int]:
@@ -97,10 +112,27 @@ def compute_sm_odd(a: int, b: int) -> Tuple[int, int, int]:
 def fold_relation_c2_signed(a: int, b: int, p0: Sequence[int], p1: Sequence[int]) -> Dict[Tuple[int, int, int], int]:
     """Map raw (a, b, p0, p1) to signed C_2-folded ideal orbit weights {col_key: weight}.
 
-    Raises ValueError on p <= 1. Drops sigma-fixed ideals (p == 2, r == 0, projective p | b)
-    and cancels opposite conjugates (+1 and -1 sum to 0).
+    Raises ValueError on p <= 1. Handles O_{K_0} p == 2 splitting when d0 == 1 (mod 8)
+    (emitting odd-eigenspace column (0, 2, 0) with signed multiplicity matching Even42SmCtx),
+    drops sigma-fixed ideals (inert/ramified p == 2, r == 0, projective p | b), and cancels
+    opposite conjugates (+1 and -1 sum to 0).
     """
     out: Dict[Tuple[int, int, int], int] = {}
+    if _D0_SPLITS_2 and a != 0 and b != 0:
+        v2_a = (abs(a) & -abs(a)).bit_length() - 1
+        v2_b = (abs(b) & -abs(b)).bit_length() - 1
+        if _V2_Y2 + v2_a == _V2_S0 + v2_b:
+            u = SS384_Y2 * a
+            v = -b * _S0_SCALE
+            c0, c1 = u - v, 2 * v
+            g = math.gcd(abs(c0), abs(c1))
+            c0 //= g
+            c1 //= g
+            if (c1 & 1) == 1:
+                norm_ok = abs(c0 * c0 + c0 * c1 + _D0_C * c1 * c1)
+                e2 = (norm_ok & -norm_ok).bit_length() - 1 if norm_ok > 0 else 0
+                if e2 > 0:
+                    out[(0, 2, 0)] = e2 if (c0 & 1) == 0 else -e2
     for side, ps in ((0, p0), (1, p1)):
         for p in ps:
             if p <= 1:
@@ -269,13 +301,14 @@ def export_bwc_u384(
     for sp, _ in rows:
         for k in sp:
             deg[k] += 1
+    init_deg = deg.copy()
     ncols = len(deg)
     target_rows = ncols + SS384_NSM
     if square_excess:
         if len(rows) < target_rows:
             raise ValueError(f"insufficient rows ({len(rows)}) for square augmented matrix (need {target_rows} = {ncols} + {SS384_NSM})")
         if len(rows) > target_rows:
-            # Drop heaviest rows only when every incident column keeps degree >= 2 (zero empty cols / singletons).
+            # Phase 1: Drop heaviest rows only when every incident column keeps degree >= 2 (zero empty cols / singletons).
             order = sorted(range(len(rows)), key=lambda i: len(rows[i][0]), reverse=True)
             keep = [True] * len(rows)
             alive_n = len(rows)
@@ -288,17 +321,70 @@ def export_bwc_u384(
                     alive_n -= 1
                     for k in sp:
                         deg[k] -= 1
+            # Phase 2: 2-core-preserving cascade trim when every remaining row touches >= 1 deg-2 column.
+            alive_cols = sum(1 for d in deg.values() if d > 0)
+            if alive_n > alive_cols + SS384_NSM:
+                by_col: Dict[Tuple[int, int, int], List[int]] = {}
+                for i, ok in enumerate(keep):
+                    if ok:
+                        for k in rows[i][0]:
+                            by_col.setdefault(k, []).append(i)
+                cands = [i for i, ok in enumerate(keep) if ok]
+                cands.sort(key=lambda i: (sum(1 for k in rows[i][0] if deg[k] == 2), -len(rows[i][0])))
+                for seed_i in cands:
+                    if alive_n <= alive_cols + SS384_NSM:
+                        break
+                    if not keep[seed_i]:
+                        continue
+                    # Simulate dropping seed_i + cascading 2-core singleton purge
+                    sim_dead = [seed_i]
+                    keep[seed_i] = False
+                    deg_delta: Dict[Tuple[int, int, int], int] = {}
+                    stk: List[Tuple[int, int, int]] = []
+                    for k in rows[seed_i][0]:
+                        deg_delta[k] = deg_delta.get(k, 0) - 1
+                        if deg[k] + deg_delta[k] == 1:
+                            stk.append(k)
+                    while stk:
+                        ck = stk.pop()
+                        if deg[ck] + deg_delta.get(ck, 0) != 1:
+                            continue
+                        for ri in by_col.get(ck, ()):
+                            if not keep[ri]:
+                                continue
+                            keep[ri] = False
+                            sim_dead.append(ri)
+                            for k2 in rows[ri][0]:
+                                deg_delta[k2] = deg_delta.get(k2, 0) - 1
+                                if deg[k2] + deg_delta[k2] == 1:
+                                    stk.append(k2)
+                            break
+                    new_alive_n = alive_n - len(sim_dead)
+                    cols_lost = sum(1 for k, delta in deg_delta.items() if deg[k] > 0 and deg[k] + delta == 0)
+                    new_alive_cols = alive_cols - cols_lost
+                    if new_alive_cols > 0 and new_alive_n >= new_alive_cols + SS384_NSM:
+                        for k, delta in deg_delta.items():
+                            deg[k] += delta
+                        alive_n = new_alive_n
+                        alive_cols = new_alive_cols
+                    else:
+                        for ri in sim_dead:
+                            keep[ri] = True
             rows = [r for r, ok in zip(rows, keep) if ok]
-            # Fallback if safe trimming couldn't reach exact square count: trim remaining and compact active cols.
-            if len(rows) > target_rows:
-                rows = sorted(rows, key=lambda r: len(r[0]))[:target_rows]
     # Always compact column map to actually-present columns so zero all-zero cols are exported.
     all_cols = sorted({k for sp, _ in rows for k in sp})
     col_map = {k: idx for idx, k in enumerate(all_cols)}
     ncols = len(all_cols)
     nrows = len(rows)
-    if square_excess and nrows != ncols + SS384_NSM:
-        raise ValueError(f"after trimming/compacting, matrix is non-square (nrows={nrows} != ncols={ncols} + {SS384_NSM}); pass --no-trim or collect more excess")
+    if square_excess:
+        final_deg: Counter[Tuple[int, int, int]] = Counter()
+        for sp, _ in rows:
+            for k in sp:
+                final_deg[k] += 1
+        if any(d < 2 and init_deg[k] >= 2 for k, d in final_deg.items()):
+            raise ValueError("after trimming/compacting, square trim created an unpurged singleton column")
+        if nrows != ncols + SS384_NSM:
+            raise ValueError(f"after trimming/compacting, matrix is non-square (nrows={nrows} != ncols={ncols} + {SS384_NSM}); pass --no-trim or collect more excess")
     nnz = sum(len(sp) for sp, _ in rows)
 
     mat_out.parent.mkdir(parents=True, exist_ok=True)
@@ -337,6 +423,14 @@ def cmd_selftest() -> int:
     # Projective p | b and r == 0 dropped as sigma-fixed
     assert fold_relation_c2_signed(5, 5, [5], [5]) == {}
     assert fold_relation_c2_signed(6, 1, [3], [2]) == {}
+    # Regression test: p == 2 O_{K_0} splitting (d0 == 1 mod 8, s0 = 8) produces odd column (0, 2, 0)
+    r_2p = fold_relation_c2_signed(1, 8, [2], [])
+    r_2n = fold_relation_c2_signed(3, 8, [2], [])
+    r_2e = fold_relation_c2_signed(5, 8, [2], [])
+    assert r_2p == {(0, 2, 0): 1}, r_2p
+    assert r_2n == {(0, 2, 0): -3}, r_2n
+    assert r_2e == {(0, 2, 0): 2}, r_2e
+    assert fold_relation_c2_signed(-1, 8, [2], []) == {(0, 2, 0): -1}
 
     # 2. Exact SM homomorphism + antisymmetry + non-invertible guard check
     for bad_ab in ((0, 0), (SS384_N, SS384_N)):
@@ -387,12 +481,29 @@ def cmd_selftest() -> int:
     with tempfile.TemporaryDirectory() as td:
         mp, sp_ = Path(td) / "t.mat", Path(td) / "t.sm"
         cA, cB = (0, 11, 2), (0, 13, 3)
-        trim_rows = [({cA: 1}, [1, 0, 0])] * 5 + [({cA: 1, cB: 1}, [0, 1, 0])]
-        # Need 2+3=5 or 1+3=4 rows; with 6 rows & 2 cols, safe trim drops 1 light cA-only row -> 5 rows, 2 cols (NO empty col!)
+        trim_rows = [({cA: 1}, [1, 0, 0])] * 5 + [({cA: 1, cB: 1}, [0, 1, 0])] * 2
+        # 7 rows & 2 cols (all deg >= 2): safe trim drops 2 cA-only rows -> 5 rows, 2 cols (NO empty col or singleton!)
         nr, nc, _ = export_bwc_u384(trim_rows, mp, sp_, square_excess=True)
         assert nr == nc + SS384_NSM, (nr, nc)
         used = {int(tok.split(":")[0]) for ln in mp.read_text().splitlines()[2:] for tok in ln.split()[1:]}
         assert used == set(range(nc)), (used, nc)
+        # Regression test: matrix where every row touches a deg-2 column (cascade-aware square trim avoids singletons & non-square failure)
+        c0, c1, c2, c3, c4, c5, c6, c7 = [(0, p, 1) for p in (11, 13, 17, 19, 23, 29, 31, 37)]
+        deg2_locked = [
+            ({c0: 1, c4: 1}, [1, 0, 0]), ({c0: 1, c5: 1}, [0, 1, 0]),
+            ({c1: 1, c4: 1}, [0, 0, 1]), ({c1: 1, c5: 1}, [1, 1, 0]),
+            ({c2: 1, c4: 1}, [1, 0, 1]), ({c2: 1, c5: 1}, [0, 1, 1]),
+            ({c3: 1, c4: 1}, [1, 1, 1]), ({c3: 1, c5: 1}, [2, 0, 1]),
+            ({c6: 1, c4: 1}, [1, 2, 0]), ({c6: 1, c5: 1}, [0, 1, 2]),
+            ({c7: 1, c4: 1}, [2, 1, 0]), ({c7: 1, c5: 1}, [1, 0, 2]),
+        ]
+        nr2, nc2, _ = export_bwc_u384(deg2_locked, mp, sp_, square_excess=True)
+        assert nr2 == nc2 + SS384_NSM, (nr2, nc2)
+        col_cnt: Counter[int] = Counter()
+        for ln in mp.read_text().splitlines()[2:]:
+            for tok in ln.split()[1:]:
+                col_cnt[int(tok.split(":")[0])] += 1
+        assert set(col_cnt.keys()) == set(range(nc2)) and all(d >= 2 for d in col_cnt.values()), col_cnt
     print("[PASS] filter_ss384 selftest: C_2 signed folding, 3 odd SMs (hom+antisym+rank+guard), merge & trim verified!")
     return 0
 

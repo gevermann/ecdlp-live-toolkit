@@ -1,11 +1,13 @@
 """Unit tests for CP3-240 algebra, Tate pairing, Conjugation polynomial, siever, and analyzer."""
+from contextlib import redirect_stdout
 import gzip
+import io
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import unittest
 from unittest import mock
-
-import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "solvers" / "cp3_240"))
@@ -17,400 +19,454 @@ import sieve_cp3 as sc  # noqa: E402
 import solve_cp3 as s3  # noqa: E402
 
 
-def test_cp3_algebra_selftest():
-    c3.selftest()
+class TestCP3240(unittest.TestCase):
+    def test_cp3_algebra_selftest(self):
+        c3.selftest()
 
+    def test_cp3_solver_selftest(self):
+        s3.selftest()
 
-def test_cp3_solver_selftest():
-    s3.selftest()
+    def test_cp3_poly_file_valid(self):
+        poly_path = ROOT / "solvers" / "cp3_240" / "cp3_240.poly"
+        lines = [ln.strip() for ln in poly_path.read_text().splitlines() if ln.strip() and not ln.startswith("#")]
+        kv = dict(ln.split(": ", 1) for ln in lines)
+        self.assertEqual(int(kv["n"]), c3.P)
+        self.assertGreater(float(kv["skew"]), 0.0)
+        f = [int(x) for x in kv["poly0"].split(",")]
+        g = [int(x) for x in kv["poly1"].split(",")]
+        self.assertEqual(len(f), 7)
+        self.assertEqual(f[-1], 1)
+        self.assertEqual(len(g), 4)
+        self.assertGreater(g[-1], 0)
+        # f(x) == 0 mod (g(x), P)
+        rem = c3._poly_mod([c % c3.P for c in f], [c % c3.P for c in g], c3.P)
+        self.assertFalse(any(rem), "poly0 not divisible by poly1 mod P")
+        self.assertTrue(gcp.is_irred_mod_p([c % c3.P for c in g], c3.P), "poly1 not irreducible mod P")
+        self.assertTrue(gcp.is_irred_over_q_monic(f), "poly0 failed irreducibility check over Q")
 
-
-def test_cp3_poly_file_valid():
-    poly_path = ROOT / "solvers" / "cp3_240" / "cp3_240.poly"
-    lines = [ln.strip() for ln in poly_path.read_text().splitlines() if ln.strip() and not ln.startswith("#")]
-    kv = dict(ln.split(": ", 1) for ln in lines)
-    assert int(kv["n"]) == c3.P
-    assert float(kv["skew"]) > 0.0
-    f = [int(x) for x in kv["poly0"].split(",")]
-    g = [int(x) for x in kv["poly1"].split(",")]
-    assert len(f) == 7 and f[-1] == 1
-    assert len(g) == 4 and g[-1] > 0
-    # f(x) == 0 mod (g(x), P)
-    rem = c3._poly_mod([c % c3.P for c in f], [c % c3.P for c in g], c3.P)
-    assert not any(rem), "poly0 not divisible by poly1 mod P"
-    assert gcp.is_irred_mod_p([c % c3.P for c in g], c3.P), "poly1 not irreducible mod P"
-    assert gcp.is_irred_over_q_monic(f), "poly0 failed irreducibility check over Q"
-
-
-def test_load_cado_logs_reconstructlog_text_format(tmp_path):
-    # Real CADO-NFS reconstructlog-dl text format:
-    #   {idx:x} added column {log}
-    #   {idx:x} bad ideals {log}
-    #   {idx:x} {p:x} {side:d} {r:x|rat} {log:d}
-    #   {idx:x} SM {side:d} {j:d} {log:d}
-    dlog = tmp_path / "cp3_240.dlog"
-    dlog.write_text(
-        "# header comment\n"
-        "0 added column 12345\n"
-        "1 bad ideals 67890\n"
-        "2 11 0 5 111111\n"
-        "3 1f 1 a 222222\n"
-        "4 2 0 rat 333333\n"
-        "5 SM 0 0 444444\n"
-        "6 SM 1 0 555555\n",
-        encoding="ascii",
-    )
-    tbl = s3.load_cado_logs(dlog)
-    assert tbl["logs"][(0, 0x11, 0x5)] == 111111
-    assert tbl["logs"][(1, 0x1F, 0xA)] == 222222
-    assert tbl["logs"][(0, 0x2, -1)] == 333333
-    assert tbl["sm"] == [444444, 555555]
-    assert tbl["added_column"] == 12345
-    assert tbl["bad_ideals"] == [67890]
-
-    # Binary CP3FB03 round-trip preserves r_val == -1 ("rat"), added_column, and bad_ideals
-    bin_path = tmp_path / "cp3_240.bin"
-    s3.save_binary_logs(tbl, bin_path)
-    tbl2 = s3.load_cado_logs(bin_path)
-    assert tbl2 == tbl
-
-    # parse_cado_relation_line ignores non-relation diagnostic lines with colons
-    assert s3.parse_cado_relation_line("Warning: bucket near full") is None
-    assert s3.parse_cado_relation_line("Error: invalid: line") is None
-
-    # Reject out-of-range r_val in save_binary_logs
-    with pytest.raises(ValueError):
-        s3.save_binary_logs({"logs": {(0, 17, 1 << 32): 1}, "sm": []}, tmp_path / "bad.bin")
-
-    # descend_ideal_log rejects relations with mismatched root r_got != r_root
-    # and respects min_descent_q (never recursing on tiny unresolved primes)
-    bad_rel_called = []
-    def _descent_wrong_root(side, ell, r_root):
-        bad_rel_called.append((side, ell, r_root))
-        return [(3, 1, [2], [17])]
-    assert s3.descend_ideal_log(1, 17, 5, {"logs": {(0, 2, 1): 7}, "sm": []}, _descent_wrong_root, None) is None
-    assert bad_rel_called == [(1, 17, 5)]
-
-    # Verify descend_ideal_log raises ValueError when tbl["sm"] is non-empty and sm_eval_fn is None
-    with pytest.raises(ValueError):
-        s3.descend_ideal_log(1, 17, 5, {"logs": {}, "sm": [123]}, _descent_wrong_root, sm_eval_fn=None)
-
-    # Verify depth-aware failure memoization avoids retrying a failing sub-ideal
-    fail_calls = []
-    def _descent_repeat_fail(side, ell, r_root):
-        fail_calls.append(ell)
-        if ell == 2003:
-            # Two relations both depending on the same failing sub-ideal 1009 (a/b = 5 mod 1009)
-            return [(5, 1, [1009], [2003]), (5 + 2003 * 1009, 1, [1009], [2003])]
-        return []
-    assert s3.descend_ideal_log(1, 2003, 5, {"logs": {}, "sm": []}, _descent_repeat_fail, None, max_depth=3) is None
-    assert fail_calls.count(1009) == 1, f"expected 1009 to be tried once, got {fail_calls}"
-
-    # Verify min_descent_q blocks recursion on small unresolved bad-ideal prime (p=3 < 1000 default)
-    rec_calls = []
-    def _descent_small_bad(side, ell, r_root):
-        rec_calls.append(ell)
-        return [(5, 1, [3, 3], [17])]
-    assert s3.descend_ideal_log(1, 17, 5, {"logs": {}, "sm": []}, _descent_small_bad, None, min_descent_q=100) is None
-    assert rec_calls == [17]
-
-    # Verify bad_ideal_fn receives grouped multiplicity mult=2 once (not called twice with mult=1)
-    bad_calls = []
-    def _bad_fn(s_idx, p_fac, mult, a, b):
-        bad_calls.append((s_idx, p_fac, mult, a, b))
-        return 1234 if (s_idx, p_fac, mult) == (0, 3, 2) else None
-    got_bad = s3.descend_ideal_log(1, 17, 5, {"logs": {}, "sm": [], "added_column": 10}, _descent_small_bad, None, bad_ideal_fn=_bad_fn, min_descent_q=100)
-    assert bad_calls == [(0, 3, 2, 5, 1)]
-    assert got_bad == (-(10 + 1234)) % s3.R
-
-
-def test_run_las_descent_one_error_and_optional_fb(tmp_path):
-    poly = ROOT / "solvers" / "cp3_240" / "cp3_240.poly"
-    ok_res = subprocess.CompletedProcess(args=[], returncode=0, stdout="Taken: 10,3:2,5:7,b\n", stderr="")
-    with mock.patch.object(s3.subprocess, "run", return_value=ok_res) as m_run:
-        rels = s3.run_las_descent_one(1, 1009, 5, poly, None, None, tmp_path / "las_descent")
-        cmd = m_run.call_args[0][0]
-        assert "-fb0" not in cmd and "-fb1" not in cmd
-        assert rels == [(10, 3, [2, 5], [7, 11])]
-
-    fail_res = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="Error: bad flag\n")
-    with mock.patch.object(s3.subprocess, "run", return_value=fail_res):
-        with pytest.raises(RuntimeError):
-            s3.run_las_descent_one(1, 1009, 5, poly, None, None, tmp_path / "las_descent")
-
-
-def test_sieve_cp3_cmd_defaults_and_options(tmp_path):
-    las = tmp_path / "las"
-    makefb = tmp_path / "makefb"
-    poly = ROOT / "solvers" / "cp3_240" / "cp3_240.poly"
-    out = tmp_path / "shard.rels.gz"
-    fb0 = tmp_path / "fb0.gz"
-    fb1 = tmp_path / "fb1.gz"
-    strat = tmp_path / "strat.txt"
-
-    mcmd = sc.build_makefb_cmd(makefb, poly, 20_000_000, 1, fb1, 16, maxbits=13)
-    assert mcmd == [str(makefb), "-poly", str(poly), "-lim", "20000000", "-maxbits", "13", "-side", "1", "-t", "16", "-out", str(fb1)]
-    with pytest.raises(ValueError):
-        sc.build_makefb_cmd(makefb, poly, 20_000_000, 2, fb1, 16)
-    with pytest.raises(ValueError):
-        sc.build_makefb_cmd(makefb, poly, 0, 0, fb0, 16)
-    with pytest.raises(ValueError):
-        sc.build_makefb_cmd(makefb, poly, 20_000_000, 0, fb0, 16, maxbits=0)
-
-    cmd = sc.build_las_cmd(
-        las, poly, 50_000_000, 50_100_000, out,
-        threads=2, fb0=fb0, fb1=fb1,
-        extra_args=["-adjust-strategy", "0"],
-    )
-    assert cmd[0] == str(las)
-    # Tuned CP3-240 sieving defaults
-    assert cmd[cmd.index("-sqside") + 1] == "1"
-    assert cmd[cmd.index("-I") + 1] == "12"
-    assert cmd[cmd.index("-lim0") + 1] == "4000000"
-    assert cmd[cmd.index("-lim1") + 1] == "8000000"
-    assert cmd[cmd.index("-lpb0") + 1] == "31"
-    assert cmd[cmd.index("-lpb1") + 1] == "32"
-    assert cmd[cmd.index("-mfb0") + 1] == "90"
-    assert cmd[cmd.index("-mfb1") + 1] == "93"
-    assert cmd[cmd.index("-lambda0") + 1] == "2.8"
-    assert cmd[cmd.index("-lambda1") + 1] == "2.85"
-    assert cmd[cmd.index("-ncurves0") + 1] == "10"
-    assert cmd[cmd.index("-ncurves1") + 1] == "10"
-    assert cmd[cmd.index("-bkmult") + 1] == "1,1s:1.8"
-    assert cmd[cmd.index("-fb0") + 1] == str(fb0)
-    assert cmd[cmd.index("-fb1") + 1] == str(fb1)
-    assert cmd[-2:] == ["-adjust-strategy", "0"]
-
-    # When -file-cofact is supplied, -ncurves0/1 are omitted
-    cmd_strat = sc.build_las_cmd(las, poly, 50_000_000, 50_100_000, out, strategy_file=strat, bkmult="   ")
-    assert cmd_strat[cmd_strat.index("-file-cofact") + 1] == str(strat)
-    assert "-ncurves0" not in cmd_strat and "-ncurves1" not in cmd_strat
-    assert "-bkmult" not in cmd_strat
-
-    # Adaptive q-band selection and boundary splitting
-    assert sc.select_q_band(50_000_000) == sc.BAND_LOW_Q
-    assert sc.select_q_band(350_000_000) == sc.BAND_MID_Q
-    assert sc.select_q_band(1_200_000_000) == sc.BAND_HIGH_Q
-    assert sc.partition_q_ranges(100_000_000, 1_100_000_000, 500_000_000, split_bands=True) == [
-        (100_000_000, 250_000_000),
-        (250_000_000, 750_000_000),
-        (750_000_000, 1_000_000_000),
-        (1_000_000_000, 1_100_000_000),
-    ]
-
-    cmd_nolam = sc.build_las_cmd(las, poly, 100, 200, out, lambda0=None, lambda1=None, ncurves0=None, ncurves1=None, bkmult=None)
-    assert "-lambda0" not in cmd_nolam and "-lambda1" not in cmd_nolam
-    assert "-ncurves0" not in cmd_nolam and "-bkmult" not in cmd_nolam
-    with pytest.raises(ValueError):
-        sc.build_las_cmd(las, poly, 100, 200, out, sqside=2)
-    with pytest.raises(ValueError):
-        sc.build_las_cmd(las, poly, 200, 200, out)
-    with pytest.raises(ValueError):
-        sc.build_las_cmd(las, poly, 100, 200, out, threads=0)
-    with pytest.raises(ValueError):
-        sc.build_las_cmd(las, poly, 100, 200, out, ncurves0=0)
-    with pytest.raises(ValueError):
-        sc.build_las_cmd(las, poly, 100, 200, out, lambda0=0.0)
-
-
-def test_sieve_cp3_partition_dry_run_and_atomic_write(tmp_path, capsys):
-    assert sc.partition_q_ranges(100, 350, 100) == [(100, 200), (200, 300), (300, 350)]
-    with pytest.raises(ValueError):
-        sc.partition_q_ranges(1, 100, 50)
-    with pytest.raises(ValueError):
-        sc.partition_q_ranges(100, 100, 50)
-
-    out_dir = tmp_path / "shards"
-    out_dir.mkdir()
-    poly = ROOT / "solvers" / "cp3_240" / "cp3_240.poly"
-    # Pre-create first shard to verify resume skip
-    existing = out_dir / sc.shard_filename(1, 100, 200)
-    with gzip.open(existing, "wt", encoding="ascii") as fh:
-        fh.write("# header\n1,2:3,5:7,b\n")
-    assert sc.count_rels_gz(existing) == 1
-
-    rc = sc.main([
-        "--cado-build", str(tmp_path / "cado_build"),
-        "--poly", str(poly),
-        "--out-dir", str(out_dir),
-        "--q-start", "100",
-        "--q-end", "300",
-        "--q-step", "100",
-        "--workers", "2",
-        "--precompute-fb",
-        "--dry-run",
-    ])
-    assert rc == 0
-    captured = capsys.readouterr().out
-    assert "makefb" in captured
-    assert "cp3_240.roots0.4000000.b12.gz" in captured
-    assert "-maxbits 12" in captured
-    assert "-q0 100" not in captured
-    assert "-q0 200 -q1 300" in captured
-
-    # Error paths in main()
-    assert sc.main(["--cado-build", str(tmp_path), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "100", "--q-end", "200", "--workers", "0", "--dry-run"]) == 1
-    assert sc.main(["--cado-build", str(tmp_path), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "200", "--q-end", "100", "--dry-run"]) == 1
-    assert sc.main(["--cado-build", str(tmp_path / "missing"), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "100", "--q-end", "200"]) == 1
-    # --auto-band rejects --sqside 0 and conflicting explicit overrides
-    assert sc.main(["--cado-build", str(tmp_path), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "100", "--q-end", "200", "--auto-band", "--sqside", "0", "--dry-run"]) == 1
-    assert sc.main(["--cado-build", str(tmp_path), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "100", "--q-end", "200", "--auto-band", "--lim0", "5000000", "--dry-run"]) == 1
-
-    # Test --auto-band spanning low (I=14), mid (I=13), and high (I=12) q bands via boundary splitting
-    rc_auto = sc.main([
-        "--cado-build", str(tmp_path / "cado_build"),
-        "--poly", str(poly),
-        "--out-dir", str(out_dir),
-        "--q-start", "100000000",
-        "--q-end", "1100000000",
-        "--q-step", "500000000",
-        "--workers", "1",
-        "--auto-band",
-        "--precompute-fb",
-        "--dry-run",
-    ])
-    assert rc_auto == 0
-    auto_out = capsys.readouterr().out
-    assert "-I 14" in auto_out and "-I 13" in auto_out and "-I 12" in auto_out
-
-    # Atomic replace on success + temp cleanup on failure
-    def _fake_las_ok(cmd, check=True):
-        out_p = Path(cmd[cmd.index("-out") + 1])
-        assert out_p.name.endswith(".gz") and ".tmp." in out_p.name
-        with gzip.open(out_p, "wt", encoding="ascii") as fh:
-            fh.write("1,2:3,5:7\n3,4:2,5:b\n")
-
-    with mock.patch.object(sc.subprocess, "run", side_effect=_fake_las_ok):
-        q0, q1, rels, _, skipped = sc._run_one_shard(
-            tmp_path / "las", poly, out_dir, 200, 300,
-            sqside=1, log_i=12, lim0=4_000_000, lim1=8_000_000,
-            lpb0=31, lpb1=32, mfb0=90, mfb1=93, lambda0=2.8, lambda1=2.85,
-            ncurves0=10, ncurves1=10, bkmult="1,1s:1.8",
-            threads=2, fb0=None, fb1=None, strategy_file=None, extra_args=(), dry_run=False,
-        )
-    assert (q0, q1, rels, skipped) == (200, 300, 2, False)
-    assert (out_dir / sc.shard_filename(1, 200, 300)).exists()
-    assert not list(out_dir.glob("*.tmp.*"))
-
-    def _fake_las_fail(cmd, check=True):
-        out_p = Path(cmd[cmd.index("-out") + 1])
-        out_p.write_bytes(b"partial")
-        raise subprocess.CalledProcessError(1, cmd)
-
-    with mock.patch.object(sc.subprocess, "run", side_effect=_fake_las_fail):
-        with pytest.raises(subprocess.CalledProcessError):
-            sc._run_one_shard(
-                tmp_path / "las", poly, out_dir, 300, 400,
-                sqside=1, log_i=12, lim0=4_000_000, lim1=8_000_000,
-                lpb0=31, lpb1=32, mfb0=90, mfb1=93, lambda0=2.8, lambda1=2.85,
-                ncurves0=10, ncurves1=10, bkmult="1,1s:1.8",
-                threads=2, fb0=None, fb1=None, strategy_file=None, extra_args=(), dry_run=False,
+    def test_load_cado_logs_reconstructlog_text_format(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            # Real CADO-NFS reconstructlog-dl text format:
+            #   {idx:x} added column {log}
+            #   {idx:x} bad ideals {log}
+            #   {idx:x} {p:x} {side:d} {r:x|rat} {log:d}
+            #   {idx:x} SM {side:d} {j:d} {log:d}
+            dlog = tmp_path / "cp3_240.dlog"
+            dlog.write_text(
+                "# header comment\n"
+                "0 added column 12345\n"
+                "1 bad ideals 67890\n"
+                "2 11 0 5 111111\n"
+                "3 1f 1 a 222222\n"
+                "4 2 0 rat 333333\n"
+                "5 SM 0 0 444444\n"
+                "6 SM 1 0 555555\n",
+                encoding="ascii",
             )
-    assert not (out_dir / sc.shard_filename(1, 300, 400)).exists()
-    assert not list(out_dir.glob("*.tmp.*"))
+            tbl = s3.load_cado_logs(dlog)
+            self.assertEqual(tbl["logs"][(0, 0x11, 0x5)], 111111)
+            self.assertEqual(tbl["logs"][(1, 0x1F, 0xA)], 222222)
+            self.assertEqual(tbl["logs"][(0, 0x2, -1)], 333333)
+            self.assertEqual(tbl["sm"], [444444, 555555])
+            self.assertEqual(tbl["added_column"], 12345)
+            self.assertEqual(tbl["bad_ideals"], [67890])
 
-    metrics = sc.format_cost_metrics(1000, 10.0, 128, hourly_rate=0.52)
-    assert "100.0 rel/s" in metrics
-    assert "$1.44/1M" in metrics
+            # Binary CP3FB03 round-trip preserves r_val == -1 ("rat"), added_column, and bad_ideals
+            bin_path = tmp_path / "cp3_240.bin"
+            s3.save_binary_logs(tbl, bin_path)
+            tbl2 = s3.load_cado_logs(bin_path)
+            self.assertEqual(tbl2, tbl)
+
+            # parse_cado_relation_line ignores non-relation diagnostic lines with colons
+            self.assertIsNone(s3.parse_cado_relation_line("Warning: bucket near full"))
+            self.assertIsNone(s3.parse_cado_relation_line("Error: invalid: line"))
+
+            # Reject out-of-range r_val in save_binary_logs
+            with self.assertRaises(ValueError):
+                s3.save_binary_logs({"logs": {(0, 17, 1 << 32): 1}, "sm": []}, tmp_path / "bad.bin")
+
+            # descend_ideal_log rejects relations with mismatched root r_got != r_root
+            # and respects min_descent_q (never recursing on tiny unresolved primes)
+            bad_rel_called = []
+
+            def _descent_wrong_root(side, ell, r_root):
+                bad_rel_called.append((side, ell, r_root))
+                return [(3, 1, [2], [17])]
+
+            self.assertIsNone(
+                s3.descend_ideal_log(1, 17, 5, {"logs": {(0, 2, 1): 7}, "sm": []}, _descent_wrong_root, None)
+            )
+            self.assertEqual(bad_rel_called, [(1, 17, 5)])
+
+            # Verify descend_ideal_log raises ValueError when tbl["sm"] is non-empty and sm_eval_fn is None
+            with self.assertRaises(ValueError):
+                s3.descend_ideal_log(1, 17, 5, {"logs": {}, "sm": [123]}, _descent_wrong_root, sm_eval_fn=None)
+
+            # Verify depth-aware failure memoization avoids retrying a failing sub-ideal
+            fail_calls = []
+
+            def _descent_repeat_fail(side, ell, r_root):
+                fail_calls.append(ell)
+                if ell == 2003:
+                    # Two relations both depending on the same failing sub-ideal 1009 (a/b = 5 mod 1009)
+                    return [(5, 1, [1009], [2003]), (5 + 2003 * 1009, 1, [1009], [2003])]
+                return []
+
+            self.assertIsNone(
+                s3.descend_ideal_log(1, 2003, 5, {"logs": {}, "sm": []}, _descent_repeat_fail, None, max_depth=3)
+            )
+            self.assertEqual(fail_calls.count(1009), 1, f"expected 1009 to be tried once, got {fail_calls}")
+
+            # Verify min_descent_q blocks recursion on small unresolved bad-ideal prime (p=3 < 1000 default)
+            rec_calls = []
+
+            def _descent_small_bad(side, ell, r_root):
+                rec_calls.append(ell)
+                return [(5, 1, [3, 3], [17])]
+
+            self.assertIsNone(
+                s3.descend_ideal_log(1, 17, 5, {"logs": {}, "sm": []}, _descent_small_bad, None, min_descent_q=100)
+            )
+            self.assertEqual(rec_calls, [17])
+
+            # Verify bad_ideal_fn receives grouped multiplicity mult=2 once (not called twice with mult=1)
+            bad_calls = []
+
+            def _bad_fn(s_idx, p_fac, mult, a, b):
+                bad_calls.append((s_idx, p_fac, mult, a, b))
+                return 1234 if (s_idx, p_fac, mult) == (0, 3, 2) else None
+
+            got_bad = s3.descend_ideal_log(
+                1, 17, 5, {"logs": {}, "sm": [], "added_column": 10}, _descent_small_bad, None,
+                bad_ideal_fn=_bad_fn, min_descent_q=100,
+            )
+            self.assertEqual(bad_calls, [(0, 3, 2, 5, 1)])
+            self.assertEqual(got_bad, (-(10 + 1234)) % s3.R)
+
+    def test_run_las_descent_one_error_and_optional_fb(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            poly = ROOT / "solvers" / "cp3_240" / "cp3_240.poly"
+            ok_res = subprocess.CompletedProcess(args=[], returncode=0, stdout="Taken: 10,3:2,5:7,b\n", stderr="")
+            with mock.patch.object(s3.subprocess, "run", return_value=ok_res) as m_run:
+                rels = s3.run_las_descent_one(1, 1009, 5, poly, None, None, tmp_path / "las_descent")
+                cmd = m_run.call_args[0][0]
+                self.assertNotIn("-fb0", cmd)
+                self.assertNotIn("-fb1", cmd)
+                self.assertEqual(rels, [(10, 3, [2, 5], [7, 11])])
+
+            fail_res = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="Error: bad flag\n")
+            with mock.patch.object(s3.subprocess, "run", return_value=fail_res):
+                with self.assertRaises(RuntimeError):
+                    s3.run_las_descent_one(1, 1009, 5, poly, None, None, tmp_path / "las_descent")
+
+    def test_sieve_cp3_cmd_defaults_and_options(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            las = tmp_path / "las"
+            makefb = tmp_path / "makefb"
+            poly = ROOT / "solvers" / "cp3_240" / "cp3_240.poly"
+            out = tmp_path / "shard.rels.gz"
+            fb0 = tmp_path / "fb0.gz"
+            fb1 = tmp_path / "fb1.gz"
+            strat = tmp_path / "strat.txt"
+
+            mcmd = sc.build_makefb_cmd(makefb, poly, 20_000_000, 1, fb1, 16, maxbits=13)
+            self.assertEqual(
+                mcmd,
+                [str(makefb), "-poly", str(poly), "-lim", "20000000", "-maxbits", "13", "-side", "1", "-t", "16", "-out", str(fb1)],
+            )
+            with self.assertRaises(ValueError):
+                sc.build_makefb_cmd(makefb, poly, 20_000_000, 2, fb1, 16)
+            with self.assertRaises(ValueError):
+                sc.build_makefb_cmd(makefb, poly, 0, 0, fb0, 16)
+            with self.assertRaises(ValueError):
+                sc.build_makefb_cmd(makefb, poly, 20_000_000, 0, fb0, 16, maxbits=0)
+
+            cmd = sc.build_las_cmd(
+                las, poly, 50_000_000, 50_100_000, out,
+                threads=2, fb0=fb0, fb1=fb1,
+                extra_args=["-adjust-strategy", "0"],
+            )
+            self.assertEqual(cmd[0], str(las))
+            # Tuned CP3-240 sieving defaults
+            self.assertEqual(cmd[cmd.index("-sqside") + 1], "1")
+            self.assertEqual(cmd[cmd.index("-I") + 1], "12")
+            self.assertEqual(cmd[cmd.index("-lim0") + 1], "4000000")
+            self.assertEqual(cmd[cmd.index("-lim1") + 1], "8000000")
+            self.assertEqual(cmd[cmd.index("-lpb0") + 1], "31")
+            self.assertEqual(cmd[cmd.index("-lpb1") + 1], "32")
+            self.assertEqual(cmd[cmd.index("-mfb0") + 1], "90")
+            self.assertEqual(cmd[cmd.index("-mfb1") + 1], "93")
+            self.assertEqual(cmd[cmd.index("-lambda0") + 1], "2.8")
+            self.assertEqual(cmd[cmd.index("-lambda1") + 1], "2.85")
+            self.assertEqual(cmd[cmd.index("-ncurves0") + 1], "10")
+            self.assertEqual(cmd[cmd.index("-ncurves1") + 1], "10")
+            self.assertEqual(cmd[cmd.index("-bkmult") + 1], "1,1s:1.8")
+            self.assertEqual(cmd[cmd.index("-fb0") + 1], str(fb0))
+            self.assertEqual(cmd[cmd.index("-fb1") + 1], str(fb1))
+            self.assertEqual(cmd[-2:], ["-adjust-strategy", "0"])
+
+            # When -file-cofact is supplied, -ncurves0/1 are omitted
+            cmd_strat = sc.build_las_cmd(las, poly, 50_000_000, 50_100_000, out, strategy_file=strat, bkmult="   ")
+            self.assertEqual(cmd_strat[cmd_strat.index("-file-cofact") + 1], str(strat))
+            self.assertNotIn("-ncurves0", cmd_strat)
+            self.assertNotIn("-ncurves1", cmd_strat)
+            self.assertNotIn("-bkmult", cmd_strat)
+
+            # Adaptive q-band selection and boundary splitting
+            self.assertEqual(sc.select_q_band(50_000_000), sc.BAND_LOW_Q)
+            self.assertEqual(sc.select_q_band(350_000_000), sc.BAND_MID_Q)
+            self.assertEqual(sc.select_q_band(1_200_000_000), sc.BAND_HIGH_Q)
+            self.assertEqual(
+                sc.partition_q_ranges(100_000_000, 1_100_000_000, 500_000_000, split_bands=True),
+                [
+                    (100_000_000, 250_000_000),
+                    (250_000_000, 750_000_000),
+                    (750_000_000, 1_000_000_000),
+                    (1_000_000_000, 1_100_000_000),
+                ],
+            )
+
+            cmd_nolam = sc.build_las_cmd(
+                las, poly, 100, 200, out, lambda0=None, lambda1=None, ncurves0=None, ncurves1=None, bkmult=None
+            )
+            self.assertNotIn("-lambda0", cmd_nolam)
+            self.assertNotIn("-lambda1", cmd_nolam)
+            self.assertNotIn("-ncurves0", cmd_nolam)
+            self.assertNotIn("-bkmult", cmd_nolam)
+            for kwargs in (
+                dict(sqside=2),
+                dict(threads=0),
+                dict(ncurves0=0),
+                dict(lambda0=0.0),
+            ):
+                with self.assertRaises(ValueError):
+                    sc.build_las_cmd(las, poly, 100, 200, out, **kwargs)
+            with self.assertRaises(ValueError):
+                sc.build_las_cmd(las, poly, 200, 200, out)
+
+    def test_sieve_cp3_partition_dry_run_and_atomic_write(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            self.assertEqual(sc.partition_q_ranges(100, 350, 100), [(100, 200), (200, 300), (300, 350)])
+            with self.assertRaises(ValueError):
+                sc.partition_q_ranges(1, 100, 50)
+            with self.assertRaises(ValueError):
+                sc.partition_q_ranges(100, 100, 50)
+
+            out_dir = tmp_path / "shards"
+            out_dir.mkdir()
+            poly = ROOT / "solvers" / "cp3_240" / "cp3_240.poly"
+            # Pre-create first shard to verify resume skip
+            existing = out_dir / sc.shard_filename(1, 100, 200)
+            with gzip.open(existing, "wt", encoding="ascii") as fh:
+                fh.write("# header\n1,2:3,5:7,b\n")
+            self.assertEqual(sc.count_rels_gz(existing), 1)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = sc.main([
+                    "--cado-build", str(tmp_path / "cado_build"),
+                    "--poly", str(poly),
+                    "--out-dir", str(out_dir),
+                    "--q-start", "100",
+                    "--q-end", "300",
+                    "--q-step", "100",
+                    "--workers", "2",
+                    "--precompute-fb",
+                    "--dry-run",
+                ])
+            self.assertEqual(rc, 0)
+            captured = buf.getvalue()
+            self.assertIn("makefb", captured)
+            self.assertIn("cp3_240.roots0.4000000.b12.gz", captured)
+            self.assertIn("-maxbits 12", captured)
+            self.assertNotIn("-q0 100", captured)
+            self.assertIn("-q0 200 -q1 300", captured)
+
+            # Error paths in main()
+            self.assertEqual(sc.main(["--cado-build", str(tmp_path), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "100", "--q-end", "200", "--workers", "0", "--dry-run"]), 1)
+            self.assertEqual(sc.main(["--cado-build", str(tmp_path), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "200", "--q-end", "100", "--dry-run"]), 1)
+            self.assertEqual(sc.main(["--cado-build", str(tmp_path / "missing"), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "100", "--q-end", "200"]), 1)
+            # --auto-band rejects --sqside 0 and conflicting explicit overrides
+            self.assertEqual(sc.main(["--cado-build", str(tmp_path), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "100", "--q-end", "200", "--auto-band", "--sqside", "0", "--dry-run"]), 1)
+            self.assertEqual(sc.main(["--cado-build", str(tmp_path), "--poly", str(poly), "--out-dir", str(out_dir), "--q-start", "100", "--q-end", "200", "--auto-band", "--lim0", "5000000", "--dry-run"]), 1)
+
+            # Test --auto-band spanning low (I=14), mid (I=13), and high (I=12) q bands via boundary splitting
+            auto_buf = io.StringIO()
+            with redirect_stdout(auto_buf):
+                rc_auto = sc.main([
+                    "--cado-build", str(tmp_path / "cado_build"),
+                    "--poly", str(poly),
+                    "--out-dir", str(out_dir),
+                    "--q-start", "100000000",
+                    "--q-end", "1100000000",
+                    "--q-step", "500000000",
+                    "--workers", "1",
+                    "--auto-band",
+                    "--precompute-fb",
+                    "--dry-run",
+                ])
+            self.assertEqual(rc_auto, 0)
+            auto_out = auto_buf.getvalue()
+            self.assertIn("-I 14", auto_out)
+            self.assertIn("-I 13", auto_out)
+            self.assertIn("-I 12", auto_out)
+
+            # Atomic replace on success + temp cleanup on failure
+            def _fake_las_ok(cmd, check=True):
+                out_p = Path(cmd[cmd.index("-out") + 1])
+                self.assertTrue(out_p.name.endswith(".gz") and ".tmp." in out_p.name)
+                with gzip.open(out_p, "wt", encoding="ascii") as fh:
+                    fh.write("1,2:3,5:7\n3,4:2,5:b\n")
+
+            with mock.patch.object(sc.subprocess, "run", side_effect=_fake_las_ok):
+                q0, q1, rels, _, skipped = sc._run_one_shard(
+                    tmp_path / "las", poly, out_dir, 200, 300,
+                    sqside=1, log_i=12, lim0=4_000_000, lim1=8_000_000,
+                    lpb0=31, lpb1=32, mfb0=90, mfb1=93, lambda0=2.8, lambda1=2.85,
+                    ncurves0=10, ncurves1=10, bkmult="1,1s:1.8",
+                    threads=2, fb0=None, fb1=None, strategy_file=None, extra_args=(), dry_run=False,
+                )
+            self.assertEqual((q0, q1, rels, skipped), (200, 300, 2, False))
+            self.assertTrue((out_dir / sc.shard_filename(1, 200, 300)).exists())
+            self.assertEqual(list(out_dir.glob("*.tmp.*")), [])
+
+            def _fake_las_fail(cmd, check=True):
+                out_p = Path(cmd[cmd.index("-out") + 1])
+                out_p.write_bytes(b"partial")
+                raise subprocess.CalledProcessError(1, cmd)
+
+            with mock.patch.object(sc.subprocess, "run", side_effect=_fake_las_fail):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    sc._run_one_shard(
+                        tmp_path / "las", poly, out_dir, 300, 400,
+                        sqside=1, log_i=12, lim0=4_000_000, lim1=8_000_000,
+                        lpb0=31, lpb1=32, mfb0=90, mfb1=93, lambda0=2.8, lambda1=2.85,
+                        ncurves0=10, ncurves1=10, bkmult="1,1s:1.8",
+                        threads=2, fb0=None, fb1=None, strategy_file=None, extra_args=(), dry_run=False,
+                    )
+            self.assertFalse((out_dir / sc.shard_filename(1, 300, 400)).exists())
+            self.assertEqual(list(out_dir.glob("*.tmp.*")), [])
+
+            metrics = sc.format_cost_metrics(1000, 10.0, 128, hourly_rate=0.52)
+            self.assertIn("100.0 rel/s", metrics)
+            self.assertIn("$1.44/1M", metrics)
+
+    def test_analyze_rels_dedup_windows_and_edge_cases(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            self.assertEqual(ar.canonical_ab(-7, 0), (7, 0))
+            self.assertEqual(ar.canonical_ab(7, 0), (7, 0))
+            self.assertEqual(ar.canonical_ab(-10, -3), (10, 3))
+
+            s1 = tmp_path / "a.rels.gz"
+            s2 = tmp_path / "b.rels"
+            # Prime 0x80000001 = 2^31 + 1 (fits lpb=32, exceeds lpb=31)
+            # Prime 0x40000001 = 2^30 + 1 (fits lpb=31, exceeds lpb=30)
+            with gzip.open(s1, "wt", encoding="ascii") as fh:
+                fh.write("# comment line\n")
+                fh.write("10,3:2,2,3,5:7,b\n")  # repeated prime 2 on side 0
+                fh.write("-10,-3:2,3,5:7,b\n")  # projective duplicate of (10, 3)
+                fh.write("Taken: 11,4:2,40000001:3,80000001\n")
+                fh.write("-5,0::5,7\n")  # empty side 0 prime list + b=0 canonicalization
+            s2.write_text(
+                "10,3:2,3,5:7,b\n"  # exact duplicate across shard
+                "bad_line_without_colons\n"
+                "9,2:-2,3:5\n"  # negative hex prime -> malformed
+                "9,4:0,3:5\n"  # prime <= 1 -> malformed
+                "13,5:2,3:5,7,d\n",
+                encoding="ascii",
+            )
+
+            # Passing overlapping dir + file must deduplicate paths
+            files = ar.iter_shard_files([tmp_path, s1])
+            self.assertEqual(files, [s1, s2])
+            with self.assertRaises(FileNotFoundError):
+                ar.iter_shard_files([tmp_path / "does_not_exist.rels.gz"])
+
+            res = ar.analyze_shards(files, windows=((31, 32), (30, 31), (29, 30)))
+            self.assertEqual(res.files, 2)
+            self.assertEqual(res.total_rels, 6)
+            self.assertEqual(res.unique_rels, 4)
+            self.assertEqual(res.duplicates, 2)
+            self.assertEqual(res.malformed, 3)
+            self.assertAlmostEqual(res.dup_rate, 2 / 6, places=9)
+
+            w31, w30, w29 = res.windows
+            self.assertEqual(w31.rels, 4)
+            self.assertEqual(w30.rels, 3)  # excludes (11,4)
+            self.assertEqual(w29.rels, 3)
+            self.assertEqual(w29.unique_primes, len({2, 3, 5}) + len({5, 7, 11, 13}))
+            report = ar.format_report(res)
+            self.assertIn("[lpb 31/32]", report)
+            self.assertIn("distinct_primes=", report)
+
+            with self.assertRaises(ValueError):
+                ar.parse_windows("1/32")
+            with self.assertRaises(ValueError):
+                ar.parse_windows("bad")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(ar.main([str(tmp_path), "--windows", "31/32"]), 0)
+            self.assertIn("[lpb 31/32]", buf.getvalue())
+            self.assertEqual(ar.main([str(tmp_path), "--windows", "bad"]), 1)
+            self.assertEqual(ar.main([str(tmp_path / "missing")]), 1)
+
+            # Corrupt gzip shard returns rc=1 cleanly in main()
+            bad_gz = tmp_path / "corrupt.rels.gz"
+            bad_gz.write_bytes(b"not a valid gzip stream")
+            self.assertEqual(ar.main([str(bad_gz)]), 1)
+
+    def test_run_cado_dlp_sh_syntax(self):
+        sh = ROOT / "solvers" / "cp3_240" / "run_cado_dlp.sh"
+        res = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        text = sh.read_text(encoding="utf-8")
+        self.assertIn('LPB0="${LPB0:-31}"', text)
+        self.assertIn('LPB1="${LPB1:-32}"', text)
+        self.assertIn(f'ELL="{c3.R}"', text)
+        self.assertIn('BWC_SOL="$WORK/bwc/K.sols0-1.0.txt"', text)
+        # Dynamic NRELS reads recursively from dup1.list (not flat dup1/*.gz) and skips # comments
+        self.assertNotIn('"$WORK/dup1/"*.gz', text)
+        self.assertIn('grep -vc "^#"', text)
+        self.assertIn('< "$WORK/dup1.list"', text)
+        # freerel must pass -dl for non-monic poly1
+        freerel_block = text.split('sieve/freerel"')[1].split('fi')[0]
+        self.assertIn("-dl", freerel_block)
+        # purge must pass -outdel and NOT nonexistent -nrels / -col-min-index / -col-max-index
+        purge_block = text.split('filter/purge"')[1].split('merge-dl')[0]
+        self.assertIn('-outdel "$WORK/relsdel.gz"', purge_block)
+        self.assertNotIn("-nrels", purge_block)
+        self.assertNotIn("-col-min-index", purge_block)
+        self.assertNotIn("-col-max-index", purge_block)
+        # merge-dl must use -skip 0 (not 32) and DLP target_density default 100
+        self.assertIn('TARGET_DENSITY="${TARGET_DENSITY:-100}"', text)
+        merge_block = text.split('filter/merge-dl"')[1].split('replay-dl')[0]
+        self.assertIn("-skip 0", merge_block)
+        self.assertNotIn("-skip 32", merge_block)
+        self.assertIn('-target_density "$TARGET_DENSITY"', merge_block)
+        # filter/sm uses OMP_NUM_THREADS and -sm-mode 2018 (NOT -t, which sm rejects)
+        sm_block = text.split('filter/sm"')[1].split('NRHS=')[0]
+        self.assertIn("-sm-mode 2018", sm_block)
+        self.assertNotIn(" -t ", sm_block)
+        self.assertIn('OMP_NUM_THREADS="$THREADS" "$BUILD_DIR/filter/sm"', text)
+        # bwc.pl derives m/n from sm.txt NRHS
+        self.assertIn("NRHS=", text)
+        self.assertIn('m="$BWC_M" n="$BWC_N"', text)
+        # reconstructlog-dl uses BWC_SOL (K.sols0-1.0.txt), -relsdel, -sm-mode 2018, -mt, and NOT -t / -his / -sm
+        recon_block = text.split('reconstructlog-dl"')[1]
+        self.assertIn('"$BWC_SOL"', recon_block)
+        self.assertIn('-relsdel "$WORK/relsdel.gz"', recon_block)
+        self.assertIn("-sm-mode 2018", recon_block)
+        self.assertIn("-mt ", recon_block)
+        self.assertNotIn(" -t ", recon_block)
+        self.assertNotIn(" -his ", recon_block)
+        self.assertNotIn(" -sm ", recon_block)
 
 
-def test_analyze_rels_dedup_windows_and_edge_cases(tmp_path, capsys):
-    assert ar.canonical_ab(-7, 0) == (7, 0)
-    assert ar.canonical_ab(7, 0) == (7, 0)
-    assert ar.canonical_ab(-10, -3) == (10, 3)
-
-    s1 = tmp_path / "a.rels.gz"
-    s2 = tmp_path / "b.rels"
-    # Prime 0x80000001 = 2^31 + 1 (fits lpb=32, exceeds lpb=31)
-    # Prime 0x40000001 = 2^30 + 1 (fits lpb=31, exceeds lpb=30)
-    with gzip.open(s1, "wt", encoding="ascii") as fh:
-        fh.write("# comment line\n")
-        fh.write("10,3:2,2,3,5:7,b\n")  # repeated prime 2 on side 0
-        fh.write("-10,-3:2,3,5:7,b\n")  # projective duplicate of (10, 3)
-        fh.write("Taken: 11,4:2,40000001:3,80000001\n")
-        fh.write("-5,0::5,7\n")  # empty side 0 prime list + b=0 canonicalization
-    s2.write_text(
-        "10,3:2,3,5:7,b\n"  # exact duplicate across shard
-        "bad_line_without_colons\n"
-        "9,2:-2,3:5\n"  # negative hex prime -> malformed
-        "9,4:0,3:5\n"  # prime <= 1 -> malformed
-        "13,5:2,3:5,7,d\n",
-        encoding="ascii",
-    )
-
-    # Passing overlapping dir + file must deduplicate paths
-    files = ar.iter_shard_files([tmp_path, s1])
-    assert files == [s1, s2]
-    with pytest.raises(FileNotFoundError):
-        ar.iter_shard_files([tmp_path / "does_not_exist.rels.gz"])
-
-    res = ar.analyze_shards(files, windows=((31, 32), (30, 31), (29, 30)))
-    assert res.files == 2
-    assert res.total_rels == 6
-    assert res.unique_rels == 4
-    assert res.duplicates == 2
-    assert res.malformed == 3
-    assert abs(res.dup_rate - (2 / 6)) < 1e-9
-
-    w31, w30, w29 = res.windows
-    assert w31.rels == 4
-    assert w30.rels == 3  # excludes (11,4)
-    assert w29.rels == 3
-    assert w29.unique_primes == len({2, 3, 5}) + len({5, 7, 11, 13})
-    report = ar.format_report(res)
-    assert "[lpb 31/32]" in report
-    assert "distinct_primes=" in report
-
-    with pytest.raises(ValueError):
-        ar.parse_windows("1/32")
-    with pytest.raises(ValueError):
-        ar.parse_windows("bad")
-
-    assert ar.main([str(tmp_path), "--windows", "31/32"]) == 0
-    assert "[lpb 31/32]" in capsys.readouterr().out
-    assert ar.main([str(tmp_path), "--windows", "bad"]) == 1
-    assert ar.main([str(tmp_path / "missing")]) == 1
-
-    # Corrupt gzip shard returns rc=1 cleanly in main()
-    bad_gz = tmp_path / "corrupt.rels.gz"
-    bad_gz.write_bytes(b"not a valid gzip stream")
-    assert ar.main([str(bad_gz)]) == 1
-
-
-def test_run_cado_dlp_sh_syntax():
-    sh = ROOT / "solvers" / "cp3_240" / "run_cado_dlp.sh"
-    res = subprocess.run(["bash", "-n", str(sh)], capture_output=True, text=True)
-    assert res.returncode == 0, res.stderr
-    text = sh.read_text(encoding="utf-8")
-    assert 'LPB0="${LPB0:-31}"' in text
-    assert 'LPB1="${LPB1:-32}"' in text
-    assert f'ELL="{c3.R}"' in text
-    assert 'BWC_SOL="$WORK/bwc/K.sols0-1.0.txt"' in text
-    # Dynamic NRELS reads recursively from dup1.list (not flat dup1/*.gz) and skips # comments
-    assert '"$WORK/dup1/"*.gz' not in text
-    assert 'grep -vc "^#"' in text and '< "$WORK/dup1.list"' in text
-    # freerel must pass -dl for non-monic poly1
-    freerel_block = text.split('sieve/freerel"')[1].split('fi')[0]
-    assert "-dl" in freerel_block
-    # purge must pass -outdel and NOT nonexistent -nrels / -col-min-index / -col-max-index
-    purge_block = text.split('filter/purge"')[1].split('merge-dl')[0]
-    assert '-outdel "$WORK/relsdel.gz"' in purge_block
-    assert "-nrels" not in purge_block and "-col-min-index" not in purge_block and "-col-max-index" not in purge_block
-    # merge-dl must use -skip 0 (not 32) and DLP target_density default 100
-    assert 'TARGET_DENSITY="${TARGET_DENSITY:-100}"' in text
-    merge_block = text.split('filter/merge-dl"')[1].split('replay-dl')[0]
-    assert "-skip 0" in merge_block and "-skip 32" not in merge_block
-    assert '-target_density "$TARGET_DENSITY"' in merge_block
-    # filter/sm uses OMP_NUM_THREADS and -sm-mode 2018 (NOT -t, which sm rejects)
-    sm_block = text.split('filter/sm"')[1].split('NRHS=')[0]
-    assert "-sm-mode 2018" in sm_block and " -t " not in sm_block
-    assert 'OMP_NUM_THREADS="$THREADS" "$BUILD_DIR/filter/sm"' in text
-    # bwc.pl derives m/n from sm.txt NRHS
-    assert "NRHS=" in text and 'm="$BWC_M" n="$BWC_N"' in text
-    # reconstructlog-dl uses BWC_SOL (K.sols0-1.0.txt), -relsdel, -sm-mode 2018, -mt, and NOT -t / -his / -sm
-    recon_block = text.split('reconstructlog-dl"')[1]
-    assert '"$BWC_SOL"' in recon_block
-    assert '-relsdel "$WORK/relsdel.gz"' in recon_block
-    assert "-sm-mode 2018" in recon_block
-    assert "-mt " in recon_block
-    assert " -t " not in recon_block and " -his " not in recon_block and " -sm " not in recon_block
+if __name__ == "__main__":
+    unittest.main()

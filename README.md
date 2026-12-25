@@ -80,6 +80,8 @@ ecdlp-live-toolkit/
 ├── tests/
 │   ├── test_e2e_offline.py  # 100% offline CPU end-to-end solve test (archived round 34685812 + Certicom 109-bit)
 │   ├── test_table_lineage.py# Regression test for pre.c DPBITS/lineage startup self-check
+│   ├── test_runner_lifecycle.py # Runner lifecycle, NTP, Warm/Beacon & check_tables unit tests
+│   ├── test_audit_regressions.py # Cross-repo audit regression & reproducer suite
 │   ├── test_mnt6_124.py     # MNT6-124 unit & mocked serve tests
 │   ├── test_cuda_parity.py  # MNT4-126 CPU/CUDA parity & fast-cancellation smoke tests
 │   ├── test_bls12_184.py    # BLS12-184 acceptance & C++20 tests
@@ -88,6 +90,8 @@ ecdlp-live-toolkit/
 └── docs/
     ├── ARCHITECTURE.md      # Networking, CUDA sm_120 microarchitecture & queueing analysis
     ├── TABLES.md            # How to generate, merge, verify, and serve all precomputed tables
+    ├── UNBROKEN_SOTA.md     # SOTA audit & toolkit matrix for all 24 unbroken ecdlp.live curves
+    ├── REPO_AUDIT_REPORT.md # Full-repository audit report (bugs, optimizations, benchmarks)
     └── hall_of_fame_all.html# Live client-side Hall of Fame viewer (all curves, exact ms)
 ```
 
@@ -207,6 +211,7 @@ python3 runner/daily.py --curves ecdlp-80
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — The low-latency submission pipeline, Blackwell `sm_120` CUDA optimizations, product-tree `block_inv80` with Kaliski inversion, 12-byte sidecar design, walker geometry, and the 1 GiB blocked Bloom filter for `eccp-109`.
 - **[docs/TABLES.md](docs/TABLES.md)** — Exact commands to build, merge, and verify precomputed tables for every curve.
 - **[docs/UNBROKEN_SOTA.md](docs/UNBROKEN_SOTA.md)** — Complete SOTA audit & toolkit matrix for all 24 unbroken `ecdlp.live` curves.
+- **[docs/REPO_AUDIT_REPORT.md](docs/REPO_AUDIT_REPORT.md)** — Full-repository correctness, optimization, and benchmark audit report.
 - **[CREDITS.md](CREDITS.md)** — Acknowledgments and upstream references (including Juho Hanhimäki's MIT cyclic-correlation framework implemented in `solvers/bn128_cc/`).
 - **[LICENSE](LICENSE)** — MIT License.
 

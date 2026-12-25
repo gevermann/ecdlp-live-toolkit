@@ -408,12 +408,64 @@ int main() try {
         std::printf("[PASS] FactorBaseTable::load rejects malformed headers cleanly\n");
     }
 
+    // 3b. Verify Poly12::factor_over_subfield rejects non-GF(3^6) coefficients when sub_k == 6
+    {
+        uint32_t non_gf729 = 0;
+        for (uint32_t c = 0; c < GF3_12::Q; ++c) {
+            if (!GF3_12::is_in_gf729(c)) { non_gf729 = c; break; }
+        }
+        Poly12 bad_p;
+        bad_p.c = {non_gf729, GF3_12::ONE};
+        bool threw = false;
+        try {
+            (void)Poly12::factor_over_subfield(bad_p, 6);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHAR3_REQUIRE(threw, "Poly12::factor_over_subfield(..., 6) must reject non-GF(3^6) coeffs");
+        std::printf("[PASS] Poly12::factor_over_subfield rejects non-GF(3^6) coeffs for sub_k=6\n");
+    }
+
     // 4. Verify Classical Special-Q identity mod I97 on random degree 5 and degree 7 irreducibles over GF(3^6)
     FactorBaseTable dummy_fb;
     dummy_fb.num_orbits = rep.num_orbits;
     dummy_fb.n_mod = rep.n_mod;
     dummy_fb.orbit_logs.assign(rep.num_orbits, U320(0));
     Char3_97Descent desc(rep, dummy_fb);
+
+    // 4. Verify Galois-orbit cycle guard in Char3_97Descent::try_deg2_promote / try_log_deg2_recursive
+    {
+        Poly12 P2;
+        uint32_t r2[2];
+        while (true) {
+            uint32_t p0 = rng() % GF3_12::Q;
+            uint32_t p1 = rng() % GF3_12::Q;
+            if (p1 == GF3_12::ZERO) continue;
+            if (GF3_12::instance().roots_deg2(p1, p0, r2) == 0) {
+                P2 = Poly12({p0, p1, GF3_12::ONE});
+                break;
+            }
+        }
+        Poly12 P2_frob({GF3_12::frob3(P2.c[0]), GF3_12::frob3(P2.c[1]), GF3_12::ONE});
+        auto p2_key = desc.canonical_key(P2).first;
+        U320 tmp_log(0);
+        uint64_t calls2_before = desc.stat_deg2_calls.load();
+        uint64_t calls3_before = desc.stat_deg3_calls.load();
+        {
+            Char3_97Descent::ActiveOrbitGuard guard(p2_key);
+            CHAR3_REQUIRE(!desc.try_log_deg2_recursive(P2_frob, 0, tmp_log),
+                          "try_log_deg2_recursive must bail out on active promote Galois orbit");
+            CHAR3_REQUIRE(!desc.try_deg2_promote(P2_frob, 4, tmp_log),
+                          "try_deg2_promote must bail out on active promote Galois orbit");
+            CHAR3_REQUIRE(desc.stat_deg2_calls.load() == calls2_before,
+                          "active promote Galois-orbit guard must skip direct/q27 work");
+            CHAR3_REQUIRE(desc.stat_deg3_calls.load() == calls3_before,
+                          "active promote Galois-orbit guard must skip D=3 attempts");
+        }
+        CHAR3_REQUIRE(!Char3_97Descent::is_active_promote_orbit(p2_key),
+                      "ActiveOrbitGuard must pop orbit on scope exit");
+        std::printf("[PASS] Galois-orbit cycle guard blocks re-entry into Pm's orbit across Frobenius conjugates\n");
+    }
 
     for (int D : {5, 7}) {
         Poly6 Q6;

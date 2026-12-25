@@ -271,20 +271,22 @@ extern "C" int mnt4_metal_score(const int64_t *in_vecs, int n_vecs, float max_re
         size_t need_in = (size_t)n_vecs * 9 * sizeof(int64_t);
         if (need_in > g_in_cap) {
             g_in_buf = [g_dev newBufferWithLength:need_in options:MTLResourceStorageModeShared];
-            g_in_cap = need_in;
+            g_in_cap = g_in_buf ? need_in : 0;
         }
         size_t need_out = (size_t)max_out * 9 * sizeof(int64_t);
         if (need_out > g_out_cap) {
             g_out_buf = [g_dev newBufferWithLength:need_out options:MTLResourceStorageModeShared];
-            g_out_cap = need_out;
+            g_out_cap = g_out_buf ? need_out : 0;
         }
+        if (!g_in_buf || !g_out_buf || !g_cnt_buf || !g_primes_buf) return -1;
         std::memcpy(g_in_buf.contents, in_vecs, need_in);
         uint32_t zero = 0;
         std::memcpy(g_cnt_buf.contents, &zero, sizeof(uint32_t));
 
         ScoreParamsHost P = {(uint32_t)n_vecs, g_n_primes, (uint32_t)max_out, max_rem};
         id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = cmd ? [cmd computeCommandEncoder] : nil;
+        if (!cmd || !enc) return -1;
         [enc setComputePipelineState:g_pso];
         [enc setBuffer:g_in_buf offset:0 atIndex:0];
         [enc setBuffer:g_primes_buf offset:0 atIndex:1];
@@ -321,20 +323,22 @@ extern "C" int mnt4_metal_enum_score(const int64_t *bases_in, int n_bases, float
         size_t need_b = (size_t)n_bases * 49 * sizeof(int64_t);
         if (need_b > g_bases_cap) {
             g_bases_buf = [g_dev newBufferWithLength:need_b options:MTLResourceStorageModeShared];
-            g_bases_cap = need_b;
+            g_bases_cap = g_bases_buf ? need_b : 0;
         }
         size_t need_out = (size_t)max_out * 9 * sizeof(int64_t);
         if (need_out > g_out_cap) {
             g_out_buf = [g_dev newBufferWithLength:need_out options:MTLResourceStorageModeShared];
-            g_out_cap = need_out;
+            g_out_cap = g_out_buf ? need_out : 0;
         }
+        if (!g_bases_buf || !g_out_buf || !g_cnt_buf || !g_combos_buf || !g_primes_buf) return -1;
         std::memcpy(g_bases_buf.contents, bases_in, need_b);
         uint32_t zero = 0;
         std::memcpy(g_cnt_buf.contents, &zero, sizeof(uint32_t));
 
         EnumParamsHost P = {(uint32_t)n_bases, g_n_combos, g_n_primes, (uint32_t)max_out, max_nb, max_rem};
         id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = cmd ? [cmd computeCommandEncoder] : nil;
+        if (!cmd || !enc) return -1;
         [enc setComputePipelineState:g_pso_enum];
         [enc setBuffer:g_bases_buf offset:0 atIndex:0];
         [enc setBuffer:g_combos_buf offset:0 atIndex:1];
@@ -388,24 +392,27 @@ extern "C" int mnt4_metal_sieve_4d(const int64_t *B_flat,
         size_t need_pg = (size_t)n_pg * sizeof(ProjIdealGPUHost);
         if (need_pg > g_pg_cap) {
             g_pg_buf = [g_dev newBufferWithLength:need_pg options:MTLResourceStorageModeShared];
-            g_pg_cap = need_pg;
+            g_pg_cap = g_pg_buf ? need_pg : 0;
         }
+        if (!g_pg_buf) return -1;
         std::memcpy(g_pg_buf.contents, pg, need_pg);
 
         int eff_pf = std::max(1, n_pf);
         size_t need_pf = (size_t)eff_pf * sizeof(ProjIdealGPUHost);
         if (need_pf > g_pf_cap) {
             g_pf_buf = [g_dev newBufferWithLength:need_pf options:MTLResourceStorageModeShared];
-            g_pf_cap = need_pf;
+            g_pf_cap = g_pf_buf ? need_pf : 0;
         }
+        if (!g_pf_buf) return -1;
         if (n_pf > 0) std::memcpy(g_pf_buf.contents, pf, (size_t)n_pf * sizeof(ProjIdealGPUHost));
 
         uint32_t raw_cap = (uint32_t)std::max(max_out * 16, 1048576);
         size_t need_out = (size_t)raw_cap * sizeof(Sieve4DCandHost);
         if (need_out > g_s4d_out_cap) {
             g_s4d_out_buf = [g_dev newBufferWithLength:need_out options:MTLResourceStorageModeShared];
-            g_s4d_out_cap = need_out;
+            g_s4d_out_cap = g_s4d_out_buf ? need_out : 0;
         }
+        if (!g_s4d_out_buf || !g_s4d_cnt_buf) return -1;
         uint32_t zero = 0;
         std::memcpy(g_s4d_cnt_buf.contents, &zero, sizeof(uint32_t));
 
@@ -420,7 +427,8 @@ extern "C" int mnt4_metal_sieve_4d(const int64_t *B_flat,
         P.n_planes = n_planes;
 
         id<MTLCommandBuffer> cmd = [g_queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = cmd ? [cmd computeCommandEncoder] : nil;
+        if (!cmd || !enc) return -1;
         [enc setComputePipelineState:g_pso_sieve4d];
         [enc setBuffer:g_pg_buf offset:0 atIndex:0];
         [enc setBuffer:g_pf_buf offset:0 atIndex:1];

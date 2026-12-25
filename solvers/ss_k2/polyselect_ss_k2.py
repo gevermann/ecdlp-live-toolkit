@@ -191,7 +191,7 @@ def main() -> None:
     ap.add_argument("--max-a2", type=int, default=4)
     ap.add_argument("--even-bound", type=int, default=12)
     ap.add_argument("--w0", type=float, default=0.6)
-    ap.add_argument("--clean2", action="store_true", help="Require 2-clean odd c(x), d0%8!=1, no s0_odd splits, x^{N^2}==x")
+    ap.add_argument("--clean2", action="store_true", help="Require 2-clean odd c(x), d0%%8!=1, no s0_odd splits, x^{N^2}==x")
     ap.add_argument("--verify-only", action="store_true")
     args = ap.parse_args()
 

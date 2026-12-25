@@ -20,8 +20,11 @@ solve_mat_gfr: solve_mat_gfr.cpp ../bwc_gfr/gfr_field_n.hpp
 	$(CXX) $(CXXFLAGS) -I../bwc_gfr solve_mat_gfr.cpp -o $@
 
 test: all
+	./solve_mat_gfr --selftest
 	$(PYTHON) ss_k2_curves.py
 	$(PYTHON) polyselect_ss_k2.py --verify-only
+	$(PYTHON) filter_ss_k2.py --selftest
+	$(PYTHON) solve_ss_k2.py unit-test
 
 clean:
 	rm -f solve_mat_gfr

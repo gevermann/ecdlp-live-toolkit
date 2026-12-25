@@ -3,9 +3,11 @@
 //
 // Polynomial multiplication uses:
 //   - Schoolbook basecase (min(na, nb) <= 32)
-//   - Karatsuba (min(na, nb) < 128, or N > 6 / length > 2^23)
+//   - Karatsuba (min(na, nb) < 128, or N > 6 / length > 2^24)
 //   - Exact multi-prime 60-bit NTT + Garner CRT (O(n log n), 14 primes = 840 bits
-//     for U384 up to 2^22 terms, 2^24-smooth roots, zero external libs!)
+//     for U384 up to 2^24 terms, 2^24-smooth roots, zero external libs!)
+//   - Domain-resident RNS/NTT Mat2x2 multiplication & application + precomputed
+//     twiddle cache + half-size middle-product Newton polynomial inversion.
 //
 // Matches berlekamp_massey_gfr_n's exact normalized convention:
 //   C[0] == 1, length L + 1 (preserving trailing zeros when C[L] == 0, critical for
@@ -16,8 +18,10 @@
 #include "gfr_field_n.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -98,38 +102,118 @@ struct NttMont64 {
     inline uint64_t to_mont(uint64_t a) const { return mont_mul(a, r2); }
 };
 
-inline void ntt_inplace_mont(std::vector<uint64_t>& a, bool invert,
-                             const NttMont64& m, uint64_t g) {
-    const size_t n = a.size();
-    const uint64_t p = m.p;
-    for (size_t i = 1, j = 0; i < n; ++i) {
-        size_t bit = n >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) std::swap(a[i], a[j]);
-    }
-    for (size_t len = 2; len <= n; len <<= 1) {
-        uint64_t wlen = powmod64(g, (p - 1ULL) / static_cast<uint64_t>(len), p);
-        if (invert) wlen = powmod64(wlen, p - 2ULL, p);
-        const uint64_t wlen_m = m.to_mont(wlen);
-        const size_t half = len >> 1;
-        for (size_t i = 0; i < n; i += len) {
-            uint64_t w = m.r1;
-            for (size_t j = 0; j < half; ++j) {
-                const uint64_t u = a[i + j];
-                const uint64_t v = m.mont_mul(a[i + j + half], w);
-                const uint64_t s = u + v;
-                a[i + j] = (s >= p) ? (s - p) : s;
-                a[i + j + half] = (u >= v) ? (u - v) : (u + p - v);
-                w = m.mont_mul(w, wlen_m);
+struct TwiddleView {
+    const uint64_t* fwd[24]{};
+    const uint64_t* inv[24]{};
+    uint64_t inv_n_std = 1ULL;
+};
+
+struct NttGlobalCache {
+    static constexpr size_t MAX_LOG_N = 24u;
+    NttMont64 mctx[MAX_NTT_PRIMES]{};
+    uint64_t inv_p_mont[MAX_NTT_PRIMES][MAX_NTT_PRIMES]{};
+    uint64_t inv_n_std[MAX_NTT_PRIMES][MAX_LOG_N + 1]{};
+    std::mutex mu;
+    std::array<std::vector<uint64_t>, MAX_LOG_N> stage_fwd[MAX_NTT_PRIMES];
+    std::array<std::vector<uint64_t>, MAX_LOG_N> stage_inv[MAX_NTT_PRIMES];
+
+    NttGlobalCache() {
+        for (size_t k = 0; k < MAX_NTT_PRIMES; ++k) {
+            const uint64_t pk = NTT_PRIMES[k].p;
+            mctx[k] = NttMont64::make(pk);
+            for (size_t j = 0; j < k; ++j) {
+                inv_p_mont[k][j] = mctx[k].to_mont(powmod64(NTT_PRIMES[j].p % pk, pk - 2ULL, pk));
+            }
+            for (size_t lg = 0; lg <= MAX_LOG_N; ++lg) {
+                inv_n_std[k][lg] = powmod64(size_t{1} << lg, pk - 2ULL, pk);
             }
         }
     }
-    if (invert) {
-        // Multiplying Mont-form output by STANDARD-form inv_n cancels R and exits Mont form!
-        const uint64_t inv_n = powmod64(static_cast<uint64_t>(n), p - 2ULL, p);
-        for (uint64_t& x : a) x = m.mont_mul(x, inv_n);
+
+    TwiddleView get_twiddles(size_t k, size_t log_n) {
+        std::lock_guard<std::mutex> lk(mu);
+        const uint64_t p = NTT_PRIMES[k].p;
+        const uint64_t g = NTT_PRIMES[k].g;
+        const NttMont64& m = mctx[k];
+        TwiddleView tv{};
+        tv.inv_n_std = inv_n_std[k][log_n];
+        for (size_t s = 0; s < log_n; ++s) {
+            if (stage_fwd[k][s].empty()) {
+                const size_t mh = size_t{1} << s;
+                const uint64_t wf = powmod64(g, (p - 1ULL) / (2ULL * mh), p);
+                const uint64_t wi = powmod64(wf, p - 2ULL, p);
+                const uint64_t wf_m = m.to_mont(wf);
+                const uint64_t wi_m = m.to_mont(wi);
+                std::vector<uint64_t> tf(mh), ti(mh);
+                uint64_t cf = m.r1, ci = m.r1;
+                for (size_t j = 0; j < mh; ++j) {
+                    tf[j] = cf;
+                    ti[j] = ci;
+                    cf = m.mont_mul(cf, wf_m);
+                    ci = m.mont_mul(ci, wi_m);
+                }
+                stage_fwd[k][s] = std::move(tf);
+                stage_inv[k][s] = std::move(ti);
+            }
+            tv.fwd[s] = stage_fwd[k][s].data();
+            tv.inv[s] = stage_inv[k][s].data();
+        }
+        return tv;
     }
+};
+
+inline NttGlobalCache& global_ntt_cache() {
+    static NttGlobalCache cache;
+    return cache;
+}
+
+inline size_t log2_pow2_ntt(size_t n) {
+    size_t lg = 0;
+    while ((size_t{1} << lg) < n) ++lg;
+    return lg;
+}
+
+// Forward DIF NTT (natural -> bit-reversed, Mont-form elements).
+inline void ntt_dif_mont(uint64_t* a, size_t log_n, const NttMont64& m, const TwiddleView& tv) {
+    const size_t n = size_t{1} << log_n;
+    const uint64_t p = m.p;
+    for (int s = static_cast<int>(log_n) - 1; s >= 0; --s) {
+        const size_t mh = size_t{1} << s;
+        const size_t len = mh << 1;
+        const uint64_t* w = tv.fwd[s];
+        for (size_t i = 0; i < n; i += len) {
+            for (size_t j = 0; j < mh; ++j) {
+                const uint64_t u = a[i + j];
+                const uint64_t v = a[i + j + mh];
+                const uint64_t sum = u + v;
+                a[i + j] = (sum >= p) ? (sum - p) : sum;
+                const uint64_t diff = (u >= v) ? (u - v) : (u + p - v);
+                a[i + j + mh] = m.mont_mul(diff, w[j]);
+            }
+        }
+    }
+}
+
+// Inverse DIT NTT (bit-reversed -> natural, exits Mont form via standard inv_n_std!).
+inline void ntt_dit_mont(uint64_t* a, size_t log_n, const NttMont64& m, const TwiddleView& tv) {
+    const size_t n = size_t{1} << log_n;
+    const uint64_t p = m.p;
+    for (size_t s = 0; s < log_n; ++s) {
+        const size_t mh = size_t{1} << s;
+        const size_t len = mh << 1;
+        const uint64_t* w = tv.inv[s];
+        for (size_t i = 0; i < n; i += len) {
+            for (size_t j = 0; j < mh; ++j) {
+                const uint64_t u = a[i + j];
+                const uint64_t v = m.mont_mul(a[i + j + mh], w[j]);
+                const uint64_t sum = u + v;
+                a[i + j] = (sum >= p) ? (sum - p) : sum;
+                a[i + j + mh] = (u >= v) ? (u - v) : (u + p - v);
+            }
+        }
+    }
+    const uint64_t inv_n = tv.inv_n_std;
+    for (size_t i = 0; i < n; ++i) a[i] = m.mont_mul(a[i], inv_n);
 }
 
 template <size_t N>
@@ -157,11 +241,85 @@ inline size_t uintn_bitlen(const UIntN<N>& x) {
 
 template <size_t N>
 inline UIntN<N> uintn_from_u64_mod(const MontCtxN<N>& f, uint64_t v) {
-    // If any upper limb of f.mod is nonzero, f.mod >= 2^64 > v.
     for (size_t i = 1; i < N; ++i) {
         if (f.mod.w[i] != 0ULL) return UIntN<N>::from_u64(v);
     }
     return UIntN<N>::from_u64(v % f.mod.w[0]);
+}
+
+inline size_t select_ntt_primes(size_t mod_bits, size_t max_terms, bool two_prod_sum = false) {
+    size_t log_min = 0u;
+    for (size_t t = max_terms; t > 0u; t >>= 1) ++log_min;
+    const size_t need_bits = 2u * mod_bits + log_min + (two_prod_sum ? 3u : 2u);
+    size_t K = (need_bits + 58u) / 59u;
+    if (K == 0u) K = 1u;
+    if (K > MAX_NTT_PRIMES) {
+        throw std::invalid_argument("poly_mul_ntt_crt: modulus/length exceeds 840-bit CRT capacity");
+    }
+    return K;
+}
+
+template <size_t N>
+inline void build_pow64_r2(const NttMont64& m, uint64_t pow64_r2[N]) {
+    pow64_r2[0] = m.r2;
+    for (size_t l = 1; l < N; ++l) {
+        pow64_r2[l] = m.mont_mul(pow64_r2[l - 1], m.r2);
+    }
+}
+
+template <size_t N>
+inline void garner_crt_reconstruct(
+    const MontCtxN<N>& f,
+    size_t K,
+    const std::vector<std::vector<uint64_t>>& res_mod,
+    size_t out_len,
+    std::vector<UIntN<N>>& out)
+{
+    const NttGlobalCache& cache = global_ntt_cache();
+    UIntN<N> prod_mont[MAX_NTT_PRIMES];
+    UIntN<N> cur_prod = f.one;
+    for (size_t k = 0; k < K; ++k) {
+        prod_mont[k] = cur_prod;
+        const UIntN<N> pk_mont = f.to_mont(uintn_from_u64_mod(f, NTT_PRIMES[k].p));
+        cur_prod = f.mul(cur_prod, pk_mont);
+    }
+
+    out.assign(out_len, UIntN<N>::zero());
+    uint64_t d[MAX_NTT_PRIMES];
+    for (size_t i = 0; i < out_len; ++i) {
+        uint64_t acc[N + 1];
+        for (size_t l = 0; l <= N; ++l) acc[l] = 0ULL;
+        for (size_t k = 0; k < K; ++k) {
+            const uint64_t pk = NTT_PRIMES[k].p;
+            const NttMont64& mk = cache.mctx[k];
+            uint64_t t = res_mod[k][i];
+            for (size_t j = 0; j < k; ++j) {
+                const uint64_t dj = (d[j] >= pk) ? (d[j] - pk) : d[j];
+                t = (t >= dj) ? (t - dj) : (t + pk - dj);
+                t = mk.mont_mul(t, cache.inv_p_mont[k][j]);
+            }
+            d[k] = t;
+            if (t != 0ULL) {
+                uint64_t carry = 0ULL;
+                const UIntN<N>& pm = prod_mont[k];
+                for (size_t l = 0; l < N; ++l) {
+                    const unsigned __int128 cur =
+                        static_cast<unsigned __int128>(t) * pm.w[l] + acc[l] + carry;
+                    acc[l] = static_cast<uint64_t>(cur);
+                    carry = static_cast<uint64_t>(cur >> 64);
+                }
+                acc[N] += carry;
+            }
+        }
+        UIntN<N> acc_lo{};
+        for (size_t l = 0; l < N; ++l) acc_lo.w[l] = acc[l];
+        UIntN<N> r_lo = f.mul(acc_lo, f.one);
+        if (acc[N] != 0ULL) {
+            const UIntN<N> r_hi = f.mul(uintn_from_u64_mod(f, acc[N]), f.r2);
+            r_lo = f.add(r_lo, r_hi);
+        }
+        out[i] = r_lo;
+    }
 }
 
 template <size_t N>
@@ -178,103 +336,81 @@ inline std::vector<UIntN<N>> poly_mul_ntt_crt(
     const size_t out_len = na + nb - 1u;
     size_t ntt_n = 1;
     while (ntt_n < out_len) ntt_n <<= 1;
+    const size_t log_n = log2_pow2_ntt(ntt_n);
 
-    // Select exact minimum number of ~60-bit primes covering min(na,nb) * (mod-1)^2.
-    // Every NTT_PRIMES[k].p > 1.1529e18 > 2^59.999, so K primes strictly exceed 2^(59.9*K).
     const size_t mod_bits = uintn_bitlen(f.mod);
-    const size_t min_ab = std::min(na, nb);
-    size_t log_min = 0u;
-    for (size_t t = min_ab; t > 0u; t >>= 1) ++log_min;
-    const size_t need_bits = 2u * mod_bits + log_min + 2u;
-    size_t K = (need_bits + 58u) / 59u;
-    if (K == 0u) K = 1u;
-    if (K > MAX_NTT_PRIMES) {
-        throw std::invalid_argument("poly_mul_ntt_crt: modulus/length exceeds 840-bit CRT capacity");
-    }
+    const size_t K = select_ntt_primes(mod_bits, std::min(na, nb));
 
-    // Precompute standard (non-Montgomery) inputs once.
     std::vector<UIntN<N>> a_std(na), b_std(nb);
     for (size_t i = 0; i < na; ++i) a_std[i] = f.from_mont(a[i]);
     for (size_t i = 0; i < nb; ++i) b_std[i] = f.from_mont(b[i]);
 
-    // Precompute 64-bit Montgomery contexts & run K independent division-free NTTs.
-    NttMont64 mctx[MAX_NTT_PRIMES];
+    NttGlobalCache& cache = global_ntt_cache();
     std::vector<std::vector<uint64_t>> res_mod(K);
     std::vector<uint64_t> fa(ntt_n), fb(ntt_n);
     for (size_t k = 0; k < K; ++k) {
-        const uint64_t p = NTT_PRIMES[k].p;
-        const uint64_t g = NTT_PRIMES[k].g;
-        mctx[k] = NttMont64::make(p);
+        const NttMont64& mk = cache.mctx[k];
+        const TwiddleView tv = cache.get_twiddles(k, log_n);
         uint64_t pow64_r2[N];
-        pow64_r2[0] = mctx[k].r2; // mont(2^64 * 2^0)
-        for (size_t l = 1; l < N; ++l) {
-            pow64_r2[l] = mctx[k].mont_mul(pow64_r2[l - 1], mctx[k].r2); // * 2^64
-        }
+        build_pow64_r2<N>(mk, pow64_r2);
         std::fill(fa.begin(), fa.end(), 0ULL);
         std::fill(fb.begin(), fb.end(), 0ULL);
-        for (size_t i = 0; i < na; ++i) fa[i] = uintn_to_mont_p(a_std[i], mctx[k], pow64_r2);
-        for (size_t i = 0; i < nb; ++i) fb[i] = uintn_to_mont_p(b_std[i], mctx[k], pow64_r2);
-        ntt_inplace_mont(fa, false, mctx[k], g);
-        ntt_inplace_mont(fb, false, mctx[k], g);
-        for (size_t i = 0; i < ntt_n; ++i) fa[i] = mctx[k].mont_mul(fa[i], fb[i]);
-        ntt_inplace_mont(fa, true, mctx[k], g); // exits Mont form -> standard [0, p)
+        for (size_t i = 0; i < na; ++i) fa[i] = uintn_to_mont_p(a_std[i], mk, pow64_r2);
+        for (size_t i = 0; i < nb; ++i) fb[i] = uintn_to_mont_p(b_std[i], mk, pow64_r2);
+        ntt_dif_mont(fa.data(), log_n, mk, tv);
+        ntt_dif_mont(fb.data(), log_n, mk, tv);
+        for (size_t i = 0; i < ntt_n; ++i) fa[i] = mk.mont_mul(fa[i], fb[i]);
+        ntt_dit_mont(fa.data(), log_n, mk, tv);
         res_mod[k].assign(fa.begin(), fa.begin() + static_cast<std::ptrdiff_t>(out_len));
     }
 
-    // Precompute Mont-form Garner inverses and prefix products prod_mont[k] = prod_{j<k} p_j * R mod r.
-    uint64_t inv_p_mont[MAX_NTT_PRIMES][MAX_NTT_PRIMES] = {};
-    UIntN<N> prod_mont[MAX_NTT_PRIMES];
-    UIntN<N> cur_prod = f.one;
+    std::vector<UIntN<N>> out;
+    garner_crt_reconstruct(f, K, res_mod, out_len, out);
+    return out;
+}
+
+// Computes ((a * b) mod (X^{ntt_n} - 1))[slice_off .. slice_off + slice_len - 1]
+// where ntt_n is a power of 2 <= 2^24 (used by half-size middle-product Newton inversion).
+template <size_t N>
+inline std::vector<UIntN<N>> poly_mul_ntt_crt_cyclic_slice(
+    const MontCtxN<N>& f,
+    const UIntN<N>* a, size_t na,
+    const UIntN<N>* b, size_t nb,
+    size_t ntt_n, size_t slice_off, size_t slice_len)
+{
+    if (na == 0 || nb == 0 || slice_len == 0) return std::vector<UIntN<N>>(slice_len, UIntN<N>::zero());
+    const size_t log_n = log2_pow2_ntt(ntt_n);
+    const size_t mod_bits = uintn_bitlen(f.mod);
+    const size_t K = select_ntt_primes(mod_bits, std::min(na, nb));
+
+    const size_t na_eff = std::min(na, ntt_n);
+    const size_t nb_eff = std::min(nb, ntt_n);
+    std::vector<UIntN<N>> a_std(na_eff), b_std(nb_eff);
+    for (size_t i = 0; i < na_eff; ++i) a_std[i] = f.from_mont(a[i]);
+    for (size_t i = 0; i < nb_eff; ++i) b_std[i] = f.from_mont(b[i]);
+
+    NttGlobalCache& cache = global_ntt_cache();
+    std::vector<std::vector<uint64_t>> res_mod(K);
+    std::vector<uint64_t> fa(ntt_n), fb(ntt_n);
     for (size_t k = 0; k < K; ++k) {
-        prod_mont[k] = cur_prod;
-        const uint64_t pk = NTT_PRIMES[k].p;
-        for (size_t j = 0; j < k; ++j) {
-            inv_p_mont[k][j] = mctx[k].to_mont(powmod64(NTT_PRIMES[j].p % pk, pk - 2ULL, pk));
-        }
-        const UIntN<N> pk_mont = f.to_mont(uintn_from_u64_mod(f, pk));
-        cur_prod = f.mul(cur_prod, pk_mont);
+        const NttMont64& mk = cache.mctx[k];
+        const TwiddleView tv = cache.get_twiddles(k, log_n);
+        uint64_t pow64_r2[N];
+        build_pow64_r2<N>(mk, pow64_r2);
+        std::fill(fa.begin(), fa.end(), 0ULL);
+        std::fill(fb.begin(), fb.end(), 0ULL);
+        for (size_t i = 0; i < na_eff; ++i) fa[i] = uintn_to_mont_p(a_std[i], mk, pow64_r2);
+        for (size_t i = 0; i < nb_eff; ++i) fb[i] = uintn_to_mont_p(b_std[i], mk, pow64_r2);
+        ntt_dif_mont(fa.data(), log_n, mk, tv);
+        ntt_dif_mont(fb.data(), log_n, mk, tv);
+        for (size_t i = 0; i < ntt_n; ++i) fa[i] = mk.mont_mul(fa[i], fb[i]);
+        ntt_dit_mont(fa.data(), log_n, mk, tv);
+        res_mod[k].assign(fa.begin() + static_cast<std::ptrdiff_t>(slice_off),
+                          fa.begin() + static_cast<std::ptrdiff_t>(slice_off + slice_len));
     }
 
-    // Division-free Garner CRT into (N+1)-limb accumulator (sum < 14*2^60*2^(64*N) < 2^(64*(N+1))),
-    // reduced with ONLY 2 Montgomery multiplications per output coefficient!
-    std::vector<UIntN<N>> out(out_len, UIntN<N>::zero());
-    uint64_t d[MAX_NTT_PRIMES];
-    for (size_t i = 0; i < out_len; ++i) {
-        uint64_t acc[N + 1];
-        for (size_t l = 0; l <= N; ++l) acc[l] = 0ULL;
-        for (size_t k = 0; k < K; ++k) {
-            const uint64_t pk = NTT_PRIMES[k].p;
-            const NttMont64& mk = mctx[k];
-            uint64_t t = res_mod[k][i];
-            for (size_t j = 0; j < k; ++j) {
-                const uint64_t dj = (d[j] >= pk) ? (d[j] - pk) : d[j];
-                t = (t >= dj) ? (t - dj) : (t + pk - dj);
-                t = mk.mont_mul(t, inv_p_mont[k][j]); // standard * mont -> standard [0, pk)
-            }
-            d[k] = t;
-            if (t != 0ULL) {
-                uint64_t carry = 0ULL;
-                const UIntN<N>& pm = prod_mont[k];
-                for (size_t l = 0; l < N; ++l) {
-                    const unsigned __int128 cur =
-                        static_cast<unsigned __int128>(t) * pm.w[l] + acc[l] + carry;
-                    acc[l] = static_cast<uint64_t>(cur);
-                    carry = static_cast<uint64_t>(cur >> 64);
-                }
-                acc[N] += carry;
-            }
-        }
-        // acc = acc_lo + acc_hi * 2^(64*N) == (sum d_k prod_k) * R (mod f.mod)
-        // Contract: MontCtxN<N>::mul(x, y) is exact for any x < 2^(64*N) when y < f.mod (here y = f.one).
-        UIntN<N> acc_lo{};
-        for (size_t l = 0; l < N; ++l) acc_lo.w[l] = acc[l];
-        UIntN<N> r_lo = f.mul(acc_lo, f.one); // acc_lo * R * R^-1 = acc_lo mod f.mod
-        if (acc[N] != 0ULL) {
-            const UIntN<N> r_hi = f.mul(uintn_from_u64_mod(f, acc[N]), f.r2); // acc_hi * R mod f.mod
-            r_lo = f.add(r_lo, r_hi);
-        }
-        out[i] = r_lo;
-    }
+    std::vector<UIntN<N>> out;
+    garner_crt_reconstruct(f, K, res_mod, slice_len, out);
     return out;
 }
 
@@ -347,8 +483,8 @@ inline PolyN<N> poly_mul_raw(const MontCtxN<N>& f, const UIntN<N>* a, size_t na,
         r.trim();
         return r;
     }
-    // Use exact O(n log n) multi-prime NTT + Garner CRT when large enough and within 2^23 limit.
-    if (N <= 6u && min_n >= 128u && (na + nb - 1u) <= (1u << 23)) {
+    // Use exact O(n log n) multi-prime NTT + Garner CRT when large enough and within 2^24 limit.
+    if (N <= 6u && min_n >= 128u && (na + nb - 1u) <= (size_t{1} << 24)) {
         r.c = detail_ntt::poly_mul_ntt_crt(f, a, na, b, nb);
         r.trim();
         return r;
@@ -410,18 +546,74 @@ inline PolyN<N> poly_rev(const PolyN<N>& a, size_t len) {
 
 template <size_t N>
 inline PolyN<N> poly_inv_mod_xn(const MontCtxN<N>& f, const PolyN<N>& a, size_t n) {
+    if (n == 0) return {};
+    if (a.c.empty()) throw std::invalid_argument("poly_inv_mod_xn: empty polynomial");
     PolyN<N> g;
-    g.c = {f.inv_mod(a.c[0])};
-    PolyN<N> two;
-    two.c = {f.add(f.one, f.one)};
+    g.c.assign(n, UIntN<N>::zero());
+    g.c[0] = f.inv_mod(a.c[0]);
     size_t k = 1;
     while (k < n) {
         const size_t k2 = std::min(2 * k, n);
-        PolyN<N> ak = poly_mod_xn(a, k2);
-        PolyN<N> t = poly_sub(f, two, poly_mod_xn(poly_mul(f, ak, g), k2));
-        g = poly_mod_xn(poly_mul(f, g, t), k2);
+        const size_t m = k2 - k;
+        if (k <= 64u) {
+            // Schoolbook half-size middle product: E_hi = (a * g_k)[k .. k2 - 1]
+            std::vector<UIntN<N>> e_hi(m, UIntN<N>::zero());
+            for (size_t j = 0; j < m; ++j) {
+                const size_t deg = k + j;
+                UIntN<N> acc = UIntN<N>::zero();
+                const size_t t_start = (deg >= a.c.size()) ? (deg - a.c.size() + 1u) : 0u;
+                for (size_t t = t_start; t < k; ++t) {
+                    if (!g.c[t].is_zero()) {
+                        acc = f.add(acc, f.mul(a.c[deg - t], g.c[t]));
+                    }
+                }
+                e_hi[j] = acc;
+            }
+            // g[k + j] = -(E_hi * g_k)[j]
+            for (size_t j = 0; j < m; ++j) {
+                UIntN<N> acc = UIntN<N>::zero();
+                for (size_t t = 0; t <= j; ++t) {
+                    acc = f.add(acc, f.mul(e_hi[j - t], g.c[t]));
+                }
+                g.c[k + j] = f.neg(acc);
+            }
+        } else if (N <= 6u && 2u * k <= (size_t{1} << 24)) {
+            // Half-size 2k-NTT middle-product Newton step (vs 4k NTT in naive Newton):
+            // (a_{k2} * g_k) mod (X^{2k} - 1) has wrap-around only in [0 .. m - 2] (< k),
+            // so indices [k .. k2 - 1] are 100% unaliased!
+            const size_t a_len = std::min(a.c.size(), k2);
+            std::vector<UIntN<N>> e_hi = detail_ntt::poly_mul_ntt_crt_cyclic_slice(
+                f, a.c.data(), a_len, g.c.data(), k, 2u * k, k, m);
+            size_t e_len = m;
+            while (e_len > 0u && e_hi[e_len - 1u].is_zero()) --e_len;
+            if (e_len > 0u) {
+                size_t g_len = std::min(m, k);
+                while (g_len > 0u && g.c[g_len - 1u].is_zero()) --g_len;
+                if (g_len > 0u) {
+                    PolyN<N> delta = poly_mul_raw(f, e_hi.data(), e_len, g.c.data(), g_len);
+                    const size_t copy_m = std::min(m, delta.c.size());
+                    for (size_t j = 0; j < copy_m; ++j) {
+                        g.c[k + j] = f.neg(delta.c[j]);
+                    }
+                }
+            }
+        } else {
+            PolyN<N> gk;
+            gk.c.assign(g.c.begin(), g.c.begin() + static_cast<std::ptrdiff_t>(k));
+            gk.trim();
+            PolyN<N> ak = poly_mod_xn(a, k2);
+            PolyN<N> prod = poly_mul(f, ak, gk);
+            std::vector<UIntN<N>> e_hi(m, UIntN<N>::zero());
+            for (size_t j = 0; j < m && (k + j) < prod.c.size(); ++j) e_hi[j] = prod.c[k + j];
+            PolyN<N> e_poly{std::move(e_hi)};
+            e_poly.trim();
+            PolyN<N> delta = poly_mul(f, e_poly, gk);
+            const size_t copy_m = std::min(m, delta.c.size());
+            for (size_t j = 0; j < copy_m; ++j) g.c[k + j] = f.neg(delta.c[j]);
+        }
         k = k2;
     }
+    g.trim();
     return g;
 }
 
@@ -476,6 +668,120 @@ struct Mat2x2 {
 
 template <size_t N>
 inline Mat2x2<N> mat_mul(const MontCtxN<N>& f, const Mat2x2<N>& A, const Mat2x2<N>& B) {
+    auto mul_len = [](const PolyN<N>& x, const PolyN<N>& y) -> size_t {
+        return (x.c.empty() || y.c.empty()) ? 0u : (x.c.size() + y.c.size() - 1u);
+    };
+    auto min_len = [](const PolyN<N>& x, const PolyN<N>& y) -> size_t {
+        return (x.c.empty() || y.c.empty()) ? 0u : std::min(x.c.size(), y.c.size());
+    };
+    const size_t len00 = std::max(mul_len(A.m00, B.m00), mul_len(A.m01, B.m10));
+    const size_t len01 = std::max(mul_len(A.m00, B.m01), mul_len(A.m01, B.m11));
+    const size_t len10 = std::max(mul_len(A.m10, B.m00), mul_len(A.m11, B.m10));
+    const size_t len11 = std::max(mul_len(A.m10, B.m01), mul_len(A.m11, B.m11));
+    const size_t max_out = std::max(std::max(len00, len01), std::max(len10, len11));
+    const size_t max_min_ab = std::max(
+        std::max(std::max(min_len(A.m00, B.m00), min_len(A.m01, B.m10)),
+                 std::max(min_len(A.m00, B.m01), min_len(A.m01, B.m11))),
+        std::max(std::max(min_len(A.m10, B.m00), min_len(A.m11, B.m10)),
+                 std::max(min_len(A.m10, B.m01), min_len(A.m11, B.m11))));
+
+    if (N <= 6u && max_min_ab >= 128u && max_out >= 256u && max_out <= (size_t{1} << 24)) {
+        // Domain-resident RNS/NTT Mat2x2 multiplication:
+        // <= 8 forward NTTs + pointwise 2x2 matmul + <= 4 inverse NTTs + <= 4 Garner CRTs
+        // (cuts inverse NTTs and Garner CRTs by 2x vs 8 independent poly_mul calls!).
+        size_t ntt_n = 1u;
+        while (ntt_n < max_out) ntt_n <<= 1;
+        const size_t log_n = detail_ntt::log2_pow2_ntt(ntt_n);
+        const size_t mod_bits = detail_ntt::uintn_bitlen(f.mod);
+        const size_t K = detail_ntt::select_ntt_primes(mod_bits, max_min_ab, /*two_prod_sum=*/true);
+
+        const PolyN<N>* ap[4] = {&A.m00, &A.m01, &A.m10, &A.m11};
+        const PolyN<N>* bp[4] = {&B.m00, &B.m01, &B.m10, &B.m11};
+        std::vector<UIntN<N>> a_std[4], b_std[4];
+        for (int idx = 0; idx < 4; ++idx) {
+            a_std[idx].resize(ap[idx]->c.size());
+            for (size_t i = 0; i < ap[idx]->c.size(); ++i) a_std[idx][i] = f.from_mont(ap[idx]->c[i]);
+            b_std[idx].resize(bp[idx]->c.size());
+            for (size_t i = 0; i < bp[idx]->c.size(); ++i) b_std[idx][i] = f.from_mont(bp[idx]->c[i]);
+        }
+
+        const size_t clens[4] = {len00, len01, len10, len11};
+        detail_ntt::NttGlobalCache& cache = detail_ntt::global_ntt_cache();
+        std::vector<std::vector<uint64_t>> res_mod[4];
+        for (int c = 0; c < 4; ++c) res_mod[c].resize(K);
+
+        std::vector<uint64_t> fa[4], fb[4], fc[4];
+        for (int idx = 0; idx < 4; ++idx) {
+            if (!a_std[idx].empty()) fa[idx].resize(ntt_n);
+            if (!b_std[idx].empty()) fb[idx].resize(ntt_n);
+            if (clens[idx] > 0u) fc[idx].resize(ntt_n);
+        }
+
+        for (size_t k = 0; k < K; ++k) {
+            const detail_ntt::NttMont64& mk = cache.mctx[k];
+            const detail_ntt::TwiddleView tv = cache.get_twiddles(k, log_n);
+            const uint64_t pk = mk.p;
+            uint64_t pow64_r2[N];
+            detail_ntt::build_pow64_r2<N>(mk, pow64_r2);
+
+            for (int idx = 0; idx < 4; ++idx) {
+                if (!a_std[idx].empty()) {
+                    std::fill(fa[idx].begin(), fa[idx].end(), 0ULL);
+                    for (size_t i = 0; i < a_std[idx].size(); ++i) {
+                        fa[idx][i] = detail_ntt::uintn_to_mont_p(a_std[idx][i], mk, pow64_r2);
+                    }
+                    detail_ntt::ntt_dif_mont(fa[idx].data(), log_n, mk, tv);
+                }
+                if (!b_std[idx].empty()) {
+                    std::fill(fb[idx].begin(), fb[idx].end(), 0ULL);
+                    for (size_t i = 0; i < b_std[idx].size(); ++i) {
+                        fb[idx][i] = detail_ntt::uintn_to_mont_p(b_std[idx][i], mk, pow64_r2);
+                    }
+                    detail_ntt::ntt_dif_mont(fb[idx].data(), log_n, mk, tv);
+                }
+            }
+
+            auto pw_mac2 = [&](int a0, int b0, int a1, int b1, int c_idx) {
+                if (clens[c_idx] == 0u) return;
+                const bool has0 = !fa[a0].empty() && !fb[b0].empty();
+                const bool has1 = !fa[a1].empty() && !fb[b1].empty();
+                uint64_t* dst = fc[c_idx].data();
+                if (has0 && has1) {
+                    const uint64_t *p0 = fa[a0].data(), *q0 = fb[b0].data();
+                    const uint64_t *p1 = fa[a1].data(), *q1 = fb[b1].data();
+                    for (size_t i = 0; i < ntt_n; ++i) {
+                        const uint64_t t0 = mk.mont_mul(p0[i], q0[i]);
+                        const uint64_t t1 = mk.mont_mul(p1[i], q1[i]);
+                        const uint64_t s = t0 + t1;
+                        dst[i] = (s >= pk) ? (s - pk) : s;
+                    }
+                } else if (has0) {
+                    const uint64_t *p0 = fa[a0].data(), *q0 = fb[b0].data();
+                    for (size_t i = 0; i < ntt_n; ++i) dst[i] = mk.mont_mul(p0[i], q0[i]);
+                } else if (has1) {
+                    const uint64_t *p1 = fa[a1].data(), *q1 = fb[b1].data();
+                    for (size_t i = 0; i < ntt_n; ++i) dst[i] = mk.mont_mul(p1[i], q1[i]);
+                }
+                detail_ntt::ntt_dit_mont(dst, log_n, mk, tv);
+                res_mod[c_idx][k].assign(dst, dst + static_cast<std::ptrdiff_t>(clens[c_idx]));
+            };
+            pw_mac2(0, 0, 1, 2, 0);
+            pw_mac2(0, 1, 1, 3, 1);
+            pw_mac2(2, 0, 3, 2, 2);
+            pw_mac2(2, 1, 3, 3, 3);
+        }
+
+        Mat2x2<N> C;
+        PolyN<N>* cp[4] = {&C.m00, &C.m01, &C.m10, &C.m11};
+        for (int c = 0; c < 4; ++c) {
+            if (clens[c] > 0u) {
+                detail_ntt::garner_crt_reconstruct(f, K, res_mod[c], clens[c], cp[c]->c);
+                cp[c]->trim();
+            }
+        }
+        return C;
+    }
+
     Mat2x2<N> C;
     C.m00 = poly_add(f, poly_mul(f, A.m00, B.m00), poly_mul(f, A.m01, B.m10));
     C.m01 = poly_add(f, poly_mul(f, A.m00, B.m01), poly_mul(f, A.m01, B.m11));
@@ -487,6 +793,118 @@ inline Mat2x2<N> mat_mul(const MontCtxN<N>& f, const Mat2x2<N>& A, const Mat2x2<
 template <size_t N>
 inline void mat_apply(const MontCtxN<N>& f, const Mat2x2<N>& M,
                       PolyN<N>& a, PolyN<N>& b) {
+    auto mul_len = [](const PolyN<N>& x, const PolyN<N>& y) -> size_t {
+        return (x.c.empty() || y.c.empty()) ? 0u : (x.c.size() + y.c.size() - 1u);
+    };
+    auto min_len = [](const PolyN<N>& x, const PolyN<N>& y) -> size_t {
+        return (x.c.empty() || y.c.empty()) ? 0u : std::min(x.c.size(), y.c.size());
+    };
+    const size_t len0 = std::max(mul_len(M.m00, a), mul_len(M.m01, b));
+    const size_t len1 = std::max(mul_len(M.m10, a), mul_len(M.m11, b));
+    const size_t max_out = std::max(len0, len1);
+    const size_t max_min_ab = std::max(
+        std::max(min_len(M.m00, a), min_len(M.m01, b)),
+        std::max(min_len(M.m10, a), min_len(M.m11, b)));
+
+    if (N <= 6u && max_min_ab >= 128u && max_out >= 256u && max_out <= (size_t{1} << 24)) {
+        size_t ntt_n = 1u;
+        while (ntt_n < max_out) ntt_n <<= 1;
+        const size_t log_n = detail_ntt::log2_pow2_ntt(ntt_n);
+        const size_t mod_bits = detail_ntt::uintn_bitlen(f.mod);
+        const size_t K = detail_ntt::select_ntt_primes(mod_bits, max_min_ab, /*two_prod_sum=*/true);
+
+        const PolyN<N>* mp[4] = {&M.m00, &M.m01, &M.m10, &M.m11};
+        std::vector<UIntN<N>> m_std[4], v_std[2];
+        for (int idx = 0; idx < 4; ++idx) {
+            m_std[idx].resize(mp[idx]->c.size());
+            for (size_t i = 0; i < mp[idx]->c.size(); ++i) m_std[idx][i] = f.from_mont(mp[idx]->c[i]);
+        }
+        v_std[0].resize(a.c.size());
+        for (size_t i = 0; i < a.c.size(); ++i) v_std[0][i] = f.from_mont(a.c[i]);
+        v_std[1].resize(b.c.size());
+        for (size_t i = 0; i < b.c.size(); ++i) v_std[1][i] = f.from_mont(b.c[i]);
+
+        const size_t olens[2] = {len0, len1};
+        detail_ntt::NttGlobalCache& cache = detail_ntt::global_ntt_cache();
+        std::vector<std::vector<uint64_t>> res_mod[2];
+        res_mod[0].resize(K);
+        res_mod[1].resize(K);
+
+        std::vector<uint64_t> fm[4], fv[2], fo[2];
+        for (int idx = 0; idx < 4; ++idx) if (!m_std[idx].empty()) fm[idx].resize(ntt_n);
+        for (int idx = 0; idx < 2; ++idx) {
+            if (!v_std[idx].empty()) fv[idx].resize(ntt_n);
+            if (olens[idx] > 0u) fo[idx].resize(ntt_n);
+        }
+
+        for (size_t k = 0; k < K; ++k) {
+            const detail_ntt::NttMont64& mk = cache.mctx[k];
+            const detail_ntt::TwiddleView tv = cache.get_twiddles(k, log_n);
+            const uint64_t pk = mk.p;
+            uint64_t pow64_r2[N];
+            detail_ntt::build_pow64_r2<N>(mk, pow64_r2);
+
+            for (int idx = 0; idx < 4; ++idx) {
+                if (!m_std[idx].empty()) {
+                    std::fill(fm[idx].begin(), fm[idx].end(), 0ULL);
+                    for (size_t i = 0; i < m_std[idx].size(); ++i) {
+                        fm[idx][i] = detail_ntt::uintn_to_mont_p(m_std[idx][i], mk, pow64_r2);
+                    }
+                    detail_ntt::ntt_dif_mont(fm[idx].data(), log_n, mk, tv);
+                }
+            }
+            for (int idx = 0; idx < 2; ++idx) {
+                if (!v_std[idx].empty()) {
+                    std::fill(fv[idx].begin(), fv[idx].end(), 0ULL);
+                    for (size_t i = 0; i < v_std[idx].size(); ++i) {
+                        fv[idx][i] = detail_ntt::uintn_to_mont_p(v_std[idx][i], mk, pow64_r2);
+                    }
+                    detail_ntt::ntt_dif_mont(fv[idx].data(), log_n, mk, tv);
+                }
+            }
+
+            auto pw_row = [&](int m0, int m1, int o_idx) {
+                if (olens[o_idx] == 0u) return;
+                const bool has0 = !fm[m0].empty() && !fv[0].empty();
+                const bool has1 = !fm[m1].empty() && !fv[1].empty();
+                uint64_t* dst = fo[o_idx].data();
+                if (has0 && has1) {
+                    const uint64_t *p0 = fm[m0].data(), *q0 = fv[0].data();
+                    const uint64_t *p1 = fm[m1].data(), *q1 = fv[1].data();
+                    for (size_t i = 0; i < ntt_n; ++i) {
+                        const uint64_t t0 = mk.mont_mul(p0[i], q0[i]);
+                        const uint64_t t1 = mk.mont_mul(p1[i], q1[i]);
+                        const uint64_t s = t0 + t1;
+                        dst[i] = (s >= pk) ? (s - pk) : s;
+                    }
+                } else if (has0) {
+                    const uint64_t *p0 = fm[m0].data(), *q0 = fv[0].data();
+                    for (size_t i = 0; i < ntt_n; ++i) dst[i] = mk.mont_mul(p0[i], q0[i]);
+                } else if (has1) {
+                    const uint64_t *p1 = fm[m1].data(), *q1 = fv[1].data();
+                    for (size_t i = 0; i < ntt_n; ++i) dst[i] = mk.mont_mul(p1[i], q1[i]);
+                }
+                detail_ntt::ntt_dit_mont(dst, log_n, mk, tv);
+                res_mod[o_idx][k].assign(dst, dst + static_cast<std::ptrdiff_t>(olens[o_idx]));
+            };
+            pw_row(0, 1, 0);
+            pw_row(2, 3, 1);
+        }
+
+        PolyN<N> na, nb;
+        if (olens[0] > 0u) {
+            detail_ntt::garner_crt_reconstruct(f, K, res_mod[0], olens[0], na.c);
+            na.trim();
+        }
+        if (olens[1] > 0u) {
+            detail_ntt::garner_crt_reconstruct(f, K, res_mod[1], olens[1], nb.c);
+            nb.trim();
+        }
+        a = std::move(na);
+        b = std::move(nb);
+        return;
+    }
+
     PolyN<N> na = poly_add(f, poly_mul(f, M.m00, a), poly_mul(f, M.m01, b));
     PolyN<N> nb = poly_add(f, poly_mul(f, M.m10, a), poly_mul(f, M.m11, b));
     a = std::move(na);

@@ -176,33 +176,34 @@ struct Char3_163FrobRep {
         CHAR3_REQUIRE(t_pows.size() == static_cast<size_t>(M),
                       "char3-163: map_pairing_element requires need_isomorphism=true");
         const auto& F = GF3_12::instance();
-        auto map_base = [&](const GF3m<Char3_163Cfg>& a) -> Poly12 {
-            std::vector<uint32_t> acc(M, GF3_12::ZERO);
-            for (int i = 0; i < M; ++i) {
-                int tr = a.coeff(i);
-                if (tr == 0) continue;
-                const auto& tp = t_pows[i];
-                if (tr == 1) {
-                    for (size_t j = 0; j < tp.c.size(); ++j)
-                        if (tp.c[j] != GF3_12::ZERO) acc[j] = F.add(acc[j], tp.c[j]);
-                } else {
-                    for (size_t j = 0; j < tp.c.size(); ++j)
-                        if (tp.c[j] != GF3_12::ZERO) acc[j] = F.sub(acc[j], tp.c[j]);
-                }
-            }
-            return Poly12(std::move(acc));
-        };
         uint32_t rho2 = GF3_12::sqr(rho_img);
         uint32_t s_rho = GF3_12::mul(sigma_img, rho_img);
         uint32_t s_rho2 = GF3_12::mul(sigma_img, rho2);
+        const uint32_t weights[6] = {
+            GF3_12::ONE, rho_img, rho2, sigma_img, s_rho, s_rho2
+        };
+        const GF3m<Char3_163Cfg>* comps[6] = {
+            &z.re.c[0], &z.re.c[1], &z.re.c[2],
+            &z.im.c[0], &z.im.c[1], &z.im.c[2]
+        };
 
-        Poly12 res = map_base(z.re.c[0]);
-        res = Poly12::add(res, Poly12::scalar_mul(map_base(z.re.c[1]), rho_img));
-        res = Poly12::add(res, Poly12::scalar_mul(map_base(z.re.c[2]), rho2));
-        res = Poly12::add(res, Poly12::scalar_mul(map_base(z.im.c[0]), sigma_img));
-        res = Poly12::add(res, Poly12::scalar_mul(map_base(z.im.c[1]), s_rho));
-        res = Poly12::add(res, Poly12::scalar_mul(map_base(z.im.c[2]), s_rho2));
-        return res;
+        std::vector<uint32_t> acc(M, GF3_12::ZERO);
+        for (int i = 0; i < M; ++i) {
+            uint32_t wi = GF3_12::ZERO;
+            for (int c = 0; c < 6; ++c) {
+                int tr = comps[c]->coeff(i);
+                if (tr == 1) wi = F.add(wi, weights[c]);
+                else if (tr == 2) wi = F.sub(wi, weights[c]);
+            }
+            if (wi == GF3_12::ZERO) continue;
+            const auto& tp = t_pows[i];
+            for (size_t j = 0; j < tp.c.size(); ++j) {
+                if (tp.c[j] != GF3_12::ZERO) {
+                    acc[j] = F.add(acc[j], GF3_12::mul(tp.c[j], wi));
+                }
+            }
+        }
+        return Poly12(std::move(acc));
     }
 
     Poly12 field_pow(Poly12 base, const U320& exp) const {

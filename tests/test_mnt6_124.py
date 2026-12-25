@@ -266,6 +266,16 @@ def test_c_abi_and_cpu_units():
     rc_fail = lib.mnt6_factor_str(str(big_p * 1000003).encode(), 50, lo, hi, 128)
     assert rc_fail == -2, f"expected -2 when prime exceeds max_bits=50, got {rc_fail}"
 
+    # Verify gmp_ecm_split does not skip primes 2,3,5,7,13 when B1_limit=1500 < 10000
+    assert hasattr(lib, "mnt6_ecm_split_str"), "missing mnt6_ecm_split_str C ABI"
+    p_ecm1 = 1125899911766017  # 2^13 || (p_ecm1 - 1), smooth Suyama order at B1=1500
+    p_ecm2 = 1125899906842679
+    ecm_buf = ctypes.create_string_buffer(256)
+    rc_ecm = lib.mnt6_ecm_split_str(str(p_ecm1 * p_ecm2).encode(), 4, 1500, ecm_buf, 256)
+    assert rc_ecm == 1, f"mnt6_ecm_split_str failed at B1_limit=1500 (rc={rc_ecm})"
+    fac_ecm = int(ecm_buf.value.decode())
+    assert fac_ecm in (p_ecm1, p_ecm2), f"unexpected ECM factor {fac_ecm}"
+
     # Synthetic tiny Mnt6Table binary load & C6 orbit lookup round-trip in isolated subprocess
     # (isolates the C++ g_tbl global singleton from any real table loaded later)
     with tempfile.TemporaryDirectory(prefix="mnt6_syn_tbl_") as td:

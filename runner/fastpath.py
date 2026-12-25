@@ -29,15 +29,33 @@ def _sntp_query(server, timeout=1.5):
     """Single-packet SNTP v3 query (RFC 4330). Returns (offset_s, rtt_s) where
     offset_s = remote_utc - local_time (positive means local clock is behind UTC)."""
     pkt = b"\x1b" + b"\x00" * 47
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(timeout)
-    try:
-        t1 = time.time()
-        sock.sendto(pkt, (server, 123))
-        data, _ = sock.recvfrom(512)
-        t4 = time.time()
-    finally:
-        sock.close()
+    infos = socket.getaddrinfo(server, 123, type=socket.SOCK_DGRAM)
+    dl = time.monotonic() + timeout
+    last_err = None
+    data = None
+    t1 = t4 = 0.0
+    for af, socktype, proto, _canon, sockaddr in infos:
+        rem = dl - time.monotonic()
+        if rem <= 0.0:
+            if last_err is None:
+                last_err = socket.timeout("NTP query deadline exceeded for %s" % server)
+            break
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            sock.settimeout(rem)
+            t1 = time.time()
+            sock.sendto(pkt, sockaddr)
+            data, _ = sock.recvfrom(512)
+            t4 = time.time()
+            break
+        except OSError as e:
+            last_err = e
+        finally:
+            if sock is not None:
+                sock.close()
+    if data is None:
+        raise last_err if last_err is not None else OSError("no UDP address for %s" % server)
     if len(data) < 48:
         raise ValueError("short NTP reply (%d bytes)" % len(data))
     li = (data[0] >> 6) & 3
@@ -99,8 +117,34 @@ def measure_ntp_offset(servers=("time.cloudflare.com", "time.google.com"), timeo
 class _FastHTTPS(http.client.HTTPSConnection):
     """HTTPSConnection with TCP_NODELAY=1 and single-buffer header+body send (1 TLS record,
     1 TCP packet — eliminates Nagle + 40ms Linux delayed ACK on split header/body POSTs)."""
+    def __init__(self, host, timeout=8, context=None, cached_addrs=None):
+        super().__init__(host, timeout=timeout, context=context)
+        self._cached_addrs = cached_addrs
+        self.cached_addrs_failed = False
+
     def connect(self):
-        super().connect()
+        connected = False
+        if self._cached_addrs and not self._tunnel_host:
+            per_addr_to = 3.0 if (self.timeout is socket._GLOBAL_DEFAULT_TIMEOUT or self.timeout > 3.0) else self.timeout
+            for af, socktype, proto, _canon, sockaddr in self._cached_addrs:
+                sock = None
+                try:
+                    sock = socket.socket(af, socktype, proto)
+                    sock.settimeout(per_addr_to)
+                    sock.connect(sockaddr)
+                    if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                        sock.settimeout(self.timeout)
+                    self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+                    connected = True
+                    break
+                except OSError:
+                    if sock is not None:
+                        try: sock.close()
+                        except OSError: pass
+            if not connected:
+                self.cached_addrs_failed = True
+        if not connected:
+            super().connect()
         if self.sock:
             try: self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError: pass
@@ -119,35 +163,66 @@ class Warm:
     """One persistent HTTPS connection; reconnects on a dropped socket."""
     def __init__(self, host, timeout=8):
         self.host, self.timeout, self.c = host, timeout, None
+        self._lock = threading.Lock()
+        self._addrs = None
 
-    def open(self):
+    def _open_locked(self, timeout=None):
         if self.c:
             try: self.c.close()
             except Exception: pass
-        self.c = _FastHTTPS(self.host, timeout=self.timeout, context=CTX)
-        self.c.connect()                     # TCP + TLS happen here, not on first request
+        if self._addrs is None:
+            try:
+                self._addrs = socket.getaddrinfo(self.host, 443, type=socket.SOCK_STREAM)
+            except OSError:
+                self._addrs = None
+        to = self.timeout if timeout is None else timeout
+        self.c = _FastHTTPS(self.host, timeout=to, context=CTX, cached_addrs=self._addrs)
+        try:
+            self.c.connect()                 # TCP + TLS happen here, not on first request
+        finally:
+            if self.c.cached_addrs_failed:
+                self._addrs = None           # invalidate stale DNS cache on next reconnect
         return self
 
-    def call(self, method, path, body=None, headers=None):
+    def open(self):
+        with self._lock:
+            return self._open_locked()
+
+    def call(self, method, path, body=None, headers=None, timeout=None):
         h = {"User-Agent": _UA, "Content-Type": "application/json"}
         if headers: h.update(headers)
-        for attempt in (0, 1):               # one transparent reconnect on a stale socket
-            try:
-                if self.c is None: self.open()
-                self.c.request(method, path, body=body, headers=h)
-                r = self.c.getresponse()
-                return r.status, r.read(), r.headers
-            except (OSError, http.client.HTTPException):
-                try: self.c.close()           # close before dropping it, or the TLS socket/fd leaks
-                except Exception: pass
-                self.c = None
-                if attempt: raise
+        with self._lock:
+            for attempt in (0, 1):               # one transparent reconnect on a stale socket
+                try:
+                    if self.c is None:
+                        self._open_locked(timeout=timeout)
+                    elif timeout is not None:
+                        self.c.timeout = timeout
+                        if self.c.sock:
+                            self.c.sock.settimeout(timeout)
+                    try:
+                        self.c.request(method, path, body=body, headers=h)
+                        r = self.c.getresponse()
+                        return r.status, r.read(), r.headers
+                    finally:
+                        if timeout is not None and self.c is not None:
+                            self.c.timeout = self.timeout
+                            if self.c.sock:
+                                try: self.c.sock.settimeout(self.timeout)
+                                except OSError: pass
+                except (OSError, http.client.HTTPException):
+                    if self.c is not None:
+                        try: self.c.close()           # close before dropping it, or the TLS socket/fd leaks
+                        except Exception: pass
+                        self.c = None
+                    if attempt: raise
 
     def close(self):
-        if self.c:
-            try: self.c.close()
-            except Exception: pass
-            self.c = None
+        with self._lock:
+            if self.c:
+                try: self.c.close()
+                except Exception: pass
+                self.c = None
 
 
 class Beacon:
@@ -223,13 +298,17 @@ class Beacon:
         self.ev.set()
         return True
 
+    def _record_trace(self, entry):
+        with self.lk:
+            self.trace.append(entry)
+
     def _rewarm(self, w, host, warm_path=None):
         """Keep an idle socket hot WITHOUT tearing it down: w.call reconnects only if the server
         dropped it, so a healthy keep-alive is preserved (w.open() would force a cold handshake)."""
         try:
             w.call("GET", warm_path or ("/%s/info" % derive_q.CHAIN)); return True
         except Exception as e:
-            self.trace.append((host, "rewarm", "fail", repr(e)[:50])); return False
+            self._record_trace((host, "rewarm", "fail", repr(e)[:50])); return False
 
     def _run(self, host, role, first, poll_from, period, path_override=None):
         req_path = path_override or self.path
@@ -239,7 +318,7 @@ class Beacon:
             try:
                 w.open(); w.call("GET", warm_path)                       # warm ~T-20s
             except Exception as e:
-                self.trace.append((host, role, "connect-fail", repr(e)[:50]))
+                self._record_trace((host, role, "connect-fail", repr(e)[:50]))
             # re-warm ~2s before the drop (keep-alive ping, no teardown) so early park offsets have headroom
             if self.ev.wait(max(0.0, self.t0 - 2.0 - time.time())): return
             if self.t0 - time.time() > 0.3: self._rewarm(w, host, warm_path)
@@ -250,12 +329,12 @@ class Beacon:
                 try:
                     st, data, hd = w.call("GET", req_path)
                 except Exception as e:
-                    self.trace.append((host, role, round((ts - self.t0) * 1e3), "err", repr(e)[:40]))
+                    self._record_trace((host, role, round((ts - self.t0) * 1e3), "err", repr(e)[:40]))
                     nxt = time.time() + 0.02; continue
                 te = time.time()
                 ok = (st == 200) and self._accept(host, role, data, hd, te)
-                self.trace.append((host, role, round((ts - self.t0) * 1e3), round((te - self.t0) * 1e3),
-                                   st, ok, hd.get("cf-cache-status") if hd else None))
+                self._record_trace((host, role, round((ts - self.t0) * 1e3), round((te - self.t0) * 1e3),
+                                    st, ok, hd.get("cf-cache-status") if hd else None))
                 if ok: return
                 # 404/425 = round not out yet (or a CDN-cached miss): poll again on the same socket
                 nxt = max(te + 0.004, ts + period, self.t0 + poll_from)
@@ -289,12 +368,12 @@ class Beacon:
                 if self.ev.is_set():
                     break
                 ok = self._accept("drand.pubsub", "gossipsub", raw, None, te)
-                self.trace.append(("drand.pubsub", "gossipsub", 0, round((te - self.t0) * 1e3),
-                                   200 if ok else 0, ok, None))
+                self._record_trace(("drand.pubsub", "gossipsub", 0, round((te - self.t0) * 1e3),
+                                    200 if ok else 0, ok, None))
                 if ok:
                     break
         except Exception as e:
-            self.trace.append(("drand.pubsub", "gossipsub", 0, "err", repr(e)[:40]))
+            self._record_trace(("drand.pubsub", "gossipsub", 0, "err", repr(e)[:40]))
         finally:
             if proc is not None:
                 with proc_lk:
@@ -383,14 +462,15 @@ def rehearse(curves, seconds_ahead=25, handle="rehearsal"):
 
     if not b.ev.wait(timeout=max(0, b.t0 + 30 - time.time())):
         print("FAIL: no beacon within 30s of T0")
-        for t in b.trace[-12:]: print("   ", t)
+        with b.lk:
+            tail = list(b.trace[-12:])
+        for t in tail: print("   ", t)
         return
     host, role, got = b.src
     print("beacon: +%.0f ms via %s (%s)" % (got * 1e3, host, role), flush=True)
 
-    t = time.time(); qs = {}
-    for c, p in preps.items():
-        qs[c] = derive_q.derive_q(c, rnd, b.sig, check=False)
+    t = time.time()
+    qs = derive_q.derive_all_curves(rnd, b.sig, curves=list(preps.keys()), check=False)
     print("derive all %d Qs: %.2f ms" % (len(qs), (time.time() - t) * 1e3))
 
     # signatures are d-independent; measure the sign path with a dummy d
@@ -408,7 +488,9 @@ def rehearse(curves, seconds_ahead=25, handle="rehearsal"):
 
     time.sleep(0.5)                              # let late relay threads record their final trace line
     print("\n%d relay threads; beacon trace (host, role, sent+ms, recv+ms, status, round_ok, cf-cache):" % getattr(b, "nthreads", 0))
-    for tr in sorted(b.trace, key=lambda x: x[3] if len(x) > 3 and isinstance(x[3], int) else 0):
+    with b.lk:
+        traces = list(b.trace)
+    for tr in sorted(traces, key=lambda x: x[3] if len(x) > 3 and isinstance(x[3], int) else 0):
         print("   ", tr)
     floor = got * 1e3 + origin_rtt + 1
     print("\nestimated small-curve floor tonight ~ %.0f ms + compute (beacon %.0f + origin RTT %.0f)"

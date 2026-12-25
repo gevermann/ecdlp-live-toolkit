@@ -220,13 +220,15 @@ inline SolveCCResult solve_bn128_cc_zigzag(
     };
 
     // Frozen fingerprint index: hash64 -> list of (tile_idx, j_local)
-    struct Ref { uint32_t tile; uint32_t j; };
+    struct Ref { uint32_t tile; uint64_t j; };
     std::unordered_map<uint64_t, std::vector<Ref>> index;
     std::vector<TileSpec> history;
     double bits_accum = 0.0;
 
     // Zig-Zag Path P_inf: (0,0), (1,0), (1,1), (2,1), (2,2), ...
-    const uint32_t max_tiles = static_cast<uint32_t>(std::min(alphas.size(), betas.size()) * 2u - 1u);
+    const uint32_t max_tiles = (alphas.empty() || betas.empty())
+        ? 0u
+        : static_cast<uint32_t>(std::min(size_t{2} * alphas.size() - 1u, size_t{2} * betas.size()));
     for (uint32_t m = 0; m < max_tiles; ++m) {
         const uint32_t u = (m + 1u) / 2u;
         const uint32_t v = m / 2u;
@@ -255,11 +257,14 @@ inline SolveCCResult solve_bn128_cc_zigzag(
             }
         }
 
-        // 2. Hash & match against all prior tiles (and self) via 64-bit truncated fingerprint.
+        // 2. Hash & match against all prior tiles AND earlier j' < j in the current tile!
         std::vector<uint64_t> hashes(static_cast<size_t>(d_ord));
         for (uint64_t j = 0; j < d_ord; ++j) {
-            const uint64_t h = hash_fp128_64(vals[static_cast<size_t>(j)]);
-            hashes[static_cast<size_t>(j)] = h;
+            hashes[static_cast<size_t>(j)] = hash_fp128_64(vals[static_cast<size_t>(j)]);
+        }
+        history.push_back(ts);
+        for (uint64_t j = 0; j < d_ord; ++j) {
+            const uint64_t h = hashes[static_cast<size_t>(j)];
             auto it = index.find(h);
             if (it != index.end()) {
                 for (const Ref& ref : it->second) {
@@ -282,16 +287,11 @@ inline SolveCCResult solve_bn128_cc_zigzag(
                     ++res.false_positives;
                 }
             }
+            index[h].push_back(Ref{m, j});
         }
         if (use_gcs_stats) {
             bits_accum += measure_gcs_tile_bits(hashes, 32u, 10u);
             res.avg_bits_per_entry = bits_accum / static_cast<double>(res.tiles_evaluated);
-        }
-
-        // Insert into frozen index
-        history.push_back(ts);
-        for (uint64_t j = 0; j < d_ord; ++j) {
-            index[hashes[static_cast<size_t>(j)]].push_back(Ref{m, static_cast<uint32_t>(j)});
         }
     }
     return res;
