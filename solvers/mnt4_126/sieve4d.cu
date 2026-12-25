@@ -158,11 +158,13 @@ __global__ void sieve4d_kernel(
     u32 n_mine = 0u;
     for (u32 k = tid; k < P.n_pg && n_mine < 16u; k += 256u) {
         ProjIdeal sp = pg[k];
-        i64 r = (i64)sp.s1 * i1_start + (i64)sp.s2 * i2 + (i64)sp.s3 * i3 + P.H0;
+        if (sp.ell == 0u) continue;
+        u32 s1 = (sp.s1 >= sp.ell) ? (sp.s1 % sp.ell) : sp.s1;
+        i64 r = (i64)s1 * i1_start + (i64)sp.s2 * i2 + (i64)sp.s3 * i3 + P.H0;
         i64 rem = r % (i64)sp.ell;
         if (rem < 0) rem += (i64)sp.ell;
         ell_g[n_mine] = (u16)sp.ell;
-        s1_g[n_mine]  = (u16)sp.s1;
+        s1_g[n_mine]  = (u16)s1;
         idx_g[n_mine] = (u16)rem;
         lg_g[n_mine]  = (u8)sp.lg;
         n_mine++;
@@ -174,11 +176,13 @@ __global__ void sieve4d_kernel(
     u32 eff_pf = (P.thresh_f > 0u) ? min(P.n_pf, 4096u) : 0u;
     for (u32 k = tid; k < eff_pf && n_mine_f < 16u; k += 256u) {
         ProjIdeal sp = pf[k];
-        i64 r = (i64)sp.s1 * i1_start + (i64)sp.s2 * i2 + (i64)sp.s3 * i3 + P.H0;
+        if (sp.ell == 0u) continue;
+        u32 s1 = (sp.s1 >= sp.ell) ? (sp.s1 % sp.ell) : sp.s1;
+        i64 r = (i64)s1 * i1_start + (i64)sp.s2 * i2 + (i64)sp.s3 * i3 + P.H0;
         i64 rem = r % (i64)sp.ell;
         if (rem < 0) rem += (i64)sp.ell;
         ell_f[n_mine_f] = (u16)sp.ell;
-        s1_f[n_mine_f]  = (u16)sp.s1;
+        s1_f[n_mine_f]  = (u16)s1;
         idx_f[n_mine_f] = (u16)rem;
         lg_f[n_mine_f]  = (u8)sp.lg;
         n_mine_f++;
@@ -349,14 +353,19 @@ extern "C" int mnt4_cuda_sieve_4d(
     int max_out, i64 *out_coords
 ) {
     init_cuda_s4d();
-    if (!g_cuda_ok || 2 * H0 > 1024 || n_pg <= 0 || n_pg > 4096) return -1;
+    if (!g_cuda_ok || !B_flat || !pg || H0 <= 0 || H1 <= 0 || H2 < 0 || H3 < 0 ||
+        max_out < 0 || n_pf < 0 || 2 * H0 > 1024 || n_pg <= 0 || n_pg > 4096 ||
+        (thresh_f > 0 && n_pf > 0 && !pf) || (max_out > 0 && !out_coords)) {
+        return -1;
+    }
+    if (max_out == 0 || H3 == 0) return 0;
     for (int i = 0; i < n_pg; i++) {
-        if (pg[i].ell > 65535u) return -1;
+        if (pg[i].ell == 0u || pg[i].ell > 65535u) return -1;
     }
     if (thresh_f > 0) {
         int lim_f = std::min(n_pf, 4096);
         for (int i = 0; i < lim_f; i++) {
-            if (pf[i].ell > 65535u) return -1;
+            if (pf[i].ell == 0u || pf[i].ell > 65535u) return -1;
         }
     }
 
@@ -414,7 +423,7 @@ extern "C" int mnt4_cuda_sieve_4d(
     P.thresh_g = (u32)std::max(0, thresh_g);
     P.thresh_f = (u32)std::max(0, thresh_f);
     P.max_out = RAW_CAP;
-    P.n_planes = (u32)(H2 + (H3 - 1) * 2 * H2);
+    P.n_planes = (u32)((u64)H2 + (u64)(H3 - 1) * 2ULL * (u64)H2);
     if (P.n_planes == 0u) return 0;
 
     sieve4d_kernel<<<P.n_planes, 256, 0, slot->stream>>>(slot->d_pg, slot->d_pf, P, slot->d_out, slot->d_cnt);
@@ -453,7 +462,7 @@ extern "C" int mnt4_cuda_sieve_4d(
         return a.score > b.score;
     };
     // 4x headroom covers C4 4-way conjugates so post-dedup unique yield stays >= max_out.
-    u32 keep_n = std::min<u32>(raw_n, (u32)max_out * 4u);
+    u32 keep_n = (u32)std::min<u64>((u64)raw_n, (u64)max_out * 4ULL);
     if (keep_n < raw_n) {
         std::nth_element(local_out.begin(), local_out.begin() + keep_n, local_out.end(), cmp_score);
     }

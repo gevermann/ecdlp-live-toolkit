@@ -724,6 +724,7 @@ int main(int argc, char**argv){
   }
 
   if(!strcmp(mode,"build")){
+    if(argc<4){ fprintf(stderr,"usage: pre96 build <out.raw> <sess.state> [log2_target] [dev]\n"); return 1; }
     const char*raw=argv[2], *sessf=argv[3]; int lt=argc>4?atoi(argv[4]):31; int dev=argc>5?atoi(argv[5]):0; u64 target=1ULL<<lt;   // default 31; 2^32 overflows the u32 bucket-offset format
     FILE*rf=fopen(raw,"ab"); if(!rf){ perror(raw); return 1; } fseek(rf,0,SEEK_END); long fb=ftell(rf);
     if(fb%16){ fprintf(stderr,"raw file %s is %ld bytes, not a multiple of 16 -- a crash/ENOSPC left a partial record; truncate it before appending\n",raw,fb); fclose(rf); return 1; }   // 
@@ -770,12 +771,14 @@ int main(int argc, char**argv){
   }
 
   if(!strcmp(mode,"mkq")){
+    if(argc<3){ fprintf(stderr,"usage: pre96 mkq <table.bin>\n"); return 1; }
     if(!load_table(argv[2])){ fprintf(stderr,"bad table\n"); return 1; }
     u64 e=tent[tn/2]; u128 s=table_scalar((uint32_t)e), d=subn(s,BETA); pt Qp=mul(d,G);
     phex(stdout,Qp.x); printf(" "); phex(stdout,Qp.y); printf(" "); phex(stdout,d); printf("\n"); return 0;
   }
 
   if(!strcmp(mode,"serve")){
+    if(argc<3){ fprintf(stderr,"usage: pre96 serve <table.bin> [--devs D,...] [--T T] [--W W]\n"); return 1; }
     std::vector<int> devs;
     uint32_t T=43520, W=24;
     for(int i=3;i<argc;i++){

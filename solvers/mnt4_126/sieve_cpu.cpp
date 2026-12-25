@@ -819,6 +819,11 @@ static std::vector<ProjIdeal> project_ideals(const std::vector<IdealSieve> &src,
 // Writes top-scoring survivors (c0, c1, d0, d1) into out_coords (4 * max_out int64s) and returns count.
 extern "C" int mnt4_sieve_4d(const i64 *B_flat, int H0, int H1, int H2, int H3,
                              int thresh_g, int thresh_f, int max_out, int nthreads, i64 *out_coords) {
+    if (!B_flat || H0 <= 0 || H1 <= 0 || H2 < 0 || H3 < 0 || max_out < 0 ||
+        (max_out > 0 && !out_coords)) {
+        return -1;
+    }
+    if (max_out == 0 || H3 == 0) return 0;
     if (g_small_g.empty()) mnt4_sieve_init(32768);
     i64 B[4][4];
     for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) B[i][j] = B_flat[i * 4 + j];

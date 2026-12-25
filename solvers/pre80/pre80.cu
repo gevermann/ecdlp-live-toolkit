@@ -1243,9 +1243,16 @@ int main(int argc, char **argv) {
   if (!strcmp(argv[1], "build")) {
     if (argc < 5) { fprintf(stderr, "usage: pre80_cuda build <out.raw> <start_sess> <num_sess> [dev]\n"); return 1; }
     const char *raw_path = argv[2];
-    u32 start_s = (u32)atoi(argv[3]), num_s = (u32)atoi(argv[4]);
+    char *end1 = nullptr, *end2 = nullptr;
+    long start_l = strtol(argv[3], &end1, 10);
+    long num_l   = strtol(argv[4], &end2, 10);
+    if (!argv[3][0] || *end1 != '\0' || !argv[4][0] || *end2 != '\0' ||
+        start_l < 0 || num_l < 0 || start_l > 16 || num_l > 16 - start_l) {
+      fprintf(stderr, "invalid session range (must satisfy 0 <= start, num; start + num <= 16)\n");
+      return 1;
+    }
+    u32 start_s = (u32)start_l, num_s = (u32)num_l;
     int dev = argc > 5 ? atoi(argv[5]) : 0;
-    if (start_s + num_s > 16u) { fprintf(stderr, "session range exceeds 16\n"); return 1; }
     CK(cudaSetDevice(dev));
     // NW = 262,144 = exact 18-bit w space.  Walks depend only on (session, w, j), so any T x W = 2^18 builds the same
     // table.  Default W=4 (T=65536): 27.9 vs 17.8 Gsteps/s for W=8 (T=32768, 256 blocks, spills) on an RTX 5090.
@@ -1466,6 +1473,7 @@ int main(int argc, char **argv) {
   }
 
   if (!strcmp(argv[1], "mkq")) {
+    if (argc < 3) { fprintf(stderr, "usage: pre80_cuda mkq <table.bin>\n"); return 1; }
     if (!load_table(argv[2])) { fprintf(stderr, "bad table\n"); return 1; }
     u64 e = h_tent[h_tn / 2]; u128 s = table_scalar((u32)e), d = subn(s, BETA); pt Qp = mul(d, G);
     printf("%llx%016llx %llx%016llx ", (unsigned long long)(u64)(Qp.x >> 64), (unsigned long long)(u64)Qp.x,
@@ -1475,6 +1483,7 @@ int main(int argc, char **argv) {
 
   if (!strcmp(argv[1], "serve") || !strcmp(argv[1], "selftest")) {
     bool is_test = !strcmp(argv[1], "selftest");
+    if (argc < 3) { fprintf(stderr, "usage: pre80_cuda %s <table.bin> [--devs D,...] [--T T] [--W W]\n", argv[1]); return 1; }
     const char *tbl = argv[2];
     // Parse the per-solve tunables now so a bad value fails here, not after loading ~25 GB.
     (void)env_u32("PRE80_ITERS", 256u, 1u, 1u << 24);
