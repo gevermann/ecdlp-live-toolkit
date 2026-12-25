@@ -1340,7 +1340,54 @@ static int run_selftest(const char* k_str) {
 
 static void print_usage(const char* argv0) {
     std::printf("Usage: %s [--d14|--base] [--selftest] [--bg N] [--lo-p N] [--big-hi N] "
-                "[--med-hi N] [--big-tpb N] [--half] [--lll-d64] [--dump-cands PATH]\n", argv0);
+                "[--med-hi N] [--big-tpb N] [--half] [--lll-d64] "
+                "[--dump-cands PATH] [--q-ell Q] [--x5-lo X] [--emit-lg L] [--emit-tg T] [--max-cands M]\n", argv0);
+}
+
+static bool find_split_special_q(const char* k_str, u64 q_min, u64& q_out, u64& wq_out, u64& rq_out) {
+    if (q_min >= (1ULL << 32)) return false;
+    mpz_t Km;
+    mpz_init_set_str(Km, k_str, 10);
+    if (q_min < 29u) q_min = 29u;
+    if ((q_min & 1ULL) == 0ULL) ++q_min;
+    const u64 q_end = std::min<u64>((1ULL << 32) - 1ULL, q_min + 200000ULL);
+    for (u64 cand = q_min; cand < q_end; cand += 2ULL) {
+        if (cand % 7ULL != 1ULL && cand % 7ULL != 6ULL) continue;
+        bool prime = true;
+        for (u64 d = 3ULL; d * d <= cand; d += 2ULL) {
+            if (cand % d == 0ULL) { prime = false; break; }
+        }
+        if (!prime) continue;
+        const u64 kp = mpz_fdiv_ui(Km, cand);
+        if (!kp || !sqrt_mod_p(kp, cand, rq_out)) continue;
+        u32 ws[3];
+        if (roots_k3(static_cast<u32>(cand), ws) != 3) continue;
+        q_out = cand;
+        wq_out = ws[0];
+        mpz_clear(Km);
+        return true;
+    }
+    mpz_clear(Km);
+    return false;
+}
+
+static bool parse_u64_arg(const char* s, u64& out) {
+    if (!s || !*s) return false;
+    for (const char* p = s; *p; ++p) if (*p < '0' || *p > '9') return false;
+    char* end = nullptr;
+    unsigned long long v = std::strtoull(s, &end, 10);
+    if (!end || *end != '\0') return false;
+    out = static_cast<u64>(v);
+    return true;
+}
+
+static u64 ab_gcd6_i64(const i64 ab[6]) {
+    u64 g = 0u;
+    for (int i = 0; i < 6; ++i) {
+        u64 v = (ab[i] < 0) ? (0ULL - static_cast<u64>(ab[i])) : static_cast<u64>(ab[i]);
+        while (v != 0u) { u64 t = g % v; g = v; v = t; }
+    }
+    return g;
 }
 
 int main(int argc, char** argv) {
@@ -1349,6 +1396,11 @@ int main(int argc, char** argv) {
     bool half_mode = false;
     bool lll_d64 = false;
     std::string dump_cands_path;
+    u64 req_q_ell = 0ULL;
+    u32 x5_slice_lo = 0u;
+    u32 emit_lg = 18u;
+    u32 emit_tg = 36u;
+    u32 max_cands = 4096u;
     u32 Bg = 268435456u;
     u32 lo_p = 65536u;
     u32 big_hi = 524288u;
@@ -1356,29 +1408,37 @@ int main(int argc, char** argv) {
     int big_tpb = 128;
 
     for (int i = 1; i < argc; ++i) {
+        u64 tmp_u = 0ULL;
         if (std::strcmp(argv[i], "--d14") == 0) use_d14 = true;
         else if (std::strcmp(argv[i], "--base") == 0) use_d14 = false;
         else if (std::strcmp(argv[i], "--selftest") == 0) selftest = true;
         else if (std::strcmp(argv[i], "--half") == 0) half_mode = true;
         else if (std::strcmp(argv[i], "--lll-d64") == 0) lll_d64 = true;
         else if (std::strcmp(argv[i], "--dump-cands") == 0 && i + 1 < argc) dump_cands_path = argv[++i];
-        else if (std::strcmp(argv[i], "--bg") == 0 && i + 1 < argc) Bg = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
-        else if (std::strcmp(argv[i], "--lo-p") == 0 && i + 1 < argc) lo_p = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
-        else if (std::strcmp(argv[i], "--big-hi") == 0 && i + 1 < argc) big_hi = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
-        else if (std::strcmp(argv[i], "--med-hi") == 0 && i + 1 < argc) med_hi = static_cast<u32>(std::strtoul(argv[++i], nullptr, 10));
-        else if (std::strcmp(argv[i], "--big-tpb") == 0 && i + 1 < argc) big_tpb = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--q-ell") == 0 && i + 1 < argc && parse_u64_arg(argv[i + 1], tmp_u)) { req_q_ell = tmp_u; ++i; }
+        else if (std::strcmp(argv[i], "--x5-lo") == 0 && i + 1 < argc && parse_u64_arg(argv[i + 1], tmp_u) && tmp_u < 32u) { x5_slice_lo = static_cast<u32>(tmp_u); ++i; }
+        else if (std::strcmp(argv[i], "--emit-lg") == 0 && i + 1 < argc && parse_u64_arg(argv[i + 1], tmp_u) && tmp_u <= 64u) { emit_lg = static_cast<u32>(tmp_u); ++i; }
+        else if (std::strcmp(argv[i], "--emit-tg") == 0 && i + 1 < argc && parse_u64_arg(argv[i + 1], tmp_u) && tmp_u <= 255u) { emit_tg = static_cast<u32>(tmp_u); ++i; }
+        else if (std::strcmp(argv[i], "--max-cands") == 0 && i + 1 < argc && parse_u64_arg(argv[i + 1], tmp_u) && tmp_u <= 16777216u) { max_cands = static_cast<u32>(tmp_u); ++i; }
+        else if (std::strcmp(argv[i], "--bg") == 0 && i + 1 < argc && parse_u64_arg(argv[i + 1], tmp_u) && tmp_u < (1ULL << 30)) { Bg = static_cast<u32>(tmp_u); ++i; }
+        else if (std::strcmp(argv[i], "--lo-p") == 0 && i + 1 < argc && parse_u64_arg(argv[i + 1], tmp_u) && tmp_u < (1ULL << 30)) { lo_p = static_cast<u32>(tmp_u); ++i; }
+        else if (std::strcmp(argv[i], "--big-hi") == 0 && i + 1 < argc && parse_u64_arg(argv[i + 1], tmp_u) && tmp_u < (1ULL << 30)) { big_hi = static_cast<u32>(tmp_u); ++i; }
+        else if (std::strcmp(argv[i], "--med-hi") == 0 && i + 1 < argc && parse_u64_arg(argv[i + 1], tmp_u) && tmp_u < (1ULL << 30)) { med_hi = static_cast<u32>(tmp_u); ++i; }
+        else if (std::strcmp(argv[i], "--big-tpb") == 0 && i + 1 < argc && parse_u64_arg(argv[i + 1], tmp_u) && tmp_u <= 1024u) { big_tpb = static_cast<int>(tmp_u); ++i; }
         else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
             return 0;
         } else {
-            std::fprintf(stderr, "Unknown option: %s\n", argv[i]);
+            std::fprintf(stderr, "Unknown/invalid option: %s\n", argv[i]);
             print_usage(argv[0]);
             return 1;
         }
     }
 
-    if (Bg < 100u || Bg >= (1u << 30) || lo_p >= Bg || big_tpb <= 0 || big_tpb > 1024) {
-        std::fprintf(stderr, "ERROR: require 100<=bg<2^30, lo-p<bg, 1<=big-tpb<=1024\n");
+    if (Bg < 100u || Bg >= (1u << 30) || lo_p >= Bg || big_tpb <= 0 || big_tpb > 1024 ||
+        x5_slice_lo >= 32u || emit_lg == 0u || emit_lg > 64u || emit_tg == 0u || emit_tg > 255u ||
+        max_cands == 0u || max_cands > 16777216u || req_q_ell >= (1ULL << 32)) {
+        std::fprintf(stderr, "ERROR: invalid CLI parameters\n");
         return 1;
     }
 
@@ -1417,14 +1477,41 @@ int main(int argc, char** argv) {
     };
     rr(big); rr(med); rr(lg);
 
-    const i64 V[36] = {
-        38, -11, 17, 29, -13, 19,
-       -14,  31, -9, 11,  37,-15,
-        21,  15, 33,-17,  12, 27,
-       -19,  23,-12, 35,  14,-21,
-        13, -27, 22, 16, -29, 18,
-        25,   8,-31,-13,  21, 33
-    };
+    i64 V[36];
+    u64 q_ell = 0ULL, wq = 0ULL, rq = 0ULL;
+    if (!dump_cands_path.empty()) {
+        const u64 q_start = req_q_ell ? req_q_ell : ((1ULL << 20) + 1ULL);
+        if (!find_split_special_q(k_str, q_start, q_ell, wq, rq)) {
+            std::fprintf(stderr, "ERROR: no split special-Q prime found near %llu\n",
+                         static_cast<unsigned long long>(q_start));
+            return 1;
+        }
+        if (req_q_ell && q_ell != req_q_ell) {
+            std::fprintf(stderr, "ERROR: requested --q-ell %llu is not a valid split K_{3,7}+sqrt(K) prime\n",
+                         static_cast<unsigned long long>(req_q_ell));
+            return 1;
+        }
+        if (!build_sq_V_minkowski(q_ell, wq, rq, V)) {
+            std::fprintf(stderr, "ERROR: build_sq_V_minkowski failed for q=%llu\n",
+                         static_cast<unsigned long long>(q_ell));
+            return 1;
+        }
+        std::printf("  [SQ] live Minkowski basis: q_ell=%llu wq=%llu rq=%llu x5=[%u,%u)\n",
+                    static_cast<unsigned long long>(q_ell),
+                    static_cast<unsigned long long>(wq),
+                    static_cast<unsigned long long>(rq),
+                    x5_slice_lo, x5_slice_lo + 1u);
+    } else {
+        const i64 V_bench[36] = {
+            38, -11, 17, 29, -13, 19,
+           -14,  31, -9, 11,  37,-15,
+            21,  15, 33,-17,  12, 27,
+           -19,  23,-12, 35,  14,-21,
+            13, -27, 22, 16, -29, 18,
+            25,   8,-31,-13,  21, 33
+        };
+        std::memcpy(V, V_bench, sizeof(V));
+    }
     const u32 nb_i = static_cast<u32>(big.size());
     const u32 nm = static_cast<u32>(med.size());
     const u32 nl = static_cast<u32>(lg.size());
@@ -1451,8 +1538,10 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&dov, sizeof(u32)));
     CUDA_CHECK(cudaMalloc(&dsk, sizeof(u32)));
     CUDA_CHECK(cudaMalloc(&dsc, sizeof(u32)));
-    CUDA_CHECK(cudaMalloc(&dbkt, static_cast<size_t>(nb) * cap * sizeof(u32)));
-    CUDA_CHECK(cudaMalloc(&dbc, static_cast<size_t>(nb) * sizeof(u32)));
+    if (dump_cands_path.empty()) {
+        CUDA_CHECK(cudaMalloc(&dbkt, static_cast<size_t>(nb) * cap * sizeof(u32)));
+        CUDA_CHECK(cudaMalloc(&dbc, static_cast<size_t>(nb) * sizeof(u32)));
+    }
     CUDA_CHECK(cudaMemset(df, 0, sizeof(u32)));
     if (nb_i) CUDA_CHECK(cudaMemcpy(drb, big.data(), nb_i * sizeof(RawIdeal), cudaMemcpyHostToDevice));
     if (nm) CUDA_CHECK(cudaMemcpy(drm, med.data(), nm * sizeof(RawIdeal), cudaMemcpyHostToDevice));
@@ -1586,22 +1675,80 @@ int main(int argc, char** argv) {
                     static_cast<double>(hits) / 1e9, ov);
     };
 
-    run_pass("NO_WRITE", 0);
-    run_pass(half_mode ? "U32_HALF_16K" : "U32_32768", 1);
+    if (dump_cands_path.empty()) {
+        run_pass("NO_WRITE", 0);
+        run_pass(half_mode ? "U32_HALF_16K" : "U32_32768", 1);
+    }
 
     if (!dump_cands_path.empty()) {
-        // MODE==1 (U32_32768) dbkt stores packed scatter entries (lg<<24)|(full&0xfffff),
-        // NOT 35-bit threshold-passing indices, and this benchmark harness uses a hardcoded
-        // test basis V rather than a live special-Q (q_ell, wq, rq). Refuse to emit garbage.
-        std::fprintf(stderr,
-                     "ERROR: --dump-cands (%s) is not yet wired to the u16 bucket pass + "
-                     "k_apply_u16_64k_smem_emit with a live special-Q lattice (q_ell, wq, rq).\n",
-                     dump_cands_path.c_str());
+        // Skip allocating unused u32 benchmark buffers (12.88 GiB) and benchmark passes under --dump-cands.
+        // Live MODE==2 (u16) smoke/candidate-proof emitter on single x5 slice [x5_slice_lo, x5_slice_lo + 1):
+        // note that k_apply_u16_64k_smem_emit uses flat emit_lg hit-count thresholding (no small/gauss tiers).
+        double sum_inv_p = 0.0;
+        for (const auto& r : big) sum_inv_p += 1.0 / static_cast<double>(r.ell);
+        for (const auto& r : med) sum_inv_p += 1.0 / static_cast<double>(r.ell);
+        for (const auto& r : lg) sum_inv_p += 1.0 / static_cast<double>(r.ell);
+        const u32 nb_u16 = 16384u; // 2^30 / 2^16 buckets per x5 plane
+        const u32 est_hits = static_cast<u32>(std::ceil(65536.0 * sum_inv_p * 1.45));
+        const u32 cap_u16 = std::max<u32>(32768u, ((est_hits + 4095u) / 4096u) * 4096u);
+        u16* dbkt16 = nullptr;
+        u32 *dbc16 = nullptr, *d_out_cnt = nullptr;
+        u64* d_out_idx = nullptr;
+        CUDA_CHECK(cudaMalloc(&dbkt16, static_cast<size_t>(nb_u16) * cap_u16 * sizeof(u16)));
+        CUDA_CHECK(cudaMalloc(&dbc16, static_cast<size_t>(nb_u16) * sizeof(u32)));
+        CUDA_CHECK(cudaMalloc(&d_out_idx, static_cast<size_t>(max_cands) * sizeof(u64)));
+        CUDA_CHECK(cudaMalloc(&d_out_cnt, sizeof(u32)));
+        CUDA_CHECK(cudaMemset(dbc16, 0, static_cast<size_t>(nb_u16) * sizeof(u32)));
+        CUDA_CHECK(cudaMemset(dov, 0, sizeof(u32)));
+        CUDA_CHECK(cudaMemset(d_out_cnt, 0, sizeof(u32)));
+        const u32 xlo = x5_slice_lo, xhi = x5_slice_lo + 1u;
+        if (nb_i) { k_big_cta<2><<<nb_i, big_tpb>>>(dbb, nb_i, cap_u16, xlo, xhi, dbkt16, dbc16, dov, dsk); CUDA_CHECK(cudaGetLastError()); }
+        if (nm) { k_med_flat<2><<<(nm + 7u) / 8u, 256u>>>(dbm, nm, cap_u16, xlo, xhi, dbkt16, dbc16, dov, dsk); CUDA_CHECK(cudaGetLastError()); }
+        if (nl) { k_lg<2><<<(nl + 255u) / 256u, 256u>>>(dbl, nl, cap_u16, xlo, xhi, dbkt16, dbc16, dov, dsk); CUDA_CHECK(cudaGetLastError()); }
+        k_apply_u16_64k_smem_emit<<<nb_u16, 256u, 65536u>>>(
+            dbkt16, dbc16, cap_u16, nb_u16, xlo, emit_lg, emit_tg, d_out_idx, d_out_cnt, max_cands);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        u32 ov16 = 0u, n_emit_tot = 0u;
+        CUDA_CHECK(cudaMemcpy(&ov16, dov, sizeof(u32), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(&n_emit_tot, d_out_cnt, sizeof(u32), cudaMemcpyDeviceToHost));
+        const u32 n_copy = std::min(n_emit_tot, max_cands);
+        std::vector<u64> h_idx(n_copy);
+        if (n_copy) CUDA_CHECK(cudaMemcpy(h_idx.data(), d_out_idx, static_cast<size_t>(n_copy) * sizeof(u64), cudaMemcpyDeviceToHost));
+        cudaFree(dbkt16); cudaFree(dbc16); cudaFree(d_out_idx); cudaFree(d_out_cnt);
         cudaEventDestroy(e0); cudaEventDestroy(e1);
         cudaFree(dbb); cudaFree(dbm); cudaFree(dbl);
         cudaFree(dV); cudaFree(df); cudaFree(dov); cudaFree(dsk); cudaFree(dsc);
-        cudaFree(dbkt); cudaFree(dbc);
-        return 2;
+        if (dbkt) cudaFree(dbkt);
+        if (dbc) cudaFree(dbc);
+        if (ov16) {
+            std::fprintf(stderr, "ERROR: u16 emit overflowed (ov=%u, cap_u16=%u, sum_inv_p=%.4f); refusing to write truncated %s\n",
+                         ov16, cap_u16, sum_inv_p, dump_cands_path.c_str());
+            return 1;
+        }
+        try {
+            mnt6_ipc::CandHeader hdr{};
+            hdr.poly_id = use_d14 ? mnt6_ipc::MNT6_POLY_MP2D14 : mnt6_ipc::MNT6_POLY_PHI8;
+            hdr.q_ell = q_ell;
+            hdr.wq = wq;
+            hdr.rq = rq;
+            for (int i = 0; i < 36; ++i) hdr.V[i] = V[i];
+            std::vector<mnt6_ipc::CandRec> out_recs;
+            out_recs.reserve(n_copy);
+            for (u64 flat : h_idx) {
+                mnt6_ipc::CandRec cr{};
+                mnt6_ipc::decode_h32_ab(flat, V, cr.ab);
+                if (ab_gcd6_i64(cr.ab) != 1ULL) continue;
+                out_recs.push_back(cr);
+            }
+            mnt6_ipc::write_cand_file(dump_cands_path, hdr, out_recs);
+            std::printf("  [IPC] u16 emit (cap=%u sum_inv_p=%.3f lg=%u tg=%u ov=0 raw_hits=%u) -> %zu primitive MNT6C159 cands in %s\n",
+                        cap_u16, sum_inv_p, emit_lg, emit_tg, n_emit_tot, out_recs.size(), dump_cands_path.c_str());
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "ERROR: IPC write failed: %s\n", ex.what());
+            return 1;
+        }
+        return 0;
     }
 
     cudaEventDestroy(e0); cudaEventDestroy(e1);
