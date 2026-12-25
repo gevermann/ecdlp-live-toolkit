@@ -526,7 +526,7 @@ def ensure_binaries(
 
     out_cpu: Optional[Path] = None
     if build_cpu:
-        cpu_srcs = [src_dir / "las_cpu.cpp", src_dir / "las_common.h"]
+        cpu_srcs = [src_dir / "las_cpu.cpp", src_dir / "las_common.h", src_dir / "cofac_u192.hpp"]
         if needs_rebuild(cpu_bin, cpu_srcs):
             cmd = [
                 "g++", "-O3", "-march=native", "-std=c++20", "-pthread",
@@ -1189,7 +1189,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 files_to_push: List[Tuple[Path, str]] = [
                     (path, st.repo_path) for path, st in batch
                 ]
-                files_to_push.append((status_tmp, f"raw_canonical_i{args.log_i}/status/{worker_id}.json"))
+                files_to_push.append((status_tmp, f"{hf_subdir}/status/{worker_id}.json"))
 
                 q_lo = min(st.q0 for _, st in batch)
                 q_hi = max(st.q1 for _, st in batch)

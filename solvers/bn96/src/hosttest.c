@@ -733,6 +733,7 @@ int main(int argc, char **argv) {
   if (!c109 || !c36 || !c52 || !cg) { fprintf(stderr, "hosttest: params failed to load/validate\n"); return 2; }
 #ifdef W109_R96
   CHECK((c109->p >> 95) == 1 && c109->glv6, "bn96 p is 96 bits and 6-fold GLV is detected");
+  CHECK(w109_step_digest(c109) == 0x1929d69ab0c3a1e2ULL, "W109_R96 bn96 step_digest preserved");
 #else
   CHECK((c109->p >> 108) == 1, "eccp109 p is 109 bits");
 #endif

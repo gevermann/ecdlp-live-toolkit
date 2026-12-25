@@ -38,7 +38,9 @@ CPU_THREADS = os.cpu_count() or 8
 # ECDLP_PAUSE_PRE80=1: SIGSTOP every process named pre80 (e.g. a table build) during the run.
 PAUSE_PRE80 = os.environ.get('ECDLP_PAUSE_PRE80') == '1'
 
-# The curves whose solve is long enough to still be running when the tiny ones have finished.
+# Latency-ordered Q derivation priority at T0: tiny curves first so they never contend on the GIL
+# with 128-bit Tonelli-Shanks / STNFS curves.
+DERIVE_ORDER = ('ecdlp-36', 'ss-36', 'ecdlp-52', 'ss-52', 'ss-68', 'ecdlp-64', 'ecdlp-80', 'mnt4-126', 'mnt6-124')
 # ss-68 joined ecdlp-64 here: both are ~100 ms, so when both run they must share the machine.
 HEAVY = ('ecdlp-64', 'ss-68')
 # Set from --curves in main(); small_threads needs to know which curves actually contend.
@@ -152,7 +154,7 @@ class PreServer:
         if bits == '80':   # GPU table solver, table via PRE80_TABLE override or tables/pre80.bin
             table = Path(os.environ['PRE80_TABLE']) if os.environ.get('PRE80_TABLE') else (SSD_TABLES / 'pre80.bin')
             args = os.environ['PRE80_ARGS'].split() if os.environ.get('PRE80_ARGS') else []
-            env, self.base = {'PRE80_METAL': str(BASE.parent / 'solvers' / 'pre80' / 'pre80.metal')}, 16
+            env, self.base = {'PRE80_METAL': os.environ.get('PRE80_METAL', str(BASE.parent / 'solvers' / 'pre80' / 'pre80.metal'))}, 16
         else:
             table = SSD_TABLES / f'{name}.bin'
             override = os.environ.get(f'{name.upper()}_ARGS')  # PRE64_ARGS, PRE_SS68_ARGS, ...
@@ -202,6 +204,15 @@ class Run:
         self.servers = {}
         self.beacon = None; self.prep = {}; self._setup_done = False; self.failed = False
         self.savelock = threading.Lock()
+        self.clock_offset_s = None
+        self._q_lock = threading.Lock()
+        self._q_events = {}
+        self._q_order = []
+        self._q_values = {}
+        self._q_errors = {}
+        self._q_error = None
+        self._ping_lock = threading.Lock()
+        self._ping_states = {}
 
     def log(self, msg):
         line = f'{utcnow().strftime("%H:%M:%S.%f")[:-3]}Z  {msg}'
@@ -218,25 +229,97 @@ class Run:
             tmp.write_text(json.dumps(self.state, indent=1))
             os.replace(tmp, self.statef)
 
-    def http(self, method, path, body=None, timeout=10):
-        req = urllib.request.Request(API + path, data=json.dumps(body).encode() if body else None, method=method, headers=UA)
+    def _http_call(self, method, path, body=None, timeout=10):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(API + path, data=data, method=method, headers=UA)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r: return r.status, json.loads(r.read())
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read() or b'{}'
+                try:
+                    parsed = json.loads(raw)
+                    return r.status, (parsed if isinstance(parsed, dict) else {}), r.headers
+                except ValueError:
+                    return r.status, {}, r.headers
         except urllib.error.HTTPError as e:
-            try: return e.code, json.loads(e.read())
-            except Exception: return e.code, {}
+            try:
+                parsed = json.loads(e.read() or b'{}')
+                return e.code, (parsed if isinstance(parsed, dict) else {}), e.headers
+            except Exception:
+                return e.code, {}, e.headers
+            finally:
+                e.close()
+
+    def http(self, method, path, body=None, timeout=10):
+        st, r, _hdrs = self._http_call(method, path, body=body, timeout=timeout)
+        return st, r
+
+    def calibrate_clock(self):
+        if self.clock_offset_s is not None:
+            return self.clock_offset_s
+        try:
+            off, info = fastpath.measure_ntp_offset(timeout=0.8)
+            self.clock_offset_s = float(off)
+            if info.get('warn'):
+                self.log(f'clock: {info["warn"]} (offset={off*1e3:+.2f}ms)')
+            elif info.get('samples'):
+                self.log(f'clock: NTP offset={off*1e3:+.2f}ms ({len(info["samples"])} samples)')
+        except Exception as e:
+            self.clock_offset_s = 0.0
+            self.log(f'clock: NTP check failed {e!r}; using 0.0ms')
+        return self.clock_offset_s
 
     def arm_beacon(self):
         """Create and arm the shared drand fetcher (races every relay, parks an early GET)."""
-        self.beacon = fastpath.Beacon(self.round, self.t0)
+        off = self.calibrate_clock()
+        self.beacon = fastpath.Beacon(self.round, self.t0, clock_offset_s=off)
         self.beacon.arm()
+
+    def _prepare_q_events(self, todo, deadline):
+        with self._q_lock:
+            self._q_order = [c for c in DERIVE_ORDER if c in todo] + [c for c in todo if c not in DERIVE_ORDER]
+            self._q_events = {c: threading.Event() for c in self._q_order}
+            self._q_values = {}
+            self._q_errors = {}
+            self._q_error = None
+        threading.Thread(target=self._dispatch_qs, args=(deadline,), daemon=True).start()
+
+    def _dispatch_qs(self, deadline):
+        try:
+            if self.beacon is None:
+                self.arm_beacon()
+            if not self.beacon.ev.wait(timeout=max(0.0, deadline - time.time())):
+                self._q_error = TimeoutError(f'beacon for round {self.round} not published')
+            else:
+                msg = derive_q.round_message(self.round, self.beacon.sig)
+                for c in self._q_order:
+                    try:
+                        self._q_values[c] = derive_q.derive_q_from_msg(c, msg, check=False)
+                    except Exception as e:
+                        self._q_errors[c] = e
+                    finally:
+                        self._q_events[c].set()
+                return
+        except Exception as e:
+            self._q_error = e
+        for ev in self._q_events.values():
+            ev.set()
 
     def wait_q(self, cid, deadline):
         """Block until the beacon lands, then derive Q for cid. Shared signature across curves."""
         if self.beacon is None: self.arm_beacon()
-        if not self.beacon.ev.wait(timeout=max(0.0, deadline - time.time())):
-            raise TimeoutError(f'{cid}: beacon for round {self.round} not published')
-        x, y = derive_q.derive_q(cid, self.round, self.beacon.sig, check=False)
+        ev = self._q_events.get(cid)
+        if ev is not None:
+            if not ev.wait(timeout=max(0.0, deadline - time.time())):
+                raise TimeoutError(f'{cid}: beacon for round {self.round} not published')
+            if self._q_error is not None:
+                raise self._q_error
+            if cid in self._q_errors:
+                raise self._q_errors[cid]
+            x, y = self._q_values[cid]
+        else:
+            if not self.beacon.ev.wait(timeout=max(0.0, deadline - time.time())):
+                raise TimeoutError(f'{cid}: beacon for round {self.round} not published')
+            x, y = derive_q.derive_q(cid, self.round, self.beacon.sig, check=False)
         self.log(f'{cid}: Q derived (+{time.time()-self.t0:.3f}s, beacon {self.beacon.src[0]}/{self.beacon.src[1]})')
         return x, y, None
 
@@ -271,40 +354,43 @@ class Run:
         body = dict(curve_id=cid, round=self.round, handle=HANDLE, signature_hex=sig, compute_ms=int(compute_ms))
         if comp is not None: body['public_key_hex'] = comp
         payload = json.dumps(body).encode()
-        conn = prep.conn if prep is not None else None
+        conn = self._detach_active_ping(cid, prep) if prep is not None else None
         stag = STAGGER_MS.get(cid, 0.0)
         if stag > 0.0:
             time.sleep(stag / 1000.0)
         save_first = cid in ('ecdlp-80', 'mnt4-126', 'mnt6-124')   # long compute: persist d BEFORE the first send
         if save_first: self.save(cid, d=hex(d), signature=sig, compute_ms=compute_ms)
         saved = save_first
-        deadline = time.time() + 1800        # keep trying for 30 min: one 429/network blip must not lose a win
+        deadline = time.monotonic() + 1800   # keep trying for 30 min: one 429/network blip must not lose a win
+        drop_t0 = self.beacon.t0 if self.beacon else (self.t0 - (self.clock_offset_s or 0.0))
+        cutoff_mono = time.monotonic() + ((drop_t0 + 15.0) - time.time())
         attempt = 0
-        while time.time() <= deadline:
+        while time.monotonic() <= deadline:
             attempt += 1
             tsend = time.time()
             raw = None
             try:
-                if conn is not None and attempt == 1:
+                if conn is not None:
                     st, raw, hdrs = conn.call('POST', '/api/submissions', payload)
                 else:
-                    st, r = self.http('POST', '/api/submissions', body, timeout=15); hdrs = {}
-            except Exception as e:            # transport error: reconnect and ALWAYS back off (no tight loop)
+                    st, r, hdrs = self._http_call('POST', '/api/submissions', body, timeout=15)
+            except Exception as e:            # transport error: Warm.call handles reconnect on next try; ALWAYS back off
                 if not saved: self.save(cid, d=hex(d), signature=sig, compute_ms=compute_ms); saved = True
-                if conn is not None:
-                    try: conn.open()
-                    except Exception: pass
                 w = min(0.05 * 1.6 ** min(attempt, 10), 10.0) * random.uniform(0.7, 1.3)
                 self.log(f'{cid}: submit error {e!r} (#{attempt}); backoff {w:.2f}s'); time.sleep(w); continue
             if not saved: self.save(cid, d=hex(d), signature=sig, compute_ms=compute_ms); saved = True
-            if raw is not None:               # defensive parse: an HTML error page must not throw into retry
-                try: r = json.loads(raw or b'{}')
-                except ValueError: r = {}
+            if raw is not None:               # defensive parse: an HTML error page or non-dict JSON must not throw into retry
+                try:
+                    parsed = json.loads(raw or b'{}')
+                    r = parsed if isinstance(parsed, dict) else {}
+                except ValueError:
+                    r = {}
             if st in (200, 201) and r.get('ok'):
-                s = r['submission']
-                self.log(f'{cid}: SUBMITTED id={s["id"]} rank={r.get("dailyRank")} solveMs={s["solveMs"]} firstBlood={r.get("isFirstBlood")}')
-                self._timing(cid, tsend, s.get('solveMs'), r.get('dailyRank'))
-                self.save(cid, submitted=True, rank=r.get('dailyRank'), solveMs=s['solveMs']); return
+                s = r.get('submission') or {}
+                sid, sms = s.get('id'), s.get('solveMs')
+                self.log(f'{cid}: SUBMITTED id={sid} rank={r.get("dailyRank")} solveMs={sms} firstBlood={r.get("isFirstBlood")}')
+                self._timing(cid, tsend, sms, r.get('dailyRank'))
+                self.save(cid, submitted=True, rank=r.get('dailyRank'), solveMs=sms); return
             if st == 409:
                 err_s = str(r.get('error', '')).lower()
                 if 'nonce' in err_s:
@@ -317,15 +403,20 @@ class Run:
             if st in (401, 403, 404):         # permanent client errors: don't hammer for 30 min
                 self.failed = True
                 self.log(f'{cid}: FATAL submit {st} {r}; not retrying'); return
-            if st in (400, 422) and time.time() > self.t0 + 15:
+            if st in (400, 422) and time.monotonic() > cutoff_mono:
                 self.failed = True
                 self.log(f'{cid}: FATAL submit {st} {r}; not retrying'); return
             # 400/422 within ~15s of the drop = pre_beacon_arrival or clock skew; retry.
             ra = None
-            try: ra = float(hdrs.get('Retry-After')) if hdrs and hdrs.get('Retry-After') else None
-            except (TypeError, ValueError): ra = None
-            w = ra if ra else min(0.05 * 1.6 ** min(attempt, 10), 10.0)
-            w *= random.uniform(0.7, 1.3)     # jitter so 5-6 curves don't retry in lockstep
+            try:
+                raw_ra = float(hdrs.get('Retry-After')) if hdrs and hdrs.get('Retry-After') else None
+                if raw_ra is not None and math.isfinite(raw_ra) and raw_ra > 0.0:
+                    ra = min(max(raw_ra, 0.05), 60.0)
+            except (TypeError, ValueError):
+                ra = None
+            rem = max(0.0, deadline - time.monotonic())
+            w = ra if ra is not None else min(0.05 * 1.6 ** min(attempt, 10), 10.0)
+            w = min(max(w * random.uniform(0.7, 1.3), 0.0), 60.0, rem)  # jitter so 5-6 curves don't retry in lockstep
             self.log(f'{cid}: submit HTTP {st} {r} (#{attempt}); backoff {w:.2f}s'); time.sleep(w)
         self.failed = True
         self.log(f'{cid}: SUBMIT DEADLINE EXCEEDED (d={hex(d)} saved); giving up')
@@ -368,6 +459,7 @@ class Run:
     def setup(self, todo):
         """Pre-midnight work: per-curve ECDSA nonce + warm ecdlp.live connection, and arm the beacon.
         Call this BEFORE t0 so TLS handshakes and the n*G nonce multiply are off the hot path."""
+        self.calibrate_clock()
         for cid in todo:
             try:
                 self.prep[cid] = fastpath.Prep(Curve(cid), cid, self.round, HANDLE).open()
@@ -381,42 +473,79 @@ class Run:
         self.log(f'run {self.day} round {self.round} handle={HANDLE} curves={todo} dry={self.dry}')
         deadline = self.t0 + 86400 - 120
         if not getattr(self, '_setup_done', False): self.setup(todo)
+        self._prepare_q_events(todo, deadline)
         threads = []
         # Spawn the per-curve threads FIRST; each blocks on the shared beacon (~T+0.2s) and then
         # derives, solves, signs and submits in parallel. Starting them before the keep-alive pings
         # means a stalled ping can never delay the start of the race.
         smalls = [c for c in SMALL if c in todo]
         for cid in smalls:
-            th = threading.Thread(target=self.guard, args=(self.solve_small, cid, deadline)); th.start(); threads.append(th)
+            th = threading.Thread(target=self.guard, args=(self.solve_small, cid, deadline), daemon=True); th.start(); threads.append(th)
         for cid in ('ecdlp-80', 'mnt4-126', 'mnt6-124'):
             if cid in todo:
-                th = threading.Thread(target=self.guard, args=(self.solve_gpu, cid, deadline)); th.start(); threads.append(th)
+                th = threading.Thread(target=self.guard, args=(self.solve_gpu, cid, deadline), daemon=True); th.start(); threads.append(th)
         # keep-alive ping at ~T-3s, in PARALLEL per connection with a short deadline, so no submit
         # conn is cold at the drop AND a stalled ping can never collide with the submit.
-        if self.t0 - time.time() > 0:
-            time.sleep(max(0.0, self.t0 - 3.0 - time.time()))
-            def ping_one(cid, w):
-                old_to = w.timeout
-                try:
-                    w.timeout = 1.2
-                    if w.c and w.c.sock: w.c.sock.settimeout(1.2)
-                    w.call('GET', f'/api/curve/{cid}?t=ka_{int(time.time())}')
-                except Exception as e:
-                    self.log(f'{cid}: keep-alive ping failed {e!r}')
-                finally:
-                    w.timeout = old_to
-                    if w.c and w.c.sock:
-                        try: w.c.sock.settimeout(old_to)
-                        except Exception: pass
-            pts = [threading.Thread(target=ping_one, args=(c, self.prep[c].conn), daemon=True)
-                   for c in todo if self.prep.get(c)]
-            for t in pts: t.start()
-            dl = time.time() + 1.5
-            for t in pts: t.join(max(0.0, dl - time.time()))
-        for th in threads: th.join()
+        drop_t0 = self.beacon.t0 if self.beacon else self.t0
+        if drop_t0 - time.time() > 0.5:
+            if not (self.beacon and self.beacon.ev.wait(timeout=max(0.0, drop_t0 - 3.0 - time.time()))):
+                if drop_t0 - time.time() > 0.5 and not (self.beacon and self.beacon.ev.is_set()):
+                    def ping_one(cid, w, st):
+                        try:
+                            w.call('GET', f'/api/curve/{cid}?t=ka_{int(time.time())}', timeout=1.2)
+                        except Exception as e:
+                            self.log(f'{cid}: keep-alive ping failed {e!r}')
+                        finally:
+                            should_close = False
+                            with st['lk']:
+                                st['done'] = True
+                                if st['detached']:
+                                    should_close = True
+                            if should_close:
+                                try: w.close()
+                                except Exception: pass
+                    pts = []
+                    with self._ping_lock:
+                        if not (self.beacon and self.beacon.ev.is_set()):
+                            for c in todo:
+                                p = self.prep.get(c)
+                                if p and p.conn is not None:
+                                    st = {'lk': threading.Lock(), 'done': False, 'detached': False}
+                                    self._ping_states[c] = st
+                                    t = threading.Thread(target=ping_one, args=(c, p.conn, st), daemon=True)
+                                    t.start()
+                                    pts.append((c, p, st, t))
+                    dl = min(time.time() + 1.5, max(time.time(), drop_t0 - 0.25))
+                    for c, p, st, t in pts:
+                        t.join(max(0.0, dl - time.time()))
+                        detached_now = False
+                        with st['lk']:
+                            if not st['done'] and not st['detached']:
+                                st['detached'] = True
+                                p.conn = fastpath.Warm('ecdlp.live')
+                                detached_now = True
+                        if detached_now:
+                            self.log(f'{c}: keep-alive ping timed out; detached stalled conn')
+        for th in threads:
+            while th.is_alive():
+                th.join(0.2)
         summary = ', '.join(f'{c}: rank {self.state.get(c, {}).get("rank", "-")}' for c in todo)
         self.log(f'finished: {summary}')
         notify(f'ecdlp {self.day}: {summary}')
+
+    def _detach_active_ping(self, cid, prep):
+        with self._ping_lock:
+            st = self._ping_states.get(cid)
+        if st is not None:
+            detached_now = False
+            with st['lk']:
+                if not st['done'] and not st['detached']:
+                    st['detached'] = True
+                    prep.conn = fastpath.Warm('ecdlp.live')
+                    detached_now = True
+            if detached_now:
+                self.log(f'{cid}: detached in-flight keep-alive conn before submit')
+        return prep.conn
 
     def guard(self, fn, *a):
         try: fn(*a)
@@ -428,15 +557,16 @@ def refresh_table80(curves, budget_s):
     """Sort the latest raw ECDLP-80 endpoints into pre80.bin, if worthwhile and there is time.
     budget_s caps the finalize so it can NEVER run through midnight (earlier it was
     unguarded with a 1800 s timeout right before the drop)."""
-    raw, tbl = SSD_TABLES / 'pre80.raw', SSD_TABLES / 'pre80.bin'
+    raw = SSD_TABLES / 'pre80.raw'
+    tbl = Path(os.environ['PRE80_TABLE']) if os.environ.get('PRE80_TABLE') else (SSD_TABLES / 'pre80.bin')
     if 'ecdlp-80' not in curves or not raw.exists(): return
     n = raw.stat().st_size // 24
     if n < (1 << 26): print(f'pre80.raw has only {n} entries; not worth a table yet', flush=True); return
     if tbl.exists() and tbl.stat().st_mtime >= raw.stat().st_mtime: return
     if budget_s < 120:
         print(f'skipping pre80 finalize: only {budget_s:.0f}s to midnight', flush=True); return
-    # finalize to a temp file and os.replace only on success, publishing table + sidecar together.
-    t = time.time(); tmp = SSD_TABLES / 'pre80.bin.tmp'
+    # finalize to a temp file in the same directory/filesystem as tbl (avoiding EXDEV with PRE80_TABLE)
+    t = time.time(); tmp = Path(str(tbl) + '.tmp')
     tmp_side = Path(str(tmp) + '.sidecar'); tbl_side = Path(str(tbl) + '.sidecar')
     try:
         r = subprocess.run([str(BIN / 'pre80'), 'finalize', str(raw), str(tmp)],

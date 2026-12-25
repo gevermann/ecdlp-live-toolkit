@@ -134,15 +134,28 @@ inline uint64_t fp_mod_qi(const Fp& a, const NTTPrime& q, uint64_t r3) {
 // -----------------------------------------------------------------------------
 
 inline Fp explicit_crt_to_fp(const CRTContext& crt, const uint64_t r[NUM_NTT_PRIMES]) {
-    Fp acc_fp = fp_zero();
+    // Unreduced (N+1)=4-limb integer MAC: sum_{i=0}^6 y_i * (Q_i * 2^192 mod p) < 7 * 2^249 < 2^252 < 2^256.
+    // Reduces to canonical F_p with a single fp_mont_mul_raw instead of 7.
+    uint64_t acc[4] = {0ULL, 0ULL, 0ULL, 0ULL};
     uint32_t acc_k = 0;
     for (size_t i = 0; i < NUM_NTT_PRIMES; ++i) {
         const NTTPrime& qi = crt.prime_ctxs[i].prime;
         const uint64_t y_i = mont_mul(r[i], crt.inv_Qi_mod_qi_mont[i], qi);
         acc_k += crt.q28_quot(i, y_i);
-        const Fp y_fp = crt.u64_to_fp(y_i);
-        const Fp term = fp_mont_mul_raw(crt.p, crt.p_inv64, y_fp, crt.Qi_mod_p_mont[i]);
-        acc_fp = fp_add_mod(crt.p, acc_fp, term);
+        if (y_i != 0ULL) {
+            const Fp& qm = crt.Qi_mod_p_mont[i];
+            __uint128_t c = static_cast<__uint128_t>(y_i) * qm.v[0] + acc[0];
+            acc[0] = static_cast<uint64_t>(c);
+            c = static_cast<__uint128_t>(y_i) * qm.v[1] + acc[1] + (c >> 64);
+            acc[1] = static_cast<uint64_t>(c);
+            c = static_cast<__uint128_t>(y_i) * qm.v[2] + acc[2] + (c >> 64);
+            acc[2] = static_cast<uint64_t>(c);
+            acc[3] += static_cast<uint64_t>(c >> 64);
+        }
+    }
+    Fp acc_fp = fp_mont_mul_raw(crt.p, crt.p_inv64, Fp{{acc[0], acc[1], acc[2]}}, fp_one_canon());
+    if (acc[3] != 0ULL) {
+        acc_fp = fp_add_mod(crt.p, acc_fp, crt.u64_to_fp(acc[3]));
     }
     uint32_t K = (acc_k + (1u << 24)) >> 28;
     if (K >= NUM_NTT_PRIMES) K = static_cast<uint32_t>(NUM_NTT_PRIMES - 1);
@@ -307,17 +320,20 @@ struct PolyMulScratch {
     std::vector<uint64_t> buf0;
     std::vector<uint64_t> buf1;
     std::vector<uint32_t> acc_k;
+    std::vector<uint64_t> acc4;
 
     void ensure(size_t ntt_len, size_t acc_len) {
         if (buf0.size() < ntt_len) buf0.resize(ntt_len);
         if (buf1.size() < ntt_len) buf1.resize(ntt_len);
         if (acc_k.size() < acc_len) acc_k.resize(acc_len);
+        if (acc4.size() < acc_len * 4u) acc4.resize(acc_len * 4u);
     }
 
     void release() {
         std::vector<uint64_t>().swap(buf0);
         std::vector<uint64_t>().swap(buf1);
         std::vector<uint32_t>().swap(acc_k);
+        std::vector<uint64_t>().swap(acc4);
     }
 };
 
@@ -326,6 +342,51 @@ struct PolyMulScratch {
 // If cyclic == true:  K must be a power of 2 >= max(na, nb) (or handles arbitrary na, nb mod X^K - 1),
 //                     adds ((a * b) mod (X^K - 1))[0 .. out_len - 1] to out[0 .. out_len - 1].
 namespace detail {
+
+inline void explicit_crt_accum_step(
+    const CRTContext& crt,
+    uint64_t y_i,
+    const Fp& qi_p_mont,
+    uint64_t acc[4],
+    uint32_t& acc_k,
+    uint32_t q28,
+    bool is_first,
+    bool is_last,
+    Fp& out_fp,
+    bool add_to_out) {
+    uint64_t a0 = is_first ? 0ULL : acc[0];
+    uint64_t a1 = is_first ? 0ULL : acc[1];
+    uint64_t a2 = is_first ? 0ULL : acc[2];
+    uint64_t a3 = is_first ? 0ULL : acc[3];
+    if (y_i != 0ULL) {
+        __uint128_t c = static_cast<__uint128_t>(y_i) * qi_p_mont.v[0] + a0;
+        a0 = static_cast<uint64_t>(c);
+        c = static_cast<__uint128_t>(y_i) * qi_p_mont.v[1] + a1 + (c >> 64);
+        a1 = static_cast<uint64_t>(c);
+        c = static_cast<__uint128_t>(y_i) * qi_p_mont.v[2] + a2 + (c >> 64);
+        a2 = static_cast<uint64_t>(c);
+        a3 += static_cast<uint64_t>(c >> 64);
+    }
+    const uint32_t ak_val = (is_first ? 0u : acc_k) + q28;
+    if (!is_last) {
+        acc[0] = a0;
+        acc[1] = a1;
+        acc[2] = a2;
+        acc[3] = a3;
+        acc_k = ak_val;
+    } else {
+        Fp acc_fp = fp_mont_mul_raw(crt.p, crt.p_inv64, Fp{{a0, a1, a2}}, fp_one_canon());
+        if (a3 != 0ULL) {
+            acc_fp = fp_add_mod(crt.p, acc_fp, crt.u64_to_fp(a3));
+        }
+        uint32_t K_crt = (ak_val + (1u << 24)) >> 28;
+        if (K_crt >= NUM_NTT_PRIMES) {
+            K_crt = static_cast<uint32_t>(NUM_NTT_PRIMES - 1);
+        }
+        acc_fp = fp_sub_mod(crt.p, acc_fp, crt.k_Q_mod_p[K_crt]);
+        out_fp = add_to_out ? fp_add_mod(crt.p, out_fp, acc_fp) : acc_fp;
+    }
+}
 
 inline void poly_mul_crt_core(
     const CRTContext& crt,
@@ -350,11 +411,11 @@ inline void poly_mul_crt_core(
         const size_t K = next_pow2(prod_len);
 
         scratch.ensure(K, copy_len);
-        std::memset(scratch.acc_k.data(), 0, copy_len * sizeof(uint32_t));
 
         uint64_t* b0 = scratch.buf0.data();
         uint64_t* b1 = scratch.buf1.data();
         uint32_t* ak = scratch.acc_k.data();
+        uint64_t* acc4 = scratch.acc4.data();
 
         for (size_t pi = 0; pi < NUM_NTT_PRIMES; ++pi) {
             const PrimeContext& pctx = crt.prime_ctxs[pi];
@@ -362,6 +423,7 @@ inline void poly_mul_crt_core(
             const uint64_t r3 = crt.prime_r3[pi];
             const uint64_t inv_qi_mont = crt.inv_Qi_mod_qi_mont[pi];
             const Fp qi_p_mont = crt.Qi_mod_p_mont[pi];
+            const bool is_first = (pi == 0);
             const bool is_last = (pi + 1 == NUM_NTT_PRIMES);
 
             parallel_for(K, threads, [&](size_t begin, size_t end, size_t) {
@@ -375,21 +437,10 @@ inline void poly_mul_crt_core(
 
             parallel_for(copy_len, threads, [&](size_t begin, size_t end, size_t) {
                 for (size_t idx = begin; idx < end; ++idx) {
-                    const uint64_t r_i = b0[idx];
-                    const uint64_t y_i = mont_mul(r_i, inv_qi_mont, q);
-                    uint32_t ak_val = ak[idx] + crt.q28_quot(pi, y_i);
-                    ak[idx] = ak_val;
-                    const Fp y_fp = crt.u64_to_fp(y_i);
-                    const Fp term = fp_mont_mul_raw(crt.p, crt.p_inv64, y_fp, qi_p_mont);
-                    Fp cur = fp_add_mod(crt.p, out[idx], term);
-                    if (is_last) {
-                        uint32_t K_crt = (ak_val + (1u << 24)) >> 28;
-                        if (K_crt >= NUM_NTT_PRIMES) {
-                            K_crt = static_cast<uint32_t>(NUM_NTT_PRIMES - 1);
-                        }
-                        cur = fp_sub_mod(crt.p, cur, crt.k_Q_mod_p[K_crt]);
-                    }
-                    out[idx] = cur;
+                    const uint64_t y_i = mont_mul(b0[idx], inv_qi_mont, q);
+                    explicit_crt_accum_step(
+                        crt, y_i, qi_p_mont, acc4 + idx * 4u, ak[idx],
+                        crt.q28_quot(pi, y_i), is_first, is_last, out[idx], /*add_to_out=*/true);
                 }
             });
         }
@@ -406,11 +457,11 @@ inline void poly_mul_crt_core(
         }
 
         scratch.ensure(K, copy_len);
-        std::memset(scratch.acc_k.data(), 0, copy_len * sizeof(uint32_t));
 
         uint64_t* b0 = scratch.buf0.data();
         uint64_t* b1 = scratch.buf1.data();
         uint32_t* ak = scratch.acc_k.data();
+        uint64_t* acc4 = scratch.acc4.data();
 
         for (size_t pi = 0; pi < NUM_NTT_PRIMES; ++pi) {
             const PrimeContext& pctx = crt.prime_ctxs[pi];
@@ -418,6 +469,7 @@ inline void poly_mul_crt_core(
             const uint64_t r3 = crt.prime_r3[pi];
             const uint64_t inv_qi_mont = crt.inv_Qi_mod_qi_mont[pi];
             const Fp qi_p_mont = crt.Qi_mod_p_mont[pi];
+            const bool is_first = (pi == 0);
             const bool is_last = (pi + 1 == NUM_NTT_PRIMES);
 
             parallel_for(K, threads, [&](size_t begin, size_t end, size_t) {
@@ -438,21 +490,10 @@ inline void poly_mul_crt_core(
 
             parallel_for(copy_len, threads, [&](size_t begin, size_t end, size_t) {
                 for (size_t idx = begin; idx < end; ++idx) {
-                    const uint64_t r_i = b0[idx];
-                    const uint64_t y_i = mont_mul(r_i, inv_qi_mont, q);
-                    uint32_t ak_val = ak[idx] + crt.q28_quot(pi, y_i);
-                    ak[idx] = ak_val;
-                    const Fp y_fp = crt.u64_to_fp(y_i);
-                    const Fp term = fp_mont_mul_raw(crt.p, crt.p_inv64, y_fp, qi_p_mont);
-                    Fp cur = fp_add_mod(crt.p, out[idx], term);
-                    if (is_last) {
-                        uint32_t K_crt = (ak_val + (1u << 24)) >> 28;
-                        if (K_crt >= NUM_NTT_PRIMES) {
-                            K_crt = static_cast<uint32_t>(NUM_NTT_PRIMES - 1);
-                        }
-                        cur = fp_sub_mod(crt.p, cur, crt.k_Q_mod_p[K_crt]);
-                    }
-                    out[idx] = cur;
+                    const uint64_t y_i = mont_mul(b0[idx], inv_qi_mont, q);
+                    explicit_crt_accum_step(
+                        crt, y_i, qi_p_mont, acc4 + idx * 4u, ak[idx],
+                        crt.q28_quot(pi, y_i), is_first, is_last, out[idx], /*add_to_out=*/true);
                 }
             });
         }
@@ -772,13 +813,13 @@ inline std::vector<Fp> poly_inv_impl(
         // 1. E = (D_{2m} * I_m) mod (X^{2m} - 1) via size-2m NTTs (one prime at a time).
         //    Since deg(D_{2m} * I_m) <= 3m - 2, wrap-around hits only [0 .. m - 2];
         //    E[m .. 2m - 1] is 100% unaliased!
-        E_hi.assign(m, fp_zero());
-        scratch.ensure(two_m, two_m);
-        std::memset(scratch.acc_k.data(), 0, two_m * sizeof(uint32_t));
+        E_hi.resize(m);
+        scratch.ensure(two_m, m);
 
         uint64_t* b0 = scratch.buf0.data();
         uint64_t* b1 = scratch.buf1.data();
         uint32_t* ak = scratch.acc_k.data();
+        uint64_t* acc4 = scratch.acc4.data();
         const size_t d_avail = std::min<size_t>(two_m, is_one_plus_x_tilde ? (d_len + 1) : d_len);
 
         for (size_t pi = 0; pi < NUM_NTT_PRIMES; ++pi) {
@@ -787,6 +828,7 @@ inline std::vector<Fp> poly_inv_impl(
             const uint64_t r3 = crt.prime_r3[pi];
             const uint64_t inv_qi_mont = crt.inv_Qi_mod_qi_mont[pi];
             const Fp qi_p_mont = crt.Qi_mod_p_mont[pi];
+            const bool is_first = (pi == 0);
             const bool is_last = (pi + 1 == NUM_NTT_PRIMES);
 
             parallel_for(two_m, threads, [&](size_t begin, size_t end, size_t) {
@@ -801,21 +843,10 @@ inline std::vector<Fp> poly_inv_impl(
             // Only need indices [m .. two_m - 1]
             parallel_for(m, threads, [&](size_t begin, size_t end, size_t) {
                 for (size_t j = begin; j < end; ++j) {
-                    const uint64_t r_i = b0[m + j];
-                    const uint64_t y_i = mont_mul(r_i, inv_qi_mont, q);
-                    const uint32_t ak_val = ak[j] + crt.q28_quot(pi, y_i);
-                    ak[j] = ak_val;
-                    const Fp y_fp = crt.u64_to_fp(y_i);
-                    const Fp term = fp_mont_mul_raw(crt.p, crt.p_inv64, y_fp, qi_p_mont);
-                    Fp cur = fp_add_mod(crt.p, E_hi[j], term);
-                    if (is_last) {
-                        uint32_t K_crt = (ak_val + (1u << 24)) >> 28;
-                        if (K_crt >= NUM_NTT_PRIMES) {
-                            K_crt = static_cast<uint32_t>(NUM_NTT_PRIMES - 1);
-                        }
-                        cur = fp_sub_mod(crt.p, cur, crt.k_Q_mod_p[K_crt]);
-                    }
-                    E_hi[j] = cur;
+                    const uint64_t y_i = mont_mul(b0[m + j], inv_qi_mont, q);
+                    explicit_crt_accum_step(
+                        crt, y_i, qi_p_mont, acc4 + j * 4u, ak[j],
+                        crt.q28_quot(pi, y_i), is_first, is_last, E_hi[j], /*add_to_out=*/false);
                 }
             });
         }

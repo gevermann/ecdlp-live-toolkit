@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -284,13 +285,99 @@ struct SparseEntry {
     int32_t  val;
 };
 
+struct Side0OkCtx {
+    Mpz y2, s0_scale, d0, d0_c;
+    bool d0_splits_2 = false;
+    unsigned v2_y2 = 0;
+    unsigned v2_s0 = 0;
+
+    Side0OkCtx() {
+        Mpz y0;
+        mpz_set_str(y0.v, SS384_Y0_DEC, 10);
+        mpz_set_str(y2.v, SS384_Y2_DEC, 10);
+        mpz_neg(d0.v, y0.v);
+        mpz_mul(d0.v, d0.v, y2.v);
+        s0_scale.set_i64(1);
+        static constexpr unsigned small_ps[] = {
+            2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43,
+            47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97
+        };
+        Mpz q2;
+        for (unsigned q : small_ps) {
+            mpz_set_ui(q2.v, static_cast<unsigned long>(q) * static_cast<unsigned long>(q));
+            while (mpz_divisible_p(d0.v, q2.v)) {
+                mpz_divexact(d0.v, d0.v, q2.v);
+                mpz_mul_ui(s0_scale.v, s0_scale.v, q);
+            }
+        }
+        Mpz rem8;
+        mpz_mod_ui(rem8.v, d0.v, 8u);
+        d0_splits_2 = (mpz_cmp_ui(rem8.v, 1u) == 0);
+        // d0_c = (1 - d0) / 4
+        mpz_ui_sub(d0_c.v, 1u, d0.v);
+        mpz_fdiv_q_2exp(d0_c.v, d0_c.v, 2);
+        v2_y2 = (mpz_sgn(y2.v) != 0) ? static_cast<unsigned>(mpz_scan1(y2.v, 0)) : 0u;
+        v2_s0 = (mpz_sgn(s0_scale.v) != 0) ? static_cast<unsigned>(mpz_scan1(s0_scale.v, 0)) : 0u;
+    }
+};
+
+struct Side0Scratch {
+    mpz_t u, v, c0, c1, g, norm_ok, t;
+    Side0Scratch() { mpz_inits(u, v, c0, c1, g, norm_ok, t, nullptr); }
+    Side0Scratch(const Side0Scratch&) = delete;
+    Side0Scratch& operator=(const Side0Scratch&) = delete;
+    ~Side0Scratch() { mpz_clears(u, v, c0, c1, g, norm_ok, t, nullptr); }
+};
+
+static int32_t fold_side0_p2_weight(const Side0OkCtx& ctx, int64_t a, int64_t b, Side0Scratch& sc) {
+    if (!ctx.d0_splits_2 || a == 0 || b == 0) return 0;
+    const uint64_t ua = abs_i64(a);
+    const uint64_t ub = abs_i64(b);
+    const unsigned v2_a = static_cast<unsigned>(__builtin_ctzll(ua));
+    const unsigned v2_b = static_cast<unsigned>(__builtin_ctzll(ub));
+    if (ctx.v2_y2 + v2_a != ctx.v2_s0 + v2_b) return 0;
+
+    // u = Y2 * a, v = -b * s0_scale; c0 = u - v, c1 = 2 * v
+    if (a >= 0) mpz_mul_ui(sc.u, ctx.y2.v, static_cast<unsigned long>(ua));
+    else { mpz_mul_ui(sc.u, ctx.y2.v, static_cast<unsigned long>(ua)); mpz_neg(sc.u, sc.u); }
+    if (b >= 0) { mpz_mul_ui(sc.v, ctx.s0_scale.v, static_cast<unsigned long>(ub)); mpz_neg(sc.v, sc.v); }
+    else { mpz_mul_ui(sc.v, ctx.s0_scale.v, static_cast<unsigned long>(ub)); }
+
+    mpz_sub(sc.c0, sc.u, sc.v);
+    mpz_mul_2exp(sc.c1, sc.v, 1);
+    mpz_gcd(sc.g, sc.c0, sc.c1);
+    if (mpz_sgn(sc.g) == 0) return 0;
+    mpz_divexact(sc.c0, sc.c0, sc.g);
+    mpz_divexact(sc.c1, sc.c1, sc.g);
+    if (mpz_even_p(sc.c1)) return 0;
+
+    // norm_ok = |c0^2 + c0*c1 + d0_c * c1^2|
+    mpz_mul(sc.norm_ok, sc.c0, sc.c0);
+    mpz_addmul(sc.norm_ok, sc.c0, sc.c1);
+    mpz_mul(sc.t, sc.c1, sc.c1);
+    mpz_addmul(sc.norm_ok, ctx.d0_c.v, sc.t);
+    mpz_abs(sc.norm_ok, sc.norm_ok);
+    if (mpz_sgn(sc.norm_ok) == 0) return 0;
+    const mp_bitcnt_t e2 = mpz_scan1(sc.norm_ok, 0);
+    if (e2 == 0) return 0;
+    const int32_t mag = static_cast<int32_t>(e2);
+    return mpz_even_p(sc.c0) ? mag : -mag;
+}
+
 static std::vector<std::pair<ColKey, int32_t>> fold_relation_c2_signed(
     int64_t a, int64_t b,
     const std::vector<uint64_t>& p0,
-    const std::vector<uint64_t>& p1)
+    const std::vector<uint64_t>& p1,
+    const Side0OkCtx* s0_ctx = nullptr,
+    Side0Scratch* s0_sc = nullptr)
 {
     std::vector<std::pair<ColKey, int32_t>> raw;
-    raw.reserve(p0.size() + p1.size());
+    raw.reserve(p0.size() + p1.size() + 1u);
+    if (s0_ctx && s0_ctx->d0_splits_2) {
+        Side0Scratch local_sc;
+        int32_t w2 = fold_side0_p2_weight(*s0_ctx, a, b, s0_sc ? *s0_sc : local_sc);
+        if (w2 != 0) raw.push_back({{2ULL, 0ULL, 0u}, w2});
+    }
     auto add_side = [&](uint8_t side, const std::vector<uint64_t>& ps) {
         for (uint64_t p : ps) {
             if (p <= 1ULL) throw std::runtime_error("fold_relation_c2_signed: invalid prime");
@@ -387,24 +474,573 @@ static bool parse_rel_line(const std::string& line, int64_t& a_out, int64_t& b_o
     return true;
 }
 
+// Bucketed Markowitz priority queue + flat CSR/pool incidence + col_heavy clearing + purge cascade.
+static size_t run_markowitz_pq(
+    std::vector<std::vector<SparseEntry>>& srows,
+    std::vector<SmVec>& sms,
+    std::vector<uint8_t>& r_alive,
+    uint32_t m_ncols,
+    std::vector<uint32_t>& mdeg,
+    size_t max_deg,
+    size_t max_weight,
+    const mpz_t N_mod)
+{
+    if (m_ncols == 0u || srows.empty()) return 0;
+
+    // 1. Build flat CSR incidence for initially-light columns (mdeg <= max_deg).
+    //    Heavy columns (mdeg > max_deg) keep empty incidence lists until mdeg drops <= max_deg.
+    std::vector<uint8_t> col_heavy(m_ncols, 0u);
+    std::vector<uint8_t> heavy_pending(m_ncols, 0u);
+    std::vector<uint32_t> newly_light_cols;
+    std::vector<uint32_t> csr_ptr(static_cast<size_t>(m_ncols) + 1u, 0u);
+    for (uint32_t c = 0; c < m_ncols; ++c) {
+        if (mdeg[c] > max_deg) {
+            col_heavy[c] = 1u;
+            csr_ptr[static_cast<size_t>(c) + 1u] = csr_ptr[c];
+        } else {
+            csr_ptr[static_cast<size_t>(c) + 1u] = csr_ptr[c] + mdeg[c];
+        }
+    }
+    std::vector<uint32_t> csr_end(csr_ptr.begin(), csr_ptr.begin() + m_ncols);
+    std::vector<uint32_t> csr_data(csr_ptr[m_ncols]);
+    for (uint32_t i = 0; i < static_cast<uint32_t>(srows.size()); ++i) {
+        if (!r_alive[i]) continue;
+        for (const auto& e : srows[i]) {
+            if (!col_heavy[e.col]) csr_data[csr_end[e.col]++] = i;
+        }
+    }
+    struct IncNode { uint32_t ri; uint32_t next; };
+    std::vector<uint32_t> extra_head(m_ncols, UINT32_MAX);
+    std::vector<IncNode> extra_pool;
+
+    // 2. Intrusive doubly-linked degree buckets [2 .. max_deg] for O(1) greedy Markowitz PQ.
+    std::vector<uint32_t> bucket_head(max_deg + 1u, UINT32_MAX);
+    std::vector<uint32_t> b_prev(m_ncols, UINT32_MAX);
+    std::vector<uint32_t> b_next(m_ncols, UINT32_MAX);
+    std::vector<uint8_t> b_deg(m_ncols, 0u);
+    size_t min_bucket = max_deg + 1u;
+
+    auto pq_remove = [&](uint32_t c) {
+        uint8_t d = b_deg[c];
+        if (d == 0u) return;
+        uint32_t p = b_prev[c];
+        uint32_t n = b_next[c];
+        if (p != UINT32_MAX) b_next[p] = n;
+        else bucket_head[d] = n;
+        if (n != UINT32_MAX) b_prev[n] = p;
+        b_prev[c] = UINT32_MAX;
+        b_next[c] = UINT32_MAX;
+        b_deg[c] = 0u;
+    };
+    auto pq_push = [&](uint32_t c, uint32_t d) {
+        if (col_heavy[c] || d < 2u || d > max_deg) {
+            pq_remove(c);
+            return;
+        }
+        if (b_deg[c] == static_cast<uint8_t>(d)) return;
+        pq_remove(c);
+        uint32_t hd = bucket_head[d];
+        b_prev[c] = UINT32_MAX;
+        b_next[c] = hd;
+        if (hd != UINT32_MAX) b_prev[hd] = c;
+        bucket_head[d] = c;
+        b_deg[c] = static_cast<uint8_t>(d);
+        if (d < min_bucket) min_bucket = d;
+    };
+    auto pq_pop_min = [&]() -> uint32_t {
+        while (min_bucket <= max_deg) {
+            uint32_t c = bucket_head[min_bucket];
+            if (c != UINT32_MAX) {
+                pq_remove(c);
+                return c;
+            }
+            ++min_bucket;
+        }
+        return UINT32_MAX;
+    };
+
+    auto find_entry = [](const std::vector<SparseEntry>& r, uint32_t col) -> int32_t {
+        size_t lo = 0, hi = r.size();
+        while (lo < hi) {
+            size_t mid = lo + ((hi - lo) >> 1);
+            if (r[mid].col < col) lo = mid + 1;
+            else if (r[mid].col > col) hi = mid;
+            else return r[mid].val;
+        }
+        return 0;
+    };
+
+    std::vector<uint32_t> live_buf;
+    std::vector<uint32_t> seen_mark(srows.size(), 0u);
+    uint32_t mark_gen = 0u;
+    auto gather_live = [&](uint32_t c) {
+        live_buf.clear();
+        if (col_heavy[c]) return;
+        if (++mark_gen == 0u) {
+            std::fill(seen_mark.begin(), seen_mark.end(), 0u);
+            mark_gen = 1u;
+        }
+        const uint32_t beg = csr_ptr[c];
+        uint32_t write = beg;
+        for (uint32_t idx = beg; idx < csr_end[c]; ++idx) {
+            uint32_t ri = csr_data[idx];
+            if (!r_alive[ri] || seen_mark[ri] == mark_gen) continue;
+            if (find_entry(srows[ri], c) == 0) continue;
+            seen_mark[ri] = mark_gen;
+            csr_data[write++] = ri;
+            live_buf.push_back(ri);
+        }
+        csr_end[c] = write;
+
+        uint32_t* link = &extra_head[c];
+        uint32_t cur_node = *link;
+        while (cur_node != UINT32_MAX) {
+            uint32_t ri = extra_pool[cur_node].ri;
+            uint32_t nxt = extra_pool[cur_node].next;
+            if (!r_alive[ri] || seen_mark[ri] == mark_gen || find_entry(srows[ri], c) == 0) {
+                *link = nxt;
+            } else {
+                seen_mark[ri] = mark_gen;
+                live_buf.push_back(ri);
+                link = &extra_pool[cur_node].next;
+            }
+            cur_node = nxt;
+        }
+    };
+
+    std::vector<uint32_t> singleton_stk;
+    auto mark_deg_dec = [&](uint32_t c) {
+        if (mdeg[c] > 0u) --mdeg[c];
+        if (col_heavy[c]) {
+            if (mdeg[c] <= max_deg && !heavy_pending[c]) {
+                heavy_pending[c] = 1u;
+                newly_light_cols.push_back(c);
+            }
+            return;
+        }
+        if (mdeg[c] == 1u) {
+            pq_remove(c);
+            singleton_stk.push_back(c);
+        } else if (mdeg[c] == 0u) {
+            pq_remove(c);
+        } else if (mdeg[c] <= max_deg) {
+            pq_push(c, mdeg[c]);
+        }
+    };
+
+    auto purge_singletons = [&]() -> size_t {
+        size_t purged = 0;
+        while (!singleton_stk.empty()) {
+            uint32_t c = singleton_stk.back();
+            singleton_stk.pop_back();
+            if (col_heavy[c] || mdeg[c] != 1u) continue;
+            gather_live(c);
+            if (live_buf.size() != 1u) continue;
+            uint32_t ri = live_buf[0];
+            if (!r_alive[ri]) continue;
+            r_alive[ri] = 0u;
+            for (const auto& e : srows[ri]) {
+                mark_deg_dec(e.col);
+            }
+            std::vector<SparseEntry>().swap(srows[ri]);
+            ++purged;
+        }
+        return purged;
+    };
+
+    std::vector<uint8_t> rebuild_mask(m_ncols, 0u);
+    auto rebuild_newly_light = [&]() {
+        if (newly_light_cols.empty()) return;
+        size_t active_cnt = 0;
+        for (uint32_t c : newly_light_cols) {
+            heavy_pending[c] = 0u;
+            if (!col_heavy[c]) continue;
+            if (mdeg[c] > max_deg) continue;
+            col_heavy[c] = 0u;
+            csr_end[c] = csr_ptr[c];
+            extra_head[c] = UINT32_MAX;
+            if (mdeg[c] > 0u) {
+                rebuild_mask[c] = 1u;
+                ++active_cnt;
+            }
+        }
+        if (active_cnt > 0u) {
+            for (uint32_t ri = 0; ri < static_cast<uint32_t>(srows.size()); ++ri) {
+                if (!r_alive[ri]) continue;
+                for (const auto& e : srows[ri]) {
+                    if (rebuild_mask[e.col]) {
+                        uint32_t idx = static_cast<uint32_t>(extra_pool.size());
+                        extra_pool.push_back({ri, extra_head[e.col]});
+                        extra_head[e.col] = idx;
+                    }
+                }
+            }
+            for (uint32_t c : newly_light_cols) {
+                if (rebuild_mask[c]) {
+                    rebuild_mask[c] = 0u;
+                    if (mdeg[c] == 1u) singleton_stk.push_back(c);
+                    else if (mdeg[c] >= 2u && mdeg[c] <= max_deg) pq_push(c, mdeg[c]);
+                }
+            }
+        }
+        newly_light_cols.clear();
+    };
+
+    auto merge_rows_scaled = [](const std::vector<SparseEntry>& r,
+                                const std::vector<SparseEntry>& piv,
+                                int64_t scale,
+                                std::vector<SparseEntry>& out) -> bool {
+        out.clear();
+        if (out.capacity() < r.size() + piv.size()) out.reserve(r.size() + piv.size());
+        size_t i = 0, j = 0;
+        while (i < r.size() && j < piv.size()) {
+            if (r[i].col < piv[j].col) {
+                if (r[i].val < -1000 || r[i].val > 1000) return false;
+                out.push_back(r[i++]);
+            } else if (piv[j].col < r[i].col) {
+                int64_t nv = -scale * static_cast<int64_t>(piv[j].val);
+                if (nv < -1000 || nv > 1000) return false;
+                out.push_back({piv[j].col, static_cast<int32_t>(nv)});
+                ++j;
+            } else {
+                int64_t nv = static_cast<int64_t>(r[i].val) - scale * static_cast<int64_t>(piv[j].val);
+                if (nv < -1000 || nv > 1000) return false;
+                if (nv != 0) out.push_back({r[i].col, static_cast<int32_t>(nv)});
+                ++i; ++j;
+            }
+        }
+        while (i < r.size()) {
+            if (r[i].val < -1000 || r[i].val > 1000) return false;
+            out.push_back(r[i++]);
+        }
+        while (j < piv.size()) {
+            int64_t nv = -scale * static_cast<int64_t>(piv[j].val);
+            if (nv < -1000 || nv > 1000) return false;
+            out.push_back({piv[j].col, static_cast<int32_t>(nv)});
+            ++j;
+        }
+        return true;
+    };
+
+    for (uint32_t c = 0; c < m_ncols; ++c) {
+        if (!col_heavy[c]) {
+            if (mdeg[c] == 1u) singleton_stk.push_back(c);
+            else if (mdeg[c] >= 2u && mdeg[c] <= max_deg) pq_push(c, mdeg[c]);
+        }
+    }
+    purge_singletons();
+
+    size_t total_elims = 0;
+    Mpz tmp_sm;
+    std::vector<std::vector<SparseEntry>> cand_rows;
+    std::vector<int64_t> cand_scales;
+    std::vector<uint32_t> others;
+
+    auto try_eliminate_col = [&](uint32_t k) -> bool {
+        if (col_heavy[k] || mdeg[k] < 2u || mdeg[k] > max_deg) return false;
+        gather_live(k);
+        const size_t d = live_buf.size();
+        if (d < 2u || d > max_deg) return false;
+
+        size_t best_pos = d;
+        size_t best_w = SIZE_MAX;
+        int32_t w0 = 0;
+        for (size_t p = 0; p < d; ++p) {
+            int32_t w = find_entry(srows[live_buf[p]], k);
+            if (w == 1 || w == -1) {
+                size_t rw = srows[live_buf[p]].size();
+                if (rw < best_w) { best_w = rw; best_pos = p; w0 = w; }
+            }
+        }
+        if (best_pos == d) return false;
+        const uint32_t piv_ri = live_buf[best_pos];
+        const auto& piv_row = srows[piv_ri];
+
+        if (cand_rows.size() < d - 1u) cand_rows.resize(d - 1u);
+        for (size_t ci = 0; ci < d - 1u; ++ci) {
+            if (cand_rows[ci].capacity() < max_weight) cand_rows[ci].reserve(max_weight);
+        }
+        cand_scales.resize(d - 1u);
+        others.clear();
+        if (others.capacity() < d - 1u) others.reserve(d - 1u);
+        size_t ci = 0;
+        for (size_t p = 0; p < d; ++p) {
+            if (p == best_pos) continue;
+            const uint32_t ri = live_buf[p];
+            const int32_t wr = find_entry(srows[ri], k);
+            if (wr == 0 || wr < -16 || wr > 16) return false;
+            const int64_t scale = static_cast<int64_t>(w0) * static_cast<int64_t>(wr);
+            if (!merge_rows_scaled(srows[ri], piv_row, scale, cand_rows[ci])) return false;
+            if (cand_rows[ci].empty() || cand_rows[ci].size() > max_weight) return false;
+            others.push_back(ri);
+            cand_scales[ci] = scale;
+            ++ci;
+        }
+
+        auto inc_col = [&](uint32_t c, uint32_t ri) {
+            ++mdeg[c];
+            if (col_heavy[c]) return;
+            if (mdeg[c] > max_deg) {
+                col_heavy[c] = 1u;
+                pq_remove(c);
+                csr_end[c] = csr_ptr[c];
+                extra_head[c] = UINT32_MAX;
+            } else {
+                uint32_t idx = static_cast<uint32_t>(extra_pool.size());
+                extra_pool.push_back({ri, extra_head[c]});
+                extra_head[c] = idx;
+                if (mdeg[c] >= 2u) pq_push(c, mdeg[c]);
+            }
+        };
+
+        for (size_t idx = 0; idx < others.size(); ++idx) {
+            const uint32_t ri = others[idx];
+            const int64_t scale = cand_scales[idx];
+            if (scale == 1) {
+                for (int s = 0; s < SS384_NSM; ++s) {
+                    mpz_sub(sms[ri].v[s].v, sms[ri].v[s].v, sms[piv_ri].v[s].v);
+                    if (mpz_sgn(sms[ri].v[s].v) < 0) mpz_add(sms[ri].v[s].v, sms[ri].v[s].v, N_mod);
+                }
+            } else if (scale == -1) {
+                for (int s = 0; s < SS384_NSM; ++s) {
+                    mpz_add(sms[ri].v[s].v, sms[ri].v[s].v, sms[piv_ri].v[s].v);
+                    if (mpz_cmp(sms[ri].v[s].v, N_mod) >= 0) mpz_sub(sms[ri].v[s].v, sms[ri].v[s].v, N_mod);
+                }
+            } else {
+                for (int s = 0; s < SS384_NSM; ++s) {
+                    mpz_mul_si(tmp_sm.v, sms[piv_ri].v[s].v, static_cast<long>(scale));
+                    mpz_sub(sms[ri].v[s].v, sms[ri].v[s].v, tmp_sm.v);
+                    mpz_mod(sms[ri].v[s].v, sms[ri].v[s].v, N_mod);
+                }
+            }
+            const auto& old_r = srows[ri];
+            const auto& new_r = cand_rows[idx];
+            const bool shrunk = new_r.size() < old_r.size();
+            size_t oi = 0, ni = 0;
+            while (oi < old_r.size() && ni < new_r.size()) {
+                if (old_r[oi].col < new_r[ni].col) {
+                    mark_deg_dec(old_r[oi++].col);
+                } else if (new_r[ni].col < old_r[oi].col) {
+                    inc_col(new_r[ni++].col, ri);
+                } else {
+                    if (shrunk) {
+                        uint32_t c = new_r[ni].col;
+                        if (!col_heavy[c] && mdeg[c] >= 2u && mdeg[c] <= max_deg) pq_push(c, mdeg[c]);
+                    }
+                    ++oi; ++ni;
+                }
+            }
+            while (oi < old_r.size()) mark_deg_dec(old_r[oi++].col);
+            while (ni < new_r.size()) inc_col(new_r[ni++].col, ri);
+            srows[ri].assign(new_r.begin(), new_r.end());
+        }
+        for (const auto& e : piv_row) mark_deg_dec(e.col);
+        r_alive[piv_ri] = 0u;
+        std::vector<SparseEntry>().swap(srows[piv_ri]);
+        pq_remove(k);
+        csr_end[k] = csr_ptr[k];
+        extra_head[k] = UINT32_MAX;
+        ++total_elims;
+        return true;
+    };
+
+    const size_t rebuild_thresh = std::max<size_t>(1024u, m_ncols / 32u);
+    for (;;) {
+        uint32_t k = pq_pop_min();
+        if (k == UINT32_MAX) {
+            if (!newly_light_cols.empty() || !singleton_stk.empty()) {
+                while (!newly_light_cols.empty() || !singleton_stk.empty()) {
+                    if (!newly_light_cols.empty()) rebuild_newly_light();
+                    purge_singletons();
+                }
+                if (min_bucket <= max_deg) continue;
+            }
+            break;
+        }
+        if (try_eliminate_col(k)) {
+            purge_singletons();
+            if (newly_light_cols.size() >= rebuild_thresh) {
+                rebuild_newly_light();
+                purge_singletons();
+            }
+        }
+    }
+    // Final fixed-point cleanup: clear any remaining col_heavy <= max_deg and purge all singletons.
+    while (!newly_light_cols.empty() || !singleton_stk.empty()) {
+        if (!newly_light_cols.empty()) rebuild_newly_light();
+        purge_singletons();
+    }
+    for (uint32_t c = 0; c < m_ncols; ++c) {
+        if (col_heavy[c] && mdeg[c] <= max_deg) {
+            newly_light_cols.push_back(c);
+            heavy_pending[c] = 1u;
+        }
+    }
+    while (!newly_light_cols.empty() || !singleton_stk.empty()) {
+        if (!newly_light_cols.empty()) rebuild_newly_light();
+        purge_singletons();
+    }
+    return total_elims;
+}
+
+// 2-core-preserving square trim: drops heaviest excess rows safely, then uses cascade-aware
+// 2-core trim if needed so zero unpurged singletons are created and nrows == ncols + nsm.
+static void square_trim_2core(
+    std::vector<size_t>& keep,
+    const std::vector<std::vector<SparseEntry>>& srows,
+    size_t nsm)
+{
+    std::unordered_map<uint32_t, uint32_t> cdeg;
+    cdeg.reserve(keep.size() * 2u);
+    for (size_t i : keep) for (const auto& e : srows[i]) ++cdeg[e.col];
+    uint32_t ncols = static_cast<uint32_t>(cdeg.size());
+    size_t target = static_cast<size_t>(ncols) + nsm;
+    if (keep.size() < target) {
+        throw std::runtime_error("insufficient rows for square augmented matrix");
+    }
+    if (keep.size() == target) return;
+
+    // Compact live rows to local [0..n_keep) and columns to [0..ncols) for fast cascade simulation.
+    const size_t n_keep = keep.size();
+    std::unordered_map<uint32_t, uint32_t> cmap;
+    cmap.reserve(ncols);
+    std::vector<uint32_t> deg(ncols, 0u);
+    std::vector<std::vector<uint32_t>> lrows(n_keep);
+    for (size_t li = 0; li < n_keep; ++li) {
+        const auto& sr = srows[keep[li]];
+        lrows[li].reserve(sr.size());
+        for (const auto& e : sr) {
+            auto [it, ins] = cmap.emplace(e.col, static_cast<uint32_t>(cmap.size()));
+            uint32_t lc = it->second;
+            lrows[li].push_back(lc);
+            ++deg[lc];
+        }
+    }
+    std::vector<uint32_t> init_deg = deg;
+    std::vector<uint8_t> alive(n_keep, 1u);
+    size_t alive_n = n_keep;
+    size_t alive_cols = ncols;
+
+    // Phase 1: Drop heaviest rows that only touch columns with deg >= 3 (zero singletons).
+    std::vector<size_t> order(n_keep);
+    for (size_t i = 0; i < n_keep; ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return lrows[a].size() > lrows[b].size(); });
+    for (size_t li : order) {
+        if (alive_n <= alive_cols + nsm) break;
+        bool safe = true;
+        for (uint32_t lc : lrows[li]) if (deg[lc] < 3u) { safe = false; break; }
+        if (safe) {
+            alive[li] = 0u;
+            --alive_n;
+            for (uint32_t lc : lrows[li]) --deg[lc];
+        }
+    }
+
+    // Phase 2: 2-core-preserving cascade trim when every remaining row touches >= 1 deg-2 column.
+    if (alive_n > alive_cols + nsm) {
+        std::vector<std::vector<size_t>> by_col(ncols);
+        for (size_t li = 0; li < n_keep; ++li) {
+            if (!alive[li]) continue;
+            for (uint32_t lc : lrows[li]) by_col[lc].push_back(li);
+        }
+        std::vector<size_t> cands;
+        for (size_t li = 0; li < n_keep; ++li) if (alive[li]) cands.push_back(li);
+        std::sort(cands.begin(), cands.end(), [&](size_t a, size_t b) {
+            size_t d2a = 0, d2b = 0;
+            for (uint32_t lc : lrows[a]) if (deg[lc] == 2u) ++d2a;
+            for (uint32_t lc : lrows[b]) if (deg[lc] == 2u) ++d2b;
+            if (d2a != d2b) return d2a < d2b;
+            return lrows[a].size() > lrows[b].size();
+        });
+        std::vector<int32_t> deg_delta(ncols, 0);
+        std::vector<uint32_t> touched_cols;
+        std::vector<size_t> sim_dead;
+        std::vector<uint32_t> stk;
+        for (size_t seed_li : cands) {
+            if (alive_n <= alive_cols + nsm) break;
+            if (!alive[seed_li]) continue;
+            sim_dead.clear();
+            touched_cols.clear();
+            stk.clear();
+            auto apply_dec = [&](uint32_t lc) {
+                if (deg_delta[lc] == 0) touched_cols.push_back(lc);
+                --deg_delta[lc];
+                int32_t nd = static_cast<int32_t>(deg[lc]) + deg_delta[lc];
+                if (nd == 1) stk.push_back(lc);
+            };
+            alive[seed_li] = 0u;
+            sim_dead.push_back(seed_li);
+            for (uint32_t lc : lrows[seed_li]) apply_dec(lc);
+            while (!stk.empty()) {
+                uint32_t ck = stk.back(); stk.pop_back();
+                if (static_cast<int32_t>(deg[ck]) + deg_delta[ck] != 1) continue;
+                for (size_t ri : by_col[ck]) {
+                    if (!alive[ri]) continue;
+                    alive[ri] = 0u;
+                    sim_dead.push_back(ri);
+                    for (uint32_t lc2 : lrows[ri]) apply_dec(lc2);
+                    break;
+                }
+            }
+            size_t new_alive_n = alive_n - sim_dead.size();
+            size_t cols_lost = 0;
+            for (uint32_t lc : touched_cols) {
+                if (deg[lc] > 0u && static_cast<int32_t>(deg[lc]) + deg_delta[lc] == 0) ++cols_lost;
+            }
+            size_t new_alive_cols = alive_cols - cols_lost;
+            if (new_alive_cols > 0 && new_alive_n >= new_alive_cols + nsm) {
+                for (uint32_t lc : touched_cols) {
+                    deg[lc] = static_cast<uint32_t>(static_cast<int32_t>(deg[lc]) + deg_delta[lc]);
+                    deg_delta[lc] = 0;
+                }
+                alive_n = new_alive_n;
+                alive_cols = new_alive_cols;
+            } else {
+                for (size_t ri : sim_dead) alive[ri] = 1u;
+                for (uint32_t lc : touched_cols) deg_delta[lc] = 0;
+            }
+        }
+    }
+
+    std::vector<size_t> next_keep;
+    next_keep.reserve(alive_n);
+    for (size_t li = 0; li < n_keep; ++li) if (alive[li]) next_keep.push_back(keep[li]);
+    keep.swap(next_keep);
+    for (uint32_t lc = 0; lc < ncols; ++lc) {
+        if (deg[lc] == 1u && init_deg[lc] >= 2u) {
+            throw std::runtime_error("square_trim_2core: created an unpurged singleton column");
+        }
+    }
+}
+
 static int cmd_selftest() {
     auto check = [](bool cond, const char* msg) {
         if (!cond) throw std::runtime_error(std::string("selftest failed: ") + msg);
     };
     SmCtx ctx;
     SmScratch sc;
-    // 1. C_2 signed folding + multiplicity + opposite-sign cancellation + fixed ideal drops
-    auto r1 = fold_relation_c2_signed(3, 1, {2, 5, 7}, {11});
+    Side0OkCtx s0_ctx;
+    Side0Scratch s0_sc;
+    // 1. C_2 signed folding + multiplicity + opposite-sign cancellation + fixed ideal drops + p==2 splitting
+    auto r1 = fold_relation_c2_signed(3, 1, {2, 5, 7}, {11}, &s0_ctx, &s0_sc);
     check(r1.size() == 3, "r1 size");
     check(r1[0].first.side == 0 && r1[0].first.p == 5 && r1[0].first.r == 2 && r1[0].second == -1, "r1[0]");
     check(r1[1].first.side == 0 && r1[1].first.p == 7 && r1[1].first.r == 3 && r1[1].second == 1, "r1[1]");
     check(r1[2].first.side == 1 && r1[2].first.p == 11 && r1[2].first.r == 3 && r1[2].second == 1, "r1[2]");
-    auto r_mult = fold_relation_c2_signed(3, 1, {5, 5}, {});
+    auto r_mult = fold_relation_c2_signed(3, 1, {5, 5}, {}, &s0_ctx, &s0_sc);
     check(r_mult.size() == 1 && r_mult[0].second == -2, "r_mult");
-    auto r_pos = fold_relation_c2_signed(-3, 1, {5}, {});
+    auto r_pos = fold_relation_c2_signed(-3, 1, {5}, {}, &s0_ctx, &s0_sc);
     check(r_pos.size() == 1 && r_pos[0].second == 1, "r_pos");
-    check(fold_relation_c2_signed(5, 5, {5}, {5}).empty(), "projective drop");
-    check(fold_relation_c2_signed(6, 1, {3}, {2}).empty(), "r=0 drop");
+    check(fold_relation_c2_signed(5, 5, {5}, {5}, &s0_ctx, &s0_sc).empty(), "projective drop");
+    check(fold_relation_c2_signed(6, 1, {3}, {2}, &s0_ctx, &s0_sc).empty(), "r=0 drop");
+    auto r2_18 = fold_relation_c2_signed(1, 8, {2}, {}, &s0_ctx, &s0_sc);
+    check(r2_18.size() == 1 && r2_18[0].first.side == 0 && r2_18[0].first.p == 2 && r2_18[0].first.r == 0 && r2_18[0].second == 1, "p=2 (1,8)");
+    auto r2_38 = fold_relation_c2_signed(3, 8, {2}, {}, &s0_ctx, &s0_sc);
+    check(r2_38.size() == 1 && r2_38[0].first.side == 0 && r2_38[0].first.p == 2 && r2_38[0].first.r == 0 && r2_38[0].second == -3, "p=2 (3,8)");
+    auto r2_58 = fold_relation_c2_signed(5, 8, {2}, {}, &s0_ctx, &s0_sc);
+    check(r2_58.size() == 1 && r2_58[0].first.side == 0 && r2_58[0].first.p == 2 && r2_58[0].first.r == 0 && r2_58[0].second == 2, "p=2 (5,8)");
+    auto r2_n18 = fold_relation_c2_signed(-1, 8, {2}, {}, &s0_ctx, &s0_sc);
+    check(r2_n18.size() == 1 && r2_n18[0].first.side == 0 && r2_n18[0].first.p == 2 && r2_n18[0].first.r == 0 && r2_n18[0].second == -1, "p=2 (-1,8)");
 
     // 2. Bit-for-bit parity with filter_ss384.py on (17, 5), (23, 11), (-17, 5)
     SmVec s17, s23, sn17;
@@ -437,7 +1073,93 @@ static int cmd_selftest() {
     check(!passes_lpb_cut({2, 129}, {50}, 128, 64), "sub-LPB drop s0");
     check(!passes_lpb_cut({2, 100}, {65}, 128, 64), "sub-LPB drop s1");
 
-    printf("[PASS] filter_ss384.cpp selftest: C_2 signed folding, sub-LPB predicate & bit-for-bit 3-odd-SM parity with Python!\n");
+    // 5. Markowitz regression test: col_heavy cleared when mdeg drops <= max_deg & purge_singletons cascade
+    {
+        // Col 0 starts with deg 4 > max_deg=3 (col_heavy=1).
+        // Col 5 is an initial singleton in row 6, whose purge drops col 7 from deg 3 -> deg 2 (cascade!).
+        // Eliminating col 6 cancels col 0 in rows 4+5, dropping col 0 from deg 4 -> deg 2 (weight 1 in rows 1,3),
+        // which MUST clear col_heavy[0] and eliminate col 0!
+        std::vector<std::vector<SparseEntry>> test_rows = {
+            {{0, 1}, {1, 1}, {3, 1}},          // 0: col 1 elim merges 0+1 -> {0:1, 3:1, 4:1}
+            {{1, -1}, {4, 1}},                 // 1
+            {{0, 1}, {2, 1}, {3, 1}},          // 2: col 2 elim merges 2+3 -> {0:1, 3:1, 4:1}
+            {{2, -1}, {4, -1}},                // 3: -> {0:1, 3:1, 4:-1} (distinct from row 1!)
+            {{0, 1}, {3, 1}, {6, 1}},          // 4: col 6 elim merges 4+5 -> {3:1, 4:1} (cancels col 0!)
+            {{0, -1}, {4, 1}, {6, -1}},        // 5
+            {{3, 1}, {4, 1}, {5, 1}, {7, 1}},  // 6: col 5 singleton -> purged, drops col 7 to deg 2!
+            {{3, 1}, {7, 1}},                  // 7
+            {{4, 1}, {7, -1}},                 // 8
+            {{3, 1}, {4, -1}},                 // 9
+            {{3, 1}, {4, 1}},                  // 10
+        };
+        std::vector<SmVec> test_sms(test_rows.size());
+        for (size_t i = 0; i < test_rows.size(); ++i) {
+            test_sms[i].v[0].set_i64(static_cast<int64_t>(i + 1));
+        }
+        std::vector<uint8_t> test_alive(test_rows.size(), 1u);
+        std::vector<uint32_t> test_deg(8, 0u);
+        for (const auto& r : test_rows) for (const auto& e : r) ++test_deg[e.col];
+        check(test_deg[0] == 4u && test_deg[5] == 1u && test_deg[7] == 3u, "markowitz test setup");
+        run_markowitz_pq(test_rows, test_sms, test_alive, 8u, test_deg, 3u, 20u, ctx.N.v);
+        for (uint32_t c = 0; c < 8u; ++c) {
+            check(test_deg[c] != 1u, "no unpurged singleton after run_markowitz_pq");
+        }
+        check(test_deg[5] == 0u, "initial singleton col 5 purged");
+        check(test_deg[7] == 0u, "purge_singletons cascade col 7 eliminated");
+        check(test_deg[0] == 0u, "formerly-heavy col 0 cleared and eliminated");
+    }
+
+    // 5b. Regression test: heavy->singleton->heavy->deg2 re-entry when PQ becomes empty (p=17 -> p=19 -> p=23 cascade)
+    {
+        // max_deg = 2.
+        // col 0 (p=17): deg 3 (rows 0, 1, 2) -> heavy!
+        // col 1 (p=19): deg 3 (rows 2, 3, 4) -> heavy!
+        // col 2 (p=23): deg 2 (rows 0, 1) -> light, in PQ!
+        // cols 3, 4 (p=29, 31): dense core (rows 2..7) so rows 3, 4 survive after col 1 drops to deg 2.
+        // Step 1: eliminate col 2 (merges rows 0+1, cancelling col 0!) -> col 0 drops from deg 3 -> deg 1 (in row 2, queued in newly_light_cols), PQ is now EMPTY!
+        // Step 2: rebuild_newly_light clears col 0 -> purge_singletons removes row 2 -> col 1 drops from deg 3 -> deg 2 (in rows 3, 4, queued in newly_light_cols)!
+        // Step 3: loop MUST continue rebuilding newly_light_cols, re-enter PQ, and eliminate col 1!
+        std::vector<std::vector<SparseEntry>> casc_rows = {
+            {{0, 1}, {2, 1}, {3, 1}},          // 0: col 2 elim cancels col 0 via row 1
+            {{0, -1}, {2, -1}, {4, 1}},        // 1
+            {{0, 1}, {1, 1}, {3, 1}},          // 2: purged when col 0 becomes singleton -> drops col 1 to deg 2!
+            {{1, 1}, {3, 1}, {4, 1}},          // 3
+            {{1, -1}, {3, -1}, {4, 1}},        // 4
+            {{3, 1}, {4, 1}},                  // 5
+            {{3, 1}, {4, -1}},                 // 6
+        };
+        std::vector<SmVec> casc_sms(casc_rows.size());
+        for (size_t i = 0; i < casc_rows.size(); ++i) casc_sms[i].v[0].set_i64(static_cast<int64_t>(i + 1));
+        std::vector<uint8_t> casc_alive(casc_rows.size(), 1u);
+        std::vector<uint32_t> casc_deg(5, 0u);
+        for (const auto& r : casc_rows) for (const auto& e : r) ++casc_deg[e.col];
+        check(casc_deg[0] == 3u && casc_deg[1] == 3u && casc_deg[2] == 2u, "heavy cascade setup");
+        run_markowitz_pq(casc_rows, casc_sms, casc_alive, 5u, casc_deg, 2u, 20u, ctx.N.v);
+        check(casc_deg[2] == 0u, "col 2 eliminated");
+        check(casc_deg[0] == 0u, "col 0 heavy->singleton purged");
+        check(casc_deg[1] == 0u, "col 1 heavy->deg2 re-entered PQ and eliminated");
+    }
+
+    // 6. square_trim_2core regression test on deg-2-locked matrix (every row touches a deg-2 col)
+    {
+        std::vector<std::vector<SparseEntry>> lock_rows = {
+            {{0, 1}, {4, 1}}, {{0, 1}, {5, 1}},
+            {{1, 1}, {4, 1}}, {{1, 1}, {5, 1}},
+            {{2, 1}, {4, 1}}, {{2, 1}, {5, 1}},
+            {{3, 1}, {4, 1}}, {{3, 1}, {5, 1}},
+            {{6, 1}, {4, 1}}, {{6, 1}, {5, 1}},
+            {{7, 1}, {4, 1}}, {{7, 1}, {5, 1}},
+        };
+        std::vector<size_t> lock_keep(lock_rows.size());
+        for (size_t i = 0; i < lock_rows.size(); ++i) lock_keep[i] = i;
+        square_trim_2core(lock_keep, lock_rows, SS384_NSM);
+        std::unordered_map<uint32_t, uint32_t> fdeg;
+        for (size_t ri : lock_keep) for (const auto& e : lock_rows[ri]) ++fdeg[e.col];
+        check(lock_keep.size() == fdeg.size() + SS384_NSM, "square_trim_2core exact square count");
+        for (const auto& kv : fdeg) check(kv.second >= 2u, "square_trim_2core zero singletons");
+    }
+
+    printf("[PASS] filter_ss384.cpp selftest: C_2 signed folding (incl. p=2), Markowitz PQ/col_heavy, 2-core trim & 3-odd-SM parity!\n");
     return 0;
 }
 
@@ -661,6 +1383,8 @@ static int cmd_build(int argc, char** argv) {
     uint64_t raw_cnt = 0, dup_cnt = 0, lpb_drop_cnt = 0;
     const bool keep_col_keys = has_col_map_out;
 
+    Side0OkCtx s0_ctx;
+    Side0Scratch s0_sc;
     std::string line;
     for (const auto& path : inputs) {
         ShardLineReader reader(path);
@@ -677,7 +1401,7 @@ static int cmd_build(int argc, char** argv) {
             }
             PairKey pk{abs_i64(a), abs_i64(b)};
             if (!seen_ab.insert(pk).second) { ++dup_cnt; continue; }
-            auto folded = fold_relation_c2_signed(a, b, p0, p1);
+            auto folded = fold_relation_c2_signed(a, b, p0, p1, &s0_ctx, &s0_sc);
             if (folded.empty()) continue;
             if (rel_a.size() >= UINT32_MAX) throw std::overflow_error("relation count exceeds uint32");
             for (const auto& kv : folded) {
@@ -836,19 +1560,6 @@ static int cmd_build(int argc, char** argv) {
         }
         std::unordered_map<uint32_t, uint32_t>().swap(m_map);
 
-        // Track incidence lists ONLY for columns with mdeg <= max_deg (bounds RAM strictly to O(max_deg * m_ncols)).
-        std::vector<uint8_t> col_heavy(m_ncols, 0u);
-        std::vector<std::vector<uint32_t>> col_rows(m_ncols);
-        for (uint32_t c = 0; c < m_ncols; ++c) {
-            if (mdeg[c] > max_deg) col_heavy[c] = 1u;
-            else col_rows[c].reserve(mdeg[c]);
-        }
-        for (uint32_t i = 0; i < static_cast<uint32_t>(srows.size()); ++i) {
-            for (const auto& e : srows[i]) {
-                if (!col_heavy[e.col]) col_rows[e.col].push_back(i);
-            }
-        }
-
         // Optional excess-preserving heavy-row cull before Markowitz (keeps all col degrees >= 2).
         size_t live_rows = srows.size();
         size_t live_cols = 0;
@@ -880,216 +1591,11 @@ static int cmd_build(int argc, char** argv) {
                    dropped_cull, drop_budget, init_excess, live_rows, live_cols);
         }
 
-        // Helpers: exact binary search on sorted row, lazy live-row gather, incremental singleton purge.
-        auto find_entry = [](const std::vector<SparseEntry>& r, uint32_t col) -> int32_t {
-            size_t lo = 0, hi = r.size();
-            while (lo < hi) {
-                size_t mid = lo + ((hi - lo) >> 1);
-                if (r[mid].col < col) lo = mid + 1;
-                else if (r[mid].col > col) hi = mid;
-                else return r[mid].val;
-            }
-            return 0;
-        };
-        std::vector<uint32_t> live_buf;
-        std::vector<uint32_t> seen_mark(srows.size(), 0u);
-        uint32_t mark_gen = 0u;
-        auto gather_live = [&](uint32_t c) {
-            live_buf.clear();
-            if (col_heavy[c]) return;
-            if (++mark_gen == 0u) {
-                std::fill(seen_mark.begin(), seen_mark.end(), 0u);
-                mark_gen = 1u;
-            }
-            auto& cr = col_rows[c];
-            size_t write = 0;
-            for (size_t idx = 0; idx < cr.size(); ++idx) {
-                uint32_t ri = cr[idx];
-                if (!r_alive[ri] || seen_mark[ri] == mark_gen) continue;
-                if (find_entry(srows[ri], c) == 0) continue;
-                seen_mark[ri] = mark_gen;
-                cr[write++] = ri;
-                live_buf.push_back(ri);
-            }
-            cr.resize(write);
-        };
-        std::vector<uint32_t> singleton_stk;
-        auto purge_singletons = [&]() -> size_t {
-            size_t purged = 0;
-            while (!singleton_stk.empty()) {
-                uint32_t c = singleton_stk.back(); singleton_stk.pop_back();
-                if (col_heavy[c] || mdeg[c] != 1u) continue;
-                gather_live(c);
-                if (live_buf.size() != 1u) continue;
-                uint32_t ri = live_buf[0];
-                if (!r_alive[ri]) continue;
-                r_alive[ri] = 0u;
-                for (const auto& e : srows[ri]) {
-                    if (mdeg[e.col] > 0u) {
-                        --mdeg[e.col];
-                        if (!col_heavy[e.col] && mdeg[e.col] == 1u) singleton_stk.push_back(e.col);
-                    }
-                }
-                std::vector<SparseEntry>().swap(srows[ri]);
-                ++purged;
-            }
-            return purged;
-        };
-
-        auto merge_rows_scaled = [](const std::vector<SparseEntry>& r,
-                                    const std::vector<SparseEntry>& piv,
-                                    int64_t scale,
-                                    std::vector<SparseEntry>& out) -> bool {
-            out.clear();
-            if (out.capacity() < r.size() + piv.size()) out.reserve(r.size() + piv.size());
-            size_t i = 0, j = 0;
-            while (i < r.size() && j < piv.size()) {
-                if (r[i].col < piv[j].col) {
-                    if (r[i].val < -1000 || r[i].val > 1000) return false;
-                    out.push_back(r[i++]);
-                } else if (piv[j].col < r[i].col) {
-                    int64_t nv = -scale * static_cast<int64_t>(piv[j].val);
-                    if (nv < -1000 || nv > 1000) return false;
-                    out.push_back({piv[j].col, static_cast<int32_t>(nv)});
-                    ++j;
-                } else {
-                    int64_t nv = static_cast<int64_t>(r[i].val) - scale * static_cast<int64_t>(piv[j].val);
-                    if (nv < -1000 || nv > 1000) return false;
-                    if (nv != 0) out.push_back({r[i].col, static_cast<int32_t>(nv)});
-                    ++i; ++j;
-                }
-            }
-            while (i < r.size()) {
-                if (r[i].val < -1000 || r[i].val > 1000) return false;
-                out.push_back(r[i++]);
-            }
-            while (j < piv.size()) {
-                int64_t nv = -scale * static_cast<int64_t>(piv[j].val);
-                if (nv < -1000 || nv > 1000) return false;
-                out.push_back({piv[j].col, static_cast<int32_t>(nv)});
-                ++j;
-            }
-            return true;
-        };
-
-        // Markowitz sweep: monotonic d_cap = 2 .. max_deg with incremental low-degree cascade queue
-        // (avoids O(waves * max_deg * m_ncols) full rescans on multi-million-row matrices).
-        size_t total_elims = 0;
-        Mpz tmp_sm;
-        std::vector<std::vector<SparseEntry>> cand_rows;
-        std::vector<int64_t> cand_scales;
-        std::vector<uint32_t> others;
-        std::vector<uint32_t> cascade_q;
-        std::vector<uint8_t> in_cascade(m_ncols, 0u);
-
-        auto try_eliminate_col = [&](uint32_t k, size_t d_cap) -> bool {
-            if (col_heavy[k] || mdeg[k] < 2u || mdeg[k] > d_cap) return false;
-            gather_live(k);
-            const size_t d = live_buf.size();
-            if (d < 2u || d > d_cap) return false;
-
-            // Pick lightest unit-weight (|w0| == 1) pivot row in column k to minimize fill-in.
-            size_t best_pos = d;
-            size_t best_w = SIZE_MAX;
-            int32_t w0 = 0;
-            for (size_t p = 0; p < d; ++p) {
-                int32_t w = find_entry(srows[live_buf[p]], k);
-                if (w == 1 || w == -1) {
-                    size_t rw = srows[live_buf[p]].size();
-                    if (rw < best_w) { best_w = rw; best_pos = p; w0 = w; }
-                }
-            }
-            if (best_pos == d) return false;
-            const uint32_t piv_ri = live_buf[best_pos];
-            const auto& piv_row = srows[piv_ri];
-
-            // Pre-check all (d - 1) eliminations atomically before mutating matrix or SMs.
-            if (cand_rows.size() < d - 1u) cand_rows.resize(d - 1u);
-            cand_scales.resize(d - 1u);
-            others.clear();
-            if (others.capacity() < d - 1u) others.reserve(d - 1u);
-            size_t ci = 0;
-            for (size_t p = 0; p < d; ++p) {
-                if (p == best_pos) continue;
-                const uint32_t ri = live_buf[p];
-                const int32_t wr = find_entry(srows[ri], k);
-                if (wr == 0 || wr < -16 || wr > 16) return false;
-                const int64_t scale = static_cast<int64_t>(w0) * static_cast<int64_t>(wr);
-                if (!merge_rows_scaled(srows[ri], piv_row, scale, cand_rows[ci])) return false;
-                if (cand_rows[ci].empty() || cand_rows[ci].size() > max_weight) return false;
-                others.push_back(ri);
-                cand_scales[ci] = scale;
-                ++ci;
-            }
-
-            // Commit pivot elimination: r' = r - scale * piv_row (exact mod N on SMs!).
-            auto dec_col = [&](uint32_t c) {
-                if (mdeg[c] > 0u) --mdeg[c];
-                if (col_heavy[c]) return;
-                if (mdeg[c] == 1u) singleton_stk.push_back(c);
-                else if (mdeg[c] >= 2u && mdeg[c] <= d_cap && !in_cascade[c]) {
-                    in_cascade[c] = 1u;
-                    cascade_q.push_back(c);
-                }
-            };
-            auto inc_col = [&](uint32_t c, uint32_t ri) {
-                ++mdeg[c];
-                if (col_heavy[c]) return;
-                if (mdeg[c] > max_deg) {
-                    col_heavy[c] = 1u;
-                    std::vector<uint32_t>().swap(col_rows[c]);
-                } else {
-                    col_rows[c].push_back(ri);
-                }
-            };
-            for (size_t idx = 0; idx < others.size(); ++idx) {
-                const uint32_t ri = others[idx];
-                const int64_t scale = cand_scales[idx];
-                for (int s = 0; s < SS384_NSM; ++s) {
-                    mpz_mul_si(tmp_sm.v, sms[piv_ri].v[s].v, static_cast<long>(scale));
-                    mpz_sub(sms[ri].v[s].v, sms[ri].v[s].v, tmp_sm.v);
-                    mpz_mod(sms[ri].v[s].v, sms[ri].v[s].v, ctx.N.v);
-                }
-                const auto& old_r = srows[ri];
-                const auto& new_r = cand_rows[idx];
-                size_t oi = 0, ni = 0;
-                while (oi < old_r.size() && ni < new_r.size()) {
-                    if (old_r[oi].col < new_r[ni].col) {
-                        dec_col(old_r[oi++].col);
-                    } else if (new_r[ni].col < old_r[oi].col) {
-                        inc_col(new_r[ni++].col, ri);
-                    } else {
-                        ++oi; ++ni;
-                    }
-                }
-                while (oi < old_r.size()) dec_col(old_r[oi++].col);
-                while (ni < new_r.size()) inc_col(new_r[ni++].col, ri);
-                // Copy into srows[ri] (reusing its capacity only as needed, avoiding 2*max_weight ratchet).
-                srows[ri].assign(new_r.begin(), new_r.end());
-            }
-            for (const auto& e : piv_row) dec_col(e.col);
-            r_alive[piv_ri] = 0u;
-            std::vector<SparseEntry>().swap(srows[piv_ri]);
-            std::vector<uint32_t>().swap(col_rows[k]);
-            ++total_elims;
-            return true;
-        };
-
-        for (size_t d_cap = 2u; d_cap <= max_deg; ++d_cap) {
-            for (uint32_t k = 0; k < m_ncols; ++k) {
-                if (try_eliminate_col(k, d_cap)) {
-                    purge_singletons();
-                    while (!cascade_q.empty()) {
-                        uint32_t ck = cascade_q.back();
-                        cascade_q.pop_back();
-                        in_cascade[ck] = 0u;
-                        if (try_eliminate_col(ck, d_cap)) purge_singletons();
-                    }
-                }
-            }
-        }
-        printf("[filter_ss384.cpp] markowitz: elims=%zu (max_deg=%zu, max_weight=%zu)\n",
-               total_elims, max_deg, max_weight);
+        const auto t_mkw0 = std::chrono::steady_clock::now();
+        const size_t total_elims = run_markowitz_pq(srows, sms, r_alive, m_ncols, mdeg, max_deg, max_weight, ctx.N.v);
+        const double mkw_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_mkw0).count();
+        printf("[filter_ss384.cpp] markowitz: elims=%zu (max_deg=%zu, max_weight=%zu, %.1f ms)\n",
+               total_elims, max_deg, max_weight, mkw_ms);
     } else if (do_merge && max_weight > 0) {
         std::unordered_map<uint32_t, std::unordered_set<uint32_t>> mcol;
         for (uint32_t i = 0; i < static_cast<uint32_t>(srows.size()); ++i) {
@@ -1146,38 +1652,9 @@ static int cmd_build(int argc, char** argv) {
     for (size_t i = 0; i < srows.size(); ++i) if (r_alive[i] && !srows[i].empty()) keep.push_back(i);
     if (do_merge && max_weight > 0) printf("[filter_ss384.cpp] after_merge=%zu (max_weight=%zu)\n", keep.size(), max_weight);
 
-    // 5. Safe degree-preserving square trim + column compaction
-    std::unordered_map<uint32_t, uint32_t> cdeg;
-    for (size_t i : keep) for (const auto& e : srows[i]) ++cdeg[e.col];
-    uint32_t ncols = static_cast<uint32_t>(cdeg.size());
-    size_t target = static_cast<size_t>(ncols) + SS384_NSM;
+    // 5. Safe 2-core-preserving square trim + column compaction
     if (do_trim) {
-        if (keep.size() < target) {
-            throw std::runtime_error("insufficient rows for square augmented matrix");
-        }
-        if (keep.size() > target) {
-            std::vector<size_t> order = keep;
-            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return srows[a].size() > srows[b].size(); });
-            std::unordered_set<size_t> dropped;
-            size_t alive_n = keep.size();
-            for (size_t i : order) {
-                if (alive_n <= target) break;
-                bool safe = true;
-                for (const auto& e : srows[i]) if (cdeg[e.col] < 3u) { safe = false; break; }
-                if (safe) {
-                    dropped.insert(i);
-                    --alive_n;
-                    for (const auto& e : srows[i]) --cdeg[e.col];
-                }
-            }
-            std::vector<size_t> next_keep;
-            for (size_t i : keep) if (!dropped.count(i)) next_keep.push_back(i);
-            keep.swap(next_keep);
-            if (keep.size() > target) {
-                std::sort(keep.begin(), keep.end(), [&](size_t a, size_t b) { return srows[a].size() < srows[b].size(); });
-                keep.resize(target);
-            }
-        }
+        square_trim_2core(keep, srows, SS384_NSM);
     }
     std::vector<uint32_t> active_cols;
     {
@@ -1188,7 +1665,7 @@ static int cmd_build(int argc, char** argv) {
     }
     std::unordered_map<uint32_t, uint32_t> cmap;
     for (uint32_t i = 0; i < static_cast<uint32_t>(active_cols.size()); ++i) cmap[active_cols[i]] = i;
-    ncols = static_cast<uint32_t>(active_cols.size());
+    uint32_t ncols = static_cast<uint32_t>(active_cols.size());
     if (do_trim && keep.size() != static_cast<size_t>(ncols) + SS384_NSM) {
         throw std::runtime_error("after trimming/compacting, matrix is non-square; pass --no-trim or collect more excess");
     }

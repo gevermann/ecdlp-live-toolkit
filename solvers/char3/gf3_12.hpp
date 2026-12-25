@@ -567,6 +567,13 @@ inline std::vector<std::pair<Poly12, int>> Poly12::factor_over_subfield(Poly12 f
     if (sub_k != 6 && sub_k != 12) {
         throw std::invalid_argument("Poly12::factor_over_subfield: sub_k must be 6 or 12");
     }
+    if (sub_k == 6) {
+        for (uint32_t coeff : f.c) {
+            if (!GF3_12::is_in_gf729(coeff)) {
+                throw std::invalid_argument("Poly12::factor_over_subfield: coefficient not in GF(3^6) for sub_k=6");
+            }
+        }
+    }
     std::vector<std::pair<Poly12, int>> result;
     f = f.monic();
     if (f.deg() <= 0) return result;

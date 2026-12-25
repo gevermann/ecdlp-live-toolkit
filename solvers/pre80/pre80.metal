@@ -87,12 +87,14 @@ inline void restart(device uint* S, uint NW, uint w, fe Dx, fe Dy, uint jmax){
   fe nx = {NXA[w],NXB[w],NXC[w]}, ny = {NYA[w],NYB[w],NYC[w]};
   fe cy = gthalf(ny) ? fsub(fe{0u,0u,0u}, ny) : ny;
   XA[w]=nx.a; XB[w]=nx.b; XC[w]=nx.c; YA[w]=cy.a; YB[w]=cy.b; YC[w]=cy.c;
-  fe l = fmul(fsub(Dy, ny), finv(fsub(Dx, nx)));
+  fe dd = fsub(Dx, nx);
+  uint j = J[w] + 1u; J[w] = j; LEN[w] = 0u;
+  if (iszero(dd) || j >= jmax) { OFF[w] = DEAD; return; }
+  fe l = fmul(fsub(Dy, ny), finv(dd));
   fe x3 = fsub(fsub(fmul(l,l), nx), Dx);
   fe y3 = fsub(fmul(l, fsub(nx, x3)), ny);
   NXA[w]=x3.a; NXB[w]=x3.b; NXC[w]=x3.c; NYA[w]=y3.a; NYB[w]=y3.b; NYC[w]=y3.c;
-  uint j = J[w] + 1u; J[w] = j; LEN[w] = 0u;
-  OFF[w] = (j >= jmax) ? DEAD : 0u;
+  OFF[w] = 0u;
 }
 
 kernel void pwalk(device uint* S [[buffer(0)]], device uint* PRE [[buffer(1)]], constant uint* Mt [[buffer(2)]],
@@ -135,7 +137,7 @@ kernel void pwalk(device uint* S [[buffer(0)]], device uint* PRE [[buffer(1)]], 
       if (gthalf(y3)) y3 = fsub(fe{0u,0u,0u}, y3);
       XA[w]=x3.a; XB[w]=x3.b; XC[w]=x3.c; YA[w]=y3.a; YB[w]=y3.b; YC[w]=y3.c; OFF[w]=0u;
       if ((x3.a & pr.dpmask)==0u){ emit(cnt,out,pr.cap,x3,w,J[w]); restart(S,NW,w,Dx,Dy,pr.jmax); }
-      else { uint len = LEN[w]+1u; LEN[w]=len; if (len > pr.maxlen) restart(S,NW,w,Dx,Dy,pr.jmax); }
+      else { uint len = LEN[w]+1u; LEN[w]=len; if (len >= pr.maxlen) restart(S,NW,w,Dx,Dy,pr.jmax); }
     }
   }
 }

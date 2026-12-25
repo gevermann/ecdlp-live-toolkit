@@ -994,6 +994,31 @@ struct NttPlan {
         axes = split_logn(k);
         inv_n_mont = mont_pow(to_mont(N, p), p.q - 2ULL, p);
 
+        int dev = 0;
+        int max_optin = 48 * 1024;
+        CUDA_CHECK(cudaGetDevice(&dev));
+        CUDA_CHECK(cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+        auto smem_for_L = [](uint32_t L) -> uint32_t {
+            return static_cast<uint32_t>((L * TILE + 5u * TILE) * sizeof(uint64_t));
+        };
+        while (true) {
+            bool split_any = false;
+            uint64_t suf_chk = N;
+            for (size_t i = 0; i < axes.size(); ++i) {
+                const uint32_t L = 1u << axes[i];
+                suf_chk >>= axes[i];
+                if (suf_chk > 1ULL && L != 256u &&
+                    smem_for_L(L) > static_cast<uint32_t>(max_optin) && axes[i] >= 8) {
+                    const int a0 = axes[i] - 4;
+                    axes[i] = 4;
+                    axes.insert(axes.begin() + static_cast<std::ptrdiff_t>(i) + 1, a0);
+                    split_any = true;
+                    break;
+                }
+            }
+            if (!split_any) break;
+        }
+
         uint32_t max_smem = 0u;
         uint64_t suffix = N;
         for (size_t i = 0; i < axes.size(); ++i) {
@@ -1008,8 +1033,13 @@ struct NttPlan {
             uint64_t *bksf = nullptr, *bkshf = nullptr, *bksi = nullptr, *bkshi = nullptr;
             int limbs = 0;
             if (suffix > 1ULL) {
-                const uint32_t smem_b = (L * TILE + 5u * TILE) * sizeof(uint64_t);
-                if (smem_b > max_smem) max_smem = smem_b;
+                if (L != 256u) {
+                    const uint32_t smem_b = smem_for_L(L);
+                    if (smem_b > static_cast<uint32_t>(max_optin)) {
+                        throw std::runtime_error("NttPlan::init strided SMEM exceeds device max opt-in SMEM");
+                    }
+                    if (smem_b > max_smem) max_smem = smem_b;
+                }
                 limbs = (log_suf + 7) / 8;
                 auto tf = build_tw_base_table(p, wf, limbs);
                 auto ti = build_tw_base_table(p, wi, limbs);

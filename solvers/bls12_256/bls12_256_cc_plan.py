@@ -18,6 +18,7 @@ Zero external dependencies (pure Python 3.9+ stdlib).
 """
 import argparse
 import math
+import time
 
 U = 0x77a11f9b687
 P = 0xe37b46f4f7d348d1dd4c71fc5b0f54ed7e62ce5f08bf6aa9341bb2dbc44ee2d3
@@ -29,6 +30,10 @@ GY = 0x9fd73484e8bbd18651dd896f06524e38b2a47de4d204f59a6788592cc394eb0c
 D = 221_988_125_131_963_224  # 2^3 * 3 * 9001 * 208111 * 4937791 = 2^57.623
 D_FACTORS = [(2, 3), (3, 1), (9001, 1), (208111, 1), (4937791, 1)]
 OMEGA = 0x1232aab755d440d103c062c50ede077c1ccf81e93a9
+
+
+def _lcm(a, b):
+    return (a // math.gcd(a, b)) * b
 
 
 def _ec_add(P1, P2):
@@ -85,16 +90,96 @@ def _is_prime(n):
     return True
 
 
-def find_crt_primes(bits, count, step=1 << 24):
-    """Find `count` distinct NTT-friendly primes q < 2^bits with step | (q - 1)."""
+def find_crt_primes(bits, count, step=1 << 24, required_div=1):
+    """Find up to `count` distinct primes q < 2^bits with lcm(step, required_div) | (q - 1)."""
+    eff_step = _lcm(step, required_div)
+    limit = 1 << bits
+    if eff_step <= 0 or eff_step >= limit:
+        return []
     out = []
-    k = ((1 << bits) - 1) // step
-    while len(out) < count:
-        q = k * step + 1
-        if q < (1 << bits) and _is_prime(q):
+    k = (limit - 1) // eff_step
+    while len(out) < count and k >= 1:
+        q = k * eff_step + 1
+        if q < limit and _is_prime(q):
             out.append(q)
         k -= 1
     return out
+
+
+def enumerate_single_p_splits():
+    """Enumerate all 3-level splits D = 12 * n1 * n2 and compute exact lcm(12*n1, P) for pow2 P."""
+    m = D // 12  # 2 * 9001 * 208111 * 4937791
+    divs = [1]
+    for q, e in D_FACTORS:
+        rem_e = e - 2 if q == 2 else (e - 1 if q == 3 else e)
+        if rem_e <= 0:
+            continue
+        nxt = []
+        for dv in divs:
+            for j in range(rem_e + 1):
+                nxt.append(dv * (q ** j))
+        divs = nxt
+    splits = []
+    for n2 in sorted(divs):
+        n1 = m // n2
+        p_pow2 = 1
+        need = max(1, 2 * n2 - 1)
+        while p_pow2 < need:
+            p_pow2 <<= 1
+        req_lcm = _lcm(12 * n1, p_pow2)
+        splits.append((req_lcm, n1, n2, p_pow2))
+    splits.sort()
+    return splits
+
+
+def find_mixed_radix_crt_primes(bits, count, a=11, b=4, c=3, extra_odd=1):
+    """Find primes q = k * (2^a * 3^b * 5^c * extra_odd) + 1 < 2^bits for Bluestein/mixed-radix NTT."""
+    smooth = (1 << a) * (3 ** b) * (5 ** c) * extra_odd
+    return find_crt_primes(bits, count, step=smooth), smooth
+
+
+def dp_folded_cost_model(dp_bits_list=(0, 8, 12, 16, 20, 24), hash_bits=None):
+    """Compute DP-folded Zig-Zag storage, bandwidth, and compute trade-off for BLS12-256.
+
+    Note: hash_bits must cover the birthday collision bound log2(2*R/D) (115b for BLS12-256),
+    NOT bn-128's 87b (which causes ~2^27 false positives at DP=20!).
+    """
+    d_bits = math.log2(D)
+    if hash_bits is None:
+        hash_bits = int(math.ceil(math.log2(2.0 * R / float(D))))
+    pairs_need_base = R / (float(D) ** 3)  # ~0.415 tile pairs before DP filtering
+    # Per stored entry in GCS under DP rate theta = 2^-k:
+    # remaining (hash_bits - k) bits over D*theta entries => entropy (hash_bits - log2(D) + 1.55) bits/stored-entry.
+    gcs_bits_per_stored = (hash_bits - d_bits) + 1.44 + 0.11
+    # Per-tile FFT/CRT overhead factor: 12 CPU CRT primes * Bluestein/zero-pad (~2.2x * 4.2x) * log2(D).
+    fft_crt_factor = 12.0 * (460800.0 / 208111.0) * (20736000.0 / 4937791.0) * math.log2(D)
+    rows = []
+    for k in dp_bits_list:
+        theta = 2.0 ** (-k)
+        stored_elems_per_tile = float(D) * theta
+        tile_raw_eb = (stored_elems_per_tile * 12.0 * 6.25) / 1e18
+        tile_gcs_bytes = stored_elems_per_tile * (gcs_bits_per_stored / 8.0)
+        # Expected tiles E[M] under online Zig-Zag / Freeze-and-Stream with DP survival theta:
+        # Need M*(M-1)/2 * theta >= pairs_need_base (approx M ~ sqrt(2 * pairs_need_base / theta)).
+        e_tiles = max(2.0, math.sqrt(max(1.0, 2.0 * pairs_need_base / theta)))
+        tile_elems_log2 = math.log2(e_tiles * float(D))
+        fft_ops_log2 = math.log2(e_tiles * float(D) * fft_crt_factor)
+        # Expected false positives among N = E[M] * D * theta stored entries across (hash_bits - k) random bits:
+        n_stored = e_tiles * stored_elems_per_tile
+        fp_exp = 0.5 * n_stored * (n_stored - 1.0) * (2.0 ** (-(hash_bits - k)))
+        rows.append({
+            "dp_bits": k,
+            "hash_bits": hash_bits,
+            "theta": theta,
+            "tile_raw_tb": tile_raw_eb * 1e6,
+            "tile_gcs_tb": tile_gcs_bytes / 1e12,
+            "e_tiles": e_tiles,
+            "elems_log2": tile_elems_log2,
+            "ops_log2": fft_ops_log2,
+            "fp_exp": fp_exp,
+            "peak_gcs_tb": e_tiles * (tile_gcs_bytes / 1e12),
+        })
+    return rows
 
 
 def selftest():
@@ -117,16 +202,47 @@ def selftest():
         assert pow(OMEGA, D // q, R) != 1, f"OMEGA not primitive mod q={q}"
     assert pow(OMEGA, D // 12, R) == P % R
 
-    # 3. Verify CRT prime sets exceed determinant bound d * (p - 1)^2
+    # 3. Verify v_2(D) = 3 => lcm(12*n1, P) >= D/4 ~ 2^55.623 obstruction for ALL single-P pow2 splits:
+    #    - 0 primes < 2^50 exist for any split
+    #    - at most 5 primes < 2^62 exist for any split (< 10 required to exceed det_bits = 569.28b!)
+    splits = enumerate_single_p_splits()
+    min_lcm, min_n1, min_n2, min_p = splits[0]
+    assert min_lcm >= D // 4, f"Unexpectedly small lcm {min_lcm} < D/4"
+    assert find_crt_primes(50, 1, step=min_lcm) == [], "Expected 0 single-P pow2 primes < 2^50"
     det_bits = math.log2(D) + 2.0 * math.log2(P - 1)
-    p50 = find_crt_primes(50, 12, step=1 << 26)
-    p62 = find_crt_primes(62, 10, step=1 << 26)
-    log50 = sum(math.log2(q) for q in p50)
-    log62 = sum(math.log2(q) for q in p62)
-    assert log50 > det_bits + 2.0
-    assert log62 > det_bits + 2.0
+    max_p62_single = max(len(find_crt_primes(62, 10, step=s[0])) for s in splits)
+    assert max_p62_single < 10, f"Expected < 10 single-P pow2 primes < 2^62, got {max_p62_single}"
+    p62_best_single = find_crt_primes(62, 10, step=min_lcm)
+    log62_single = sum(math.log2(q) for q in p62_best_single)
+    assert log62_single < det_bits, "Single-P pow2 <2^62 primes insufficient for full CRT"
 
-    # 4. Also verify GLV-6 parameters for G_1 fallback
+    # 4. Mixed-radix / Bluestein 5-smooth CRT prime finder breaks the 2^50 barrier!
+    #    M = 2^11 * 3^4 * 5^3 = 20,736,000 satisfies 12|M, M >= 2*4937791-1, and 2^11*3^2*5^2 >= 2*208111-1.
+    p50_mr, smooth_m = find_mixed_radix_crt_primes(50, 12, a=11, b=4, c=3, extra_odd=1)
+    p62_mr, _ = find_mixed_radix_crt_primes(62, 10, a=11, b=4, c=3, extra_odd=1)
+    p50_hyb, hyb_step = find_mixed_radix_crt_primes(50, 12, a=11, b=4, c=3, extra_odd=9001)
+    assert len(p50_mr) == 12 and all(q < (1 << 50) and (q - 1) % smooth_m == 0 for q in p50_mr)
+    assert len(p62_mr) == 10 and all(q < (1 << 62) and (q - 1) % smooth_m == 0 for q in p62_mr)
+    assert len(p50_hyb) == 12 and all(q < (1 << 50) and (q - 1) % hyb_step == 0 for q in p50_hyb)
+    log50_mr = sum(math.log2(q) for q in p50_mr)
+    log62_mr = sum(math.log2(q) for q in p62_mr)
+    assert log50_mr > det_bits + 2.0
+    assert log62_mr > det_bits + 2.0
+
+    # 5. DP-folded storage/bandwidth cost model sanity (birthday-safe hash_bits >= 115)
+    dp_rows = dp_folded_cost_model()
+    assert dp_rows[0]["hash_bits"] >= 115
+    assert dp_rows[0]["tile_gcs_tb"] > 1e5
+    dp20 = [r for r in dp_rows if r["dp_bits"] == 20][0]
+    assert dp20["fp_exp"] < 1.0, f"Too many FPs at DP20: {dp20['fp_exp']}"
+    assert 1.0 < dp20["tile_gcs_tb"] < 2.0  # ~1.56 TB/tile @ GCS-115b (decimal TB)
+    assert dp20["elems_log2"] < 70.0
+    assert dp20["ops_log2"] < 84.84
+    # Regression guard: bn-128's hash_bits=87 yields >1e8 false positives on BLS12-256 DP20
+    dp20_87 = [r for r in dp_folded_cost_model(hash_bits=87) if r["dp_bits"] == 20][0]
+    assert dp20_87["fp_exp"] > 1e8
+
+    # 6. Also verify GLV-6 parameters for G_1 fallback
     beta = pow(2, (P - 1) // 3, P)
     g = 3
     while beta == 1:
@@ -140,27 +256,54 @@ def selftest():
     phiG = ((beta * GX) % P, GY)
     assert phiG == _ec_mul(lam, G) or phiG == _ec_mul((lam * lam) % R, G)
 
-    print(f"[PASS] bls12_256_cc_plan selftest: d=2^{math.log2(D):.3f} ({D / (R**(1/3)):.2f}x r^(1/3)), "
-          f"omega^(d/12)==p mod r, det<{det_bits:.2f}b, "
-          f"CRT 12x50b={log50:.2f}b / 10x62b={log62:.2f}b, G1 GLV-6 verified!")
+    print(
+        f"[PASS] bls12_256_cc_plan selftest: d=2^{math.log2(D):.3f} ({D / (R**(1/3)):.2f}x r^(1/3)), "
+        f"omega^(d/12)==p mod r, det<{det_bits:.2f}b, "
+        f"single-P pow2 min_lcm=2^{math.log2(min_lcm):.2f} (0 primes<2^50; max {max_p62_single}/10 primes<2^62={log62_single:.2f}b < det), "
+        f"Bluestein 5-smooth 12x50b={log50_mr:.2f}b / 10x62b={log62_mr:.2f}b, "
+        f"DP20 GCS-{dp20['hash_bits']}b tile={dp20['tile_gcs_tb']:.2f}TB (E[FP]={dp20['fp_exp']:.2f}) "
+        f"@ 2^{dp20['elems_log2']:.2f} tile-elems (2^{dp20['ops_log2']:.2f} FFT/CRT ops), G1 GLV-6 verified!"
+    )
 
 
 def print_plan():
     det_bits = math.log2(D) + 2.0 * math.log2(P - 1)
-    p50 = find_crt_primes(50, 12, step=1 << 26)
-    p62 = find_crt_primes(62, 10, step=1 << 26)
+    splits = enumerate_single_p_splits()
+    min_lcm, min_n1, min_n2, min_p = splits[0]
+    p62_single = find_crt_primes(62, 10, step=min_lcm)
+
+    t0 = time.perf_counter()
+    p50_mr, smooth_m = find_mixed_radix_crt_primes(50, 12, a=11, b=4, c=3, extra_odd=1)
+    p62_mr, _ = find_mixed_radix_crt_primes(62, 10, a=11, b=4, c=3, extra_odd=1)
+    p50_hyb, hyb_step = find_mixed_radix_crt_primes(50, 12, a=11, b=4, c=3, extra_odd=9001)
+    dt_search = time.perf_counter() - t0
+
     tile_1p_eb = (D * 6.25) / 1e18
     tile_12p_eb = tile_1p_eb * 12
-    print("=== BLS12-256 SOTA Analysis ===")
+    print("=== BLS12-256 SOTA Analysis & Mixed-Radix/DP-Folded Prototype ===")
     print(f"  p = {P.bit_length()}b, r = {R.bit_length()}b, log2(p)/log2(r) = {math.log2(P)/math.log2(R):.4f} (> 4/3: L=1 CC regime)")
     print(f"  d = {D:,} (2^{math.log2(D):.3f}, {D / (R**(1/3)):.2f}x r^(1/3))")
     print(f"  omega = {hex(OMEGA)}  (omega^(d/12) == p mod r)")
     print(f"  det bound: d*(p-1)^2 < 2^{det_bits:.2f}")
-    print(f"  CPU CRT: 12 x <2^50b (prod 2^{sum(math.log2(q) for q in p50):.2f}), tile 1p = {tile_1p_eb:.2f} EB, 12p = {tile_12p_eb:.2f} EB")
-    print(f"  GPU CRT: 10 x <2^62b (prod 2^{sum(math.log2(q) for q in p62):.2f})")
+    print(f"  Single-P pow2 obstruction (v_2(D)=3): min lcm(12*n1, P) = {min_lcm:,} (2^{math.log2(min_lcm):.2f} >= D/4)")
+    print(f"    => 0 primes < 2^50 AND only {len(p62_single)} primes < 2^62 (prod 2^{sum(math.log2(q) for q in p62_single):.2f} < {det_bits:.2f}b)!")
+    print(f"  Mixed-radix/Bluestein CRT (5-smooth M={smooth_m:,}=2^11*3^4*5^3, found in {dt_search*1e3:.2f}ms):")
+    print(f"    CPU IFMA52 (5-smooth): 12 x <2^50b (prod 2^{sum(math.log2(q) for q in p50_mr):.2f}), 4q < 2^52")
+    print(f"    CPU IFMA52 (9001*M):   12 x <2^50b (step=2^{math.log2(hyb_step):.2f}, prod 2^{sum(math.log2(q) for q in p50_hyb):.2f})")
+    print(f"    GPU REG    (5-smooth): 10 x <2^62b (prod 2^{sum(math.log2(q) for q in p62_mr):.2f})")
+    print(f"  Unfiltered 12p tile = {tile_12p_eb:.2f} EB ({tile_1p_eb:.2f} EB/prime)")
     print(f"  G_1 GLV-6 rho: ~sqrt(pi*r/12) = 2^{0.5 * math.log2(math.pi * R / 12):.2f} EC ops (constant RAM)")
-    print("  Verdict: CC beats G_1 rho by ~2^27x in op count (2^57.62 vs 2^84.84), but requires")
-    print("           ~1.39 EB/prime (~16.6 EB/tile) unless a memory-bounded CC variant is discovered.")
+    dp_rows = dp_folded_cost_model()
+    hbits = dp_rows[0]["hash_bits"]
+    print(f"  DP-Folded Storage vs Compute Trade-Off (birthday-safe GCS-{hbits}b, decimal TB):")
+    print(f"    DP k | Rate theta | GCS-{hbits}b / tile |   E[M] | Peak GCS-{hbits}b | Tile Elems | FFT/CRT Ops vs G1 rho | E[FP]")
+    rho_bits = 0.5 * math.log2(math.pi * R / 12)
+    for row in dp_rows:
+        print(
+            f"    {row['dp_bits']:4d} |   2^-{row['dp_bits']:<2d}    | {row['tile_gcs_tb']:12.3f} TB | "
+            f"{row['e_tiles']:6.1f} | {row['peak_gcs_tb']:10.3f} TB | 2^{row['elems_log2']:5.2f}    | "
+            f"2^{row['ops_log2']:5.2f} (-{rho_bits - row['ops_log2']:4.2f}b)        | {row['fp_exp']:.2f}"
+        )
 
 
 def main():

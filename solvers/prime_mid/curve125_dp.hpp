@@ -18,7 +18,7 @@
 namespace c125_dp {
 
 static constexpr uint32_t C125_MAGIC   = 0x35323143u; // "C125"
-static constexpr uint32_t C125_VERSION = 1u;
+static constexpr uint32_t C125_VERSION = 2u;          // v2: random c_j*G table + nj!=j look-ahead
 static constexpr uint32_t C125_TAB_SZ  = 256u;
 
 static constexpr uint32_t FLAG_ESCAPED = 1u << 0; // walk hit & escaped >= 1 cycle
@@ -90,6 +90,18 @@ uint64_t splitmix64(uint64_t& x) {
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
     return z ^ (z >> 31);
+}
+
+// Deterministic 128-bit raw entropy for step-table scalar c_j (caller reduces mod N_ORD, >= 1).
+#if defined(__CUDACC__)
+__host__ __device__ __forceinline__
+#else
+inline
+#endif
+void step_scalar_entropy(uint32_t j, uint64_t& lo, uint64_t& hi) {
+    uint64_t s = 0xC12557EF7AB00000ULL ^ (static_cast<uint64_t>(j) * 0x9e3779b97f4a7c15ULL);
+    lo = splitmix64(s);
+    hi = splitmix64(s);
 }
 
 inline void write_dp_file(const std::string& path, uint32_t dp_bits,

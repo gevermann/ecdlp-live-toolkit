@@ -570,6 +570,33 @@ inline void build_stockham_twiddles_s58(
     }
 }
 
+struct StockhamTwEntry {
+    uint64_t key = 0;
+    std::vector<int64_t> tw_om_ceil;
+};
+
+inline const int64_t* get_cached_tw_om_ceil(size_t m, bool inverse, const PrimeContext& ctx) {
+    const uint64_t key = (ctx.prime.q << 6) | (static_cast<uint64_t>(m) << 1) | (inverse ? 1ULL : 0ULL);
+    thread_local std::vector<StockhamTwEntry> cache;
+    for (size_t i = 0; i < cache.size(); ++i) {
+        if (cache[i].key == key) {
+            if (i != 0) std::swap(cache[0], cache[i]);
+            return cache[0].tw_om_ceil.data();
+        }
+    }
+    if (cache.size() >= 256u) {
+        cache.pop_back();
+    }
+    StockhamTwEntry entry;
+    entry.key = key;
+    const size_t R = size_t(1) << m;
+    entry.tw_om_ceil.resize(R);
+    const uint64_t root_mont = inverse ? ctx.roots_inv_mont[m] : ctx.roots_fwd_mont[m];
+    build_stockham_twiddles_s58(entry.tw_om_ceil.data(), m, root_mont, ctx.prime);
+    cache.insert(cache.begin(), std::move(entry));
+    return cache[0].tw_om_ceil.data();
+}
+
 // Single-threaded Stockham NTT on length R = 2^k (0 <= k <= 12) using single-table
 // signed 58-bit lazy Barrett butterflies (zero conditional reduction on add/sub).
 inline void stockham_small(
@@ -588,10 +615,9 @@ inline void stockham_small(
         return;
     }
 
-    std::array<int64_t, 4096> scratch{};
-    std::array<int64_t, 4096> tw_om_ceil{};
-    const uint64_t root_mont = inverse ? ctx.roots_inv_mont[k] : ctx.roots_fwd_mont[k];
-    build_stockham_twiddles_s58(tw_om_ceil.data(), k, root_mont, p);
+    thread_local std::vector<int64_t> scratch_buf(4096);
+    int64_t* const scratch = scratch_buf.data();
+    const int64_t* const tw_om_ceil = get_cached_tw_om_ceil(k, inverse, ctx);
 
     const bool apply_scale = (out_scale_mont != p.one_mont);
     const int64_t scale_w = apply_scale ? to_signed_centered(from_mont(out_scale_mont, p), p.q) : 0;
@@ -601,9 +627,9 @@ inline void stockham_small(
     for (size_t s = 0; s < k; ++s) {
         const size_t m = size_t(1) << s;
         const size_t L = n >> (s + 1);
-        const int64_t* tw_os = tw_om_ceil.data() + m;
-        const int64_t* src = (s & 1) ? scratch.data() : a_s;
-        int64_t* dst = (s & 1) ? a_s : scratch.data();
+        const int64_t* tw_os = tw_om_ceil + m;
+        const int64_t* src = (s & 1) ? scratch : a_s;
+        int64_t* dst = (s & 1) ? a_s : scratch;
 
         if (s + 1 == k && (k & 1) == 0 && (apply_scale || canon_out)) {
             for (size_t u0 = 0; u0 < m; ++u0) {
@@ -665,7 +691,7 @@ inline void stockham_small(
                 a[i] = reduce_signed_canon(scratch[i], q, invq_s64);
             }
         } else {
-            std::memcpy(a, scratch.data(), n * sizeof(uint64_t));
+            std::memcpy(a, scratch, n * sizeof(uint64_t));
         }
     } else if (!canon_out && apply_scale) {
         for (size_t i = 0; i < n; ++i) {
@@ -878,21 +904,50 @@ inline void transpose_64x64_buf(uint64_t tile[64][65]) {
     }
 }
 
+struct TileScratch {
+    uint64_t tA[64][65];
+    uint64_t tB[64][65];
+};
+
+struct EvenStepWorkspace {
+    std::vector<std::vector<uint64_t>> worker_bufs;
+    std::vector<TileScratch> tile_bufs;
+
+    void ensure(size_t workers, size_t R) {
+        if (worker_bufs.size() < workers) worker_bufs.resize(workers);
+        for (size_t i = 0; i < workers; ++i) {
+            if (worker_bufs[i].size() < R) worker_bufs[i].resize(R);
+        }
+        if (tile_bufs.size() < workers) tile_bufs.resize(workers);
+    }
+};
+
+inline EvenStepWorkspace& get_even_workspace(size_t workers, size_t R) {
+    thread_local EvenStepWorkspace ws;
+    ws.ensure(workers, R);
+    return ws;
+}
+
 // In-place 64x64 cache-blocked square transpose of R x R matrix `a` (R >= 64, power of 2).
 // Uses 512B contiguous row bursts (optimal for DRAM row buffers and cross-NUMA transfers) with
 // software prefetching to hide latency on power-of-2 row strides. All indices use 64-bit size_t.
-inline void transpose_square_inplace(uint64_t* a, size_t R, unsigned threads) {
+inline void transpose_square_inplace(
+    uint64_t* a, size_t R, unsigned threads,
+    TileScratch* ext_bufs = nullptr, size_t ext_workers = 0) {
     constexpr size_t kTile = 64;
     const size_t B = R >> 6;  // R / 64 >= 1
     const size_t total_tiles = (B * (B + 1)) >> 1;
 
-    parallel_for(total_tiles, threads, [a, R, B](size_t idx_begin, size_t idx_end, size_t) {
-        struct TileScratch {
-            uint64_t tA[kTile][kTile + 1];
-            uint64_t tB[kTile][kTile + 1];
-        };
-        std::vector<TileScratch> storage(1);
-        auto& buf = storage[0];
+    parallel_for(total_tiles, threads, [a, R, B, ext_bufs, ext_workers](size_t idx_begin, size_t idx_end, size_t tid) {
+        std::vector<TileScratch> fallback;
+        TileScratch* buf_ptr = nullptr;
+        if (ext_bufs != nullptr && tid < ext_workers) {
+            buf_ptr = &ext_bufs[tid];
+        } else {
+            fallback.resize(1);
+            buf_ptr = &fallback[0];
+        }
+        auto& buf = *buf_ptr;
 
         auto prefix = [B](size_t tr) -> size_t {
             return tr * B - ((tr * (tr - 1)) >> 1);
@@ -966,24 +1021,23 @@ inline void ntt_fwd_4step_even(
     const uint64_t w_2R = ctx.roots_fwd_mont[m + 1];
 
     const int64_t invq_s64 = barrett_invq_s64(p.q);
-    std::vector<int64_t> tw_om_ceil(R);
-    build_stockham_twiddles_s58(tw_om_ceil.data(), m, ctx.roots_fwd_mont[m], p);
+    const int64_t* tw_om_ceil = get_cached_tw_om_ceil(m, false, ctx);
 
-    // Pre-allocate per-worker R-element scratch reused across Steps 2 and 4
+    // Reuse cached per-worker R-element & transpose scratch across calls
     const size_t workers = std::min<size_t>(resolve_threads(threads), R);
-    std::vector<std::vector<uint64_t>> worker_bufs(workers, std::vector<uint64_t>(R));
+    EvenStepWorkspace& ws = get_even_workspace(workers, R);
 
     // Step 1: In-place R x R transpose
-    transpose_square_inplace(a, R, threads);
+    transpose_square_inplace(a, R, threads, ws.tile_bufs.data(), workers);
 
     // Step 2: Parallel row Stockham NTTs fused with geometric twiddles w_N^(r*c)
     parallel_for(R, threads, [&](size_t r_begin, size_t r_end, size_t tid) {
-        uint64_t* buf = worker_bufs[tid].data();
+        uint64_t* buf = ws.worker_bufs[tid].data();
         uint64_t tw_base = pow_mod_mont(w_N, r_begin, p);
         uint64_t tw_half = pow_mod_mont(w_2R, r_begin, p);
         for (size_t r = r_begin; r < r_end; ++r) {
             row_stockham_ntt(
-                a + r * R, buf, m, tw_om_ceil.data(), p, invq_s64,
+                a + r * R, buf, m, tw_om_ceil, p, invq_s64,
                 /*apply_tw=*/true, tw_base, tw_half, p.one_mont, /*canon_out=*/false);
             tw_base = mont_mul(tw_base, w_N, p);
             tw_half = mont_mul(tw_half, w_2R, p);
@@ -991,14 +1045,14 @@ inline void ntt_fwd_4step_even(
     });
 
     // Step 3: In-place R x R transpose
-    transpose_square_inplace(a, R, threads);
+    transpose_square_inplace(a, R, threads, ws.tile_bufs.data(), workers);
 
     // Step 4: Parallel row Stockham NTTs (output is [k2, k1] transposed)
     parallel_for(R, threads, [&](size_t r_begin, size_t r_end, size_t tid) {
-        uint64_t* buf = worker_bufs[tid].data();
+        uint64_t* buf = ws.worker_bufs[tid].data();
         for (size_t r = r_begin; r < r_end; ++r) {
             row_stockham_ntt(
-                a + r * R, buf, m, tw_om_ceil.data(), p, invq_s64,
+                a + r * R, buf, m, tw_om_ceil, p, invq_s64,
                 /*apply_tw=*/false, 0ULL, 0ULL, p.one_mont, canon_out);
         }
     });
@@ -1017,20 +1071,19 @@ inline void ntt_inv_4step_even(
     const uint64_t total_scale_mont = mont_mul(ctx.inv_pow2_mont[k], extra_scale_mont, p);
     const int64_t invq_s64 = barrett_invq_s64(p.q);
 
-    std::vector<int64_t> tw_om_ceil(R);
-    build_stockham_twiddles_s58(tw_om_ceil.data(), m, ctx.roots_inv_mont[m], p);
+    const int64_t* tw_om_ceil = get_cached_tw_om_ceil(m, true, ctx);
 
     const size_t workers = std::min<size_t>(resolve_threads(threads), R);
-    std::vector<std::vector<uint64_t>> worker_bufs(workers, std::vector<uint64_t>(R));
+    EvenStepWorkspace& ws = get_even_workspace(workers, R);
 
     // Inv Step 1 (reverses Fwd Step 4): Row INTTs fused with w_N^{-k2 * c1}
     parallel_for(R, threads, [&](size_t r_begin, size_t r_end, size_t tid) {
-        uint64_t* buf = worker_bufs[tid].data();
+        uint64_t* buf = ws.worker_bufs[tid].data();
         uint64_t tw_base = pow_mod_mont(w_N_inv, r_begin, p);
         uint64_t tw_half = pow_mod_mont(w_2R_inv, r_begin, p);
         for (size_t r = r_begin; r < r_end; ++r) {
             row_stockham_ntt(
-                a + r * R, buf, m, tw_om_ceil.data(), p, invq_s64,
+                a + r * R, buf, m, tw_om_ceil, p, invq_s64,
                 /*apply_tw=*/true, tw_base, tw_half, p.one_mont, /*canon_out=*/false);
             tw_base = mont_mul(tw_base, w_N_inv, p);
             tw_half = mont_mul(tw_half, w_2R_inv, p);
@@ -1038,20 +1091,20 @@ inline void ntt_inv_4step_even(
     });
 
     // Inv Step 2 (reverses Fwd Step 3): In-place R x R transpose
-    transpose_square_inplace(a, R, threads);
+    transpose_square_inplace(a, R, threads, ws.tile_bufs.data(), workers);
 
     // Inv Step 3 (reverses Fwd Step 2): Row INTTs fused with N^{-1} * extra_scale
     parallel_for(R, threads, [&](size_t r_begin, size_t r_end, size_t tid) {
-        uint64_t* buf = worker_bufs[tid].data();
+        uint64_t* buf = ws.worker_bufs[tid].data();
         for (size_t r = r_begin; r < r_end; ++r) {
             row_stockham_ntt(
-                a + r * R, buf, m, tw_om_ceil.data(), p, invq_s64,
+                a + r * R, buf, m, tw_om_ceil, p, invq_s64,
                 /*apply_tw=*/false, 0ULL, 0ULL, total_scale_mont, canon_out);
         }
     });
 
     // Inv Step 4 (reverses Fwd Step 1): In-place R x R transpose back to natural order
-    transpose_square_inplace(a, R, threads);
+    transpose_square_inplace(a, R, threads, ws.tile_bufs.data(), workers);
 }
 
 // Odd-k forward DIF pass on A[0..H-1] and A[H..2H-1] with H = 2^(k-1) >= 4096.

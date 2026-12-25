@@ -692,6 +692,11 @@ int main(int argc, char **argv) {
   c52 = load_curve(dir, "ecdlp52");
   if (!c109 || !c36 || !c52) { fprintf(stderr, "hosttest: params failed to load/validate\n"); return 2; }
   CHECK((c109->p >> 108) == 1, "eccp109 p is 109 bits");
+#ifdef W109_R116
+  CHECK(w109_step_digest(c109) == 0xd5fededd6918362fULL, "W109_R116 step_digest preserved");
+#else
+  CHECK(w109_step_digest(c109) != 0xd5fededd6918362fULL, "R=2^128 step_digest must differ from W109_R116");
+#endif
 
   printf("test 1: dumping ops to %s\n", dump);
   f = fopen(dump, "w");

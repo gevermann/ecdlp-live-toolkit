@@ -545,13 +545,32 @@ def _batch_strip_product(norms: List[int], fb_prod: int) -> List[int]:
     return [n // math.gcd(n, pow(r, 256, n)) for n, r in zip(norms, rems)]
 
 
+def fast_res_even4_deg3(c0: int, c2: int, c4: int, h0: int, h1: int, h2: int, h3: int) -> int:
+    """Exact Res(c4*x^4 + c2*x^2 + c0, h3*x^3 + h2*x^2 + h1*x + h0) via y = x^2 substitution."""
+    q0 = h0 * h0
+    q1 = 2 * h0 * h2 - h1 * h1
+    q2 = h2 * h2 - 2 * h1 * h3
+    q3 = -h3 * h3
+    t2 = c4 * q2 - c2 * q3
+    t1 = c4 * q1 - c0 * q3
+    t0 = c4 * q0
+    u1 = c4 * t1 - c2 * t2
+    u0 = c4 * t0 - c0 * t2
+    return (c4 * u0 * u0 - c2 * u0 * u1 + c0 * u1 * u1) // (c4 * c4)
+
+
 def exact_side1_ideal_weights(
     c_poly: Sequence[int], hv: Sequence[int], cnt: Dict[int, int]
 ) -> Optional[List[Tuple[Tuple[int, int, int], int]]]:
-    """Compute signed C_2-folded side-1 ideal valuations for deg-3 h(x) with Hensel check for e > 1."""
+    """Compute signed C_2-folded side-1 ideal valuations for h(x) with Hensel check for e > 1."""
     c0, _, c2, _, c4 = c_poly
+    deg_h = len(hv) - 1
+    while deg_h > 0 and hv[deg_h] == 0:
+        deg_h -= 1
     ideals: List[Tuple[Tuple[int, int, int], int]] = []
     for p, e in cnt.items():
+        if c4 % p == 0 and (e > 1 or hv[deg_h] % p == 0):
+            return None
         gp = poly_gcd_mod_p(c_poly, hv, p)
         if len(gp) != 2:
             return None
@@ -566,7 +585,11 @@ def exact_side1_ideal_weights(
                 mod *= p
                 fv = (c4 * rl * rl * rl * rl + c2 * rl * rl + c0) % mod
                 rl = (rl - fv * pow(deriv, -1, mod)) % mod
-            if (hv[0] + hv[1] * rl + hv[2] * rl * rl + hv[3] * rl * rl * rl) % (p**e) != 0:
+            pe = p**e
+            hval = 0
+            for coeff in reversed(hv[: deg_h + 1]):
+                hval = (hval * rl + coeff) % pe
+            if hval != 0:
                 return None
         if r == 0:
             continue
@@ -578,11 +601,12 @@ def exact_side1_ideal_weights(
 
 
 def _unit_test_side1_math() -> None:
-    """Quick self-check for Sylvester resultant and exact 4D integer LLL."""
+    """Quick self-check for Sylvester resultant, fast_res_even4_deg3, C4=9 & 4D integer LLL."""
     c_test = [-11, 0, 15, 0, 5]
     assert sylvester_resultant(c_test, [0, 0, 0, 1]) == (-11) ** 3
     h_test = [7, -3, 2, 1]
     assert sylvester_resultant(c_test, [2 * x for x in h_test]) == 16 * sylvester_resultant(c_test, h_test)
+    assert fast_res_even4_deg3(c_test[0], c_test[2], c_test[4], *h_test) == sylvester_resultant(c_test, h_test)
     # Res(c, x^3 - x) = c(0) * c(1) * c(-1) * (-1)^4 (check abs value)
     assert abs(sylvester_resultant(c_test, [0, -1, 0, 1])) == abs((-11) * (5 + 15 - 11) * (5 + 15 - 11))
     # Verify exact LLL on a 128-bit congruence lattice
@@ -592,6 +616,16 @@ def _unit_test_side1_math() -> None:
     B = int_lll_4d([[p_demo, 0, 0, 0], [w_demo, 1, 0, 0], [(-s2_demo) % p_demo, 0, 1, 0], [(w_demo * s2_demo) % p_demo, 0, 0, 1]])
     for hv in B:
         assert ((hv[0] + hv[2] * s2_demo) - (hv[1] + hv[3] * s2_demo) * w_demo) % p_demo == 0
+    # Regression test: composite C4 = 9 on ss192_conj42_even.poly handles 3 || rn properly (does not skip 3)
+    c192 = [19, 0, -7, 0, 9]
+    hv_3 = [9, -18, 11, -2]  # (1 - x)*(3 - x)*(3 - 2x) -> Res = 21*685*781 = 11234685 (3 || rn!)
+    rn_3 = abs(fast_res_even4_deg3(c192[0], c192[2], c192[4], *hv_3))
+    assert rn_3 == 11234685 and (rn_3 % 3 == 0) and (rn_3 % 9 != 0)
+    ids_3 = exact_side1_ideal_weights(c192, hv_3, {3: 1, 5: 1, 7: 1, 11: 1, 71: 1, 137: 1})
+    assert ids_3 == [((1, 3, 1), 1), ((1, 5, 2), -1), ((1, 7, 1), 1), ((1, 11, 4), -1), ((1, 71, 34), -1), ((1, 137, 3), 1)], ids_3
+    # Projective / multi-valuation at p | C4 is rejected cleanly
+    assert exact_side1_ideal_weights(c192, [1, 1, 1, 3], {3: 1}) is None
+    assert exact_side1_ideal_weights(c192, hv_3, {3: 2}) is None
 
 
 class Side1DescentCtx:
@@ -764,9 +798,9 @@ class Side1DescentCtx:
                 )
                 for c0, c1, c2, c3 in _COMBOS_4D:
                     hv = [c0 * B[0][j] + c1 * B[1][j] + c2 * B[2][j] + c3 * B[3][j] for j in range(4)]
-                    if hv[3] == 0:
+                    if hv[3] == 0 or math.gcd(c4, abs(hv[3])) != 1:
                         continue
-                    rn = abs(sylvester_resultant(self.c_poly, hv))
+                    rn = abs(fast_res_even4_deg3(self.c_poly[0], self.c_poly[2], c4, hv[0], hv[1], hv[2], hv[3]))
                     if rn == 0 or (rn & 1) == 0 or (rn % c4) == 0:
                         continue
                     if skip_s1 and any(rn % sp == 0 for sp in skip_s1):
@@ -846,7 +880,17 @@ def main() -> None:
     pt.add_argument("--threads", type=int, default=8)
     pt.add_argument("--count", type=int, default=0)
 
+    sub.add_parser("unit-test")
+
     args = ap.parse_args()
+
+    if args.cmd == "unit-test":
+        _unit_test_side1_math()
+        c192 = SsK2Curve("ss-192")
+        assert c192.tate_pairing((0, 0)) == (1, 0)
+        assert not c192.in_subgroup((0, 0))
+        print("[PASS] solve_ss_k2 unit-test: fast_res_even4_deg3, C4=9 (3||rn), Q=(0,0) subgroup & LLL OK!")
+        return
 
     if args.cmd == "build-table":
         t0 = time.time()
@@ -926,7 +970,10 @@ def main() -> None:
     def solve_one(qx: int, qy: int) -> Tuple[int, float, str]:
         ts = time.perf_counter()
         Q = (qx, qy)
-        assert curve.on_curve(Q), "Q not on curve"
+        if not curve.on_curve(Q):
+            raise ValueError("Q not on curve")
+        if not curve.in_subgroup(Q):
+            raise ValueError("target Q is not in the prime-order subgroup")
         if Q == curve.G:
             return 1, (time.perf_counter() - ts) * 1e3, "trivial"
         q_t = curve.tate_pairing(Q)

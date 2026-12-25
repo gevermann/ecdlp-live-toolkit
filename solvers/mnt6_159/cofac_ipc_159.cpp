@@ -188,6 +188,22 @@ static bool factor_smooth(const Mpz& n_in, const std::vector<uint32_t>& small_p,
     return true;
 }
 
+static bool factor_g_with_q(const Mpz& ng_in, uint64_t q_ell,
+                            const std::vector<uint32_t>& small_p,
+                            uint64_t lim_g, std::vector<uint64_t>& out_facs) {
+    Mpz rem = ng_in;
+    if (q_ell >= 2ULL) {
+        if (!mpz_divisible_ui_p(rem.v, q_ell)) return false;
+        mpz_divexact_ui(rem.v, rem.v, q_ell);
+    }
+    if (!factor_smooth(rem, small_p, lim_g, out_facs)) return false;
+    if (q_ell >= 2ULL) {
+        out_facs.push_back(q_ell);
+        std::sort(out_facs.begin(), out_facs.end());
+    }
+    return true;
+}
+
 static std::vector<uint32_t> build_small_primes(uint32_t lim) {
     if (lim > 100000000u) throw std::invalid_argument("--td-lim exceeds 100000000");
     std::vector<uint8_t> comp(static_cast<size_t>(lim) + 1u, 0u);
@@ -227,8 +243,11 @@ static uint32_t parse_u32_strict(const char* s, const char* name) {
     return static_cast<uint32_t>(val);
 }
 
+static int cmd_run(const std::string& in_path, const std::string& out_path,
+                   uint32_t lpb_g, uint32_t lpb_f, uint32_t td_lim);
+
 static int cmd_selftest() {
-    auto ps = build_small_primes(10000u);
+    auto ps = build_small_primes(20000u);
     // 1. Verify exact Mp2d14 norm against Python mnt6_159_algebra.eval_norms_d14((1,1,0),(2,-1,1))
     int64_t ab[6] = {1, 1, 0, 2, -1, 1};
     Mpz ng, nf;
@@ -261,15 +280,55 @@ static int cmd_selftest() {
         std::fprintf(stderr, "[FAIL] MNT6C159 IPC round-trip mismatch\n");
         return 1;
     }
-    // 3. Verify smooth factorization helper
+    // 3. Verify smooth factorization helper & M3 q_ell-before-factor_smooth regressions:
+    //    (a) q_ell > 2^lpb_g (q_ell || N_g) succeeds when all remaining factors <= 2^lpb_g
     Mpz tst;
-    mpz_set_ui(tst.v, 29u * 13u * 10007u);
+    const uint64_t big_q = 4294967311ULL; // prime > 2^32
+    mpz_set_ui(tst.v, 29ULL * 13ULL * 2ULL);
+    mpz_mul_ui(tst.v, tst.v, big_q);
     std::vector<uint64_t> facs;
-    if (!factor_smooth(tst, ps, 20000u, facs) || facs.size() != 3 || facs[2] != 10007u) {
-        std::fprintf(stderr, "[FAIL] factor_smooth mismatch\n");
+    if (!factor_g_with_q(tst, big_q, ps, 1ULL << 10, facs) ||
+        facs != std::vector<uint64_t>{2ULL, 13ULL, 29ULL, big_q}) {
+        std::fprintf(stderr, "[FAIL] factor_g_with_q failed for q_ell > 2^lpb_g\n");
         return 1;
     }
-    std::printf("[PASS] cofac_ipc_159 selftest: Mp2d14 exact K_{3,7} norm (13,29|Ng, 29|Nf), MNT6C159 IPC (336B hdr / 48B rec), decode_h32_ab & factor_smooth OK!\n");
+    //    (b) q_ell^2 | N_g via real Mp2d14 candidate (84,0,0,1,0,0) and cmd_run IPC file check:
+    //        Ng = 2^3 * 3^6 * 1093^3 * 1259^3 * 1429^3 * 12433^3 * 128404873^3
+    int64_t ab84[6] = {84, 0, 0, 1, 0, 0};
+    Mpz ng84, nf84;
+    eval_norms(ab84, mnt6_ipc::MNT6_POLY_MP2D14, ng84, nf84);
+    if (factor_g_with_q(ng84, 128404873ULL, ps, 1ULL << 26, facs)) {
+        std::fprintf(stderr, "[FAIL] factor_g_with_q unexpectedly accepted q_ell^2 remaining > 2^26\n");
+        return 1;
+    }
+    if (!factor_g_with_q(ng84, 128404873ULL, ps, 1ULL << 27, facs) ||
+        std::count(facs.begin(), facs.end(), 128404873ULL) != 3) {
+        std::fprintf(stderr, "[FAIL] factor_g_with_q failed q_ell^3 | Ng multiplicity check\n");
+        return 1;
+    }
+    auto tmp_m6c = std::filesystem::temp_directory_path() / "mnt6_ipc_q2_test.m6c";
+    auto tmp_rel = std::filesystem::temp_directory_path() / "mnt6_ipc_q2_test.rels";
+    mnt6_ipc::CandHeader h84{};
+    h84.poly_id = mnt6_ipc::MNT6_POLY_MP2D14;
+    h84.q_ell = 12433ULL; // 12433^3 | Ng
+    for (int i = 0; i < 6; ++i) h84.V[i * 6 + i] = 1;
+    mnt6_ipc::CandRec r84{};
+    std::memcpy(r84.ab, ab84, sizeof(ab84));
+    mnt6_ipc::write_cand_file(tmp_m6c.string(), h84, {r84});
+    int rc_run = cmd_run(tmp_m6c.string(), tmp_rel.string(), 27u, 15u, 20000u);
+    std::string rel_line;
+    {
+        std::ifstream rf(tmp_rel);
+        std::getline(rf, rel_line);
+    }
+    std::filesystem::remove(tmp_m6c);
+    std::filesystem::remove(tmp_rel);
+    if (rc_run != 0 || rel_line.find("84,0,0,1,0,0:") != 0 ||
+        rel_line.find("3091,3091,3091") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] cmd_run q_ell^2 | Ng IPC regression failed: %s\n", rel_line.c_str());
+        return 1;
+    }
+    std::printf("[PASS] cofac_ipc_159 selftest: Mp2d14 exact K_{3,7} norm, MNT6C159 IPC, decode_h32_ab, q_ell>2^lpb_g & q_ell^2|Ng OK!\n");
     return 0;
 }
 
@@ -297,7 +356,7 @@ static int cmd_run(const std::string& in_path, const std::string& out_path,
         if (hdr.q_ell >= 2ULL && !mpz_divisible_ui_p(ng.v, hdr.q_ell)) continue;
         ++q_ok;
         if (!factor_smooth(nf, ps, lim_f, ff)) continue;
-        if (!factor_smooth(ng, ps, lim_g, fg)) continue;
+        if (!factor_g_with_q(ng, hdr.q_ell, ps, lim_g, fg)) continue;
         out << rec.ab[0] << "," << rec.ab[1] << "," << rec.ab[2] << ","
             << rec.ab[3] << "," << rec.ab[4] << "," << rec.ab[5] << ":";
         for (size_t i = 0; i < fg.size(); ++i) out << (i ? "," : "") << std::hex << fg[i];

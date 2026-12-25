@@ -67,6 +67,8 @@ def load_ss128_table(path):
     res = {"logs": logs}
     if log_g != 0:
         res["log_g"] = log_g
+    else:
+        res["log_g"] = None
     return res
 
 
@@ -202,6 +204,8 @@ def lift_log_from_table(z, g_t, tbl, max_prime_bits=24, max_trials=50000, log_g=
         memo = {}
     if log_g is None:
         log_g = tbl.get("log_g")
+    if log_g is not None and (log_g % N) == 0:
+        log_g = None
     rng = random.Random(seed)
     one_miss = OneMissTable(max_bits=max_prime_bits + 4)
 
@@ -266,12 +270,14 @@ def solve_ss128(qx, qy, tbl, max_prime_bits=24, max_trials=50000):
     q_pt = (qx % P, qy % P)
     if not s128.ec_is_on_curve(q_pt):
         raise ValueError("target Q is not on ss-128")
+    if not s128.ec_in_subgroup(q_pt):
+        raise ValueError("target Q is not in the prime-order subgroup")
     phi_g = s128.distort((s128.GX, s128.GY))
     g_t = s128.tate_pairing((s128.GX, s128.GY), phi_g)
     q_t = s128.tate_pairing(q_pt, phi_g)
     log_g = tbl.get("log_g")
-    if log_g is None:
-        log_ge, e_g = lift_log_from_table(g_t, g_t, tbl, max_prime_bits=max_prime_bits, max_trials=max_trials)
+    if not log_g or (log_g % N) == 0:
+        log_ge, e_g = lift_log_from_table(g_t, g_t, tbl, max_prime_bits=max_prime_bits, max_trials=max_trials, log_g=None)
         log_g = (log_ge * pow((e_g + 1) % N, -1, N)) % N
         tbl["log_g"] = log_g
     log_q = lift_log_from_table(q_t, g_t, tbl, max_prime_bits=max_prime_bits, max_trials=max_trials, log_g=log_g)
@@ -295,6 +301,23 @@ def selftest():
         save_ss128_table(synth_tbl, p)
         loaded = load_ss128_table(p)
         assert loaded == synth_tbl, f"SS128FB1 round-trip failed: {loaded} != {synth_tbl}"
+        # Regression test: unset/0 log_g round-trips as None (not missing/0 crash)
+        unset_tbl = {"logs": {(2, 1): 111}, "log_g": None}
+        save_ss128_table(unset_tbl, p)
+        loaded_unset = load_ss128_table(p)
+        assert loaded_unset["log_g"] is None, loaded_unset
+    # Regression test: Q=(0,0) rejected cleanly as non-subgroup point (no ZeroDivisionError/ValueError in Tate pairing)
+    try:
+        solve_ss128(0, 0, synth_tbl)
+        raise AssertionError("expected ValueError for 2-torsion Q=(0,0)")
+    except ValueError as exc:
+        assert "subgroup" in str(exc)
+    # Regression test: log_g == 0 is treated as unset (triggers recompute, not pow(0, -1, N) ValueError)
+    try:
+        solve_ss128(s128.GX, s128.GY, {"logs": {}, "log_g": 0}, max_trials=2)
+        raise AssertionError("expected RuntimeError(exhausted), not silent 0")
+    except RuntimeError as exc:
+        assert "exhausted" in str(exc), exc
     # Test OneMissTable algebraic elimination
     om = OneMissTable(max_bits=28)
     z_true, lq_true = 987654321 % N, 123456789 % N

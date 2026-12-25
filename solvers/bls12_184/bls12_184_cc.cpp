@@ -192,6 +192,29 @@ static int run_selftest() {
     printf("[PASS] 6. Blind Zig-Zag P_inf DLP recovery EXACT in %.2fs (tiles=%u, vtx=%u, checks=%llu, fp=%llu)\n",
            dt, sres.tiles_evaluated, sres.vertices_built,
            (unsigned long long)sres.bsgs_checks, (unsigned long long)sres.false_positives);
+
+    // 6b. Regression test: blind Frobenius orbit collision with s != 0 (e0 == p^5 * e1 mod r).
+    //     Before the s = 0..11 orbit-shift fix, solve_bls12_184_cc_zigzag only checked s = 0
+    //     and missed 11/12 of valid Frobenius orbit collisions!
+    {
+        const Fr a_orb{{0x0fedcba987654321ULL, 0x00abcdef123456ULL}};
+        const Fp12 z_orb = fp12_pow_fr(c, g, a_orb);
+        const Fr al1{{19ULL, 0ULL}}, be0{{17ULL, 0ULL}}, be1{{31ULL, 0ULL}};
+        const uint64_t j0_orb = 101ULL, j1_orb = 54321ULL;
+        const Fr p_pow5 = fr_pow_u64(c, omega_test, 5ULL * n_orb);
+        const Fr e1_orb = fr_add_std(c, al1, fr_mul_std(c, fr_mul_std(c, be1, fr_pow_u64(c, omega_test, j1_orb)), a_orb));
+        const Fr e0_rhs = fr_mul_std(c, p_pow5, e1_orb);
+        const Fr al0 = fr_sub_std(c, e0_rhs, fr_mul_std(c, fr_mul_std(c, be0, fr_pow_u64(c, omega_test, j0_orb)), a_orb));
+        const SolveResult184 ores = solve_bls12_184_cc_zigzag(
+            c, ke, preset, primes, g, z_orb, omega_test, {al0, al1}, {be0, be1}, false);
+        if (!ores.found || !fr_eq(ores.secret_a, a_orb)) {
+            fprintf(stderr, "FAIL: blind s!=0 Frobenius orbit Zig-Zag DLP recovery failed (found=%d, fp=%llu)\n",
+                    (int)ores.found, (unsigned long long)ores.false_positives);
+            return 1;
+        }
+        printf("[PASS] 6b. Blind s=5 Frobenius orbit Zig-Zag DLP recovery EXACT (checks=%llu, fp=%llu)\n",
+               (unsigned long long)ores.bsgs_checks, (unsigned long long)ores.false_positives);
+    }
     printf("ALL BLS12-184 CYCLIC-CORRELATION TESTS PASSED!\n");
     return 0;
 }

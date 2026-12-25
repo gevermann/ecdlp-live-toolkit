@@ -12,10 +12,34 @@ endif
 CXXFLAGS     ?= -O3 $(ARCH_FLAGS) -std=c++20 -pthread -Wall -Wextra -Werror
 EMU_CXXFLAGS ?= -O3 -std=c++17 -pthread -Wall -Wextra -Werror
 NVCCFLAGS    ?= -O3 -std=c++17 -arch=sm_$(SM) --use_fast_math -Xcompiler "-pthread -Wall -Wextra"
+NO_OMP ?= 0
 ifeq ($(UNAME_S),Darwin)
-GMP_OMP_FLAGS ?= -Xpreprocessor -fopenmp -I/opt/homebrew/include -I/opt/homebrew/opt/libomp/include -L/opt/homebrew/lib -L/opt/homebrew/opt/libomp/lib -lomp -lgmp -lm
+ifneq ($(wildcard /opt/homebrew/include/gmp.h),)
+  GMP_CFLAGS := -I/opt/homebrew/include
+  GMP_LDFLAGS := -L/opt/homebrew/lib
+else ifneq ($(wildcard /usr/local/include/gmp.h),)
+  GMP_CFLAGS := -I/usr/local/include
+  GMP_LDFLAGS := -L/usr/local/lib
 else
-GMP_OMP_FLAGS ?= -fopenmp -lgmp -lm
+  GMP_CFLAGS :=
+  GMP_LDFLAGS :=
+endif
+OMP_H := $(firstword $(wildcard /opt/homebrew/opt/libomp/include/omp.h /usr/local/opt/libomp/include/omp.h))
+ifeq ($(NO_OMP),1)
+  OMP_H :=
+endif
+ifneq ($(OMP_H),)
+  OMP_PREFIX := $(patsubst %/include/omp.h,%,$(OMP_H))
+  GMP_OMP_FLAGS ?= -Xpreprocessor -fopenmp -I$(OMP_PREFIX)/include -L$(OMP_PREFIX)/lib -lomp $(GMP_CFLAGS) $(GMP_LDFLAGS) -lgmp -lm
+else
+  GMP_OMP_FLAGS ?= -Wno-unknown-pragmas $(GMP_CFLAGS) $(GMP_LDFLAGS) -lgmp -lm
+endif
+else
+ifeq ($(NO_OMP),1)
+  GMP_OMP_FLAGS ?= -Wno-unknown-pragmas -lgmp -lm
+else
+  GMP_OMP_FLAGS ?= -fopenmp -lgmp -lm
+endif
 endif
 
 .PHONY: all clean test test-gpu-emu gpu init-split
@@ -32,7 +56,7 @@ test_gpu_emu: test_gpu_emu.cpp las_gpu_kernels.h las_common.h
 	$(CXX) $(EMU_CXXFLAGS) test_gpu_emu.cpp -o test_gpu_emu
 
 init_split_sieve: init_split_sieve.c
-	$(CC) -O3 init_split_sieve.c $(GMP_OMP_FLAGS) -o init_split_sieve
+	$(CC) -O3 -Wall -Wextra -Werror init_split_sieve.c $(GMP_OMP_FLAGS) -o init_split_sieve
 
 init-split: init_split_sieve
 

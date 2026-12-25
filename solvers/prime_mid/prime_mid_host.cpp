@@ -98,20 +98,37 @@ static bool test_curve(CurveSpec c, std::mt19937_64& rng) {
         return false;
     }
 
-    // 4. Verify 6-fold GLV endomorphism & orbit invariance (if present)
+    // 4. Verify 6-fold GLV endomorphism, lam2 == lam^2 mod n, & orbit invariance (if present)
     if (c.has_glv6) {
+        uint64_t lt[6];
+        mul3x3(c.lam, c.lam, lt);
+        Fe192 exp_lam2 = reduce_384(lt, c.n);
+        if (fe_is_zero(c.lam2) || !fe_eq(c.lam2, exp_lam2)) {
+            fprintf(stderr, "[FAIL] %s c.lam2 != lam^2 mod n\n", c.name);
+            return false;
+        }
+        mul3x3(c.lam, c.lam2, lt);
+        if (!fe_eq(reduce_384(lt, c.n), fe_one())) {
+            fprintf(stderr, "[FAIL] %s lam * lam2 != 1 mod n\n", c.name);
+            return false;
+        }
         EcPt phiG = {fe_mul(c.gx, c.beta, c), c.gy, false};
         EcPt lamG = ec_mul(G, c.lam, 0ULL, c);
         if (lamG.inf || !fe_eq(phiG.x, lamG.x) || !fe_eq(phiG.y, lamG.y)) {
             fprintf(stderr, "[FAIL] %s phi(G) != lam*G\n", c.name);
             return false;
         }
+        EcPt phi2G = {fe_mul(c.gx, c.beta2, c), c.gy, false};
+        EcPt lam2G = ec_mul(G, c.lam2, 0ULL, c);
+        if (lam2G.inf || !fe_eq(phi2G.x, lam2G.x) || !fe_eq(phi2G.y, lam2G.y)) {
+            fprintf(stderr, "[FAIL] %s phi^2(G) != lam2*G\n", c.name);
+            return false;
+        }
         // All 6 conjugates share identical canonical x
         EcPt pts[6] = {
             G, {G.x, fe_neg(G.y, c.p), false},
             phiG, {phiG.x, fe_neg(phiG.y, c.p), false},
-            {fe_mul(G.x, c.beta2, c), G.y, false},
-            {fe_mul(G.x, c.beta2, c), fe_neg(G.y, c.p), false},
+            phi2G, {phi2G.x, fe_neg(phi2G.y, c.p), false},
         };
         int s0 = 0, g0 = 0;
         Fe192 cx0 = canon_orbit(pts[0], s0, g0, c);
@@ -125,7 +142,27 @@ static bool test_curve(CurveSpec c, std::mt19937_64& rng) {
         }
     }
 
-    // 5. Microbench mul throughput (100k muls)
+    // 4b. Verify bit-exact equivalence between ec_mul_jac and affine ec_mul_affine
+    {
+        Fe192 nm1 = c.n;
+        sub_raw(nm1, fe_one(), nm1);
+        std::vector<std::pair<Fe192, uint64_t>> scalars = {
+            {fe_zero(), 0ULL}, {fe_one(), 0ULL}, {{{2ULL, 0ULL, 0ULL}}, 0ULL},
+            {nm1, c.n_hi}, {c.n, c.n_hi},
+        };
+        for (int i = 0; i < 12; ++i) scalars.push_back({rand_fe(rng, c.n), c.n_hi ? (rng() & 1ULL) : 0ULL});
+        for (const auto& sc : scalars) {
+            EcPt r_aff = ec_mul_affine(G, sc.first, sc.second, c);
+            EcPt r_jac = ec_mul_jac(G, sc.first, sc.second, c);
+            if (r_aff.inf != r_jac.inf ||
+                (!r_aff.inf && (!fe_eq(r_aff.x, r_jac.x) || !fe_eq(r_aff.y, r_jac.y)))) {
+                fprintf(stderr, "[FAIL] %s ec_mul_jac != ec_mul_affine\n", c.name);
+                return false;
+            }
+        }
+    }
+
+    // 5. Microbench mul throughput (100k muls) & ec_mul_affine vs ec_mul_jac throughput
     Fe192 x = rand_fe(rng, c.p);
     Fe192 y = rand_fe(rng, c.p);
     auto t0 = std::chrono::steady_clock::now();
@@ -134,8 +171,33 @@ static bool test_curve(CurveSpec c, std::mt19937_64& rng) {
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     volatile uint64_t sink = x.v[0];
     (void)sink;
-    printf("[PASS] %-10s mode=%d glv6=%d 1000-mul+inv+batch16+n*G==O OK (%.2f ms / 100k muls)\n",
-           c.name, static_cast<int>(c.mode), c.has_glv6 ? 1 : 0, ms);
+
+    constexpr int NMUL_BENCH = 20;
+    std::vector<Fe192> bks(NMUL_BENCH);
+    for (int i = 0; i < NMUL_BENCH; ++i) bks[i] = rand_fe(rng, c.n);
+    auto ba0 = std::chrono::steady_clock::now();
+    EcPt acc_a = G;
+    for (int i = 0; i < NMUL_BENCH; ++i) {
+        acc_a = ec_mul_affine(G, bks[i], c.n_hi, c);
+        bks[i].v[0] ^= (acc_a.x.v[0] & 1ULL);
+    }
+    auto ba1 = std::chrono::steady_clock::now();
+    double ms_aff = std::chrono::duration<double, std::milli>(ba1 - ba0).count();
+    for (int i = 0; i < NMUL_BENCH; ++i) bks[i] = rand_fe(rng, c.n);
+    auto bj0 = std::chrono::steady_clock::now();
+    EcPt acc_j = G;
+    for (int i = 0; i < NMUL_BENCH; ++i) {
+        acc_j = ec_mul_jac(G, bks[i], c.n_hi, c);
+        bks[i].v[0] ^= (acc_j.x.v[0] & 1ULL);
+    }
+    auto bj1 = std::chrono::steady_clock::now();
+    double ms_jac = std::chrono::duration<double, std::milli>(bj1 - bj0).count();
+    volatile uint64_t sink_pt = acc_a.x.v[0] ^ acc_j.x.v[0];
+    (void)sink_pt;
+
+    printf("[PASS] %-10s mode=%d glv6=%d 100k-mul=%.2fms | %dx ec_mul: aff=%.2fms jac=%.2fms (%.1fx)\n",
+           c.name, static_cast<int>(c.mode), c.has_glv6 ? 1 : 0, ms,
+           NMUL_BENCH, ms_aff, ms_jac, ms_aff / (ms_jac > 1e-6 ? ms_jac : 1e-6));
     return true;
 }
 

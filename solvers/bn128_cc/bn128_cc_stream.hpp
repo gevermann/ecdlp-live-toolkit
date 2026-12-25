@@ -1142,8 +1142,8 @@ inline SolveCCResult run_streaming_campaign(
     auto derive_coeff = [&](uint64_t tag, uint32_t idx) -> U128 {
         uint64_t h0 = (tag ^ (static_cast<uint64_t>(idx) * 0x9e3779b97f4a7c15ULL)) + 1ULL;
         uint64_t h1 = h0 ^ 0xd1b54a32d192ed03ULL;
-        h0 ^= h0 >> 30; h0 *= 0xbf58476d1ce4e5b9ULL; h0 ^= h0 >> 27; h0 *= 0x94d049bb133111ebULL;
-        h1 ^= h1 >> 30; h1 *= 0xbf58476d1ce4e5b9ULL; h1 ^= h1 >> 27; h1 *= 0x94d049bb133111ebULL;
+        h0 ^= h0 >> 30; h0 *= 0xbf58476d1ce4e5b9ULL; h0 ^= h0 >> 27; h0 *= 0x94d049bb133111ebULL; h0 ^= h0 >> 31;
+        h1 ^= h1 >> 30; h1 *= 0xbf58476d1ce4e5b9ULL; h1 ^= h1 >> 27; h1 *= 0x94d049bb133111ebULL; h1 ^= h1 >> 31;
         const U128 c = modr.reduce(U128{h0, h1});
         return c.is_zero() ? U128{1, 0} : c;
     };
@@ -1161,6 +1161,8 @@ inline SolveCCResult run_streaming_campaign(
 
     auto compute_target_hash = [&]() -> std::string {
         uint64_t h = 14695981039346656037ULL;
+        const char* derive_ver = "bn128_cc_derive_v2";
+        h = fnv1a_64(reinterpret_cast<const uint8_t*>(derive_ver), std::strlen(derive_ver), h);
         auto mix_u128 = [&](const U128& v) {
             const U128 s = ctx.fp.from_mont(v);
             h = fnv1a_64(reinterpret_cast<const uint8_t*>(&s.lo), sizeof(s.lo), h);

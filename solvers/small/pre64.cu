@@ -115,7 +115,7 @@ static int h_replay(u64 id, u64 *xdp, u64 *log_out) {
   u64 a = h_addn(h_base_of(t), h_mulnn(j, DELTA));
   hpt S = h_mul(a, {GX_HOST, GY_HOST, 0}); if (S.inf) return 0;
   u64 x = S.x, y = S.y;
-  for (u64 s = 0; s <= MAXLEN; s++) {
+  for (u64 s = 0; s < MAXLEN; s++) {
     if (!h_step1(&x, &y, &a)) return 0;
     if ((x & ((1u << DPBITS) - 1)) == 0) { *xdp = x; *log_out = a; return 1; }
   }

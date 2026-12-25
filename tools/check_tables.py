@@ -77,7 +77,21 @@ SIGNATURE = (
 
 # Solvers that are not a plain `serve <table> [threads]` CPU binary: they need a GPU,
 # an external table path, or extra args. Always skipped (run 'pre80 selftest <table>' or 'pre96 selftest').
+# Note: `pre64` may be either CPU (`solvers/small/pre.c -DBITS=64`) or CUDA (`solvers/small/pre64.cu`),
+# so `_is_cuda_pre64()` inspects its usage banner rather than skipping CPU `pre64` unconditionally.
 NON_CPU = {"pre80", "pre96"}
+
+
+def _is_cuda_pre64(exe):
+    """Return True if exe is a CUDA pre64.cu binary (requires [dev]), False for CPU pre.c."""
+    try:
+        r = subprocess.run(
+            [str(exe)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5
+        )
+    except Exception:
+        return False
+    banner = (r.stdout or "") + (r.stderr or "")
+    return "selftest|serve <table> [dev]" in banner or "pre64 bench" in banner
 
 
 def curve_of(name):
@@ -158,8 +172,15 @@ def check_pair(exe, table, cid, qx, qy, threads, timeout):
             return False, f"returned d={d} but d*G != Q (wrong answer, not a timeout)"
         return True, f"d*G == Q in {ms:.1f} ms"
     finally:
-        proc.kill()
+        if proc.poll() is None:
+            proc.kill()
         proc.wait()
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
 
 
 def main():
@@ -193,8 +214,8 @@ def main():
         exe, cid = bindir / name, curve_of(name)
         if cid is None:
             continue
-        if name in NON_CPU:
-            hint = f"{name} selftest <table>" if name == "pre80" else f"{name} selftest"
+        if name in NON_CPU or (name == "pre64" and _is_cuda_pre64(exe)):
+            hint = f"{name} selftest <table>" if name in ("pre80", "pre64") else f"{name} selftest"
             print(f"  {name:<10} SKIP  not a plain CPU serve binary (run '{hint}' directly)")
             continue
         table = tabdir / f"{name}.bin"

@@ -16,7 +16,9 @@
  */
 #include <gmp.h>
 #include <math.h>
+#ifdef _OPENMP
 #include <omp.h>
+#endif
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,9 +31,228 @@ typedef struct {
     uint16_t logp; /* round(16 * log2(p)) */
 } RootEntry;
 
+typedef struct {
+    uint32_t p;
+    uint16_t logp;
+} ProjEntry;
+
 static uint32_t gcd_u32(uint32_t a, uint32_t b) {
     while (b) { uint32_t t = a % b; a = b; b = t; }
     return a;
+}
+
+/* ============================================================================
+ * O(log p) Cantor-Zassenhaus root finder over F_p for degree <= 6 polynomials
+ * ============================================================================ */
+typedef struct {
+    int deg;       /* -1 for zero polynomial, 0..6 otherwise */
+    uint32_t c[7];
+} PolyFp;
+
+static inline uint32_t addmod_p(uint32_t a, uint32_t b, uint32_t p) {
+    uint32_t d = p - b;
+    return (a >= d) ? (a - d) : (a + b);
+}
+
+static inline uint32_t submod_p(uint32_t a, uint32_t b, uint32_t p) {
+    return (a >= b) ? (a - b) : (a + (p - b));
+}
+
+static inline uint32_t mulmod_p(uint32_t a, uint32_t b, uint32_t p) {
+    return (uint32_t)(((uint64_t)a * (uint64_t)b) % p);
+}
+
+static uint32_t invmod_p(uint32_t a, uint32_t p) {
+    int64_t r0 = (int64_t)p, r1 = (int64_t)(a % p);
+    int64_t t0 = 0, t1 = 1;
+    while (r1 != 0) {
+        int64_t q = r0 / r1;
+        int64_t nr = r0 - q * r1;
+        int64_t nt = t0 - q * t1;
+        r0 = r1; r1 = nr;
+        t0 = t1; t1 = nt;
+    }
+    if (r0 != 1) return 0;
+    return (uint32_t)(t0 < 0 ? t0 + (int64_t)p : t0);
+}
+
+static void polyfp_trim(PolyFp *f) {
+    while (f->deg >= 0 && f->c[f->deg] == 0) f->deg--;
+}
+
+static PolyFp polyfp_monic(PolyFp f, uint32_t p) {
+    polyfp_trim(&f);
+    if (f.deg < 0) return f;
+    uint32_t inv = invmod_p(f.c[f.deg], p);
+    for (int i = 0; i <= f.deg; i++) f.c[i] = mulmod_p(f.c[i], inv, p);
+    return f;
+}
+
+static PolyFp polyfp_mod(PolyFp a, const PolyFp *m, uint32_t p) {
+    polyfp_trim(&a);
+    if (a.deg < m->deg) return a;
+    uint32_t inv_lm = (m->c[m->deg] == 1) ? 1u : invmod_p(m->c[m->deg], p);
+    while (a.deg >= m->deg) {
+        uint32_t lc = mulmod_p(a.c[a.deg], inv_lm, p);
+        int sh = a.deg - m->deg;
+        a.c[a.deg] = 0;
+        for (int j = 0; j < m->deg; j++) {
+            a.c[sh + j] = submod_p(a.c[sh + j], mulmod_p(lc, m->c[j], p), p);
+        }
+        polyfp_trim(&a);
+    }
+    return a;
+}
+
+static PolyFp polyfp_mulmod(const PolyFp *a, const PolyFp *b, const PolyFp *m, uint32_t p) {
+    if (a->deg < 0 || b->deg < 0) {
+        PolyFp z = {-1, {0}};
+        return z;
+    }
+    uint32_t buf[13] = {0};
+    for (int i = 0; i <= a->deg; i++) {
+        if (!a->c[i]) continue;
+        for (int j = 0; j <= b->deg; j++) {
+            if (!b->c[j]) continue;
+            buf[i + j] = addmod_p(buf[i + j], mulmod_p(a->c[i], b->c[j], p), p);
+        }
+    }
+    int top = a->deg + b->deg;
+    uint32_t inv_lm = (m->c[m->deg] == 1) ? 1u : invmod_p(m->c[m->deg], p);
+    for (int i = top; i >= m->deg; i--) {
+        if (!buf[i]) continue;
+        uint32_t lc = mulmod_p(buf[i], inv_lm, p);
+        int sh = i - m->deg;
+        buf[i] = 0;
+        for (int j = 0; j < m->deg; j++) {
+            buf[sh + j] = submod_p(buf[sh + j], mulmod_p(lc, m->c[j], p), p);
+        }
+    }
+    PolyFp r = {m->deg - 1, {0}};
+    for (int i = 0; i < m->deg; i++) r.c[i] = buf[i];
+    polyfp_trim(&r);
+    return r;
+}
+
+static PolyFp polyfp_powmod(PolyFp base, uint32_t e, const PolyFp *m, uint32_t p) {
+    PolyFp res = {0, {1, 0, 0, 0, 0, 0, 0}};
+    base = polyfp_mod(base, m, p);
+    while (e > 0) {
+        if (e & 1u) res = polyfp_mulmod(&res, &base, m, p);
+        e >>= 1;
+        if (e > 0) base = polyfp_mulmod(&base, &base, m, p);
+    }
+    return res;
+}
+
+static PolyFp polyfp_gcd(PolyFp a, PolyFp b, uint32_t p) {
+    polyfp_trim(&a);
+    polyfp_trim(&b);
+    while (b.deg >= 0) {
+        PolyFp r = polyfp_mod(a, &b, p);
+        a = b;
+        b = r;
+    }
+    return polyfp_monic(a, p);
+}
+
+static PolyFp polyfp_div_exact(PolyFp a, const PolyFp *b, uint32_t p) {
+    PolyFp q = {a.deg - b->deg, {0}};
+    uint32_t inv_lb = (b->c[b->deg] == 1) ? 1u : invmod_p(b->c[b->deg], p);
+    while (a.deg >= b->deg) {
+        int sh = a.deg - b->deg;
+        uint32_t lc = mulmod_p(a.c[a.deg], inv_lb, p);
+        q.c[sh] = lc;
+        a.c[a.deg] = 0;
+        for (int j = 0; j < b->deg; j++) {
+            a.c[sh + j] = submod_p(a.c[sh + j], mulmod_p(lc, b->c[j], p), p);
+        }
+        polyfp_trim(&a);
+    }
+    polyfp_trim(&q);
+    return q;
+}
+
+static void cz_split_rec(PolyFp g, uint32_t p, uint32_t out_roots[6], int *n_out, uint64_t *rng) {
+    polyfp_trim(&g);
+    if (g.deg <= 0) return;
+    if (g.deg == 1) {
+        uint32_t inv1 = (g.c[1] == 1) ? 1u : invmod_p(g.c[1], p);
+        out_roots[(*n_out)++] = submod_p(0u, mulmod_p(g.c[0], inv1, p), p);
+        return;
+    }
+    uint32_t exp = (p - 1u) >> 1;
+    for (int att = 0; att < 200; att++) {
+        *rng = (*rng * 6364136223846793005ULL) + 1442695040888963407ULL;
+        uint32_t s = (uint32_t)((*rng >> 32) % p);
+        PolyFp base = {1, {s, 1, 0, 0, 0, 0, 0}};
+        PolyFp h = polyfp_powmod(base, exp, &g, p);
+        if (h.deg < 0) {
+            h.deg = 0;
+            h.c[0] = p - 1u;
+        } else {
+            h.c[0] = submod_p(h.c[0], 1u, p);
+            polyfp_trim(&h);
+        }
+        PolyFp d = polyfp_gcd(g, h, p);
+        if (d.deg > 0 && d.deg < g.deg) {
+            PolyFp q = polyfp_div_exact(g, &d, p);
+            cz_split_rec(d, p, out_roots, n_out, rng);
+            cz_split_rec(q, p, out_roots, n_out, rng);
+            return;
+        }
+    }
+}
+
+static int find_roots_fp(const uint64_t cm[7], uint32_t p, uint32_t out_roots[6]) {
+    PolyFp f = {6, {0}};
+    for (int k = 0; k <= 6; k++) f.c[k] = (uint32_t)(cm[k] % p);
+    polyfp_trim(&f);
+    if (f.deg <= 0) return 0;
+    if (p <= 31) {
+        int nr = 0;
+        for (uint32_t r = 0; r < p; r++) {
+            uint64_t val = f.c[f.deg];
+            for (int k = f.deg - 1; k >= 0; k--) val = (val * r + f.c[k]) % p;
+            if (val == 0 && nr < 6) out_roots[nr++] = r;
+        }
+        return nr;
+    }
+    if (f.deg == 1) {
+        out_roots[0] = submod_p(0u, mulmod_p(f.c[0], invmod_p(f.c[1], p), p), p);
+        return 1;
+    }
+    f = polyfp_monic(f, p);
+    PolyFp x = {1, {0, 1, 0, 0, 0, 0, 0}};
+    PolyFp xp = polyfp_powmod(x, p, &f, p);
+    if (xp.deg < 1) {
+        if (xp.deg < 0) xp.c[0] = 0;
+        xp.deg = 1;
+        xp.c[1] = p - 1u;
+    } else {
+        xp.c[1] = submod_p(xp.c[1], 1u, p);
+        polyfp_trim(&xp);
+    }
+    PolyFp g = polyfp_gcd(f, xp, p);
+    int nr = 0;
+    uint64_t rng = 0x9e3779b97f4a7c15ULL ^ (uint64_t)p;
+    cz_split_rec(g, p, out_roots, &nr, &rng);
+    for (int i = 1; i < nr; i++) {
+        uint32_t key = out_roots[i];
+        int j = i - 1;
+        while (j >= 0 && out_roots[j] > key) {
+            out_roots[j + 1] = out_roots[j];
+            j--;
+        }
+        out_roots[j + 1] = key;
+    }
+    return nr;
+}
+
+static int cmp_proj_entry(const void *a, const void *b) {
+    const ProjEntry *pa = (const ProjEntry *)a;
+    const ProjEntry *pb = (const ProjEntry *)b;
+    return (pa->p > pb->p) - (pa->p < pb->p);
 }
 
 /* Evaluate homogeneous R(u, v) = sum_{i=0}^6 c_i * u^i * v^(6-i) */
@@ -212,7 +433,52 @@ static int factor_smooth_rec(const mpz_t n_in, int max_bits, const uint32_t *pri
     return ok;
 }
 
-int main(void) {
+static int run_self_test(void) {
+    /* 1. Verify Cantor-Zassenhaus root-finding matches brute-force across degrees 0..6 and primes up to 80000 */
+    const uint32_t test_primes[] = {2, 3, 5, 7, 17, 31, 37, 101, 257, 1009, 10007, 79999};
+    uint64_t rng = 0x123456789abcdef0ULL;
+    for (size_t pi = 0; pi < sizeof(test_primes) / sizeof(test_primes[0]); pi++) {
+        uint32_t p = test_primes[pi];
+        int n_cases = (p <= 1009) ? 16 : 3;
+        for (int tc = 0; tc < n_cases; tc++) {
+            uint64_t cm[7];
+            for (int k = 0; k < 7; k++) {
+                rng = rng * 6364136223846793005ULL + 1ULL;
+                cm[k] = (rng >> 32) % p;
+            }
+            if (tc == 0) cm[6] = 0; /* projective root test case */
+            if (tc == 1) { /* multiple-root + degree-drop test case */
+                cm[6] = 0; cm[5] = 0; cm[4] = 1; cm[3] = (p - 2) % p; cm[2] = 1; cm[1] = 0; cm[0] = 0;
+            }
+            uint32_t cz_r[6] = {0};
+            int n_cz = find_roots_fp(cm, p, cz_r);
+            uint32_t bf_r[6] = {0};
+            int n_bf = 0;
+            for (uint32_t r = 0; r < p; r++) {
+                uint64_t val = cm[6];
+                for (int k = 5; k >= 0; k--) val = (val * r + cm[k]) % p;
+                if (val == 0 && n_bf < 6) bf_r[n_bf++] = r;
+            }
+            if (n_cz != n_bf) {
+                fprintf(stderr, "FAIL: root count mismatch for p=%u tc=%d (cz=%d bf=%d)\n", p, tc, n_cz, n_bf);
+                return 1;
+            }
+            for (int i = 0; i < n_cz; i++) {
+                if (cz_r[i] != bf_r[i]) {
+                    fprintf(stderr, "FAIL: root[%d] mismatch for p=%u tc=%d (%u != %u)\n", i, p, tc, cz_r[i], bf_r[i]);
+                    return 1;
+                }
+            }
+        }
+    }
+    printf("[PASS] init_split_sieve Cantor-Zassenhaus root finder & projective checks verified!\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--self-test") == 0) {
+        return run_self_test();
+    }
     int max_bits = 62, thresh_bits = 190;
     uint32_t B1 = 30000, U_MAX = 65536, V_MAX = 4096;
     if (scanf("%d %u %u %u %d", &max_bits, &B1, &U_MAX, &V_MAX, &thresh_bits) != 5) {
@@ -247,23 +513,28 @@ int main(void) {
     }
     free(is_comp);
 
-    /* Find all roots r of R(r) == 0 mod p for primes p <= B1 (OpenMP parallel) */
+    /* Find all affine + projective roots of R(u, v) == 0 mod p for primes p <= B1 (OpenMP parallel) */
     size_t n_sieve_p = 0;
     while (n_sieve_p < nprimes && primes[n_sieve_p] <= B1) n_sieve_p++;
     size_t roots_cap = (n_sieve_p * 6 + 1024);
     RootEntry *roots = malloc(roots_cap * sizeof(RootEntry));
-    if (!roots) {
+    size_t proj_cap = 1024;
+    ProjEntry *proj_primes = malloc(proj_cap * sizeof(ProjEntry));
+    if (!roots || !proj_primes) {
         fprintf(stderr, "out of memory\n");
-        free(primes);
+        free(roots); free(proj_primes); free(primes);
         for (int j = 0; j < 7; j++) mpz_clear(c[j]);
         return 2;
     }
     size_t nroots = 0;
+    size_t nproj = 0;
     #pragma omp parallel
     {
         RootEntry *local = malloc(65536 * sizeof(RootEntry));
-        if (!local) { fprintf(stderr, "out of memory\n"); abort(); }
+        ProjEntry *local_proj = malloc(1024 * sizeof(ProjEntry));
+        if (!local || !local_proj) { fprintf(stderr, "out of memory\n"); abort(); }
         size_t nloc = 0, cap = 65536;
+        size_t nploc = 0, pcap = 1024;
         #pragma omp for schedule(dynamic, 32)
         for (size_t idx = 0; idx < n_sieve_p; idx++) {
             uint32_t p = primes[idx];
@@ -276,23 +547,25 @@ int main(void) {
             /* Skip content primes dividing all coeffs (avoids p roots + uint16_t overflow) */
             if (all_zero) continue;
             uint16_t lp = (uint16_t)llround(16.0 * log2((double)p));
-            for (uint32_t r = 0; r < p; r++) {
-                uint64_t val = cm[6];
-                val = (val * r + cm[5]) % p;
-                val = (val * r + cm[4]) % p;
-                val = (val * r + cm[3]) % p;
-                val = (val * r + cm[2]) % p;
-                val = (val * r + cm[1]) % p;
-                val = (val * r + cm[0]) % p;
-                if (val == 0) {
-                    if (nloc == cap) {
-                        cap *= 2;
-                        RootEntry *tmp = realloc(local, cap * sizeof(RootEntry));
-                        if (!tmp) { fprintf(stderr, "out of memory\n"); abort(); }
-                        local = tmp;
-                    }
-                    local[nloc++] = (RootEntry){p, r, lp};
+            if (cm[6] == 0) {
+                if (nploc == pcap) {
+                    pcap *= 2;
+                    ProjEntry *tmp = realloc(local_proj, pcap * sizeof(ProjEntry));
+                    if (!tmp) { fprintf(stderr, "out of memory\n"); abort(); }
+                    local_proj = tmp;
                 }
+                local_proj[nploc++] = (ProjEntry){p, lp};
+            }
+            uint32_t r_arr[6];
+            int nr = find_roots_fp(cm, p, r_arr);
+            for (int ri = 0; ri < nr; ri++) {
+                if (nloc == cap) {
+                    cap *= 2;
+                    RootEntry *tmp = realloc(local, cap * sizeof(RootEntry));
+                    if (!tmp) { fprintf(stderr, "out of memory\n"); abort(); }
+                    local = tmp;
+                }
+                local[nloc++] = (RootEntry){p, r_arr[ri], lp};
             }
         }
         #pragma omp critical
@@ -305,9 +578,19 @@ int main(void) {
             }
             memcpy(roots + nroots, local, nloc * sizeof(RootEntry));
             nroots += nloc;
+            if (nproj + nploc > proj_cap) {
+                while (nproj + nploc > proj_cap) proj_cap *= 2;
+                ProjEntry *tmp = realloc(proj_primes, proj_cap * sizeof(ProjEntry));
+                if (!tmp) { fprintf(stderr, "out of memory\n"); abort(); }
+                proj_primes = tmp;
+            }
+            memcpy(proj_primes + nproj, local_proj, nploc * sizeof(ProjEntry));
+            nproj += nploc;
         }
         free(local);
+        free(local_proj);
     }
+    if (nproj > 1) qsort(proj_primes, nproj, sizeof(ProjEntry), cmp_proj_entry);
 
     _Atomic int found = 0;
     uint16_t thresh_x16 = (uint16_t)(thresh_bits * 16);
@@ -326,6 +609,11 @@ int main(void) {
         #pragma omp for schedule(dynamic, 4)
         for (uint32_t v = 1; v <= V_MAX; v++) {
             if (atomic_load_explicit(&found, memory_order_relaxed) >= 4) continue;
+            uint32_t row_bonus = 0;
+            for (size_t i = 0; i < nproj; i++) {
+                if (proj_primes[i].p > v) break;
+                if (v % proj_primes[i].p == 0) row_bonus += proj_primes[i].logp;
+            }
             memset(acc, 0, span * sizeof(uint16_t));
             for (size_t i = 0; i < nroots; i++) {
                 uint32_t p = roots[i].p;
@@ -336,8 +624,9 @@ int main(void) {
             }
             for (size_t pos = 0; pos < span; pos++) {
                 if (atomic_load_explicit(&found, memory_order_relaxed) >= 4) break;
-                if (acc[pos] > lmax) lmax = acc[pos];
-                if (acc[pos] < thresh_x16) continue;
+                uint32_t tot = (uint32_t)acc[pos] + row_bonus;
+                if (tot > lmax) lmax = (uint16_t)(tot > 65535u ? 65535u : tot);
+                if (tot < thresh_x16) continue;
                 int64_t u = (int64_t)pos - (int64_t)U_MAX;
                 if (u == 0) continue;
                 uint32_t au = (uint32_t)(u < 0 ? -u : u);
@@ -382,9 +671,10 @@ int main(void) {
         }
     }
     int total_found = atomic_load_explicit(&found, memory_order_relaxed);
-    fprintf(stderr, "init_split_sieve: nroots=%zu max_bits_sieved=%.1f survivors=%llu found=%d\n",
-            nroots, max_acc / 16.0, (unsigned long long)n_surv, total_found);
+    fprintf(stderr, "init_split_sieve: nroots=%zu nproj=%zu max_bits_sieved=%.1f survivors=%llu found=%d\n",
+            nroots, nproj, max_acc / 16.0, (unsigned long long)n_surv, total_found);
 
+    free(proj_primes);
     free(roots);
     free(primes);
     for (int i = 0; i < 7; i++) mpz_clear(c[i]);

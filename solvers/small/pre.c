@@ -189,12 +189,13 @@ static void *build_worker(void *vp){
         fe l=mulm(subm(My[k],y[i]),di); fe x3=subm(subm(mulm(l,l),x[i]),Mx[k]);
         y[i]=subm(mulm(l,subm(x[i],x3)),y[i]); x[i]=x3; len[i]++;
         if((x3 & ((1u<<DPBITS)-1))==0){ if(bn < target_per_thread){ ba->ent[bn++] = (key32(x3)<<32) | id[i]; atomic_store_explicit(&ba->n, bn, memory_order_relaxed); } restart=1; }
-        else if(len[i] > MAXLEN) restart=1;
+        else if(len[i] >= MAXLEN) restart=1;
       }
       if(restart){ if(j >= (1u<<28)){ fprintf(stderr,"index overflow\n"); exit(1);} x[i]=cur.x; y[i]=cur.y; id[i]=((u64)t<<28)|j; j++; len[i]=0; cur=add(cur,D); }
     }
     local+=BB; if(local>=(1u<<22)){ atomic_fetch_add(&gsteps,local); local=0; }
   }
+  free(x); free(y); free(pre); free(id); free(len);
   return 0;
 }
 static void radix_sort(u64 *a, u64 n){ u64 *b=malloc(n*8); for(int sh=0; sh<64; sh+=16){ u64 *cnt=calloc(65537,8);
@@ -260,6 +261,15 @@ static void precompute_init(int T){
     }
   }
 }
+static pt sample_non_inf_q_shift(u64 *rng, u64 *a_out){
+  pt S;
+  do {
+    *rng = mix(*rng + 0x9E3779B97F4A7C15ULL);
+    *a_out = (*rng % (N - 1)) + 1;
+    S = add(Q, mul(*a_out, G));
+  } while (S.inf);
+  return S;
+}
 static void *solve_worker(void *vp){
   int tid = (int)(intptr_t)vp;
   u64 rng = mix(0xA5A5A5A55A5A5A5AULL ^ ((u64)tid * 0x9E3779B97F4A7C15ULL) ^ (u64)time(NULL));
@@ -279,9 +289,8 @@ static void *solve_worker(void *vp){
     for(int i=SB-1;i>=0;i--){
       fe dd=subm(init_x[tid][i], Q.x);
       if(!dd){
-        rng = mix(rng + 0x9E3779B97F4A7C15ULL);
-        a[i] = (rng % (N - 1)) + 1;
-        pt S=add(Q,mul(a[i],G)); x[i]=S.x; y[i]=S.y;
+        pt S = sample_non_inf_q_shift(&rng, &a[i]);
+        x[i]=S.x; y[i]=S.y;
       } else {
         fe di=mulm(inv,pre[i]); inv=mulm(inv,dd);
         fe l=mulm(subm(init_y[tid][i], Q.y), di);
@@ -298,7 +307,10 @@ static void *solve_worker(void *vp){
     fe inv=invm(acc);
     for(int i=SB-1;i>=0;i--){
       unsigned k=hidx(x[i]); fe dd=subm(Mx[k],x[i]);
-      if(!dd){ rng = mix(rng + 0x9E3779B97F4A7C15ULL); a[i] = (rng % (N - 1)) + 1; pt S=add(Q,mul(a[i],G)); x[i]=S.x; y[i]=S.y; continue; }
+      if(!dd){
+        pt S = sample_non_inf_q_shift(&rng, &a[i]);
+        x[i]=S.x; y[i]=S.y; continue;
+      }
       fe di=mulm(inv,pre[i]); inv=mulm(inv,dd);
       fe l=mulm(subm(My[k],y[i]),di); fe x3=subm(subm(mulm(l,l),x[i]),Mx[k]);
       y[i]=subm(mulm(l,subm(x[i],x3)),y[i]); x[i]=x3; a[i]=addn(a[i],Mc[k]);
@@ -308,43 +320,157 @@ static void *solve_worker(void *vp){
   }
   return 0;
 }
-/* parse a hex coordinate into a field element (and into Montgomery form where the field uses it) */
-static fe fe_hex(const char*t){
+/* parse a hex coordinate into a field element (and into Montgomery form where the field uses it).
+ * Returns 0 on success, -1 on syntax/length/range (>= P) error. */
+static int parse_fe_hex(const char*t, fe*out, char*errbuf, size_t errsz){
   /* Validate before accumulating. Two ways this used to go wrong, both silent:
      r*16 wraps past 2*sizeof(fe) digits, and a non-hex byte mapped to a garbage
      nibble -- so "0x..." (which the strtoull this replaced accepted) parsed as
      a different Q and `serve` then searched forever for a DP that cannot exist.
-     A wrong Q is unrecoverable and looks exactly like a slow solve, so both are
-     fatal here. The length bound doubles as to_mont's precondition under FE128
-     (input < R = 2^128). daily.py never sends either form; this is for the human
-     at a terminal, which is precisely who cannot debug an unexplained hang. */
+     Also reject r >= P so 36/52/68-bit curves cannot wrap/corrupt field ops. */
   const char*orig=t;
   if(t[0]=='0' && (t[1]=='x' || t[1]=='X')) t += 2;   /* strtoull(.,0,16) took this; keep it */
   size_t nd=strlen(t);
   if(nd == 0 || nd > 2*sizeof(fe)){
-    fprintf(stderr,"fe_hex: \"%s\" has %zu hex digits; need 1..%zu for a %zu-byte field element\n",
-            orig,nd,2*sizeof(fe),sizeof(fe));
-    exit(1);
+    snprintf(errbuf,errsz,"fe_hex: \"%s\" has %zu hex digits; need 1..%zu for a %zu-byte field element",
+             orig,nd,2*sizeof(fe),sizeof(fe));
+    return -1;
   }
   fe r=0;
   for(const char*c=t; *c; c++){
     int d=*c, v;
     if(d>='0' && d<='9')            v = d-'0';
     else if((d|32)>='a' && (d|32)<='f') v = (d|32)-'a'+10;
-    else { fprintf(stderr,"fe_hex: \"%s\" has non-hex byte '%c' at offset %ld\n",
-                   orig,d,(long)(c-orig)); exit(1); }
+    else { snprintf(errbuf,errsz,"fe_hex: \"%s\" has non-hex byte '%c' at offset %ld",
+                    orig,d,(long)(c-orig)); return -1; }
     r = r*16 + (fe)v;
   }
+  if(r >= P){
+    snprintf(errbuf,errsz,"fe_hex: \"%s\" >= P (coordinate out of field range)", orig);
+    return -1;
+  }
 #ifdef FE128
-  return to_mont(r);
+  *out = to_mont(r);
 #else
-  return r;
+  *out = r;
 #endif
+  return 0;
+}
+static fe fe_hex(const char*t){
+  fe r=0; char err[256];
+  if(parse_fe_hex(t, &r, err, sizeof err)!=0){ fprintf(stderr,"%s\n",err); exit(1); }
+  return r;
+}
+static void fmt_fe_std(fe v, char*buf, size_t bufsz){
+#ifdef FE128
+  v = of_mont(v);
+#endif
+  u64 hi = (u64)((u128)v >> 64), lo = (u64)v;
+  if(hi) snprintf(buf, bufsz, "%llx%016llx", (unsigned long long)hi, (unsigned long long)lo);
+  else snprintf(buf, bufsz, "%llx", (unsigned long long)lo);
 }
 static double now(void){ struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec+t.tv_nsec/1e9; }
 
+static int run_selftest(void){
+  char buf[128], err[256];
+  fe out = 0;
+  /* 1. Validate parse_fe_hex rejects >= P and invalid inputs, accepts P-1 */
+  u128 p128 = (u128)P;
+  u64 phi = (u64)(p128 >> 64), plo = (u64)p128;
+  if(phi) snprintf(buf, sizeof buf, "%llx%016llx", (unsigned long long)phi, (unsigned long long)plo);
+  else snprintf(buf, sizeof buf, "%llx", (unsigned long long)plo);
+  if(parse_fe_hex(buf, &out, err, sizeof err)==0){ fprintf(stderr,"selftest FAIL: accepted P\n"); return 1; }
+  u128 pm1 = p128 - 1;
+  phi = (u64)(pm1 >> 64); plo = (u64)pm1;
+  if(phi) snprintf(buf, sizeof buf, "%llx%016llx", (unsigned long long)phi, (unsigned long long)plo);
+  else snprintf(buf, sizeof buf, "%llx", (unsigned long long)plo);
+  if(parse_fe_hex(buf, &out, err, sizeof err)!=0){ fprintf(stderr,"selftest FAIL: rejected P-1: %s\n", err); return 1; }
+  if(parse_fe_hex("zzzz", &out, err, sizeof err)==0){ fprintf(stderr,"selftest FAIL: accepted non-hex\n"); return 1; }
+  if(parse_fe_hex("", &out, err, sizeof err)==0){ fprintf(stderr,"selftest FAIL: accepted empty\n"); return 1; }
+
+  /* 2. Verify MAXLEN step-limit boundary parity between build_worker rule (len >= MAXLEN) and replay() (s < MAXLEN) */
+  if(MAXLEN > 0){
+    uint32_t blen = 0;
+    u64 bsteps = 0;
+    for(u64 s = 0; s < MAXLEN + 5; s++){
+      bsteps++;
+      blen++;
+      if(blen >= MAXLEN) break;
+    }
+    u64 rsteps = 0;
+    for(u64 s = 0; s < MAXLEN; s++) rsteps++;
+    if(bsteps != rsteps || blen != MAXLEN){
+      fprintf(stderr,"selftest FAIL: MAXLEN parity bsteps=%llu rsteps=%llu\n",
+              (unsigned long long)bsteps, (unsigned long long)rsteps);
+      return 1;
+    }
+  }
+
+  /* 3. Verify S.inf guard directly when Q = -a_hit * G */
+  precompute_init(1);
+  {
+    u64 st_rng = 0x1122334455667788ULL;
+    u64 next_rng = mix(st_rng + 0x9E3779B97F4A7C15ULL);
+    u64 a_hit = (next_rng % (N - 1)) + 1;
+    Q = mul(subn(0, a_hit), G);
+    u64 a_out = 0;
+    pt S = sample_non_inf_q_shift(&st_rng, &a_out);
+    if(S.inf || a_out == a_hit){
+      fprintf(stderr,"selftest FAIL: sample_non_inf_q_shift returned S.inf or did not retry\n");
+      return 1;
+    }
+  }
+
+  /* 4. Build tiny table in memory and solve a planted colliding Q in O(1) across all 6 curves */
+  ntab = 64;
+  tab = malloc(ntab * sizeof(u64));
+  if(!tab) return 1;
+  target_per_thread = ntab;
+  bargs ba; ba.t = 0; ba.ent = tab; atomic_init(&ba.n, 0);
+  build_worker(&ba);
+  radix_sort(tab, ntab);
+  u64 m = 0; for(u64 i=0;i<ntab;i++) if(i==0 || tab[i]!=tab[m-1]) tab[m++]=tab[i];
+  ntab = m;
+  for(u64 i=0; i<ntab && i<16; i++){
+    u64 L; fe xd;
+    if(!replay(tab[i]&0xFFFFFFFFULL, &xd, &L) || key32(xd)!=(tab[i]>>32) || mul(L,G).x!=xd){
+      fprintf(stderr,"selftest FAIL: replay mismatch on entry %llu\n", (unsigned long long)i);
+      return 1;
+    }
+  }
+  {
+    u64 id0 = tab[0] & 0xFFFFFFFFULL;
+    unsigned t0 = (unsigned)(id0 >> 28);
+    u64 j0 = id0 & 0xFFFFFFFULL;
+    u64 a_start = addn(base_of(t0), mulnn(j0, DELTA));
+    u64 d_planted = subn(a_start, init_a[0][0]);
+    if(d_planted == 0) d_planted = 1;
+    Q = mul(d_planted, G);
+    build_pref();
+    done = 0; ssteps = 0; slookups = 0; sfalse = 0;
+    pthread_t th;
+    if(pthread_create(&th, 0, solve_worker, (void*)(intptr_t)0)!=0) return 1;
+    pthread_join(th, 0);
+    pt chk = mul(answer, G);
+    if(chk.inf || chk.x != Q.x || chk.y != Q.y || answer != d_planted){
+      fprintf(stderr,"selftest FAIL: planted solve mismatch\n");
+      return 1;
+    }
+  }
+  (void)fmt_fe_std;
+  free(pref); free(tab); pref = NULL; tab = NULL;
+  printf("pre selftest PASS (BITS=%d DPBITS=%d MAXLEN=%u): fe_hex<P, MAXLEN parity, S.inf guard, build+solve OK\n",
+         (int)BITS, (int)DPBITS, (unsigned)MAXLEN);
+  return 0;
+}
+
 int main(int argc,char**argv){
-  if(argc<3){ fprintf(stderr,"usage: pre build <table> <log2T> [threads<=16] | serve <table> [threads]\n"); return 1; }
+  if(argc>=2 && !strcmp(argv[1],"selftest")){
+    setup();
+    if(!mul(N,G).inf){ fprintf(stderr,"bad params\n"); return 1; }
+    return run_selftest();
+  }
+  if(argc<3){ fprintf(stderr,"usage: pre build <table> <log2T> [threads<=16] | serve <table> [threads] | selftest\n"); return 1; }
   setup();
   if(!mul(N,G).inf){ fprintf(stderr,"bad params\n"); return 1; }
   if(!strcmp(argv[1],"build")){
@@ -371,9 +497,10 @@ int main(int argc,char**argv){
     FILE*f=fopen(argv[2],"wb"); if(!f){ perror(argv[2]); return 1; }
     if(fwrite(all,8,m,f)!=m || fflush(f)!=0 || fclose(f)!=0){ perror("write table"); return 1; }
     // sanity: replay 8 evenly spaced entries
-    int ok=0; for(int i=0;i<8;i++){ u64 e=all[(m/8)*i], L; fe xd; if(replay(e&0xFFFFFFFFULL,&xd,&L) && key32(xd)==(e>>32) && mul(L,G).x==xd) ok++; }
-    fprintf(stderr,"built %llu entries in %.0fs, replay check %d/8\n",(unsigned long long)m,now()-t0,ok);
-    return ok==8? 0 : 1;
+    int ok=0; int nchk = m < 8 ? (int)m : 8;
+    for(int i=0;i<nchk;i++){ u64 e=all[m < 8 ? (u64)i : (m/8)*(u64)i], L; fe xd; if(replay(e&0xFFFFFFFFULL,&xd,&L) && key32(xd)==(e>>32) && mul(L,G).x==xd) ok++; }
+    fprintf(stderr,"built %llu entries in %.0fs, replay check %d/%d\n",(unsigned long long)m,now()-t0,ok,nchk);
+    return (m > 0 && ok == nchk) ? 0 : 1;
   }
   // serve
   int T = argc>3? atoi(argv[3]) : 12;

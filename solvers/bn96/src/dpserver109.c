@@ -661,6 +661,10 @@ static int load_table(server *s, const char *path, unsigned nthreads) {
     fprintf(stderr, "dpserver109: table %s: integrity sample %llu/%llu entries OK\n", path,
             (unsigned long long)nsamp, (unsigned long long)total);
   }
+  if (s->ntbl >= MAX_TABLES) {
+    fprintf(stderr, "dpserver109: too many tables (max %d)\n", MAX_TABLES);
+    close(fd); return -1;
+  }
   s->tblpath[ti] = path;
   s->tblfd[ti] = fd;
   s->ntbl++;
@@ -683,21 +687,21 @@ static int load_table(server *s, const char *path, unsigned nthreads) {
       s->count += th[t].inserted;
       s->n_tblent += th[t].inserted;
     }
-    if (err) { fprintf(stderr, "dpserver109: table %s: parallel read error\n", path); return -1; }
+    if (err) { fprintf(stderr, "dpserver109: table %s: parallel read error\n", path); close(fd); s->ntbl--; s->tblfd[ti] = -1; return -1; }
     warn_80(s);
     fprintf(stderr, "dpserver109: table %s: %llu entries loaded in %.2fs on %zu threads (%llu distinct keys in hash)\n",
             path, (unsigned long long)total, now_s() - lt0, nt, (unsigned long long)s->n_tblent);
     return 0;
   }
   buf = (uint8_t *)malloc((size_t)CHUNK * W109_TBLENT_SIZE);
-  if (!buf) { close(fd); return -1; }
+  if (!buf) { close(fd); s->ntbl--; s->tblfd[ti] = -1; return -1; }
   while (idx < total) {
     u64 want = total - idx;
     ssize_t got;
     size_t k, nent;
     if (want > CHUNK) want = CHUNK;
     got = pread_full(fd, buf, (size_t)want * W109_TBLENT_SIZE, idx * W109_TBLENT_SIZE);
-    if (got < 0) { perror(path); free(buf); return -1; }
+    if (got < 0) { perror(path); free(buf); close(fd); s->ntbl--; s->tblfd[ti] = -1; return -1; }
     nent = (size_t)got / W109_TBLENT_SIZE;
     if (nent == 0) break;
     for (k = 0; k < nent; k++) {
@@ -842,6 +846,7 @@ static u64 poll_file(server *s, size_t fi, uint8_t *buf, size_t bufrecs) {
             "dpserver109: stored record locations no longer match the file.  Fix the transport (e.g. rsync\n"
             "dpserver109: --append-verify), give the file a new name, and restart the server (it rebuilds from the files).\n",
             f->path, (unsigned long long)stt.st_size, (unsigned long long)f->off);
+    close(fd);
     exit(4);
   }
   for (;;) {
@@ -996,6 +1001,7 @@ static int cmd_serve(const opts *o) {
   if (!mem || !buf) {
     fprintf(stderr, "dpserver109: cannot allocate the hash table (2^%u slots, %.3f GiB)\n", s.cap,
             (double)bytes / 1073741824.0);
+    free(mem); free(buf);
     return 1;
   }
 #ifdef MADV_HUGEPAGE

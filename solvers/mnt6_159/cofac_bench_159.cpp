@@ -326,16 +326,21 @@ static bool check_lpb_smooth(const mpz_t val_in, const std::vector<uint32_t>& td
     return ok;
 }
 
-// ---------------- Lightweight 6x6 double LLL for real special-Q lattice setup ----------------
-static void lll_reduce_6x6(int64_t V[36]) {
+// ---------------- Lightweight 6x6 LLL for real special-Q lattice setup (with iter cap & overflow guard) ----------------
+static bool lll_reduce_6x6(int64_t V[36]) {
+    __int128 W[6][6];
+    for (int i = 0; i < 6; ++i)
+        for (int j = 0; j < 6; ++j) W[i][j] = static_cast<__int128>(V[i * 6 + j]);
+
     double bs[6][6], mu[6][6], B[6];
     auto gs = [&]() {
         for (int i = 0; i < 6; ++i) {
-            for (int j = 0; j < 6; ++j) bs[i][j] = static_cast<double>(V[i * 6 + j]);
+            for (int j = 0; j < 6; ++j) bs[i][j] = static_cast<double>(W[i][j]);
             for (int k = 0; k < i; ++k) {
                 double dot = 0.0;
                 for (int j = 0; j < 6; ++j) dot += bs[i][j] * bs[k][j];
-                mu[i][k] = (B[k] > 1e-30) ? (dot / B[k]) : 0.0;
+                mu[i][k] = (B[k] > 1e-30 && std::isfinite(dot)) ? (dot / B[k]) : 0.0;
+                if (!std::isfinite(mu[i][k])) mu[i][k] = 0.0;
                 for (int j = 0; j < 6; ++j) bs[i][j] -= mu[i][k] * bs[k][j];
             }
             B[i] = 0.0;
@@ -343,23 +348,50 @@ static void lll_reduce_6x6(int64_t V[36]) {
         }
     };
     gs();
-    int k = 1;
-    while (k < 6) {
+    int k = 1, iter = 0;
+    constexpr int MAX_LLL_ITER = 2048;
+    while (k < 6 && iter++ < MAX_LLL_ITER) {
         for (int j = k - 1; j >= 0; --j) {
-            if (std::fabs(mu[k][j]) > 0.5) {
-                const int64_t q = static_cast<int64_t>(std::llround(mu[k][j]));
-                for (int m = 0; m < 6; ++m) V[k * 6 + m] -= q * V[j * 6 + m];
-                gs();
+            const double mkj = mu[k][j];
+            if (std::isfinite(mkj) && std::fabs(mkj) > 0.500001 && std::fabs(mkj) < 1e15) {
+                const __int128 q = static_cast<__int128>(std::llround(mkj));
+                if (q != 0) {
+                    bool fits = true;
+                    __int128 row[6];
+                    for (int m = 0; m < 6; ++m) {
+                        __int128 prod = 0;
+                        if (__builtin_mul_overflow(q, W[j][m], &prod) ||
+                            __builtin_sub_overflow(W[k][m], prod, &row[m])) {
+                            fits = false;
+                            break;
+                        }
+                    }
+                    if (fits) {
+                        for (int m = 0; m < 6; ++m) W[k][m] = row[m];
+                        gs();
+                    }
+                }
             }
         }
-        if (B[k] >= (0.75 - mu[k][k - 1] * mu[k][k - 1]) * B[k - 1]) {
+        if (!std::isfinite(B[k]) || !std::isfinite(B[k - 1]) ||
+            B[k] >= (0.75 - mu[k][k - 1] * mu[k][k - 1]) * B[k - 1]) {
             ++k;
         } else {
-            for (int m = 0; m < 6; ++m) std::swap(V[k * 6 + m], V[(k - 1) * 6 + m]);
+            for (int m = 0; m < 6; ++m) std::swap(W[k][m], W[k - 1][m]);
             gs();
             k = std::max(k - 1, 1);
         }
     }
+    for (int i = 0; i < 6; ++i) {
+        for (int j = 0; j < 6; ++j) {
+            if (W[i][j] > static_cast<__int128>(INT64_MAX) ||
+                W[i][j] < static_cast<__int128>(INT64_MIN)) {
+                return false;
+            }
+            V[i * 6 + j] = static_cast<int64_t>(W[i][j]);
+        }
+    }
+    return true;
 }
 
 static uint64_t mulmod_u64(uint64_t a, uint64_t b, uint64_t m) {
@@ -531,7 +563,7 @@ static void project_cached_ideals(const std::vector<CachedIdeal>& src, const int
     }
 }
 
-static void build_sq_lattice(uint64_t q, uint64_t wq, uint64_t rq, int64_t V[36]) {
+static bool build_sq_lattice(uint64_t q, uint64_t wq, uint64_t rq, int64_t V[36]) {
     std::memset(V, 0, 36 * sizeof(int64_t));
     const uint64_t w2 = mulmod_u64(wq, wq, q);
     const uint64_t coeffs[6] = {1ULL, wq, w2, rq, mulmod_u64(rq, wq, q), mulmod_u64(rq, w2, q)};
@@ -540,7 +572,7 @@ static void build_sq_lattice(uint64_t q, uint64_t wq, uint64_t rq, int64_t V[36]
         V[i * 6 + 0] = static_cast<int64_t>((q - coeffs[i]) % q);
         V[i * 6 + i] = 1;
     }
-    lll_reduce_6x6(V);
+    return lll_reduce_6x6(V);
 }
 
 static int cmd_selftest() {
@@ -585,7 +617,25 @@ static int cmd_selftest() {
         fprintf(stderr, "FAIL: 0/1/pow2 edge case\n");
         return 1;
     }
-    printf("[PASS] cofac_bench_159 selftest: exact K_{3,7}+Phi_8 norms (2 vectors) & GMP TD+P-1+Rho cofac verified!\n");
+    // Regression: lll_reduce_6x6 with q > 2^53 must terminate cleanly and preserve row congruences mod q
+    int64_t V55[36];
+    const uint64_t q55 = (1ULL << 55) + 15ULL;
+    const uint64_t w55 = 1234567890123ULL, r55 = 9876543210987ULL;
+    if (!build_sq_lattice(q55, w55, r55, V55)) {
+        fprintf(stderr, "FAIL: lll_reduce_6x6 overflowed int64_t for q>2^53\n");
+        return 1;
+    }
+    if (V55[0] == 0 && V55[1] == 0) {
+        fprintf(stderr, "FAIL: lll_reduce_6x6 produced degenerate zero row for q>2^53\n");
+        return 1;
+    }
+    for (int row = 0; row < 6; ++row) {
+        if (eval_vec_mod(&V55[row * 6], w55, r55, q55) != 0ULL) {
+            fprintf(stderr, "FAIL: lll_reduce_6x6 row %d broke congruence mod q55\n", row);
+            return 1;
+        }
+    }
+    printf("[PASS] cofac_bench_159 selftest: exact K_{3,7}+Phi_8 norms (2 vectors), q>2^53 LLL guard & GMP TD+P-1+Rho cofac verified!\n");
     return 0;
 }
 
@@ -714,7 +764,11 @@ static int cmd_bench(int argc, char** argv) {
     std::vector<ProjIdeal6D_159> pg, pf;
     for (const auto& qi : qlist) {
         int64_t V[36];
-        build_sq_lattice(qi.q, qi.wq, qi.rq, V);
+        if (!build_sq_lattice(qi.q, qi.wq, qi.rq, V)) {
+            fprintf(stderr, "WARN: skipping q=%llu (LLL basis exceeded int64_t)\n",
+                    static_cast<unsigned long long>(qi.q));
+            continue;
+        }
         project_cached_ideals(cg_cache, V, pg);
         project_cached_ideals(cf_cache, V, pf);
         if (pg.empty() || pf.empty()) continue;

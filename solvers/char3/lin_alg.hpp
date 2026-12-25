@@ -40,6 +40,27 @@ struct M151 {
         w[1] = static_cast<uint64_t>(c);
         w[2] += static_cast<uint64_t>(c >> 64) + o.w[2];
     }
+
+    // Unreduced 192-bit subtraction (requires *this >= o)
+    inline void sub_unreduced(const M151& o) {
+        unsigned __int128 b0 = static_cast<unsigned __int128>(w[0]) - o.w[0];
+        w[0] = static_cast<uint64_t>(b0);
+        uint64_t br = static_cast<uint64_t>(b0 >> 127);
+        unsigned __int128 b1 = static_cast<unsigned __int128>(w[1]) - o.w[1] - br;
+        w[1] = static_cast<uint64_t>(b1);
+        br = static_cast<uint64_t>(b1 >> 127);
+        w[2] -= o.w[2] + br;
+    }
+
+    static inline M151 mul_u64_unreduced(const M151& a, uint64_t k) {
+        M151 r;
+        unsigned __int128 c = static_cast<unsigned __int128>(a.w[0]) * k;
+        r.w[0] = static_cast<uint64_t>(c);
+        c = static_cast<unsigned __int128>(a.w[1]) * k + (c >> 64);
+        r.w[1] = static_cast<uint64_t>(c);
+        r.w[2] = a.w[2] * k + static_cast<uint64_t>(c >> 64);
+        return r;
+    }
 };
 
 struct Mod151Ctx {
@@ -207,6 +228,22 @@ struct FoldedSparseMatrix {
     //   c81_mont[0..2] = {-81, -81*c1, -81*c2} * R mod n
     M151 c_mont[3];
     M151 c81_mont[3];
+    M151 fwd_bias_mod{};
+    M151 tr_bias_mod{};
+    M151 red151_lo[256]{};
+    M151 red151_mid[256]{};
+
+    inline M151 fast_reduce_151(const Mod151Ctx& ctx, M151 x) const {
+        uint64_t hi = x.w[2] >> 23;
+        if (__builtin_expect(hi >= 65536ULL, 0)) {
+            return ctx.mul(x, ctx.r1);
+        }
+        x.w[2] &= (uint64_t(1) << 23) - 1;
+        x.add_unreduced(red151_lo[hi & 255u]);
+        x.add_unreduced(red151_mid[hi >> 8]);
+        while (ctx.ge_mod(x)) x = ctx.sub_raw(x, ctx.mod);
+        return x;
+    }
 
     static inline uint32_t pack_entry(uint32_t idx, uint8_t bucket, int8_t sign) {
         return (idx << 3) | (static_cast<uint32_t>(bucket & 3u) << 1) | (sign < 0 ? 1u : 0u);
@@ -229,6 +266,24 @@ struct FoldedSparseMatrix {
         c_mont[2] = ctx.to_mont(rep.c2_mod_n);
         M151 neg81 = ctx.neg(ctx.to_mont_u64(81));
         for (int b = 0; b < 3; ++b) c81_mont[b] = ctx.mul(neg81, c_mont[b]);
+        CHAR3_REQUIRE(ctx.sub(ctx.add(c_mont[0], c_mont[2]), c_mont[1]).is_zero(),
+                      "char3-97: expected 1 - c1 + c2 == 0 mod n");
+        fwd_bias_mod = M151::mul_u64_unreduced(ctx.mod, 512);
+        {
+            U320 p151(1);
+            for (int i = 0; i < 151; ++i) p151 = U320::add_mod(p151, p151, rep.n_mod);
+            U320 cur(0);
+            for (int k = 0; k < 256; ++k) {
+                red151_lo[k] = M151{{cur.w[0], cur.w[1], cur.w[2]}};
+                cur = U320::add_mod(cur, p151, rep.n_mod);
+            }
+            U320 step = cur;
+            cur = U320(0);
+            for (int k = 0; k < 256; ++k) {
+                red151_mid[k] = M151{{cur.w[0], cur.w[1], cur.w[2]}};
+                cur = U320::add_mod(cur, step, rep.n_mod);
+            }
+        }
 
         lhs_row_ptr.assign(nrows + 1, 0);
         rhs_row_ptr.assign(nrows + 1, 0);
@@ -290,11 +345,16 @@ struct FoldedSparseMatrix {
 
         // Check every column has at least 1 entry and b_vec is nonzero
         uint32_t min_deg = UINT32_MAX;
+        uint64_t max_tr_neg = 0;
         for (uint32_t c = 0; c < ncols; ++c) {
             uint32_t deg = lhs_col_cnt[c] + rhs_col_cnt[c];
             if (deg < min_deg) min_deg = deg;
+            uint64_t wdeg = uint64_t(lhs_col_cnt[c]) + 81ULL * uint64_t(rhs_col_cnt[c]);
+            if (wdeg > max_tr_neg) max_tr_neg = wdeg;
         }
         CHAR3_REQUIRE(min_deg > 0, "char3-97: uncovered orbit column in relation matrix");
+        CHAR3_REQUIRE(max_tr_neg < (uint64_t(1) << 35), "char3-97: column degree exceeds bias headroom");
+        tr_bias_mod = M151::mul_u64_unreduced(ctx.mod, max_tr_neg + 16);
         bool b_nonzero = false;
         for (const auto& bv : b_vec) {
             if (!bv.is_zero()) { b_nonzero = true; break; }
@@ -329,6 +389,7 @@ struct FoldedSparseMatrix {
     }
 
     // Forward chunk: compute out[r] = (M_1 * v)[r] for r in [r0, r1)
+    // Uses 1 - c1 + c2 == 0 mod n (c2 == c1 - 1) to fold 6 buckets into 1 Montgomery mul + 1 fast_reduce_151!
     inline void spmv_fwd_range(
         const Mod151Ctx& ctx, const M151* v, M151* out, uint32_t r0, uint32_t r1) const {
         for (uint32_t r = r0; r < r1; ++r) {
@@ -340,24 +401,41 @@ struct FoldedSparseMatrix {
                 if (e & 1u) lneg[bk].add_unreduced(v[col]);
                 else lpos[bk].add_unreduced(v[col]);
             }
-            M151 rpos[3] = {}, rneg[3] = {};
-            for (uint32_t p = rhs_row_ptr[r], pe = rhs_row_ptr[r + 1]; p < pe; ++p) {
-                uint32_t e = rhs_entries[p];
-                uint32_t col = e >> 3;
-                uint32_t bk = (e >> 1) & 3u;
-                if (e & 1u) rneg[bk].add_unreduced(v[col]);
-                else rpos[bk].add_unreduced(v[col]);
+            M151 d0 = lpos[0];
+            d0.add_unreduced(lneg[2]);
+            d0.add_unreduced(fwd_bias_mod);
+            M151 n0 = lneg[0];
+            n0.add_unreduced(lpos[2]);
+
+            M151 d1 = lpos[1];
+            d1.add_unreduced(lpos[2]);
+            d1.add_unreduced(fwd_bias_mod);
+            M151 n1 = lneg[1];
+            n1.add_unreduced(lneg[2]);
+
+            uint32_t rp = rhs_row_ptr[r], rpe = rhs_row_ptr[r + 1];
+            if (rp < rpe) {
+                M151 rpos[3] = {}, rneg[3] = {};
+                for (; rp < rpe; ++rp) {
+                    uint32_t e = rhs_entries[rp];
+                    uint32_t col = e >> 3;
+                    uint32_t bk = (e >> 1) & 3u;
+                    if (e & 1u) rneg[bk].add_unreduced(v[col]);
+                    else rpos[bk].add_unreduced(v[col]);
+                }
+                M151 rp20 = rpos[2]; rp20.add_unreduced(rneg[0]);
+                M151 rn02 = rpos[0]; rn02.add_unreduced(rneg[2]);
+                d0.add_unreduced(M151::mul_u64_unreduced(rp20, 81));
+                n0.add_unreduced(M151::mul_u64_unreduced(rn02, 81));
+
+                M151 rn12 = rneg[1]; rn12.add_unreduced(rneg[2]);
+                M151 rp12 = rpos[1]; rp12.add_unreduced(rpos[2]);
+                d1.add_unreduced(M151::mul_u64_unreduced(rn12, 81));
+                n1.add_unreduced(M151::mul_u64_unreduced(rp12, 81));
             }
-            // Combine: sum_b (lpos[b] - lneg[b])*c_mont[b] + (rpos[b] - rneg[b])*c81_mont[b]
-            // Note: ctx.mul(unreduced, mont_const) automatically reduces!
-            M151 acc = M151::zero();
-            for (int b = 0; b < 3; ++b) {
-                if (!lpos[b].is_zero()) acc = ctx.add(acc, ctx.mul(lpos[b], c_mont[b]));
-                if (!lneg[b].is_zero()) acc = ctx.sub(acc, ctx.mul(lneg[b], c_mont[b]));
-                if (!rpos[b].is_zero()) acc = ctx.add(acc, ctx.mul(rpos[b], c81_mont[b]));
-                if (!rneg[b].is_zero()) acc = ctx.sub(acc, ctx.mul(rneg[b], c81_mont[b]));
-            }
-            out[r] = acc;
+            d0.sub_unreduced(n0);
+            d1.sub_unreduced(n1);
+            out[r] = ctx.add(fast_reduce_151(ctx, d0), ctx.mul(d1, c_mont[1]));
         }
     }
 
@@ -369,30 +447,30 @@ struct FoldedSparseMatrix {
         M151* out,
         uint32_t c0,
         uint32_t c1) const {
-        M151 neg81 = ctx.neg(ctx.to_mont_u64(81));
         for (uint32_t c = c0; c < c1; ++c) {
-            M151 lpos = M151::zero(), lneg = M151::zero();
+            M151 acc_pos = tr_bias_mod, acc_neg = M151::zero();
             for (uint32_t p = lhs_col_ptr[c], pe = lhs_col_ptr[c + 1]; p < pe; ++p) {
                 uint32_t e = lhs_csc[p];
                 uint32_t r = e >> 3;
                 uint32_t bk = (e >> 1) & 3u;
-                if (e & 1u) lneg.add_unreduced(u_scaled[3 * r + bk]);
-                else lpos.add_unreduced(u_scaled[3 * r + bk]);
+                if (e & 1u) acc_neg.add_unreduced(u_scaled[3 * r + bk]);
+                else acc_pos.add_unreduced(u_scaled[3 * r + bk]);
             }
-            M151 rpos = M151::zero(), rneg = M151::zero();
-            for (uint32_t p = rhs_col_ptr[c], pe = rhs_col_ptr[c + 1]; p < pe; ++p) {
-                uint32_t e = rhs_csc[p];
-                uint32_t r = e >> 3;
-                uint32_t bk = (e >> 1) & 3u;
-                if (e & 1u) rneg.add_unreduced(u_scaled[3 * r + bk]);
-                else rpos.add_unreduced(u_scaled[3 * r + bk]);
+            uint32_t rp = rhs_col_ptr[c], rpe = rhs_col_ptr[c + 1];
+            if (rp < rpe) {
+                M151 rpos = M151::zero(), rneg = M151::zero();
+                for (; rp < rpe; ++rp) {
+                    uint32_t e = rhs_csc[rp];
+                    uint32_t r = e >> 3;
+                    uint32_t bk = (e >> 1) & 3u;
+                    if (e & 1u) rneg.add_unreduced(u_scaled[3 * r + bk]);
+                    else rpos.add_unreduced(u_scaled[3 * r + bk]);
+                }
+                acc_pos.add_unreduced(M151::mul_u64_unreduced(rneg, 81));
+                acc_neg.add_unreduced(M151::mul_u64_unreduced(rpos, 81));
             }
-            M151 acc = M151::zero();
-            if (!lpos.is_zero()) acc = ctx.add(acc, ctx.mul(lpos, ctx.r1));
-            if (!lneg.is_zero()) acc = ctx.sub(acc, ctx.mul(lneg, ctx.r1));
-            if (!rpos.is_zero()) acc = ctx.add(acc, ctx.mul(rpos, neg81));
-            if (!rneg.is_zero()) acc = ctx.sub(acc, ctx.mul(rneg, neg81));
-            out[c] = acc;
+            acc_pos.sub_unreduced(acc_neg);
+            out[c] = fast_reduce_151(ctx, acc_pos);
         }
     }
 };
@@ -441,7 +519,7 @@ struct ParallelCGSolver {
             M151 db = ctx.mul(D[r], mat.b_vec[r]);
             u_scaled[3 * r + 0] = db;
             u_scaled[3 * r + 1] = ctx.mul(db, mat.c_mont[1]);
-            u_scaled[3 * r + 2] = ctx.mul(db, mat.c_mont[2]);
+            u_scaled[3 * r + 2] = ctx.sub(u_scaled[3 * r + 1], db);
         }
         mat.spmv_tr_range(ctx, u_scaled.data(), r_vec.data(), 0, N);
         p_vec = r_vec;
@@ -478,7 +556,7 @@ struct ParallelCGSolver {
                         M151 du = ctx.mul(D[r], tmp_r[r]);
                         u_scaled[3 * r + 0] = du;
                         u_scaled[3 * r + 1] = ctx.mul(du, mat.c_mont[1]);
-                        u_scaled[3 * r + 2] = ctx.mul(du, mat.c_mont[2]);
+                        u_scaled[3 * r + 2] = ctx.sub(u_scaled[3 * r + 1], du);
                     }
                 } else if (ph == Phase::TR) {
                     mat.spmv_tr_range(ctx, u_scaled.data(), q_vec.data(), c0, c1);
@@ -541,7 +619,7 @@ struct ParallelCGSolver {
                     M151 du = ctx.mul(D[r], tmp_r[r]);
                     u_scaled[3 * r + 0] = du;
                     u_scaled[3 * r + 1] = ctx.mul(du, mat.c_mont[1]);
-                    u_scaled[3 * r + 2] = ctx.mul(du, mat.c_mont[2]);
+                    u_scaled[3 * r + 2] = ctx.sub(u_scaled[3 * r + 1], du);
                 }
             } else if (ph == Phase::TR) {
                 mat.spmv_tr_range(ctx, u_scaled.data(), q_vec.data(), c0, c1);

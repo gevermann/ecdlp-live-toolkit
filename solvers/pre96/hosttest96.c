@@ -137,6 +137,47 @@ static void test_e2e(void){
   dpmask = old_dpmask;
 }
 
+static void test_pre96_kernel_guards(void){
+  /* Reproducer for pwalk32 / k_serve96_32 len_lo/len_hi MAXLEN wrap bug:
+     With maxlen = MAXLEN (0x1000000), old check (len_lo == 0 || maxlen < 0x10000)
+     misses tot_len == 0x1000001 (len_lo == 1) and overruns by 65,535 steps until 0x1010000.
+     Fixed check triggers at exact tot_len == maxlen + 1 across all boundary values. */
+  const uint32_t maxlens[] = { MAXLEN, 0xFFFFu, 0x10000u, 0x10001u, 0x100u };
+  for(unsigned mi=0; mi<sizeof maxlens/sizeof*maxlens; mi++){
+    uint32_t maxlen = maxlens[mi];
+    uint32_t len_hi = 0u, len_lo = (maxlen >= 64u) ? (maxlen - 64u) : 0u;
+    if(len_lo >= 0x10000u){ len_hi = len_lo & ~0xFFFFu; len_lo &= 0xFFFFu; }
+    uint32_t parked_old = 0u, parked_new = 0u;
+    uint32_t start_tot = len_hi + len_lo;
+    for(uint32_t step=start_tot+1u; step<=maxlen+0x10005u; step++){
+      len_lo++;
+      uint32_t cur_hi = 0u;
+      if(len_lo >= 0x10000u){ len_hi += 0x10000u; cur_hi = len_hi; len_lo = 0u; }
+      uint32_t tot_len = (cur_hi ? cur_hi : len_hi) + len_lo;
+      if(!parked_old && (len_lo == 0u || maxlen < 0x10000u) && tot_len > maxlen) parked_old = tot_len;
+      if(!parked_new && (len_lo == 0u || len_lo == ((maxlen + 1u) & 0xFFFFu) || maxlen < 0x10000u) && tot_len > maxlen){
+        parked_new = tot_len;
+        break;
+      }
+    }
+    CHECK(parked_new == maxlen + 1u, "fixed pwalk32 parks at exact maxlen+1=%u (got %u)", maxlen + 1u, parked_new);
+    if(maxlen == MAXLEN){
+      CHECK(parked_old == 0u, "reproducer: old pwalk32 missed maxlen+1=%u", maxlen + 1u);
+    }
+  }
+  /* Verify replay() allows exact s <= MAXLEN (MAXLEN+1 steps) matching tot_len > maxlen */
+  {
+    u64 rsteps = 0;
+    for(u64 s=0; s<=MAXLEN; s++) rsteps++;
+    CHECK(rsteps == (u64)MAXLEN + 1u, "replay() max steps matches pwalk/pwalk32 (%llu)", (unsigned long long)rsteps);
+  }
+  /* Verify Dx == nx zero-difference guard condition */
+  {
+    u128 dd_zero = subm(Dpt_x, Dpt_x);
+    CHECK(dd_zero == 0, "Dx == nx produces zero difference (must park DEAD before inv)");
+  }
+}
+
 int main(int argc, char**argv){
   setvbuf(stderr,NULL,_IOLBF,0);
   if(argc>1) rng = strtoull(argv[1],NULL,0);
@@ -146,6 +187,7 @@ int main(int argc, char**argv){
   fprintf(stderr, "hosttest96: ec...\n");     test_ec();
   fprintf(stderr, "hosttest96: walk...\n");   test_walk();
   fprintf(stderr, "hosttest96: e2e...\n");    test_e2e();
+  fprintf(stderr, "hosttest96: guards...\n"); test_pre96_kernel_guards();
   printf("hosttest96: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

@@ -47,6 +47,37 @@ struct M259 {
         w[3] = static_cast<uint64_t>(c);
         w[4] += static_cast<uint64_t>(c >> 64) + o.w[4];
     }
+
+    // Unreduced 320-bit subtraction (requires *this >= o)
+    inline void sub_unreduced(const M259& o) {
+        unsigned __int128 b0 = static_cast<unsigned __int128>(w[0]) - o.w[0];
+        w[0] = static_cast<uint64_t>(b0);
+        uint64_t br = static_cast<uint64_t>(b0 >> 127);
+        unsigned __int128 b1 = static_cast<unsigned __int128>(w[1]) - o.w[1] - br;
+        w[1] = static_cast<uint64_t>(b1);
+        br = static_cast<uint64_t>(b1 >> 127);
+        unsigned __int128 b2 = static_cast<unsigned __int128>(w[2]) - o.w[2] - br;
+        w[2] = static_cast<uint64_t>(b2);
+        br = static_cast<uint64_t>(b2 >> 127);
+        unsigned __int128 b3 = static_cast<unsigned __int128>(w[3]) - o.w[3] - br;
+        w[3] = static_cast<uint64_t>(b3);
+        br = static_cast<uint64_t>(b3 >> 127);
+        w[4] -= o.w[4] + br;
+    }
+
+    static inline M259 mul_u64_unreduced(const M259& a, uint64_t k) {
+        M259 r;
+        unsigned __int128 c = static_cast<unsigned __int128>(a.w[0]) * k;
+        r.w[0] = static_cast<uint64_t>(c);
+        c = static_cast<unsigned __int128>(a.w[1]) * k + (c >> 64);
+        r.w[1] = static_cast<uint64_t>(c);
+        c = static_cast<unsigned __int128>(a.w[2]) * k + (c >> 64);
+        r.w[2] = static_cast<uint64_t>(c);
+        c = static_cast<unsigned __int128>(a.w[3]) * k + (c >> 64);
+        r.w[3] = static_cast<uint64_t>(c);
+        r.w[4] = a.w[4] * k + static_cast<uint64_t>(c >> 64);
+        return r;
+    }
 };
 
 struct Mod259Ctx {
@@ -213,6 +244,22 @@ struct FoldedSparseMatrix163 {
     std::vector<M259> b_vec;
     M259 c_mont[3];
     M259 c81_mont[3];
+    M259 fwd_bias_mod{};
+    M259 tr_bias_mod{};
+    M259 red259_lo[256]{};
+    M259 red259_mid[256]{};
+
+    inline M259 fast_reduce_259(const Mod259Ctx& ctx, M259 x) const {
+        uint64_t hi = x.w[4] >> 3;
+        if (__builtin_expect(hi >= 65536ULL, 0)) {
+            return ctx.mul(x, ctx.r1);
+        }
+        x.w[4] &= 7ULL;
+        x.add_unreduced(red259_lo[hi & 255u]);
+        x.add_unreduced(red259_mid[hi >> 8]);
+        while (ctx.ge_mod(x)) x = ctx.sub_raw(x, ctx.mod);
+        return x;
+    }
 
     static inline uint32_t pack_entry(uint32_t idx, uint8_t bk) {
         return (idx << 2) | (static_cast<uint32_t>(bk) & 3u);
@@ -234,6 +281,24 @@ struct FoldedSparseMatrix163 {
         for (int b = 0; b < 3; ++b) {
             c_mont[b] = ctx.to_mont(rep.b_mult[b]);
             c81_mont[b] = ctx.mul(neg81, c_mont[b]);
+        }
+        CHAR3_REQUIRE(ctx.add(ctx.add(c_mont[0], c_mont[1]), c_mont[2]).is_zero(),
+                      "char3-163: expected 1 + c1 + c2 == 0 mod n");
+        fwd_bias_mod = M259::mul_u64_unreduced(ctx.mod, 512);
+        {
+            U320 p259(1);
+            for (int i = 0; i < 259; ++i) p259 = U320::add_mod(p259, p259, rep.n_mod);
+            U320 cur(0);
+            for (int k = 0; k < 256; ++k) {
+                red259_lo[k] = M259{{cur.w[0], cur.w[1], cur.w[2], cur.w[3], cur.w[4]}};
+                cur = U320::add_mod(cur, p259, rep.n_mod);
+            }
+            U320 step = cur;
+            cur = U320(0);
+            for (int k = 0; k < 256; ++k) {
+                red259_mid[k] = M259{{cur.w[0], cur.w[1], cur.w[2], cur.w[3], cur.w[4]}};
+                cur = U320::add_mod(cur, step, rep.n_mod);
+            }
         }
 
         lhs_row_ptr.assign(nrows + 1, 0);
@@ -289,11 +354,16 @@ struct FoldedSparseMatrix163 {
         rhs_row_ptr[nrows] = static_cast<uint32_t>(rhs_entries.size());
 
         uint32_t min_deg = UINT32_MAX;
+        uint64_t max_tr_neg = 0;
         for (uint32_t c = 0; c < ncols; ++c) {
             uint32_t deg = lhs_col_cnt[c] + rhs_col_cnt[c];
             if (deg < min_deg) min_deg = deg;
+            uint64_t wdeg = uint64_t(lhs_col_cnt[c]) + 81ULL * uint64_t(rhs_col_cnt[c]);
+            if (wdeg > max_tr_neg) max_tr_neg = wdeg;
         }
         CHAR3_REQUIRE(min_deg > 0, "char3-163: uncovered orbit column in relation matrix");
+        CHAR3_REQUIRE(max_tr_neg < (uint64_t(1) << 40), "char3-163: column degree exceeds bias headroom");
+        tr_bias_mod = M259::mul_u64_unreduced(ctx.mod, max_tr_neg + 16);
         bool b_nonzero = false;
         for (const auto& bv : b_vec) {
             if (!bv.is_zero()) { b_nonzero = true; break; }
@@ -324,6 +394,7 @@ struct FoldedSparseMatrix163 {
     }
 
     // Block forward SpMV + fused diagonal D scaling: out[r][0..B-1] = D[r] * (M_1 * P)[r][0..B-1]
+    // Uses 1 + c1 + c2 == 0 mod n (c1 == -1 - c2) to fold 6 buckets into 1 Montgomery mul (+ optional dr mul)!
     template <int B>
     inline void block_fwd_D_range(
         const Mod259Ctx& ctx,
@@ -340,22 +411,37 @@ struct FoldedSparseMatrix163 {
                 M259* dst = lpos[e & 3u];
                 for (int j = 0; j < B; ++j) dst[j].add_unreduced(prow[j]);
             }
-            M259 rpos[3][B]{};
-            for (uint32_t p = rhs_row_ptr[r], pe = rhs_row_ptr[r + 1]; p < pe; ++p) {
-                uint32_t e = rhs_entries[p];
-                const M259* prow = P + size_t(e >> 2) * B;
-                M259* dst = rpos[e & 3u];
-                for (int j = 0; j < B; ++j) dst[j].add_unreduced(prow[j]);
+            uint32_t rp = rhs_row_ptr[r], rpe = rhs_row_ptr[r + 1];
+            M259 rpos[3][B];
+            if (rp < rpe) {
+                for (int b = 0; b < 3; ++b) {
+                    for (int j = 0; j < B; ++j) rpos[b][j] = M259::zero();
+                }
+                for (; rp < rpe; ++rp) {
+                    uint32_t e = rhs_entries[rp];
+                    const M259* prow = P + size_t(e >> 2) * B;
+                    M259* dst = rpos[e & 3u];
+                    for (int j = 0; j < B; ++j) dst[j].add_unreduced(prow[j]);
+                }
             }
             M259* orow = out + size_t(r) * B;
+            const bool has_rhs = (rhs_row_ptr[r] < rpe);
             M259 dr = D ? D[r] : ctx.r1;
             for (int j = 0; j < B; ++j) {
-                M259 acc = ctx.mul(lpos[0][j], c_mont[0]);
-                acc = ctx.add(acc, ctx.mul(lpos[1][j], c_mont[1]));
-                acc = ctx.add(acc, ctx.mul(lpos[2][j], c_mont[2]));
-                if (!rpos[0][j].is_zero()) acc = ctx.add(acc, ctx.mul(rpos[0][j], c81_mont[0]));
-                if (!rpos[1][j].is_zero()) acc = ctx.add(acc, ctx.mul(rpos[1][j], c81_mont[1]));
-                if (!rpos[2][j].is_zero()) acc = ctx.add(acc, ctx.mul(rpos[2][j], c81_mont[2]));
+                M259 d0 = lpos[0][j]; d0.add_unreduced(fwd_bias_mod);
+                M259 d2 = lpos[2][j]; d2.add_unreduced(fwd_bias_mod);
+                M259 n0 = lpos[1][j];
+                M259 n2 = lpos[1][j];
+                if (has_rhs) {
+                    M259 r1_81 = M259::mul_u64_unreduced(rpos[1][j], 81);
+                    d0.add_unreduced(r1_81);
+                    d2.add_unreduced(r1_81);
+                    n0.add_unreduced(M259::mul_u64_unreduced(rpos[0][j], 81));
+                    n2.add_unreduced(M259::mul_u64_unreduced(rpos[2][j], 81));
+                }
+                d0.sub_unreduced(n0);
+                d2.sub_unreduced(n2);
+                M259 acc = ctx.add(fast_reduce_259(ctx, d0), ctx.mul(d2, c_mont[2]));
                 orow[j] = D ? ctx.mul(dr, acc) : acc;
             }
         }
@@ -377,22 +463,36 @@ struct FoldedSparseMatrix163 {
                 M259* dst = lpos[e & 3u];
                 for (int j = 0; j < B; ++j) dst[j].add_unreduced(urow[j]);
             }
-            M259 rpos[3][B]{};
-            for (uint32_t p = rhs_col_ptr[c], pe = rhs_col_ptr[c + 1]; p < pe; ++p) {
-                uint32_t e = rhs_csc[p];
-                const M259* urow = U + size_t(e >> 2) * B;
-                M259* dst = rpos[e & 3u];
-                for (int j = 0; j < B; ++j) dst[j].add_unreduced(urow[j]);
+            uint32_t rp = rhs_col_ptr[c], rpe = rhs_col_ptr[c + 1];
+            M259 rpos[3][B];
+            if (rp < rpe) {
+                for (int b = 0; b < 3; ++b) {
+                    for (int j = 0; j < B; ++j) rpos[b][j] = M259::zero();
+                }
+                for (; rp < rpe; ++rp) {
+                    uint32_t e = rhs_csc[rp];
+                    const M259* urow = U + size_t(e >> 2) * B;
+                    M259* dst = rpos[e & 3u];
+                    for (int j = 0; j < B; ++j) dst[j].add_unreduced(urow[j]);
+                }
             }
             M259* orow = out + size_t(c) * B;
+            const bool has_rhs = (rhs_col_ptr[c] < rpe);
             for (int j = 0; j < B; ++j) {
-                M259 acc = ctx.mul(lpos[0][j], c_mont[0]);
-                acc = ctx.add(acc, ctx.mul(lpos[1][j], c_mont[1]));
-                acc = ctx.add(acc, ctx.mul(lpos[2][j], c_mont[2]));
-                if (!rpos[0][j].is_zero()) acc = ctx.add(acc, ctx.mul(rpos[0][j], c81_mont[0]));
-                if (!rpos[1][j].is_zero()) acc = ctx.add(acc, ctx.mul(rpos[1][j], c81_mont[1]));
-                if (!rpos[2][j].is_zero()) acc = ctx.add(acc, ctx.mul(rpos[2][j], c81_mont[2]));
-                orow[j] = acc;
+                M259 d0 = lpos[0][j]; d0.add_unreduced(tr_bias_mod);
+                M259 d2 = lpos[2][j]; d2.add_unreduced(tr_bias_mod);
+                M259 n0 = lpos[1][j];
+                M259 n2 = lpos[1][j];
+                if (has_rhs) {
+                    M259 r1_81 = M259::mul_u64_unreduced(rpos[1][j], 81);
+                    d0.add_unreduced(r1_81);
+                    d2.add_unreduced(r1_81);
+                    n0.add_unreduced(M259::mul_u64_unreduced(rpos[0][j], 81));
+                    n2.add_unreduced(M259::mul_u64_unreduced(rpos[2][j], 81));
+                }
+                d0.sub_unreduced(n0);
+                d2.sub_unreduced(n2);
+                orow[j] = ctx.add(fast_reduce_259(ctx, d0), ctx.mul(d2, c_mont[2]));
             }
         }
     }
@@ -514,11 +614,14 @@ struct BlockCGSolver {
         const uint32_t N = mat.ncols;
         const uint32_t expected_iters = (N + B - 1) / B;
 
+        U320 n_u320;
+        for (int i = 0; i < 5; ++i) n_u320.w[i] = ctx.mod.w[i];
         std::mt19937_64 rng(seed);
         auto rand_m259 = [&]() -> M259 {
             U320 v;
             v.w[0] = rng(); v.w[1] = rng(); v.w[2] = rng(); v.w[3] = rng();
             v.w[4] = rng() & 7ULL;
+            v = U320::mod_reduce(v, n_u320);
             if (v.is_zero()) v.w[0] = 1;
             return ctx.to_mont(v);
         };

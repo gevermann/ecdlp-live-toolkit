@@ -869,6 +869,14 @@ def _run_cpp_build_and_suites(full=False):
     else:
         print(f"[SKIP] Stage 4g: host RAM ({phys_ram / (1 << 30):.1f} GiB) >= 90% threshold for k=33")
 
+    # 8. Cyclic-correlation solver selftest (includes blind s=0 and s!=0 Frobenius orbit tests)
+    cc_res = run_checked(
+        [str(SOLVER_DIR / "bls12_184_cc"), "selftest"],
+        timeout=300,
+        label="Stage 4h: bls12_184_cc selftest",
+    )
+    assert "ALL BLS12-184 CYCLIC-CORRELATION TESTS PASSED!" in cc_res.stdout
+
 
 def test_cpp_build_and_suites():
     _run_cpp_build_and_suites(full=False)

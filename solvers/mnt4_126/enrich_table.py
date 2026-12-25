@@ -94,7 +94,7 @@ def iter_missing_ideals(min_p: int, max_p: int, side_filter: str, logs: dict):
         lo = hi + 1
 
 
-def try_direct_solve(rk, logs, sm_w2, sm_w6, lib, nthreads, big_box=False):
+def try_direct_solve(rk, logs, sm_w2, sm_w6, lib, nthreads, big_box=False, logs_lock=None):
     """Attempt a direct 0-child 4D sieve solve for rk against current logs."""
     side, q, wq, rq = rk
     mult = 256.0 if (side == 1 and q < (1 << 32)) else 16.0
@@ -139,12 +139,20 @@ def try_direct_solve(rk, logs, sm_w2, sm_w6, lib, nthreads, big_box=False):
         g_id = sm.factor_ideals(c0, c1, d0, d1, 0, ng // q if side == 0 else ng, lim, lib=lib, rho_steps=12000)
         if g_id is None or (side == 0 and any(k == rk for k, _, _ in g_id)):
             continue
-        if all(k in logs for k, _, _ in g_id + f_id):
+        if logs_lock is not None:
+            with logs_lock:
+                if not all(k in logs for k, _, _ in g_id + f_id):
+                    continue
+                gl = sum(exp * sm.W4_POW[jp] * logs[k] for k, jp, exp in g_id) % sm.R
+                fl = sum(exp * sm.W4_POW[jp] * logs[k] for k, jp, exp in f_id) % sm.R
+        else:
+            if not all(k in logs for k, _, _ in g_id + f_id):
+                continue
             gl = sum(exp * sm.W4_POW[jp] * logs[k] for k, jp, exp in g_id) % sm.R
             fl = sum(exp * sm.W4_POW[jp] * logs[k] for k, jp, exp in f_id) % sm.R
-            s2, s6 = sm.sm_lf_26(c0, c1, d0, d1)
-            smv = (s2 * sm_w2 + s6 * sm_w6) % sm.R
-            return ((fl + smv - gl) % sm.R) if side == 0 else ((gl - fl - smv) % sm.R)
+        s2, s6 = sm.sm_lf_26(c0, c1, d0, d1)
+        smv = (s2 * sm_w2 + s6 * sm_w6) % sm.R
+        return ((fl + smv - gl) % sm.R) if side == 0 else ((gl - fl - smv) % sm.R)
     return None
 
 
@@ -427,11 +435,13 @@ def run_targeted(a, logs, sm_w2, sm_w6, lib, extra_path: Path):
 
     with open(extra_path, "ab") as ef:
         def _worker():
-            while not stop_ev.is_set():
+            while True:
                 rk = work_q.get()
                 if rk is None:
                     break
-                val = try_direct_solve(rk, logs, sm_w2, sm_w6, lib, thr_per, big_box=big_box)
+                if stop_ev.is_set():
+                    continue
+                val = try_direct_solve(rk, logs, sm_w2, sm_w6, lib, thr_per, big_box=big_box, logs_lock=lock)
                 with lock:
                     state["tried"] += 1
                     state["last_p"] = max(state["last_p"], rk[1])
@@ -454,14 +464,30 @@ def run_targeted(a, logs, sm_w2, sm_w6, lib, extra_path: Path):
         threads = [threading.Thread(target=_worker, daemon=True) for _ in range(n_workers)]
         for th in threads:
             th.start()
+        with lock:
+            initial_known = set(logs.keys())
         try:
-            for rk in iter_missing_ideals(a.min_p, a.max_p, a.side, logs):
+            for rk in iter_missing_ideals(a.min_p, a.max_p, a.side, initial_known):
+                while not stop_ev.is_set():
+                    try:
+                        work_q.put(rk, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
                 if stop_ev.is_set():
                     break
-                work_q.put(rk)
         finally:
+            stop_ev.set()
             for _ in threads:
-                work_q.put(None)
+                while True:
+                    try:
+                        work_q.put(None, timeout=0.1)
+                        break
+                    except queue.Full:
+                        try:
+                            work_q.get_nowait()
+                        except queue.Empty:
+                            pass
             for th in threads:
                 th.join()
         ef.flush()

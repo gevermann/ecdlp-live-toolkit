@@ -76,6 +76,8 @@ def ec_is_on_curve(pt):
     if pt is None:
         return True
     x, y = pt
+    if not (0 <= x < P and 0 <= y < P):
+        return False
     return (y * y - (x * x * x + A * x + B)) % P == 0
 
 
@@ -108,6 +110,13 @@ def ec_mul(k, pt):
     return acc
 
 
+def ec_in_subgroup(pt):
+    """Return True iff pt is an affine point on E(F_p) of exact prime order N."""
+    if pt is None or not ec_is_on_curve(pt):
+        return False
+    return ec_add(ec_mul(N - 1, pt), pt) is None
+
+
 def distort(pt):
     """Distortion map phi(x, y) = (-x, i*y) into E(F_{p^2})."""
     x, y = pt
@@ -136,15 +145,27 @@ def tate_pairing(p_pt, q_pt2=None):
     bits = bin(N)[3:]  # skip '0b1'
     for bit in bits:
         # Doubling step at T
-        x1, y1 = t_pt
-        lam = ((3 * x1 * x1 + A) * pow(2 * y1, -1, P)) % P
-        x3 = (lam * lam - 2 * x1) % P
-        y3 = (lam * (x1 - x3) - y1) % P
-        f_num = fp2_mul(fp2_sqr(f_num), _line_eval_fp2(x1, y1, lam, qx2, qy2))
-        f_den = fp2_mul(fp2_sqr(f_den), ((qx2[0] - x3) % P, qx2[1]))
-        t_pt = (x3, y3)
+        if t_pt is None:
+            f_num = fp2_sqr(f_num)
+            f_den = fp2_sqr(f_den)
+        else:
+            x1, y1 = t_pt
+            if y1 % P == 0:
+                f_num = fp2_mul(fp2_sqr(f_num), ((qx2[0] - x1) % P, qx2[1]))
+                f_den = fp2_sqr(f_den)
+                t_pt = None
+            else:
+                lam = ((3 * x1 * x1 + A) * pow(2 * y1, -1, P)) % P
+                x3 = (lam * lam - 2 * x1) % P
+                y3 = (lam * (x1 - x3) - y1) % P
+                f_num = fp2_mul(fp2_sqr(f_num), _line_eval_fp2(x1, y1, lam, qx2, qy2))
+                f_den = fp2_mul(fp2_sqr(f_den), ((qx2[0] - x3) % P, qx2[1]))
+                t_pt = (x3, y3)
         if bit == "1":
             # Addition step T + P
+            if t_pt is None:
+                t_pt = p_pt
+                continue
             px, py = p_pt
             if t_pt[0] == px:
                 if (t_pt[1] + py) % P == 0:
@@ -241,6 +262,11 @@ def selftest():
     phi_g = distort((GX, GY))
     g_t = tate_pairing((GX, GY), phi_g)
     assert g_t != FP2_ONE and fp2_pow(g_t, N) == FP2_ONE, "g_T order check failed"
+    assert ec_in_subgroup((GX, GY)), "G not in prime subgroup"
+    assert not ec_is_on_curve((GX + P, GY)), "unreduced x >= P must fail ec_is_on_curve"
+    assert not ec_in_subgroup((GX + P, GY)), "unreduced x >= P must fail ec_in_subgroup"
+    assert not ec_in_subgroup((0, 0)), "2-torsion (0,0) must not be in subgroup"
+    assert tate_pairing((0, 0), phi_g) == FP2_ONE, "tate_pairing((0,0)) must not fail"
     k = 0x123456789ABCDEF % N
     q_pt = ec_mul(k, (GX, GY))
     q_t = tate_pairing(q_pt, phi_g)

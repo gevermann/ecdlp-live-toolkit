@@ -45,12 +45,14 @@ __device__ __forceinline__ void restart(unsigned*S,unsigned NW,unsigned w,fe Dx,
   fe nx=ldnx(S,NW,w), ny=ldny(S,NW,w);
   fe zero={0,0,0,0}; fe cy = gthalf(ny)? fsub(zero,ny) : ny;
   stx(S,NW,w,nx); sty(S,NW,w,cy); S[19*NW+w]=cyctag(nx);   // len=0 is phase 0: record the start point
-  fe l=fmul(fsub(Dy,ny),finv(fsub(Dx,nx)));
+  fe dd=fsub(Dx,nx);
+  unsigned j=S[18*NW+w]+1u; S[18*NW+w]=j; S[17*NW+w]=0u;
+  if(iszero(dd) || j>=jmax){ S[16*NW+w]=DEAD; return; }
+  fe l=fmul(fsub(Dy,ny),finv(dd));
   fe x3=fsub(fsub(fmul(l,l),nx),Dx);
   fe y3=fsub(fmul(l,fsub(nx,x3)),ny);
   stnx(S,NW,w,x3); stny(S,NW,w,y3);
-  unsigned j=S[18*NW+w]+1u; S[18*NW+w]=j; S[17*NW+w]=0u;
-  S[16*NW+w] = (j>=jmax)? DEAD : 0u;
+  S[16*NW+w] = 0u;
 }
 __global__ void pwalk(unsigned*S, unsigned*PRE, const unsigned*Mt, unsigned*cnt, unsigned*out, Params pr){
   unsigned gid = blockIdx.x*blockDim.x + threadIdx.x; if(gid>=pr.T) return;
@@ -262,12 +264,14 @@ __global__ void k_restart32(unsigned*__restrict__ S, const unsigned*__restrict__
   fe32 nx = fe24_to_fe32(ldnx(S,NW,w)), ny = fe24_to_fe32(ldny(S,NW,w));
   fe32 cy = gthalf32(ny)? fsub32({0u,0u,0u},ny) : ny;
   stx32(S,NW,w,nx); sty32(S,NW,w,cy); S[19*NW+w] = nx.a;
-  fe32 l = fmul32(fsub32(Dy,ny), kinv96(fsub32(Dx,nx)));
+  fe32 dd = fsub32(Dx,nx);
+  unsigned j = S[18*NW+w] + 1u; S[18*NW+w] = j; S[17*NW+w] = 0u;
+  if(iszero32(dd) || j >= jmax){ S[16*NW+w] = DEAD; return; }
+  fe32 l = fmul32(fsub32(Dy,ny), kinv96(dd));
   fe32 x3 = fsub32(fsub32(fsqr32(l),nx),Dx);
   fe32 y3 = fsub32(fmul32(l,fsub32(nx,x3)),ny);
   stnx(S,NW,w,fe32_to_fe24(x3)); stny(S,NW,w,fe32_to_fe24(y3));
-  unsigned j = S[18*NW+w] + 1u; S[18*NW+w] = j; S[17*NW+w] = 0u;
-  S[16*NW+w] = (j >= jmax) ? DEAD : 0u;
+  S[16*NW+w] = 0u;
 }
 __device__ __forceinline__ void park32(unsigned*S, unsigned NW, unsigned w, unsigned &meta, unsigned*park_cnt){
   S[16*NW+w] = PARK96;
@@ -374,7 +378,7 @@ __global__ __launch_bounds__(128, MIN_BLK) void pwalk32(unsigned*__restrict__ S,
           if(ph==0u) S[19*NW+w]=x3.a;
           else if(S[19*NW+w]==x3.a){ atomicAdd(cnt+1,1u); park32(S,NW,w,lM[i],cnt+2); continue; }
         }
-        if(__builtin_expect((len_lo==0u || pr.maxlen<0x10000u), 0)){
+        if(__builtin_expect((len_lo==0u || len_lo==((pr.maxlen+1u)&0xFFFFu) || pr.maxlen<0x10000u), 0)){
           unsigned tot_len=(len_hi?len_hi:S[17*NW+w])+len_lo;
           if(tot_len>pr.maxlen) park32(S,NW,w,lM[i],cnt+2);
         }
@@ -511,7 +515,7 @@ __global__ __launch_bounds__(128, MIN_BLK) void k_serve96_32(unsigned*__restrict
           if(ph==0u) S[19*NW+w]=x3.a;
           else if(S[19*NW+w]==x3.a){ park32(S,NW,w,lM[i],park_cnt); continue; }
         }
-        if(__builtin_expect((len_lo==0u || pr.maxlen<0x10000u), 0)){
+        if(__builtin_expect((len_lo==0u || len_lo==((pr.maxlen+1u)&0xFFFFu) || pr.maxlen<0x10000u), 0)){
           unsigned tot_len=(len_hi?len_hi:S[17*NW+w])+len_lo;
           if(tot_len>pr.maxlen) park32(S,NW,w,lM[i],park_cnt);
         }

@@ -21,7 +21,7 @@ struct Prime62CC {
     uint64_t q_inv;
     uint64_t one_mont;
     uint64_t r2;
-    uint64_t w_2_25;
+    uint64_t w_root;   // primitive 2^CC_ROOT_EXP-th root (standard form; 2^24 here)
 };
 } // namespace
 

@@ -120,12 +120,19 @@ struct FlatBkt {
     u32 *end;
 };
 
+struct SurvPrime {
+    u32 p;
+    u64 pinv;
+};
+
 // Reusable per-thread workspace (flat contiguous arenas, zero per-special-q heap churn!)
 struct ThreadWork {
     std::vector<SmallLatPrime> sm[2];
     std::vector<HorizSmallPrime> sm_horiz[2];
     std::vector<u32> horiz_bkt[2];
+    std::vector<u64> horiz_pinv[2];
     std::vector<u32> always_bkt[2];
+    std::vector<u64> always_pinv[2];
     std::vector<BucketPrimeState> bps[2];
 
     // Flat contiguous bucket arena per side: block b occupies [b*bkt_cap, (b+1)*bkt_cap)
@@ -139,7 +146,7 @@ struct ThreadWork {
     alignas(64) u8 seg_thr[2][N_SEGS];
     alignas(64) i16 surv_map[BLK_SIZE];
     std::vector<u32> surv_pos_list;
-    std::vector<std::vector<u32>> surv_fb_primes[2];
+    std::vector<std::vector<SurvPrime>> surv_fb_primes[2];
 
     void ensure_buckets(int side, u32 n_blks, u32 cap, size_t n_slices) {
         if (bkt_cap[side] < cap) bkt_cap[side] = cap;
@@ -169,6 +176,8 @@ struct SmallTDPrime {
 struct SideSmallTD {
     std::vector<SmallTDPrime> primes;
     std::vector<u32> roots;
+    std::vector<u64> bucket_pinv;
+    std::vector<u64> content_pinv;
 };
 static SideSmallTD build_small_td(const SideFB &fb) {
     SideSmallTD td;
@@ -186,6 +195,22 @@ static SideSmallTD build_small_td(const SideFB &fb) {
         u64 finv = (~0ULL) / (u64)p;
         u64 pinv = (p & 1u) ? inv_mod_2_64((u64)p) : 0ULL;
         td.primes.push_back({p, finv, pinv, off, (u8)(td.roots.size() - off), proj});
+    }
+    td.bucket_pinv.resize(fb.bucket_fb.size());
+    u32 last_p = 0;
+    u64 last_pinv = 0;
+    for (size_t k = 0; k < fb.bucket_fb.size(); k++) {
+        u32 p = fb.bucket_fb[k].p;
+        if (p != last_p) {
+            last_p = p;
+            last_pinv = (p & 1u) ? inv_mod_2_64((u64)p) : 0ULL;
+        }
+        td.bucket_pinv[k] = last_pinv;
+    }
+    td.content_pinv.resize(fb.content_primes.size());
+    for (size_t k = 0; k < fb.content_primes.size(); k++) {
+        u32 p = fb.content_primes[k];
+        td.content_pinv[k] = (p & 1u) ? inv_mod_2_64((u64)p) : 0ULL;
     }
     return td;
 }
@@ -452,8 +477,13 @@ static void transform_slice_4x(const SideFB &fb, int side, const QBasis &qb, u64
                     c1 = (a1m >= rb1) ? (a1m - rb1) : (a1m + p - rb1);
                 }
                 if (c0 == 0) {
-                    if (c1 == 0) tw.always_bkt[side].push_back(p);
-                    else tw.horiz_bkt[side].push_back(p);
+                    if (c1 == 0) {
+                        tw.always_bkt[side].push_back(p);
+                        tw.always_pinv[side].push_back((p & 1u) ? inv_mod_2_64((u64)p) : 0ULL);
+                    } else {
+                        tw.horiz_bkt[side].push_back(p);
+                        tw.horiz_pinv[side].push_back((p & 1u) ? inv_mod_2_64((u64)p) : 0ULL);
+                    }
                     if (!stream_single_stripe) bps[eidx].mode = 0;
                     continue;
                 }
@@ -565,7 +595,9 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const SideSm
         sm.clear();
         smh.clear();
         tw.horiz_bkt[side].clear();
+        tw.horiz_pinv[side].clear();
         tw.always_bkt[side].clear();
+        tw.always_pinv[side].clear();
         sm.reserve(fb[side].small_fb.size() + fb[side].pow_fb.size());
         for (const auto &e : fb[side].small_fb) {
             if (side == cfg.sqside && (u64)e.p == sq.q) continue;
@@ -573,6 +605,10 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const SideSm
             int rc = transform_small_root_mod(e.p, e.r, qb, r_lat);
             if (rc == 1) sm.push_back({e.p, r_lat, (u32)(halfW % e.p), 0u, e.logp});
             else if (rc == 0) smh.push_back({e.p, e.logp});
+            else if (rc == 2) {
+                tw.always_bkt[side].push_back(e.p);
+                tw.always_pinv[side].push_back((e.p & 1u) ? inv_mod_2_64((u64)e.p) : 0ULL);
+            }
         }
         for (const auto &e : fb[side].pow_fb) {
             if (side == cfg.sqside && sq.q <= e.pk && (e.pk % sq.q) == 0) continue;
@@ -1003,6 +1039,7 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const SideSm
                 u32 j = (u32)(gp >> cfg.logI);
                 if (j == 0) return;
                 i32 i = (i32)(gp & (W - 1u)) - (i32)halfW;
+                if (((i | (i32)j) & 1) == 0) return;
                 u32 abs_i = (i < 0) ? (u32)(-i) : (u32)i;
                 if (gcd32(abs_i, j) != 1u) return;
 
@@ -1026,26 +1063,39 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const SideSm
                 tw.surv_pos_list.push_back(pos);
             };
 
+#ifdef __ARM_NEON
+            static const uint8_t odd_mask_bytes[16] = {
+                0, 0xff, 0, 0xff, 0, 0xff, 0, 0xff,
+                0, 0xff, 0, 0xff, 0, 0xff, 0, 0xff
+            };
+            const uint8x16_t v_odd_mask = vld1q_u8(odd_mask_bytes);
+#endif
             for (u32 seg = 0; seg < n_segs; seg++) {
                 const u8 t0 = tw.seg_thr[0][seg];
                 const u8 t1 = tw.seg_thr[1][seg];
                 const u32 p_lo = seg << SEG_BITS;
                 const u32 p_hi = std::min(len, p_lo + SEG_SIZE);
+                const u32 seg_j = (u32)((gpos_lo + p_lo) >> cfg.logI);
+                const bool even_j = ((seg_j & 1u) == 0u);
+                const u32 pos_off = even_j ? 1u : 0u;
+                const u32 pos_step = even_j ? 2u : 1u;
 #ifdef __ARM_NEON
                 if (p_hi - p_lo == 32u) {
                     uint8x16_t vt0 = vdupq_n_u8(t0);
                     uint8x16_t vt1 = vdupq_n_u8(t1);
                     uint8x16_t m0 = vandq_u8(vcgeq_u8(vld1q_u8(S0 + p_lo), vt0),
                                              vcgeq_u8(vld1q_u8(S1 + p_lo), vt1));
+                    if (even_j) m0 = vandq_u8(m0, v_odd_mask);
                     if (vmaxvq_u8(m0) != 0) {
-                        for (u32 pos = p_lo; pos < p_lo + 16u; pos++) {
+                        for (u32 pos = p_lo + pos_off; pos < p_lo + 16u; pos += pos_step) {
                             if (S0[pos] >= t0 && S1[pos] >= t1) check_candidate(pos);
                         }
                     }
                     uint8x16_t m1 = vandq_u8(vcgeq_u8(vld1q_u8(S0 + p_lo + 16u), vt0),
                                              vcgeq_u8(vld1q_u8(S1 + p_lo + 16u), vt1));
+                    if (even_j) m1 = vandq_u8(m1, v_odd_mask);
                     if (vmaxvq_u8(m1) != 0) {
-                        for (u32 pos = p_lo + 16u; pos < p_hi; pos++) {
+                        for (u32 pos = p_lo + 16u + pos_off; pos < p_hi; pos += pos_step) {
                             if (S0[pos] >= t0 && S1[pos] >= t1) check_candidate(pos);
                         }
                     }
@@ -1065,6 +1115,7 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const SideSm
                             __m128i a0 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(S0 + base)), bias);
                             __m128i a1 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)(S1 + base)), bias);
                             int mask = _mm_movemask_epi8(_mm_and_si128(_mm_cmpgt_epi8(a0, bt0), _mm_cmpgt_epi8(a1, bt1)));
+                            if (even_j) mask &= 0xAAAA;
                             while (mask) {
                                 int bit = __builtin_ctz(mask);
                                 check_candidate(base + (u32)bit);
@@ -1075,7 +1126,7 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const SideSm
                     }
                 }
 #endif
-                for (u32 pos = p_lo; pos < p_hi; pos++) {
+                for (u32 pos = p_lo + pos_off; pos < p_hi; pos += pos_step) {
                     if (S0[pos] >= t0 && S1[pos] >= t1) check_candidate(pos);
                 }
             }
@@ -1102,8 +1153,9 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const SideSm
                         u32 entry = bdata[k];
                         i16 sid = tw.surv_map[entry & BLK_MASK];
                         if (sid >= 0) {
-                            u32 p = fb[side].bucket_fb[slice_off + (entry >> BLK_BITS)].p;
-                            tw.surv_fb_primes[side][(size_t)sid].push_back(p);
+                            u32 idx = slice_off + (entry >> BLK_BITS);
+                            tw.surv_fb_primes[side][(size_t)sid].push_back(
+                                {fb[side].bucket_fb[idx].p, std_td[side].bucket_pinv[idx]});
                         }
                     }
                     prev = end;
@@ -1112,8 +1164,9 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const SideSm
                     const auto &oh = tw.overflow_bkt[side][oi];
                     i16 sid = tw.surv_map[oh.entry & BLK_MASK];
                     if (sid >= 0) {
-                        u32 p = fb[side].bucket_fb[slices[oh.slice].offset + (oh.entry >> BLK_BITS)].p;
-                        tw.surv_fb_primes[side][(size_t)sid].push_back(p);
+                        u32 idx = slices[oh.slice].offset + (oh.entry >> BLK_BITS);
+                        tw.surv_fb_primes[side][(size_t)sid].push_back(
+                            {fb[side].bucket_fb[idx].p, std_td[side].bucket_pinv[idx]});
                     }
                 }
             }
@@ -1144,47 +1197,76 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const SideSm
                 if (gcd64(abs_a, (u64)b_val) != 1ULL) continue;
 
                 u256 rem[2];
-                std::vector<u64> facs[2];
+                static constexpr int MAX_STACK_FACS = 320;
+                u64 facs_buf[2][MAX_STACK_FACS];
+                int nfacs[2] = {0, 0};
                 bool pre_ok = true;
                 for (int side = 0; side < 2; side++) {
                     u256 val = eval_homog_abs_u256(pp.c[side], pp.deg[side], a, b_val);
                     if (val.is_zero()) { pre_ok = false; break; }
-                    auto &flist = facs[side];
-                    flist.reserve(32);
+                    u64 *fbuf = facs_buf[side];
+                    int &nf = nfacs[side];
+                    auto push_fac = [&](u64 pf) -> bool {
+                        if (__builtin_expect(nf >= MAX_STACK_FACS, 0)) return false;
+                        fbuf[nf++] = pf;
+                        return true;
+                    };
 
                     // Strip powers of 2 via O(1) bit shift!
                     int n2 = strip_pow2_u256(val);
-                    for (int k = 0; k < n2; k++) flist.push_back(2ULL);
+                    if (nf + n2 > MAX_STACK_FACS) { pre_ok = false; break; }
+                    for (int k = 0; k < n2; k++) fbuf[nf++] = 2ULL;
 
                     // Strip special-q on sqside
                     if (side == cfg.sqside && sq.q > 2ULL) {
-                        while (divexact_u256_odd(val, sq.q, sq_pinv)) flist.push_back(sq.q);
+                        while (divexact_u256_odd(val, sq.q, sq_pinv)) {
+                            if (!push_fac(sq.q)) { pre_ok = false; break; }
+                        }
+                        if (!pre_ok) break;
                     }
-                    // Strip resieved bucket primes (> small_lim)
-                    for (u32 p : tw.surv_fb_primes[side][si]) {
-                        if (p <= 2u) continue;
-                        u64 pinv = inv_mod_2_64((u64)p);
-                        while (divexact_u256_odd(val, (u64)p, pinv)) flist.push_back((u64)p);
+                    // Strip resieved bucket primes (> small_lim) using precomputed pinv
+                    for (const auto &sp : tw.surv_fb_primes[side][si]) {
+                        if (sp.p <= 2u) continue;
+                        while (divexact_u256_odd(val, (u64)sp.p, sp.pinv)) {
+                            if (!push_fac((u64)sp.p)) { pre_ok = false; break; }
+                        }
+                        if (!pre_ok) break;
                     }
+                    if (!pre_ok) break;
                     // Strip rare degenerate horizontal / always / content primes <= lim
-                    for (u32 p : tw.horiz_bkt[side]) {
+                    for (size_t hi = 0; hi < tw.horiz_bkt[side].size(); hi++) {
+                        u32 p = tw.horiz_bkt[side][hi];
                         if (p > 2u && j % p == 0) {
-                            u64 pinv = inv_mod_2_64((u64)p);
-                            while (divexact_u256_odd(val, (u64)p, pinv)) flist.push_back((u64)p);
+                            u64 pinv = tw.horiz_pinv[side][hi];
+                            while (divexact_u256_odd(val, (u64)p, pinv)) {
+                                if (!push_fac((u64)p)) { pre_ok = false; break; }
+                            }
+                            if (!pre_ok) break;
                         }
                     }
-                    for (u32 p : tw.always_bkt[side]) {
+                    if (!pre_ok) break;
+                    for (size_t ai = 0; ai < tw.always_bkt[side].size(); ai++) {
+                        u32 p = tw.always_bkt[side][ai];
                         if (p > 2u) {
-                            u64 pinv = inv_mod_2_64((u64)p);
-                            while (divexact_u256_odd(val, (u64)p, pinv)) flist.push_back((u64)p);
+                            u64 pinv = tw.always_pinv[side][ai];
+                            while (divexact_u256_odd(val, (u64)p, pinv)) {
+                                if (!push_fac((u64)p)) { pre_ok = false; break; }
+                            }
+                            if (!pre_ok) break;
                         }
                     }
-                    for (u32 p : fb[side].content_primes) {
+                    if (!pre_ok) break;
+                    for (size_t ci = 0; ci < fb[side].content_primes.size(); ci++) {
+                        u32 p = fb[side].content_primes[ci];
                         if (p > 2u) {
-                            u64 pinv = inv_mod_2_64((u64)p);
-                            while (divexact_u256_odd(val, (u64)p, pinv)) flist.push_back((u64)p);
+                            u64 pinv = std_td[side].content_pinv[ci];
+                            while (divexact_u256_odd(val, (u64)p, pinv)) {
+                                if (!push_fac((u64)p)) { pre_ok = false; break; }
+                            }
+                            if (!pre_ok) break;
                         }
                     }
+                    if (!pre_ok) break;
                     // Fast Barrett root-congruence small-prime stripping (skip p=2, already stripped!)
                     const auto &td = std_td[side];
                     for (const auto &tp : td.primes) {
@@ -1203,9 +1285,13 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const SideSm
                             }
                         }
                         if (hits) {
-                            while (divexact_u256_odd(val, (u64)p, tp.pinv)) flist.push_back((u64)p);
+                            while (divexact_u256_odd(val, (u64)p, tp.pinv)) {
+                                if (!push_fac((u64)p)) { pre_ok = false; break; }
+                            }
+                            if (!pre_ok) break;
                         }
                     }
+                    if (!pre_ok) break;
 
                     int rbits = val.bit_length();
                     if (rbits > cfg.mfb[side] || rbits > 191 || (val.w[3] | val.w[4]) != 0ULL) { pre_ok = false; break; }
@@ -1259,12 +1345,21 @@ static void sieve_special_q(const PolyPair &pp, const SideFB fb[2], const SideSm
                         both_ok = false;
                         break;
                     }
-                    for (int ci = 0; ci < co.count; ci++) facs[side].push_back(co.primes[ci]);
+                    if (nfacs[side] + co.count > MAX_STACK_FACS) {
+                        both_ok = false;
+                        break;
+                    }
+                    for (int ci = 0; ci < co.count; ci++) facs_buf[side][nfacs[side]++] = co.primes[ci];
                 }
                 if (!both_ok) continue;
-                std::sort(facs[0].begin(), facs[0].end());
-                std::sort(facs[1].begin(), facs[1].end());
-                Relation rel{a, (u64)b_val, std::move(facs[0]), std::move(facs[1])};
+                std::sort(facs_buf[0], facs_buf[0] + nfacs[0]);
+                std::sort(facs_buf[1], facs_buf[1] + nfacs[1]);
+                Relation rel{
+                    a,
+                    (u64)b_val,
+                    std::vector<u64>(facs_buf[0], facs_buf[0] + nfacs[0]),
+                    std::vector<u64>(facs_buf[1], facs_buf[1] + nfacs[1])
+                };
                 if (cfg.verify_all) {
                     std::string err;
                     if (!verify_relation(pp, rel, cfg.lpb[0], cfg.lpb[1], &err)) {
@@ -1634,12 +1729,76 @@ static int run_self_test() {
                 return 1;
             }
         }
-        // Verify cofac_split_u128 NEVER emits a composite <= lpb_lim even if min_p > cur!
+        // Verify cofac_split_u128 NEVER emits a composite <= lpb_lim even if min_p > cur,
+        // and rejects factor 2 when lpb_lim < 2ULL (matching cofac_split_u64)!
         CofacOut co_chk;
+        if (cofac_split_u128(4ULL, 1ULL, 90, 8, 315, co_chk, 1ULL)) {
+            fprintf(stderr, "FAIL: cofac_split_u128 accepted factor 2 with lpb_lim < 2!\n");
+            return 1;
+        }
         u64 comp_val = 2053ULL * 2063ULL; // composite < 2^31 and < (10M)^2
         if (!cofac_split_u128(comp_val, 1ULL << 31, 90, 10, 315, co_chk, 10000001ULL) || co_chk.count != 2) {
             fprintf(stderr, "FAIL: cofac_split_u128 failed to split composite < min_p^2!\n");
             return 1;
+        }
+        // Verify reduce_q_lattice exactness for q > 2^26.5 (e.g. 1e9+7 and ~2^40)
+        {
+            const u64 big_qs[2] = {1000000007ULL, 1099511627791ULL};
+            for (u64 bq : big_qs) {
+                u64 rho = bq / 3ULL + 1234567ULL;
+                QBasis qb = reduce_q_lattice(bq, rho, 1.0);
+                i128 det = (i128)qb.a0 * qb.b1 - (i128)qb.a1 * qb.b0;
+                i128 n0 = (i128)qb.a0 * qb.a0 + (i128)qb.b0 * qb.b0;
+                i128 n1 = (i128)qb.a1 * qb.a1 + (i128)qb.b1 * qb.b1;
+                i128 dot = (i128)qb.a0 * qb.a1 + (i128)qb.b0 * qb.b1;
+                i128 c0 = ((i128)qb.a0 - (i128)rho * qb.b0) % (i128)bq;
+                i128 c1 = ((i128)qb.a1 - (i128)rho * qb.b1) % (i128)bq;
+                if ((det != (i128)bq && det != -(i128)bq) || c0 != 0 || c1 != 0 || n0 > n1 ||
+                    (dot < 0 ? -dot : dot) * 2 > n0) {
+                    fprintf(stderr, "FAIL: reduce_q_lattice precision check failed for q=%llu\n",
+                            (unsigned long long)bq);
+                    return 1;
+                }
+            }
+        }
+        // Verify transform_small_root_mod rc == 2 (always_bkt) & las_cpu small-prime always_bkt parity!
+        {
+            QBasis qb_alw{20, 5, 12, 3}; // c0 = 20 - 4*5 = 0, c1 = 12 - 4*3 = 0 mod 5 (det = 60 - 60? Wait: use det = 5)
+            // Construct exact determinant-5 lattice: (a0, b0) = (5, 0) + 1*(3, 1)? No: a0=10, b0=5, a1=7, b1=3 => det = 30 - 35 = -5, and for r=4:
+            // c0 = 10 - 4*5 = -10 == 0 mod 5; c1 = 7 - 4*3 = -5 == 0 mod 5!
+            qb_alw = {10, 5, 7, 3};
+            u32 r_lat_dummy = 0;
+            if (transform_small_root_mod(5u, 4u, qb_alw, r_lat_dummy) != 2) {
+                fprintf(stderr, "FAIL: transform_small_root_mod did not return 2 for c0==0&&c1==0!\n");
+                return 1;
+            }
+            // Synthetic sieve check: side 1 sqside with q=5, side 0 also has root r=4 mod 5 -> small prime 5 MUST go to always_bkt[0]!
+            PolyPair syn_pp;
+            syn_pp.deg[0] = 2; syn_pp.deg[1] = 2; syn_pp.skew = 1.0;
+            for (int s = 0; s < 2; s++) for (int k = 0; k <= MAX_DEG; k++) { syn_pp.c[s][k] = i256::zero(); syn_pp.cd[s][k] = 0.0; }
+            // side 0: x^2 + x - 20 (root x=4 mod 5); side 1: x^2 - 4x (root x=4 mod 5)
+            syn_pp.c[0][0] = i256::from_i64(-20); syn_pp.c[0][1] = i256::from_i64(1); syn_pp.c[0][2] = i256::from_i64(1);
+            syn_pp.c[1][0] = i256::from_i64(0); syn_pp.c[1][1] = i256::from_i64(-4); syn_pp.c[1][2] = i256::from_i64(1);
+            for (int s = 0; s < 2; s++) for (int k = 0; k <= 2; k++) syn_pp.cd[s][k] = PolyPair::i256_to_double(syn_pp.c[s][k]);
+            SideFB syn_fb[2];
+            syn_fb[0].small_fb.push_back({5u, 4u, 2u, {0, 0, 0}});
+            syn_fb[1].small_fb.push_back({5u, 4u, 2u, {0, 0, 0}});
+            SideSmallTD syn_td[2] = {build_small_td(syn_fb[0]), build_small_td(syn_fb[1])};
+            Config syn_cfg;
+            syn_cfg.sqside = 1; syn_cfg.logI = 10; syn_cfg.lim[0] = 100; syn_cfg.lim[1] = 100;
+            syn_cfg.small_lim = 100; syn_cfg.lpb[0] = 20; syn_cfg.lpb[1] = 20;
+            syn_cfg.mfb[0] = 40; syn_cfg.mfb[1] = 40; syn_cfg.lambda[0] = 2.0; syn_cfg.lambda[1] = 2.0;
+            syn_cfg.galois = GaloisMode::NONE; syn_cfg.verify_all = true;
+            SpecialQ syn_sq{5ULL, 4ULL, qb_alw, 8u};
+            ThreadWork syn_tw;
+            std::memset(syn_tw.surv_map, -1, sizeof(syn_tw.surv_map));
+            std::vector<Relation> syn_rels;
+            u64 syn_surv = 0, syn_pts = 0;
+            sieve_special_q(syn_pp, syn_fb, syn_td, syn_cfg, syn_sq, syn_tw, syn_rels, syn_surv, syn_pts);
+            if (syn_tw.always_bkt[0].size() != 1 || syn_tw.always_bkt[0][0] != 5u) {
+                fprintf(stderr, "FAIL: las_cpu sieve_special_q did not place small prime 5 into always_bkt[0]!\n");
+                return 1;
+            }
         }
         // Verify huge-Cauchy-bound Rolle root finder (H(u) = 1e-20 u^3 + u^2 - 1) & near-2^128 isqrt128!
         const double ill_c[4] = {-1.0, 0.0, 1.0, 1e-20};

@@ -21,6 +21,7 @@
 #include <vector>
 
 using u8 = uint8_t;
+using u16 = uint16_t;
 using u32 = uint32_t;
 using u64 = uint64_t;
 using i64 = int64_t;
@@ -399,7 +400,7 @@ extern "C" int mnt4_pollard_rho128(u64 n_lo, u64 n_hi, u32 max_steps, u64 *f_lo,
         u32 lim = (si == 0) ? max_steps : (max_steps / 2);
         while (d == 1 && steps < lim) {
             x = y;
-            for (u32 i = 0; i < r; i++) {
+            for (u32 i = 0; i < r && steps < lim; i++, steps++) {
                 y = mul_mod128(y, y, n) + c;
                 if (y >= n) y -= n;
             }
@@ -420,12 +421,13 @@ extern "C" int mnt4_pollard_rho128(u64 n_lo, u64 n_hi, u32 max_steps, u64 *f_lo,
             r <<= 1;
         }
         if (d == n) {
-            do {
+            d = 1;
+            for (u32 bt = 0; bt < 256u && d == 1; bt++) {
                 ys = mul_mod128(ys, ys, n) + c;
                 if (ys >= n) ys -= n;
                 u128 diff = x > ys ? (x - ys) : (ys - x);
                 d = gcd128(diff, n);
-            } while (d == 1);
+            }
         }
         if (d > 1 && d < n) {
             *f_lo = (u64)d;
@@ -580,7 +582,7 @@ static int pollard_rho128_mont(u128 n_in, u32 max_steps, u128 &f_out) {
     u32 r = 1, steps = 0;
     while (d == 1 && steps < max_steps) {
         x[0] = y[0]; x[1] = y[1];
-        for (u32 i = 0; i < r; i++) {
+        for (u32 i = 0; i < r && steps < max_steps; i++, steps++) {
             mont_mul128(y, y, n, n0inv, y);
             add_c(y, 1);
         }
@@ -605,14 +607,15 @@ static int pollard_rho128_mont(u128 n_in, u32 max_steps, u128 &f_out) {
         r <<= 1;
     }
     if (d == n_in) {
-        do {
+        d = 1;
+        for (u32 bt = 0; bt < 256u && d == 1; bt++) {
             mont_mul128(ys, ys, n, n0inv, ys);
             add_c(ys, 1);
             u128 xu = (u128)x[0] | ((u128)x[1] << 64);
             u128 yu = (u128)ys[0] | ((u128)ys[1] << 64);
             u128 df = xu > yu ? (xu - yu) : (yu - xu);
             d = gcd128(df, n_in);
-        } while (d == 1);
+        }
     }
     if (d > 1 && d < n_in) { f_out = d; return 1; }
     return 0;
@@ -633,7 +636,7 @@ extern "C" int mnt4_pollard_rho256(const u64 n_in[4], u32 max_steps, u64 f_out[4
     u32 r = 1, steps = 0;
     while (is_one256(d) && steps < max_steps) {
         for (int i = 0; i < 4; i++) x[i] = y[i];
-        for (u32 i = 0; i < r; i++) {
+        for (u32 i = 0; i < r && steps < max_steps; i++, steps++) {
             mont_mul256(y, y, n, n0inv, y);
             add_u64_mod256(y, c, n);
         }
@@ -655,13 +658,14 @@ extern "C" int mnt4_pollard_rho256(const u64 n_in[4], u32 max_steps, u64 f_out[4
         r <<= 1;
     }
     if (eq256(d, n)) {
-        do {
+        d[0] = 1; d[1] = d[2] = d[3] = 0;
+        for (u32 bt = 0; bt < 256u && is_one256(d); bt++) {
             mont_mul256(ys, ys, n, n0inv, ys);
             add_u64_mod256(ys, c, n);
             if (ge256(x, ys)) sub256(x, ys, diff);
             else sub256(ys, x, diff);
             gcd256(diff, n, d);
-        } while (is_one256(d));
+        }
     }
     if (!is_zero256(d) && !is_one256(d) && !eq256(d, n)) {
         for (int i = 0; i < 4; i++) f_out[i] = d[i];
@@ -713,6 +717,7 @@ static std::vector<IdealSieve> g_small_g, g_small_f;
 static std::once_flag g_sieve_once;
 
 extern "C" void mnt4_sieve_init(u32 max_p) {
+    if (max_p > 32768u) max_p = 32768u; // guard u16 sieve accumulators against wraparound
     std::call_once(g_sieve_once, [max_p]() {
     std::vector<IdealSieve> sg, sf;
     std::vector<u8> is_p(max_p + 1, 1);
@@ -849,12 +854,13 @@ extern "C" int mnt4_sieve_4d(const i64 *B_flat, int H0, int H1, int H2, int H3,
     std::vector<std::vector<Cand>> per_thr(nthreads);
 
     auto worker = [&](int tid) {
-        std::vector<u8> sg(L0), sf(L0);
+        std::vector<u16> sg(L0), sf(L0);
         std::vector<u32> idx_s(pg_s.size()), idx_m(pg_m.size());
+        std::vector<u32> idx_f(thresh_f > 0 ? pf.size() : 0);
         auto &loc = per_thr[tid];
-        u8 *sgd = sg.data();
-        u8 *sfd = sf.data();
-        const size_t n_s = pg_s.size(), n_m = pg_m.size();
+        u16 *sgd = sg.data();
+        u16 *sfd = sf.data();
+        const size_t n_s = pg_s.size(), n_m = pg_m.size(), n_pf = idx_f.size();
         for (int i3 = tid; i3 < H3; i3 += nthreads) {
             for (int i2 = -H2; i2 < H2; i2++) {
                 if (i3 == 0 && i2 < 0) continue;
@@ -873,13 +879,21 @@ extern "C" int mnt4_sieve_4d(const i64 *B_flat, int H0, int H1, int H2, int H3,
                     if (rem < 0) rem += (i64)sp.ell;
                     idx_m[k] = (u32)rem;
                 }
+                int i1_f = i1_start;
+                for (size_t k = 0; k < n_pf; k++) {
+                    const auto &sp = pf[k];
+                    i64 r = (i64)sp.s1 * i1_start + (i64)sp.s2 * i2 + (i64)sp.s3 * i3 + H0;
+                    i64 rem = r % (i64)sp.ell;
+                    if (rem < 0) rem += (i64)sp.ell;
+                    idx_f[k] = (u32)rem;
+                }
                 for (int i1 = i1_start; i1 < H1; i1++) {
-                    std::memset(sgd, 0, L0);
+                    std::memset(sgd, 0, (size_t)L0 * sizeof(u16));
                     for (size_t k = 0; k < n_s; k++) {
                         const auto &sp = pg_s[k];
                         u32 idx = idx_s[k];
                         u32 ell = sp.ell;
-                        u8 lg = sp.lg;
+                        u16 lg = sp.lg;
                         for (int pos = (int)idx; pos < L0; pos += (int)ell) sgd[pos] += lg;
                         idx += sp.s1;
                         if (idx >= ell) idx -= ell;
@@ -894,18 +908,42 @@ extern "C" int mnt4_sieve_4d(const i64 *B_flat, int H0, int H1, int H2, int H3,
                         idx_m[k] = idx;
                     }
                     // Quick check if any i0 clears thresh_g before sieving f-side
-                    u8 max_g = 0;
+                    u16 max_g = 0;
                     for (int pos = 0; pos < L0; pos++) if (sgd[pos] > max_g) max_g = sgd[pos];
                     if ((int)max_g < thresh_g) continue;
 
                     if (thresh_f > 0) {
-                        std::memset(sfd, 0, L0);
-                        for (const auto &sp : pf) {
-                            i64 r = (i64)sp.s1 * i1 + (i64)sp.s2 * i2 + (i64)sp.s3 * i3 + H0;
-                            int idx = (int)(r % (i64)sp.ell);
-                            if (idx < 0) idx += (int)sp.ell;
-                            for (int pos = idx; pos < L0; pos += (int)sp.ell) sfd[pos] += sp.lg;
+                        std::memset(sfd, 0, (size_t)L0 * sizeof(u16));
+                        int di = i1 - i1_f;
+                        if (di == 0) {
+                            for (size_t k = 0; k < n_pf; k++) {
+                                const auto &sp = pf[k];
+                                u16 lg = sp.lg;
+                                for (int pos = (int)idx_f[k]; pos < L0; pos += (int)sp.ell) sfd[pos] += lg;
+                            }
+                        } else if (di <= 4) {
+                            for (size_t k = 0; k < n_pf; k++) {
+                                const auto &sp = pf[k];
+                                u32 ell = sp.ell, idx = idx_f[k], s1 = sp.s1;
+                                for (int st = 0; st < di; st++) {
+                                    idx += s1;
+                                    if (idx >= ell) idx -= ell;
+                                }
+                                idx_f[k] = idx;
+                                u16 lg = sp.lg;
+                                for (int pos = (int)idx; pos < L0; pos += (int)ell) sfd[pos] += lg;
+                            }
+                        } else {
+                            for (size_t k = 0; k < n_pf; k++) {
+                                const auto &sp = pf[k];
+                                u32 ell = sp.ell;
+                                u32 idx = (u32)(((u64)idx_f[k] + (u64)di * (u64)sp.s1) % ell);
+                                idx_f[k] = idx;
+                                u16 lg = sp.lg;
+                                for (int pos = (int)idx; pos < L0; pos += (int)ell) sfd[pos] += lg;
+                            }
                         }
+                        i1_f = i1;
                     }
                     for (int pos = 0; pos < L0; pos++) {
                         if (sg[pos] >= thresh_g && (thresh_f <= 0 || sf[pos] >= thresh_f)) {
@@ -1055,7 +1093,85 @@ static inline void eval_k2_norm_u256(i128 x, i128 y, u64 out[4]) {
     else sub256(neg, pos, out);
 }
 
+#ifdef USE_GMP
+static void eval_norms_u256_gmp(i64 c0, i64 c1, i64 d0, i64 d1, u64 ng[4], u64 nf[4]) {
+    auto set_i64 = [](mpz_t out, i64 v) {
+        if (v >= 0) {
+            u64 uv = (u64)v;
+            mpz_import(out, 1, -1, sizeof(u64), 0, 0, &uv);
+        } else {
+            u64 uv = 0ULL - (u64)v;
+            mpz_import(out, 1, -1, sizeof(u64), 0, 0, &uv);
+            mpz_neg(out, out);
+        }
+    };
+    auto k2m = [](const mpz_t a0, const mpz_t a1, const mpz_t b0, const mpz_t b1,
+                  mpz_t r0, mpz_t r1, mpz_t t1, mpz_t t2) {
+        mpz_mul(t1, a0, b0);
+        mpz_mul(t2, a1, b1);
+        mpz_mul_ui(t2, t2, 7);
+        mpz_add(r0, t1, t2);
+        mpz_mul(t1, a0, b1);
+        mpz_mul(t2, a1, b0);
+        mpz_add(t1, t1, t2);
+        mpz_mul(t2, a1, b1);
+        mpz_add(r1, t1, t2);
+    };
+    auto k2norm = [](const mpz_t x, const mpz_t y, mpz_t out, mpz_t t1, mpz_t t2) {
+        mpz_mul(t1, x, x);
+        mpz_mul(t2, x, y);
+        mpz_add(t1, t1, t2);
+        mpz_mul(t2, y, y);
+        mpz_mul_ui(t2, t2, 7);
+        mpz_sub(out, t1, t2);
+        mpz_abs(out, out);
+    };
+    mpz_t mc0, mc1, md0, md1, a02_0, a02_1, a12_0, a12_1, t0, t1, g0, g1;
+    mpz_t a4_0, a4_1, m0, m1, t2_0, t2_1, f0, f1, xp, tmp1, tmp2, zng, znf;
+    mpz_inits(mc0, mc1, md0, md1, a02_0, a02_1, a12_0, a12_1, t0, t1, g0, g1,
+              a4_0, a4_1, m0, m1, t2_0, t2_1, f0, f1, xp, tmp1, tmp2, zng, znf, NULL);
+    set_i64(mc0, c0); set_i64(mc1, c1); set_i64(md0, d0); set_i64(md1, d1);
+    set_i64(xp, X_PARAM);
+    k2m(mc0, mc1, mc0, mc1, a02_0, a02_1, tmp1, tmp2);
+    k2m(md0, md1, md0, md1, a12_0, a12_1, tmp1, tmp2);
+    mpz_mul_ui(tmp1, a12_0, 17); mpz_mul_ui(tmp2, a12_1, 35); mpz_sub(t0, tmp1, tmp2);
+    mpz_mul_ui(tmp1, a12_1, 12); mpz_mul_ui(tmp2, a12_0, 5); mpz_sub(t1, tmp1, tmp2);
+    mpz_mul(tmp1, xp, t0); mpz_sub(g0, a02_0, tmp1);
+    mpz_mul(tmp1, xp, t1); mpz_sub(g1, a02_1, tmp1);
+    k2norm(g0, g1, zng, tmp1, tmp2);
+    k2m(a02_0, a02_1, a02_0, a02_1, a4_0, a4_1, tmp1, tmp2);
+    k2m(a02_0, a02_1, t0, t1, m0, m1, tmp1, tmp2);
+    k2m(t0, t1, t0, t1, t2_0, t2_1, tmp1, tmp2);
+    mpz_add(f0, a4_0, m0); mpz_add(f0, f0, t2_0);
+    mpz_add(f1, a4_1, m1); mpz_add(f1, f1, t2_1);
+    k2norm(f0, f1, znf, tmp1, tmp2);
+    auto exp256 = [](const mpz_t z, u64 out[4]) {
+        out[0] = out[1] = out[2] = out[3] = 0;
+        if (mpz_sizeinbase(z, 2) <= 256) {
+            size_t cnt = 0;
+            mpz_export(out, &cnt, -1, sizeof(u64), 0, 0, z);
+        } else {
+            out[3] = 1ULL << 62;
+        }
+    };
+    exp256(zng, ng);
+    exp256(znf, nf);
+    mpz_clears(mc0, mc1, md0, md1, a02_0, a02_1, a12_0, a12_1, t0, t1, g0, g1,
+               a4_0, a4_1, m0, m1, t2_0, t2_1, f0, f1, xp, tmp1, tmp2, zng, znf, NULL);
+}
+#endif
+
 static inline void eval_norms_u256(i64 c0, i64 c1, i64 d0, i64 d1, u64 ng[4], u64 nf[4]) {
+    auto uabs64 = [](i64 x) -> u64 { return x < 0 ? (0ULL - (u64)x) : (u64)x; };
+    if ((uabs64(c0) | uabs64(c1) | uabs64(d0) | uabs64(d1)) >= (1ULL << 26)) {
+#ifdef USE_GMP
+        eval_norms_u256_gmp(c0, c1, d0, d1, ng, nf);
+#else
+        ng[0] = ng[1] = ng[2] = 0; ng[3] = 1ULL << 62;
+        nf[0] = nf[1] = nf[2] = 0; nf[3] = 1ULL << 62;
+#endif
+        return;
+    }
     i128 a02_0 = (i128)c0*c0 + (i128)7*c1*c1;
     i128 a02_1 = (i128)2*c0*c1 + (i128)c1*c1;
     i128 a12_0 = (i128)d0*d0 + (i128)7*d1*d1;
@@ -1072,6 +1188,10 @@ static inline void eval_norms_u256(i64 c0, i64 c1, i64 d0, i64 d1, u64 ng[4], u6
     i128 t2_0 = t0*t0 + 7*t1*t1;
     i128 t2_1 = 2*t0*t1 + t1*t1;
     eval_k2_norm_u256(a4_0 + m0 + t2_0, a4_1 + m1 + t2_1, nf);
+}
+
+extern "C" void mnt4_eval_norms_u256(i64 c0, i64 c1, i64 d0, i64 d1, u64 out_ng[4], u64 out_nf[4]) {
+    eval_norms_u256(c0, c1, d0, d1, out_ng, out_nf);
 }
 
 static inline bool is_prime_u64(u64 n) {
@@ -2457,7 +2577,9 @@ extern "C" void mnt4_warmup_5a() {
 extern "C" int mnt4_bernstein_check(const i64 *in_vecs, int n_vecs, u64 max_p, int nthreads) {
     if (n_vecs <= 0) return -1;
     init_sp_primes();
-    init_pb_gmp();
+    const bool use_1m = (max_p >= PB_1M_LIM);
+    if (use_1m) init_pb_5b_1m();
+    else init_pb_gmp();
     if (nthreads <= 0) nthreads = (int)std::max(1u, std::thread::hardware_concurrency());
     int pbits = max_p ? (64 - __builtin_clzll(max_p)) : 44;
     int cof_lim = std::min(166, 4 * pbits);
@@ -2488,83 +2610,69 @@ extern "C" int mnt4_bernstein_check(const i64 *in_vecs, int n_vecs, u64 max_p, i
     if (n_uniq <= 0) return -1;
 
     int chunk = (n_uniq + nthreads - 1) / nthreads;
+    const mpz_t &pb = use_1m ? g_pb_f5b : g_pb_262k;
     auto worker = [&](int tid) {
         int lo = tid * chunk;
         int hi = std::min(n_uniq, lo + chunk);
         if (lo >= hi) return;
         NfScratch nf_scratch;
-        mpz_t x, g;
-        mpz_inits(x, g, NULL);
         const int BSZ = 2048;
+        Bernstein5BPool bpool;
+        bpool.ensure((size_t)std::min(BSZ, hi - lo));
+        auto *tree = bpool.tree.get();
+        std::vector<size_t> lvl_off, lvl_len;
+        lvl_off.reserve(16);
+        lvl_len.reserve(16);
         for (int b0 = lo; b0 < hi && hit_idx.load(std::memory_order_relaxed) < 0; b0 += BSZ) {
             int m = std::min(BSZ, hi - b0);
-            std::vector<std::vector<mpz_t*>> tree;
-            tree.emplace_back(m);
+            lvl_off.clear();
+            lvl_len.clear();
+            lvl_off.push_back(0);
+            lvl_len.push_back((size_t)m);
             for (int i = 0; i < m; i++) {
-                mpz_t *z = new mpz_t[1];
-                mpz_init(*z);
-                nf_deg3_mpz(in_vecs + (size_t)uniq_idx[b0 + i] * 9 + 1, *z, nf_scratch);
-                if (mpz_cmp_ui(*z, 2) < 0) mpz_set_ui(*z, 1);
-                tree[0][i] = z;
+                nf_deg3_mpz(in_vecs + (size_t)uniq_idx[b0 + i] * 9 + 1, tree[i].z, nf_scratch);
+                if (mpz_cmp_ui(tree[i].z, 2) < 0) mpz_set_ui(tree[i].z, 1);
             }
-            while (tree.back().size() > 1) {
-                const auto &prev = tree.back();
-                size_t pn = prev.size();
-                std::vector<mpz_t*> nxt((pn + 1) / 2);
+            size_t pos = (size_t)m;
+            while (lvl_len.back() > 1) {
+                size_t po = lvl_off.back(), pn = lvl_len.back(), nn = (pn + 1) >> 1;
+                lvl_off.push_back(pos);
+                lvl_len.push_back(nn);
                 for (size_t i = 0; i < pn; i += 2) {
-                    mpz_t *z = new mpz_t[1];
-                    mpz_init(*z);
-                    if (i + 1 < pn) mpz_mul(*z, *prev[i], *prev[i + 1]);
-                    else mpz_set(*z, *prev[i]);
-                    nxt[i / 2] = z;
+                    if (i + 1 < pn) mpz_mul(tree[pos + (i >> 1)].z, tree[po + i].z, tree[po + i + 1].z);
+                    else mpz_set(tree[pos + (i >> 1)].z, tree[po + i].z);
                 }
-                tree.push_back(std::move(nxt));
+                pos += nn;
             }
-            std::vector<mpz_t*> rems(1);
-            rems[0] = new mpz_t[1];
-            mpz_init(*rems[0]);
-            if (max_p >= PB_1M_LIM) init_pb_5b_1m();
-            mpz_mod(*rems[0], (max_p >= PB_1M_LIM) ? g_pb_f5b : g_pb_262k, *tree.back()[0]);
-            for (int lvl = (int)tree.size() - 2; lvl >= 0; lvl--) {
-                const auto &cur_lvl = tree[lvl];
-                std::vector<mpz_t*> nrems(cur_lvl.size());
-                for (size_t i = 0; i < cur_lvl.size(); i++) {
-                    mpz_t *r = new mpz_t[1];
-                    mpz_init(*r);
-                    mpz_mod(*r, *rems[i >> 1], *cur_lvl[i]);
-                    nrems[i] = r;
-                }
-                for (auto *p : rems) { mpz_clear(*p); delete[] p; }
-                rems.swap(nrems);
+            auto *cr = bpool.ra.get(), *nr = bpool.rb.get();
+            mpz_mod(cr[0].z, pb, tree[lvl_off.back()].z);
+            for (int lvl = (int)lvl_off.size() - 2; lvl >= 0; lvl--) {
+                size_t off = lvl_off[lvl], len = lvl_len[lvl];
+                for (size_t i = 0; i < len; i++) mpz_mod(nr[i].z, cr[i >> 1].z, tree[off + i].z);
+                std::swap(cr, nr);
             }
             for (int i = 0; i < m && hit_idx.load(std::memory_order_relaxed) < 0; i++) {
-                mpz_set(x, *tree[0][i]);
-                if (mpz_cmp_ui(x, 1) <= 0) continue;
-                for (int it = 0; it < 3; it++) {
-                    mpz_gcd(g, x, *rems[i]);
-                    if (mpz_cmp_ui(g, 1) <= 0) break;
-                    while (mpz_cmp_ui(g, 1) > 0) {
-                        mpz_divexact(x, x, g);
-                        mpz_gcd(g, x, g);
-                    }
+                mpz_set(bpool.x, tree[i].z);
+                if (mpz_cmp_ui(bpool.x, 1) <= 0) continue;
+                mpz_gcd(bpool.g, bpool.x, cr[i].z);
+                while (mpz_cmp_ui(bpool.g, 1) > 0) {
+                    mpz_divexact(bpool.x, bpool.x, bpool.g);
+                    mpz_gcd(bpool.g, bpool.x, bpool.g);
                 }
-                size_t bl = mpz_sizeinbase(x, 2);
+                size_t bl = mpz_sizeinbase(bpool.x, 2);
                 if ((int)bl <= cof_lim && bl <= 253) {
                     u64 cof[4] = {0, 0, 0, 0};
                     size_t cnt = 0;
-                    mpz_export(cof, &cnt, -1, sizeof(u64), 0, 0, x);
+                    mpz_export(cof, &cnt, -1, sizeof(u64), 0, 0, bpool.x);
                     u32 rsteps = (bl <= 126) ? 400000u : 250000u;
-                    bool do_td = (max_p < PB_1M_LIM);
+                    bool do_td = !use_1m;
                     if (is_smooth_u256(cof, max_p, 1, rsteps, 253, do_td, 131072u)) {
                         int exp = -1;
                         hit_idx.compare_exchange_strong(exp, uniq_idx[b0 + i]);
                     }
                 }
             }
-            for (auto *p : rems) { mpz_clear(*p); delete[] p; }
-            for (auto &lvl : tree) for (auto *p : lvl) { mpz_clear(*p); delete[] p; }
         }
-        mpz_clears(x, g, NULL);
     };
     std::vector<std::thread> ths;
     for (int t = 0; t < nthreads; t++) ths.emplace_back(worker, t);

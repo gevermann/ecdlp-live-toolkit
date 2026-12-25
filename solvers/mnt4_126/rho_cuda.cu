@@ -197,7 +197,7 @@ __global__ void rho128_batch_kernel(
 
     while (d.lo == 1ULL && d.hi == 0ULL && steps < max_steps) {
         x = y;
-        for (u32 i = 0u; i < r; i++) {
+        for (u32 i = 0u; i < r && steps < max_steps; i++, steps++) {
             y = u128_add_mod(mont_mul128(y, y, n, n0inv), c_m, n);
         }
         u32 k = 0u;

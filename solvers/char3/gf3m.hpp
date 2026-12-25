@@ -694,6 +694,8 @@ struct GF3m {
         constexpr int kW = Cfg::K / 64;
         constexpr int kB = Cfg::K % 64;
         constexpr int kInvB = 64 - kB;
+        static_assert(kW < mW, "GF3m::reduce_wide requires trinomial middle degree K in a lower limb than M");
+        static_assert(LEN > mW, "GF3m::reduce_wide requires LEN > M/64");
         constexpr bool negC0 = (Cfg::C0 == 1); // add (-C0)*h: if C0==1 then -C0=2 (swap), else 1 (keep)
         constexpr bool negC1 = (Cfg::C1 == 1);
         constexpr int hLen = LEN - mW;

@@ -742,18 +742,44 @@ void k_curve125_ws(
                 uint32_t j = branch_buf[idx];
                 fe125 sx = u4_to_fe(sh_rx[j]);
                 fe125 sy = u4_to_fe(sh_ry[j]);
-                fe125 dx = fsub125(sx, x);
-                if (fe_is_zero(dx)) dx = one;
+                fe125 dx_raw = fsub125(sx, x);
+                const bool dx_zero = fe_is_zero(dx_raw);
+                fe125 dx = dx_zero ? one : dx_raw;
                 fe125 pref_i = (i == 0) ? one : u4_to_fe(pref_at(cur, uint32_t(i - 1)));
                 fe125 inv_dx = fmul125(inv, pref_i);
                 inv = fmul125(inv, dx);
 
+                fe125 x3, y3;
+                if (__builtin_expect(dx_zero, 0)) {
+                    // Never call __noinline__ finv125() inside walker warps (preserves WarpSpec
+                    // register/ABI isolation and avoids 2-torsion y==0 doubling). Bump branch j.
+                    uint32_t alt_j = (j + 1u) & (TAB_SZ - 1u);
+                    branch_buf[idx] = uint8_t(alt_j);
+                    if (need_fwd) {
+                        fe125 ndx = fsub125(u4_to_fe(sh_rx[alt_j]), x);
+                        if (fe_is_zero(ndx)) ndx = one;
+                        if (i > 0) pref_at(cur, uint32_t(i - 1)) = fe_to_u4(ndx);
+                        else next_acc = ndx;
+                    }
+                    continue;
+                }
                 fe125 dy = fsub125(sy, y);
                 fe125 lam = fmul125(dy, inv_dx);
-                fe125 x3 = fsub125(fsub125(fsqr125(lam), x), sx);
-                fe125 y3 = fsub125(fmul125(lam, fsub125(x, x3)), y);
+                x3 = fsub125(fsub125(fsqr125(lam), x), sx);
+                y3 = fsub125(fmul125(lam, fsub125(x, x3)), y);
                 if (y3.v[0] & 1u) y3 = fneg125(y3);
                 uint32_t nj = x3.v[0] & (TAB_SZ - 1u);
+                if (__builtin_expect(nj == j, 0)) {
+                    uint32_t alt_j = (j + 1u) & (TAB_SZ - 1u);
+                    branch_buf[idx] = uint8_t(alt_j);
+                    if (need_fwd) {
+                        fe125 ndx = fsub125(u4_to_fe(sh_rx[alt_j]), x);
+                        if (fe_is_zero(ndx)) ndx = one;
+                        if (i > 0) pref_at(cur, uint32_t(i - 1)) = fe_to_u4(ndx);
+                        else next_acc = ndx;
+                    }
+                    continue;
+                }
                 if ((x3.v[0] & dp_mask) == 0u) {
                     unsigned long long slot = atomicAdd(dp_hits, 1ULL);
                     if (dp_buf && slot < static_cast<unsigned long long>(dp_cap)) {
@@ -1133,19 +1159,25 @@ int main(int argc, char** argv) {
         if (bad_mul || bad_inv) return 1;
     }
 
-    // Build real 256-entry EC step table from G
+    // Build real 256-entry EC step table from G using deterministic random scalars (matches curve125_replay.cpp)
     std::vector<uint4> hrx(TAB_SZ), hry(TAB_SZ);
     const fe125 Gx = {{0x55562a79u, 0x55555555u, 0x55555555u, 0x15555555u}};
     const fe125 Gy = {{0x90249a7eu, 0x4c6bca2fu, 0xa6df18efu, 0x0b976324u}};
-    fe125 cx = Gx, cy = Gy;
     for (uint32_t i = 0u; i < TAB_SZ; ++i) {
-        hrx[i] = fe_to_u4(cx); hry[i] = fe_to_u4(cy);
-        if (i + 1u < TAB_SZ) {
-            fe125 nx, ny;
-            if (i == 0u) nx = h_ec_dbl(cx, cy, ny);
-            else h_ec_add(cx, cy, Gx, Gy, nx, ny);
-            cx = nx; cy = ny;
+        uint64_t lo = 0, hi = 0;
+        c125_dp::step_scalar_entropy(i, lo, hi);
+        fe125 sa = mod_n_u128(lo, hi);
+        if (fe_is_zero(sa)) sa = {{1u, 0u, 0u, 0u}};
+        fe125 ax = {{0u, 0u, 0u, 0u}}, ay = ax, bx = Gx, by = Gy;
+        bool ainf = true;
+        for (int bit = 0; bit < 123; ++bit) {
+            if ((sa.v[bit >> 5] >> (bit & 31)) & 1u) {
+                if (ainf) { ax = bx; ay = by; ainf = false; }
+                else h_ec_add(ax, ay, bx, by, ax, ay);
+            }
+            if (bit < 122) bx = h_ec_dbl(bx, by, by);
         }
+        hrx[i] = fe_to_u4(ax); hry[i] = fe_to_u4(ay);
     }
     uint4 *drx, *dry;
     CUDA_CHECK(cudaMalloc(&drx, TAB_SZ * sizeof(uint4)));
@@ -1292,7 +1324,7 @@ int main(int argc, char** argv) {
                          total_dropped, esc_overflow ? 1 : 0);
             return 1;
         }
-        // Stage and verify .esc BEFORE committing .dpbin so the pair never drifts out of sync.
+        // Commit .esc BEFORE .dpbin so any observer seeing .dpbin sees a consistent .esc pair.
         const std::string esc_out = run_esc_path.empty() ? (run_out_path + ".esc") : run_esc_path;
         const std::string esc_tmp = esc_out + "." + std::to_string(static_cast<unsigned long>(::getpid())) + ".tmp";
         if (!r_no_escape) {
@@ -1304,16 +1336,16 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "ERROR: failed writing ESC file: %s\n", ex.what());
                 return 1;
             }
+            if (std::rename(esc_tmp.c_str(), esc_out.c_str()) != 0) {
+                std::remove(tmp_path.c_str());
+                std::remove(esc_tmp.c_str());
+                std::fprintf(stderr, "ERROR: rename %s -> %s failed\n", esc_tmp.c_str(), esc_out.c_str());
+                return 1;
+            }
         }
         if (std::rename(tmp_path.c_str(), run_out_path.c_str()) != 0) {
             std::remove(tmp_path.c_str());
-            if (!r_no_escape) std::remove(esc_tmp.c_str());
             std::fprintf(stderr, "ERROR: rename %s -> %s failed\n", tmp_path.c_str(), run_out_path.c_str());
-            return 1;
-        }
-        if (!r_no_escape && std::rename(esc_tmp.c_str(), esc_out.c_str()) != 0) {
-            std::remove(esc_tmp.c_str());
-            std::fprintf(stderr, "ERROR: rename %s -> %s failed\n", esc_tmp.c_str(), esc_out.c_str());
             return 1;
         }
         std::printf("[run] curve125_ws dev=%d walks=%zu batches=%u steps/batch=%u dp_bits=%u "
@@ -1364,10 +1396,17 @@ int main(int argc, char** argv) {
                     uint32_t bj = hb[idx];
                     for (uint32_t st = 0u; st < per_bank_steps; ++st) {
                         fe125 nx, ny;
-                        h_ec_add(px, py, u4_to_fe(hrx[bj]), u4_to_fe(hry[bj]), nx, ny);
+                        fe125 mx = u4_to_fe(hrx[bj]), my = u4_to_fe(hry[bj]);
+                        if (fe_eq(px, mx)) {
+                            bj = (bj + 1u) & (TAB_SZ - 1u);
+                            continue;
+                        }
+                        h_ec_add(px, py, mx, my, nx, ny);
                         if (ny.v[0] & 1u) ny = fneg125(ny);
+                        uint32_t nj = nx.v[0] & (TAB_SZ - 1u);
+                        if (nj == bj) { bj = (bj + 1u) & (TAB_SZ - 1u); continue; }
                         px = nx; py = ny;
-                        bj = px.v[0] & (TAB_SZ - 1u);
+                        bj = nj;
                     }
                     if (!fe_eq(px, u4_to_fe(gx[idx])) || !fe_eq(py, u4_to_fe(gy[idx])) || bj != gb[idx]) {
                         ++bad;

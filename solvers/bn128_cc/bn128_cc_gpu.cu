@@ -38,7 +38,7 @@ struct Prime62CC {
     uint64_t q_inv;    // -q^{-1} mod 2^64
     uint64_t one_mont; // 2^64 mod q
     uint64_t r2;       // 2^128 mod q
-    uint64_t w_2_25;   // primitive 2^25-th root (standard form)
+    uint64_t w_root;   // primitive 2^CC_ROOT_EXP-th root (standard form)
 };
 #endif
 
@@ -59,12 +59,12 @@ static uint64_t shoup_precomp(uint64_t w, uint64_t q) {
     return static_cast<uint64_t>((static_cast<unsigned __int128>(w) << 64) / q);
 }
 
-static Prime62CC make_prime(uint64_t q, uint64_t w_2_25_std) {
+static Prime62CC make_prime(uint64_t q, uint64_t w_root_std) {
     uint64_t inv = 1ULL;
     for (int i = 0; i < 6; ++i) inv *= (2ULL - q * inv);
     const uint64_t one_m = static_cast<uint64_t>((static_cast<unsigned __int128>(1) << 64) % q);
     const uint64_t r2 = mulmod_host(one_m, one_m, q);
-    return Prime62CC{q, 2ULL * q, static_cast<uint64_t>(0ULL - inv), one_m, r2, w_2_25_std};
+    return Prime62CC{q, 2ULL * q, static_cast<uint64_t>(0ULL - inv), one_m, r2, w_root_std};
 }
 
 // Exact verified 5 x <2^62 primes for bn-128 d=2^40.252, P=2^25 (prod = 2^310.00).
@@ -334,8 +334,10 @@ struct PlanCC {
             fprintf(stderr, "PlanCC::init supports 1 <= k <= %d (got %d)\n", CC_ROOT_EXP, k);
             std::exit(1);
         }
+        int dev = 0;
         int max_optin = 48 * 1024;
-        CUDA_CHECK(cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
+        CUDA_CHECK(cudaGetDevice(&dev));
+        CUDA_CHECK(cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
         logN = k; N = 1ULL << k; p = prime; axes = split(k);
         auto smem_for_L = [](uint32_t L) -> uint32_t {
             return static_cast<uint32_t>((L * (TILE + 1u) + 5u * TILE) * 8u);
@@ -365,7 +367,7 @@ struct PlanCC {
             }
             const int log_suf = (suf > 1ULL) ? __builtin_ctzll(suf) : 0;
             const int lp = axes[i] + log_suf;
-            const uint64_t wf_s = powmod_host(p.w_2_25, 1ULL << (CC_ROOT_EXP - lp), p.q);
+            const uint64_t wf_s = powmod_host(p.w_root, 1ULL << (CC_ROOT_EXP - lp), p.q);
             const uint64_t wi_s = powmod_host(wf_s, p.q - 2ULL, p.q);
             uint64_t *dtf = nullptr, *dti = nullptr;
             int limbs = 0;
@@ -392,7 +394,7 @@ struct PlanCC {
             }
             d_twf.push_back(dtf); d_twi.push_back(dti); tw_limbs.push_back(limbs);
             auto mk_r = [&](bool fwd) {
-                uint64_t wb = powmod_host(p.w_2_25, 1ULL << (CC_ROOT_EXP - axes[i]), p.q);
+                uint64_t wb = powmod_host(p.w_root, 1ULL << (CC_ROOT_EXP - axes[i]), p.q);
                 if (!fwd) wb = powmod_host(wb, p.q - 2ULL, p.q);
                 std::vector<uint64_t> rs(L, 1ULL), rsh(L, shoup_precomp(1ULL, p.q));
                 for (uint32_t mh = 1; mh < L; mh <<= 1) {

@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   # README "Try It in 30 Seconds": the flagship test. Zero network, zero
-  # submissions, ~24 s. Covers RFC 9380 Q derivation for 9 curves against
+  # submissions, ~24 s. Covers RFC 9380 Q derivation for 12 curves against
   # archived round 34685812, BSGS, pre.c build+serve, rho109cpu + dpserver109,
   # a real Certicom ECCp-109 planted-table solve, mkfilter109, offline ECDSA
   # signing, and the mnt4-126 pairing selftest.
@@ -34,6 +34,7 @@ jobs:
       # see. Asserts that serve now refuses such a table at startup, that -DSELFCHECK=0
       # still reproduces the hang, and that tools/check_tables.py catches it either way.
       - run: python3 tests/test_table_lineage.py
+      - run: python3 tests/test_audit_regressions.py
 
   # README Quickstart A.3: the heavy-curve host unit tests. ~45 s for all three.
   # Each one also compiles walk109.h / the .inc headers as C++17 (cxxcheck),
@@ -138,6 +139,8 @@ jobs:
         run: make -C solvers/mnt4_126
       - name: mnt4-126 lib loads and selftests
         run: python3 solvers/mnt4_126/solve_mnt4.py selftest
+      - name: mnt4-126 CPU/CUDA parity & fast-cancel tests
+        run: python3 tests/test_cuda_parity.py
       - name: pre80 Metal host
         run: |
           clang -O3 -fobjc-arc -framework Metal -framework Foundation \
@@ -210,28 +213,41 @@ jobs:
         run: python3 -m unittest discover -s solvers/ss512_trapdoor -v
       - name: runner lifecycle & check_tables tests
         run: python3 -m unittest tests/test_runner_lifecycle.py -v
+      - name: cp3-240 stdlib unittest suite & C++20 tests
+        run: |
+          make -C solvers/cp3_240 test
+          python3 tests/test_cp3_240.py
+      - name: bls12-256 & mnt4-298 algebraic selftests
+        run: |
+          python3 solvers/bls12_256/bls12_256_cc_plan.py selftest
+          python3 solvers/mnt4_298/mnt4_298_algebra.py selftest
+      - name: ss_k2 & prime_mid host suites
+        run: |
+          make -C solvers/ss_k2 test
+          make -C solvers/prime_mid test
 
   mnt6_159_and_ss384:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: mnt6-159 algebra & norm sampler
-        run: python3 solvers/mnt6_159/mnt6_159_algebra.py all
-      - name: mnt6-159 pure-Phi_8 6D sieve host test
-        run: make -C solvers/mnt6_159 test_sieve6d_159 && ./solvers/mnt6_159/test_sieve6d_159
-      - name: mnt6-159 6D collector & cross-language .phi6+.sm E2E
+      - name: install GMP (Ubuntu)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libgmp-dev
+      - name: mnt6-159 algebra, sieve, cofac & cross-language .phi6+.sm E2E
         run: |
           tmp=""; sm=""
           trap 'rm -f ${tmp:+"$tmp"} ${sm:+"$sm"}' EXIT
           tmp="$(mktemp "$RUNNER_TEMP/e2e_159.XXXXXX")"
           sm="$(mktemp "$RUNNER_TEMP/e2e_159_sm.XXXXXX")"
+          make -C solvers/mnt6_159 test
+          python3 solvers/mnt6_159/mnt6_159_algebra.py all
           python3 solvers/mnt6_159/collect_mnt6_159.py selftest
           python3 solvers/mnt6_159/collect_mnt6_159.py export --out "$tmp" --sm-out "$sm"
           make -C solvers/bwc_gfr test
           ./solvers/bwc_gfr/test_bwc_gfr --verify-phi6 "$tmp" --sm "$sm"
-      - name: ss-384 LLL polyselect & committed .poly drift check
+      - name: ss-384 host suite & committed .poly drift check
         run: |
+          make -C solvers/ss384 test
           python3 solvers/ss384/polyselect_ss384.py --export-cado "$RUNNER_TEMP/ss384_check.poly"
           diff -u solvers/ss384/ss384_stdjl43.poly "$RUNNER_TEMP/ss384_check.poly"
 
