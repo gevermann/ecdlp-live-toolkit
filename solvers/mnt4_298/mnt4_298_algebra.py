@@ -525,12 +525,117 @@ def bench():
         print(f"  {label:<28s} Ng={mg:5.1f}b  Nf={mf:5.1f}b  tot={tot:5.1f}b  log10={lr:6.2f}  ({10 ** (lr - base_lr):.2f}x vs Z[s] bal)")
 
 
+def _lll_int(basis):
+    """Exact integer-scaled Bareiss LLL (delta = 0.99) for small-dimension lattices."""
+    B = [list(map(int, r)) for r in basis]
+    n = len(B)
+    if n <= 1:
+        return B
+    dim = len(B[0])
+
+    def gs(rows):
+        mu = [[0] * n for _ in range(n)]
+        d = [1] * (n + 1)
+        for i in range(n):
+            ri = rows[i]
+            for j in range(i + 1):
+                rj = rows[j]
+                u = sum(ri[t] * rj[t] for t in range(dim))
+                for k in range(j):
+                    u = (d[k + 1] * u - mu[i][k] * mu[j][k]) // d[k]
+                if j < i:
+                    mu[i][j] = u
+                else:
+                    d[i + 1] = u
+        return mu, d
+
+    mu, d = gs(B)
+    k = 1
+    while k < n:
+        for j in range(k - 1, -1, -1):
+            if 2 * abs(mu[k][j]) > d[j + 1]:
+                q = (2 * mu[k][j] + d[j + 1]) // (2 * d[j + 1]) if mu[k][j] >= 0 else -((2 * (-mu[k][j]) + d[j + 1]) // (2 * d[j + 1]))
+                if q:
+                    for t in range(dim):
+                        B[k][t] -= q * B[j][t]
+                    mu, d = gs(B)
+        if 100 * (d[k + 1] * d[k - 1] + mu[k][k - 1] * mu[k][k - 1]) >= 99 * d[k] * d[k]:
+            k += 1
+        else:
+            B[k], B[k - 1] = B[k - 1], B[k]
+            mu, d = gs(B)
+            k = max(k - 1, 1)
+    B.sort(key=lambda r: sum(x * x for x in r))
+    return B
+
+
+def init_split_bench(trials=12, seed=298):
+    """Al Aswad & Pierrot (2023) / Zhu et al. (2025) sublattice-reduced initial splitting
+    prototype for MNT4-298 (F_{p^4} over F_{p^2} = F_p[s]/(s^2 - 17), Z^2 = s*x).
+
+    Given a target z = u0 + u1*Z in F_{p^4}^* with u1 != 0, scale by u1^{-1} in F_{p^2} to
+    obtain w = u0 * u1^{-1} = w0 + w1*s, then LLL-reduce the 4D lattice of (a0, a1, b0, b1)
+    in O_{K_2}^2 (w_k = (1+s)/2) satisfying a - b*w == 0 (mod p) (det = p^2).
+    Any short vector produces a + b*Z == b * z_scaled (mod (p, g)) with |a|, |b| ~ sqrt(p)
+    (~149b instead of ~298b naive lift!), cutting the g-side norm by ~2x before descent.
+    """
+    rng = random.Random(seed)
+    xi = (0, X_PARAM)
+    inv2 = pow(2, -1, P)
+    # w_k = (1 + s) / 2 in F_{p^2}
+    wk_fp2 = (inv2, inv2)
+    naive_g_bits, sublat_g_bits = [], []
+    for t in range(trials):
+        sec = rng.randrange(2, R)
+        z = fp4_pow(((2, 3), (1, 1)), sec, xi)
+        u0, u1 = z
+        if u1 == (0, 0):
+            continue
+        w = fp2_mul(u0, fp2_inv(u1))  # w = w0 + w1*s in F_{p^2}
+        # Express w in {1, wk} basis: w = (w0 - w1) + 2*w1 * wk
+        # Naive lift: a = w, b = 1 -> |a|, |b| ~ 298b
+        na_bits = max(w[0].bit_length(), w[1].bit_length())
+        ng_naive, _ = eval_norms_ok2((w[0], w[1]), (1, 0), d1=(1, 0), d2=(1, 0))
+        naive_g_bits.append(ng_naive.bit_length())
+
+        # Sublattice L_z in Z^4 for (a0, a1, b0, b1) with (a0 + a1*wk) - (b0 + b1*wk)*w == 0 mod p
+        # Since wk^2 = wk + 4: wk * (c0 + c1*wk) = (4*c1) + (c0 + c1)*wk
+        c0 = (w[0] - w[1]) % P
+        c1 = (2 * w[1]) % P
+        w_wk = ((4 * c1) % P, (c0 + c1) % P)
+        lat = [
+            [P, 0, 0, 0],
+            [0, P, 0, 0],
+            [c0, c1, 1, 0],
+            [w_wk[0], w_wk[1], 0, 1],
+        ]
+        red = _lll_int(lat)
+        vec = next((v for v in red if (v[2] != 0 or v[3] != 0)), red[0])
+        a_el = (vec[0], vec[1])
+        b_el = (vec[2], vec[3])
+        # Verify exact projective equivalence mod p: (a0 + a1*wk) == (b0 + b1*wk) * w (mod p)
+        a_fp2 = fp2_add((a_el[0] % P, 0), fp2_mul((a_el[1] % P, 0), wk_fp2))
+        b_fp2 = fp2_add((b_el[0] % P, 0), fp2_mul((b_el[1] % P, 0), wk_fp2))
+        assert a_fp2 == fp2_mul(b_fp2, w), f"trial {t}: sublattice lift failed congruence mod p"
+        ng_sub, _ = eval_norms_ok2(a_el, b_el, d1=(1, 0), d2=(1, 0))
+        sublat_g_bits.append(ng_sub.bit_length())
+        if t == 0:
+            ex = (na_bits, max(abs(x).bit_length() for x in vec), ng_naive.bit_length(), ng_sub.bit_length())
+    med_n = sorted(naive_g_bits)[len(naive_g_bits) // 2]
+    med_s = sorted(sublat_g_bits)[len(sublat_g_bits) // 2]
+    print(f"=== MNT4-298 Sublattice Initial Splitting (Al Aswad-Pierrot / F_{{p^2}}, {len(sublat_g_bits)} targets) ===")
+    print(f"  Example target#0: coord {ex[0]}b -> {ex[1]}b | g-norm {ex[2]}b -> {ex[3]}b")
+    print(f"  Median g-norm: naive {med_n}b -> sublattice-reduced {med_s}b ({med_n - med_s}b reduction, 100% verified mod p)")
+
+
 def main():
     ap = argparse.ArgumentParser(description="MNT4-298 STNFS algebraic core & 4D norm sampler")
-    ap.add_argument("cmd", nargs="?", default="selftest", choices=("selftest", "bench"))
+    ap.add_argument("cmd", nargs="?", default="selftest", choices=("selftest", "bench", "init-split-bench"))
     args = ap.parse_args()
     if args.cmd == "bench":
         bench()
+    elif args.cmd == "init-split-bench":
+        init_split_bench()
     else:
         selftest()
 

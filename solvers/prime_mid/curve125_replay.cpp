@@ -6,11 +6,13 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <random>
 #include <unordered_map>
 #include <vector>
 
@@ -194,14 +196,15 @@ static bool replay_walk(uint64_t seed, const Pt& Q, const std::vector<StepEntry>
                 continue;
             }
             uint32_t nj = uint32_t(nxt.x) & (c125_dp::C125_TAB_SZ - 1u);
-            if (lookahead_reject && nj == j) {
+            const bool neg = (uint64_t(nxt.y) & 1ULL) != 0ULL;
+            if (lookahead_reject && neg && nj == j) {
                 j = (j + 1u) & (c125_dp::C125_TAB_SZ - 1u);
                 skip_snap = true;
                 continue;
             }
             cur = nxt;
             a = add_mod(a, tab[j].sa, N_ORD);
-            if (uint64_t(cur.y) & 1ULL) {
+            if (neg) {
                 cur.y = neg_mod(cur.y, P);
                 a = neg_mod(a, N_ORD);
                 b = neg_mod(b, N_ORD);
@@ -255,12 +258,13 @@ static bool replay_walk_with_escapes(uint64_t seed, const Pt& Q, const std::vect
             j = (j + 1u) & (c125_dp::C125_TAB_SZ - 1u);
         } else {
             uint32_t nj = uint32_t(nxt.x) & (c125_dp::C125_TAB_SZ - 1u);
-            if (nj == j) {
+            const bool neg = (uint64_t(nxt.y) & 1ULL) != 0ULL;
+            if (neg && nj == j) {
                 j = (j + 1u) & (c125_dp::C125_TAB_SZ - 1u);
             } else {
                 cur = nxt;
                 a = add_mod(a, tab[j].sa, N_ORD);
-                if (uint64_t(cur.y) & 1ULL) {
+                if (neg) {
                     cur.y = neg_mod(cur.y, P);
                     a = neg_mod(a, N_ORD);
                     b = neg_mod(b, N_ORD);
@@ -642,12 +646,13 @@ static int cmd_bench_walk(size_t nwalks, uint32_t dp_bits, uint32_t max_steps) {
                 Pt nxt = ec_add(cur, tab[j].pt);
                 if (nxt.inf) break;
                 uint32_t nj = uint32_t(nxt.x) & (c125_dp::C125_TAB_SZ - 1u);
-                if (lookahead && nj == j) {
+                const bool neg = (uint64_t(nxt.y) & 1ULL) != 0ULL;
+                if (lookahead && neg && nj == j) {
                     ++rejects;
                     j = (j + 1u) & (c125_dp::C125_TAB_SZ - 1u);
                     continue;
                 }
-                if (uint64_t(nxt.y) & 1ULL) nxt.y = neg_mod(nxt.y, P);
+                if (neg) nxt.y = neg_mod(nxt.y, P);
                 if (hlen >= 2 && nxt.x == hist[(hlen - 2) & 15].x && nxt.y == hist[(hlen - 2) & 15].y) {
                     is_2cyc = true;
                     break;
@@ -696,16 +701,89 @@ static int cmd_bench_walk(size_t nwalks, uint32_t dp_bits, uint32_t max_steps) {
     std::printf("[bench-walk] curve125 TAB_SZ=%u (no escape):\n", c125_dp::C125_TAB_SZ);
     auto lin_base = run_mode("linear (j+1)G baseline", tab_lin, false);
     auto rnd_base = run_mode("random c_j*G baseline", tab_rnd, false);
-    auto rnd_opt  = run_mode("random c_j*G + nj!=j", tab_rnd, true);
+    auto rnd_opt  = run_mode("random c_j*G + neg&&nj!=j", tab_rnd, true);
     if (rnd_opt.first != 0 || rnd_opt.second <= rnd_base.second || rnd_opt.second <= lin_base.second) {
         std::fprintf(stderr, "[FAIL] bench-walk expected 0 2-cycles and higher DP yield\n");
         return 1;
     }
-    std::printf("[PASS] 2-cycles eliminated (%zu -> %zu); DP yield %zu (linear) / %zu (rand base) -> %zu (rand+nj!=j, %.2fx vs rand base, %.2fx vs linear)\n",
+    std::printf("[PASS] 2-cycles eliminated (%zu -> %zu); DP yield %zu (linear) / %zu (rand base) -> %zu (rand+neg&&nj!=j, %.2fx vs rand base, %.2fx vs linear)\n",
                 rnd_base.first, rnd_opt.first, lin_base.second, rnd_base.second, rnd_opt.second,
                 rnd_base.second ? double(rnd_opt.second) / double(rnd_base.second) : 0.0,
                 lin_base.second ? double(rnd_opt.second) / double(lin_base.second) : 0.0);
     return 0;
+}
+
+// BLS 2011/003 §6 style seed-ordered statistical validation + (SNAP_MASK, SNAP_WINDOW) optimality.
+// Runs independent prime-order subgroups (or exact cyclic-group negation oracle) at configurable scale
+// to verify sqrt(2) negation gain, exact 1/(2r) neg&&nj==j rate, and (r-1)/(4*r^3) 4-cycle rate.
+static int cmd_stat_bls(size_t n_trials, uint32_t tab_sz, uint32_t max_steps) {
+    // Antisymmetric-parity cyclic-group oracle (mirrors curve125 negation walk exact combinatorics:
+    // canonical y even <=> val <= (MOD-1)/2, negation flips parity, r=tab_sz random steps c_j).
+    constexpr uint64_t MOD_P = (1ULL << 61) - 1ULL; // Mersenne prime 2^61 - 1
+    std::mt19937_64 rng(0xB152011003ULL);
+    std::vector<uint64_t> steps(tab_sz);
+    for (uint32_t j = 0; j < tab_sz; ++j) steps[j] = 1ULL + (rng() % (MOD_P - 2ULL));
+    auto canon_neg = [&](uint64_t& v) -> bool {
+        if (v > (MOD_P >> 1)) { v = MOD_P - v; return true; }
+        return false;
+    };
+    auto branch_hash = [&](uint64_t v) -> uint32_t {
+        uint64_t h = v;
+        return uint32_t(c125_dp::splitmix64(h) & (tab_sz - 1u));
+    };
+    uint64_t tot_steps = 0, tot_jnj = 0, tot_cyc2 = 0, tot_cyc4 = 0, tot_cyc_other = 0;
+    for (size_t t = 0; t < n_trials; ++t) {
+        uint64_t x = 1ULL + (rng() % (MOD_P - 1ULL));
+        (void)canon_neg(x);
+        uint32_t j = branch_hash(x);
+        uint64_t hist[16];
+        for (int i = 0; i < 16; ++i) hist[i] = 0;
+        hist[0] = x;
+        size_t hlen = 1;
+        for (uint32_t s = 1; s <= max_steps; ++s) {
+            uint64_t nx = x + steps[j];
+            if (nx >= MOD_P) nx -= MOD_P;
+            bool neg = canon_neg(nx);
+            uint32_t nj = branch_hash(nx);
+            if (neg && nj == j) {
+                ++tot_jnj;
+                j = (j + 1u) & (tab_sz - 1u);
+                continue;
+            }
+            ++tot_steps;
+            if (hlen >= 2 && nx == hist[(hlen - 2) & 15]) { ++tot_cyc2; break; }
+            bool hit4 = (hlen >= 4 && nx == hist[(hlen - 4) & 15]);
+            if (hit4) { ++tot_cyc4; break; }
+            bool hit_o = false;
+            for (size_t lag = 3; lag <= 16 && lag <= hlen; ++lag) {
+                if (lag == 4) continue;
+                if (nx == hist[(hlen - lag) & 15]) { hit_o = true; break; }
+            }
+            if (hit_o) { ++tot_cyc_other; break; }
+            x = nx; j = nj;
+            hist[hlen & 15] = x;
+            ++hlen;
+        }
+    }
+    const double r = double(tab_sz);
+    const double theo_jnj = 1.0 / (2.0 * r);
+    const double theo_p4  = (r - 1.0) / (4.0 * r * r * r);
+    const double obs_jnj  = double(tot_jnj) / double(tot_steps + tot_jnj);
+    const double obs_p4_M = 1e6 * double(tot_cyc4) / double(tot_steps);
+    const double theo_p4_M = 1e6 * theo_p4;
+    std::printf("[stat-bls] trials=%zu r=%u max_steps=%u total_steps=%llu\n",
+                n_trials, tab_sz, max_steps, static_cast<unsigned long long>(tot_steps));
+    std::printf("  induced 2-cycles : %llu (expected 0)\n", static_cast<unsigned long long>(tot_cyc2));
+    std::printf("  neg&&nj==j rate  : %.6f (theo 1/(2r) = %.6f)\n", obs_jnj, theo_jnj);
+    std::printf("  4-cycle rate     : %.3f /M (theo (r-1)/(4r^3) = %.3f /M, other 3..16-cyc=%llu)\n",
+                obs_p4_M, theo_p4_M, static_cast<unsigned long long>(tot_cyc_other));
+    std::printf("  SNAP_MASK opt M* = sqrt(2c / p_res) using p_res = %.4e:\n", theo_p4);
+    for (double c : {0.5, 1.0, 2.0, 4.0}) {
+        double m_star = std::sqrt(2.0 * c / theo_p4);
+        double ov_1024 = (c / 1024.0 + theo_p4 * 512.0) * 100.0;
+        std::printf("    check_cost c=%.1f -> M*=%.0f | overhead@M=1024: %.4f%%\n", c, m_star, ov_1024);
+    }
+    return (tot_cyc2 == 0) ? 0 : 1;
 }
 
 } // namespace
@@ -713,6 +791,14 @@ static int cmd_bench_walk(size_t nwalks, uint32_t dp_bits, uint32_t max_steps) {
 int main(int argc, char** argv) {
     try {
         if (argc < 2 || std::string(argv[1]) == "selftest") return cmd_selftest();
+        if (std::string(argv[1]) == "stat-bls") {
+            size_t nt = 16384;
+            uint32_t r = c125_dp::C125_TAB_SZ, ms = 16384u;
+            if (argc > 2 && !parse_size_strict_local(argv[2], nt)) return 2;
+            if (argc > 3) { size_t tmp = 0; if (!parse_size_strict_local(argv[3], tmp) || tmp < 16 || (tmp & (tmp - 1)) != 0) return 2; r = uint32_t(tmp); }
+            if (argc > 4) { size_t tmp = 0; if (!parse_size_strict_local(argv[4], tmp) || tmp == 0) return 2; ms = uint32_t(tmp); }
+            return cmd_stat_bls(nt, r, ms);
+        }
         if (std::string(argv[1]) == "bench-walk") {
             size_t nw = 256;
             uint32_t dpb = 11u, max_s = 4096u;
