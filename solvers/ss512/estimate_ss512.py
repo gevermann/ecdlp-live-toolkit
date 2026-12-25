@@ -12,6 +12,7 @@ Zero external dependencies (pure Python 3.9+ stdlib).
 from __future__ import annotations
 
 import argparse
+import json
 
 CALIBRATED = {
     "ss-512": {
@@ -44,11 +45,12 @@ CALIBRATED = {
 
 
 def estimate_curve(cid: str, dup_frac: float = 0.15, merge_keep: float = 0.012,
-                   avg_deg: float = 100.0, dph_lo: float = 0.463, dph_hi: float = 0.55) -> dict:
+                   avg_deg: float = 100.0, q_decay: float = 1.0,
+                   dph_lo: float = 0.463, dph_hi: float = 0.55) -> dict:
     """Estimate 1x RTX 5090 sieve + Block Wiedemann LA budget using ss-384's 3*N_m^2*deg/eff_Gnz_s rule."""
     cfg = CALIBRATED[cid]
-    sieve_h_lo = (cfg["rels_lo"] * cfg["sec_per_rel"]) / 3600.0
-    sieve_h_hi = (cfg["rels_hi"] * cfg["sec_per_rel"]) / 3600.0
+    sieve_h_lo = (cfg["rels_lo"] * cfg["sec_per_rel"] * q_decay) / 3600.0
+    sieve_h_hi = (cfg["rels_hi"] * cfg["sec_per_rel"] * q_decay) / 3600.0
     uniq_lo = cfg["rels_lo"] * (1.0 - dup_frac)
     uniq_hi = cfg["rels_hi"] * (1.0 - dup_frac)
     # Sub-LPB + C_2 folding + Markowitz merge ratio (ss-384 achieved ~1.0-1.4% of R_uniq -> 10M-14M rows).
@@ -62,12 +64,24 @@ def estimate_curve(cid: str, dup_frac: float = 0.15, merge_keep: float = 0.012,
     return {
         "cid": cid,
         "poly": cfg["poly"],
+        "merge_keep": merge_keep,
+        "avg_deg": avg_deg,
+        "q_decay": q_decay,
         "sieve_h": (sieve_h_lo, sieve_h_hi),
         "nm_m": (nm_lo / 1e6, nm_hi / 1e6),
         "la_h": (la_h_lo, la_h_hi),
+        "la_pct": (100.0 * la_h_lo / tot_h_lo, 100.0 * la_h_hi / tot_h_hi),
         "tot_h": (tot_h_lo, tot_h_hi),
         "cost": (tot_h_lo * dph_lo, tot_h_hi * dph_hi),
     }
+
+
+def sweep_sensitivity(cid: str, dup_frac: float = 0.15) -> list[dict]:
+    rows = []
+    for mk in (0.008, 0.012, 0.018, 0.025, 0.035):
+        for deg in (80.0, 100.0, 120.0):
+            rows.append(estimate_curve(cid, dup_frac=dup_frac, merge_keep=mk, avg_deg=deg))
+    return rows
 
 
 def selftest() -> int:
@@ -78,26 +92,54 @@ def selftest() -> int:
     assert 399000 <= r2["sieve_h"][0] <= 401000 and 799000 <= r2["sieve_h"][1] <= 801000, r2["sieve_h"]
     assert r2["sieve_h"][0] < r1["sieve_h"][0]
     assert r1["la_h"][0] > 0.0 and r1["la_h"][1] > r1["la_h"][0]
+    sw = sweep_sensitivity("ss-512")
+    assert len(sw) == 15 and sw[-1]["la_h"][1] > sw[0]["la_h"][1]
     print(f"[PASS] estimate_ss512 selftest: ss-512 sieve={r1['sieve_h'][0]/1e3:.1f}k-{r1['sieve_h'][1]/1e3:.1f}k h (+LA {r1['la_h'][0]/1e3:.1f}k-{r1['la_h'][1]/1e3:.1f}k h), "
-          f"trapdoor sieve={r2['sieve_h'][0]/1e3:.1f}k-{r2['sieve_h'][1]/1e3:.1f}k h (+LA {r2['la_h'][0]/1e3:.1f}k-{r2['la_h'][1]/1e3:.1f}k h)")
+          f"trapdoor sieve={r2['sieve_h'][0]/1e3:.1f}k-{r2['sieve_h'][1]/1e3:.1f}k h (+LA {r2['la_h'][0]/1e3:.1f}k-{r2['la_h'][1]/1e3:.1f}k h), sweep={len(sw)} pts OK")
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="ss-512 / ss-512-trapdoor 2-core filter & LA budget estimator")
-    ap.add_argument("cmd", nargs="?", default="report", choices=("report", "selftest"))
+    ap.add_argument("cmd", nargs="?", default="report", choices=("report", "sweep", "selftest"))
     ap.add_argument("--dup-frac", type=float, default=0.15)
     ap.add_argument("--merge-keep", type=float, default=0.012)
     ap.add_argument("--avg-deg", type=float, default=100.0)
+    ap.add_argument("--q-decay", type=float, default=1.0)
+    ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
     if args.cmd == "selftest":
         return selftest()
-    for cid in ("ss-512-trapdoor", "ss-512"):
-        r = estimate_curve(cid, dup_frac=args.dup_frac, merge_keep=args.merge_keep, avg_deg=args.avg_deg)
-        print(f"=== {cid} ({r['poly']}) ===")
-        print(f"  Sieve (1x 5090): {r['sieve_h'][0]:,.0f} – {r['sieve_h'][1]:,.0f} GPU-h")
+    if args.cmd == "sweep":
+        if args.json:
+            payload = {cid: sweep_sensitivity(cid, dup_frac=args.dup_frac) for cid in ("ss-512-trapdoor", "ss-512")}
+            print(json.dumps(payload, indent=2))
+            return 0
+        for cid in ("ss-512-trapdoor", "ss-512"):
+            print(f"=== {cid} 2-core/LA sensitivity sweep (dup={args.dup_frac:.2f}) ===")
+            print("  keep  | deg |   N_m (M)   |     LA GPU-h     |  LA %  |   Total GPU-h")
+            for r in sweep_sensitivity(cid, dup_frac=args.dup_frac):
+                print(
+                    f"  {r['merge_keep']:.3f} | {r['avg_deg']:3.0f} | "
+                    f"{r['nm_m'][0]:4.1f}–{r['nm_m'][1]:4.1f}  | "
+                    f"{r['la_h'][0]:6,.0f}–{r['la_h'][1]:6,.0f} | "
+                    f"{r['la_pct'][0]:4.1f}%–{r['la_pct'][1]:4.1f}% | "
+                    f"{r['tot_h'][0]:7,.0f}–{r['tot_h'][1]:7,.0f}"
+                )
+        return 0
+    results = [
+        estimate_curve(cid, dup_frac=args.dup_frac, merge_keep=args.merge_keep,
+                       avg_deg=args.avg_deg, q_decay=args.q_decay)
+        for cid in ("ss-512-trapdoor", "ss-512")
+    ]
+    if args.json:
+        print(json.dumps(results, indent=2))
+        return 0
+    for r in results:
+        print(f"=== {r['cid']} ({r['poly']}) ===")
+        print(f"  Sieve (1x 5090, q_decay={r['q_decay']:.2f}x): {r['sieve_h'][0]:,.0f} – {r['sieve_h'][1]:,.0f} GPU-h")
         print(f"  Est. 2-core N_m: {r['nm_m'][0]:.1f}M – {r['nm_m'][1]:.1f}M rows (avg_deg={args.avg_deg:.0f})")
-        print(f"  LA (model, uncalibrated): {r['la_h'][0]:,.0f} – {r['la_h'][1]:,.0f} GPU-h")
+        print(f"  LA (model, uncalibrated): {r['la_h'][0]:,.0f} – {r['la_h'][1]:,.0f} GPU-h ({r['la_pct'][0]:.2f}%–{r['la_pct'][1]:.2f}%)")
         print(f"  Total: {r['tot_h'][0]:,.0f} – {r['tot_h'][1]:,.0f} GPU-h (${r['cost'][0]:,.0f} – ${r['cost'][1]:,.0f} @ $0.463–$0.55/hr)")
     return 0
 

@@ -12,6 +12,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace prime_mid;
@@ -276,37 +277,47 @@ int main() {
     for (const auto& c : curves) {
         if (!test_curve(c, rng)) return 1;
     }
-    // Verify 6x22-bit IEEE-754 FP64 exact-mantissa CIOS Montgomery backend on <=131b primes
-    for (int ci : {0, 1}) { // curve125, eccp131
-        const auto& c = curves[ci];
-        MontFP64Ctx fctx = make_fp64_mont_ctx(c.p.v[0], c.p.v[1], c.p.v[2]);
-        // Compute R_132 = 2^132 mod p and R_132^2 mod p using exact integer reduce_384
-        Fe192 r132_raw = {{0ULL, 0ULL, 1ULL << 4}};
-        uint64_t tmp6[6] = {r132_raw.v[0], r132_raw.v[1], r132_raw.v[2], 0ULL, 0ULL, 0ULL};
-        Fe192 r132 = reduce_384(tmp6, c.p);
+    // Verify N x 22-bit IEEE-754 FP64 exact-mantissa CIOS Montgomery backend on all 6 curves
+    auto verify_fp64 = [&](const CurveSpec& c, auto n_tag) -> bool {
+        constexpr int N = decltype(n_tag)::value;
+        MontFP64CtxN<N> fctx = make_fp64_mont_ctx_n<N>(c.p.v[0], c.p.v[1], c.p.v[2]);
+        // Compute R = 2^(22*N) mod p using exact integer reduce_384 (handles 22*N in 132..198)
+        uint64_t r_raw[6] = {0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL};
+        constexpr int rbit = 22 * N;
+        r_raw[rbit >> 6] = 1ULL << (rbit & 63);
+        Fe192 r_mod = reduce_384(r_raw, c.p);
         uint64_t sq6[6];
-        mul3x3(r132, r132, sq6);
-        Fe192 r132_sq = reduce_384(sq6, c.p);
-        FeFP64 r2_fp = to_fp64_limbs(r132_sq.v[0], r132_sq.v[1], r132_sq.v[2]);
-        FeFP64 one_fp = to_fp64_limbs(1ULL, 0ULL, 0ULL);
+        mul3x3(r_mod, r_mod, sq6);
+        Fe192 r_sq = reduce_384(sq6, c.p);
+        FeFP64N<N> r2_fp = to_fp64_limbs_n<N>(r_sq.v[0], r_sq.v[1], r_sq.v[2]);
+        FeFP64N<N> one_fp = to_fp64_limbs_n<N>(1ULL, 0ULL, 0ULL);
         for (int i = 0; i < 10002; ++i) {
             Fe192 a = (i == 10000) ? fe_zero() : (i == 10001) ? fe_sub(c.p, fe_one(), c.p) : rand_fe(rng, c.p);
             Fe192 b = (i == 10000) ? rand_fe(rng, c.p) : (i == 10001) ? fe_sub(c.p, fe_one(), c.p) : rand_fe(rng, c.p);
             uint64_t prod6[6];
             mul3x3(a, b, prod6);
             Fe192 exp_p = reduce_384(prod6, c.p);
-            FeFP64 am = fp64_mont_mul(to_fp64_limbs(a.v[0], a.v[1], a.v[2]), r2_fp, fctx);
-            FeFP64 bm = fp64_mont_mul(to_fp64_limbs(b.v[0], b.v[1], b.v[2]), r2_fp, fctx);
-            FeFP64 cm = fp64_mont_mul(am, bm, fctx);
-            FeFP64 got_fp = fp64_mont_mul(cm, one_fp, fctx);
+            FeFP64N<N> am = fp64_mont_mul_n<N>(to_fp64_limbs_n<N>(a.v[0], a.v[1], a.v[2]), r2_fp, fctx);
+            FeFP64N<N> bm = fp64_mont_mul_n<N>(to_fp64_limbs_n<N>(b.v[0], b.v[1], b.v[2]), r2_fp, fctx);
+            FeFP64N<N> cm = fp64_mont_mul_n<N>(am, bm, fctx);
+            FeFP64N<N> got_fp = fp64_mont_mul_n<N>(cm, one_fp, fctx);
             uint64_t g0, g1, g2;
-            from_fp64_limbs(got_fp, g0, g1, g2);
+            from_fp64_limbs_n<N>(got_fp, g0, g1, g2);
             if (g0 != exp_p.v[0] || g1 != exp_p.v[1] || g2 != exp_p.v[2]) {
-                fprintf(stderr, "[FAIL] %s fp64_mont_mul mismatch at i=%d\n", c.name, i);
-                return 1;
+                fprintf(stderr, "[FAIL] %s fp64_%dx22b mismatch at i=%d\n", c.name, N, i);
+                return false;
             }
         }
-        printf("[PASS] %-10s fp64_6x22b exact-mantissa CIOS: 10002/10002 bit-exact (incl. 0, p-1)\n", c.name);
+        printf("[PASS] %-10s fp64_%dx22b exact-mantissa CIOS: 10002/10002 bit-exact (incl. 0, p-1)\n", c.name, N);
+        return true;
+    };
+    if (!verify_fp64(curves[0], std::integral_constant<int, 6>{}) ||
+        !verify_fp64(curves[1], std::integral_constant<int, 6>{}) ||
+        !verify_fp64(curves[2], std::integral_constant<int, 7>{}) ||
+        !verify_fp64(curves[3], std::integral_constant<int, 8>{}) ||
+        !verify_fp64(curves[4], std::integral_constant<int, 8>{}) ||
+        !verify_fp64(curves[5], std::integral_constant<int, 9>{})) {
+        return 1;
     }
     return 0;
 }

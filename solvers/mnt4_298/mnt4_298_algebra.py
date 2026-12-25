@@ -631,14 +631,56 @@ def init_split_bench(trials=12, seed=298):
     print(f"  Median g-norm: naive {med_n}b -> sublattice-reduced {med_s}b ({med_n - med_s}b reduction, 100% verified mod p)")
 
 
+def print_plan():
+    """Model-calibrated MNT4-298 STNFS factor-base, Dickman, and rough RTX 5090 budget plan.
+
+    Explicitly uncalibrated vs a live 4D GPU sieve (none built yet for MNT4-298).
+    """
+    print("=== MNT4-298 STNFS Plan (O_{K_2} = Z[(1+s)/2], s^2 = 17, C_4 automorphism) ===")
+    print("  NOTE: sieve-only lower-bound proxy (no 4D GPU sieve built; excludes cofac, 2-core attrition & LA).")
+    # Anchor against docs/UNBROKEN_SOTA.md balanced (45, 22) sample at B=(34, 33) -> log10 = -9.51
+    print("  LPB=(b_g, b_f) | C_4 FB orbits | Est. p_smooth (2000-sample) | Rough 1x5090 sieve-h | Est. cost @ $0.463–$0.55/hr")
+    # Rough throughput proxy: 10 Bpts/s 4D sieve (below mnt6-159's 25.4 Bp/s scatter due to O_{K_2} 4D norms).
+    sieve_pts_s = 10.0e9
+    for bg, bf, n_samples in ((34, 33, 2000), (36, 35, 2000), (38, 37, 2000)):
+        li_g = (2.0 ** bg) / (bg * math.log(2.0) - 1.0)
+        li_f = (2.0 ** bf) / (bf * math.log(2.0) - 1.0)
+        # C_4 automorphism folds non-free FB orbits by ~1/4 on each side (deg-2 g, deg-4 f over K_2).
+        fb_orb = (li_g + li_f) / 4.0
+        rng = random.Random(298)
+        log_sum = 0.0
+        for _ in range(n_samples):
+            a0, a1 = rng.randint(-45, 45), rng.randint(-22, 22)
+            b0, b1 = rng.randint(-45, 45), rng.randint(-22, 22)
+            if a0 == 0 and a1 == 0 and b0 == 0 and b1 == 0:
+                continue
+            ng, nf = eval_norms_ok2((a0, a1), (b0, b1), d1=(777, 315), d2=(1, 0))
+            if ng == 0 or nf == 0:
+                continue
+            u_g = max(1.0, abs(ng).bit_length() / float(bg))
+            u_f = max(1.0, abs(nf).bit_length() / float(bf))
+            log_sum += math.log10(max(1e-30, dickman_rho(u_g) * dickman_rho(u_f)))
+        avg_log10 = log_sum / float(n_samples)
+        p_sm = 10.0 ** avg_log10
+        # Target raw rels ~ 2.0 * fb_orb (rough 2-core + dup factor)
+        raw_pts = (2.0 * fb_orb) / max(1e-30, p_sm)
+        gpu_h = raw_pts / (sieve_pts_s * 3600.0)
+        print(
+            f"    ({bg}, {bf})     | {fb_orb/1e9:9.2f}B | 10^{avg_log10:6.2f} ({p_sm:.2e}) | "
+            f"{gpu_h/1e3:12,.1f}k h | ${gpu_h*0.463/1e3:,.0f}k – ${gpu_h*0.55/1e3:,.0f}k"
+        )
+
+
 def main():
     ap = argparse.ArgumentParser(description="MNT4-298 STNFS algebraic core & 4D norm sampler")
-    ap.add_argument("cmd", nargs="?", default="selftest", choices=("selftest", "bench", "init-split-bench"))
+    ap.add_argument("cmd", nargs="?", default="selftest", choices=("selftest", "bench", "init-split-bench", "plan"))
     args = ap.parse_args()
     if args.cmd == "bench":
         bench()
     elif args.cmd == "init-split-bench":
         init_split_bench()
+    elif args.cmd == "plan":
+        print_plan()
     else:
         selftest()
 

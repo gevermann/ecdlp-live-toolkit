@@ -8,6 +8,7 @@ Stages:
   4. la      : invoke bwc_phi6_slab_192 solve --phi6 <m.phi6> --sm <m.sm> --out <x.txt> --bm hgcd
 """
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -114,9 +115,39 @@ def selftest():
     print("[PASS] pipeline_mnt6_159 selftest OK!")
 
 
+def plan_sq_shards(q_lo, q_hi, shard_span, num_workers, work_dir):
+    """Partition [q_lo, q_hi) into disjoint special-Q shards with atomic .done sentinels."""
+    if q_lo <= 0 or q_hi <= q_lo or shard_span <= 0 or num_workers <= 0:
+        raise ValueError("invalid shard range parameters")
+    shards = []
+    sid = 0
+    cur = q_lo
+    while cur < q_hi:
+        hi = min(q_hi, cur + shard_span)
+        worker = sid % num_workers
+        shards.append({
+            "shard_id": sid,
+            "worker": worker,
+            "q_lo": cur,
+            "q_hi": hi,
+            "cands": os.path.join(work_dir, f"mnt6_s{sid:04d}.m6c"),
+            "rels": os.path.join(work_dir, f"mnt6_s{sid:04d}.rels"),
+            "done": os.path.join(work_dir, f"mnt6_s{sid:04d}.done"),
+        })
+        sid += 1
+        cur = hi
+    return shards
+
+
 def main():
     ap = argparse.ArgumentParser(description="MNT6-159 SexTNFS production pipeline driver")
     ap.add_argument("--plan", action="store_true")
+    ap.add_argument("--plan-shards", action="store_true")
+    ap.add_argument("--q-lo", type=int, default=1_000_000)
+    ap.add_argument("--q-hi", type=int, default=1_400_000)
+    ap.add_argument("--shard-span", type=int, default=50_000)
+    ap.add_argument("--num-workers", type=int, default=4)
+    ap.add_argument("--json", action="store_true")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--poly", choices=("phi8", "mp2d14"), default="mp2d14")
@@ -135,6 +166,21 @@ def main():
             args.emit_tg <= 0 or args.emit_tg > 255):
         print("ERROR: invalid numeric CLI parameters", file=sys.stderr)
         sys.exit(2)
+    if args.plan_shards:
+        try:
+            shards = plan_sq_shards(args.q_lo, args.q_hi, args.shard_span, args.num_workers, args.work_dir)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(2)
+        if args.json:
+            print(json.dumps(shards, indent=2))
+            return
+        print(f"=== MNT6-159 Special-Q Shard Plan ({len(shards)} shards, {args.num_workers} workers) ===")
+        for s in shards[:8]:
+            print(f"  s{s['shard_id']:04d} (w{s['worker']}): [{s['q_lo']:,}, {s['q_hi']:,}) -> {s['done']}")
+        if len(shards) > 8:
+            print(f"  ... ({len(shards) - 8} more)")
+        return
     if args.plan:
         print_plan()
         return

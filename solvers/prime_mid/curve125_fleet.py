@@ -9,17 +9,51 @@ Zero external dependencies (pure Python 3.9+ stdlib).
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import math
 import os
 from pathlib import Path
 import queue
+import struct
 import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
+CURVE125_N_ORD = 0x1fffffffffffffe14e9f5d902b92329  # 123-bit prime subgroup order
 
 
 def plan_shards(num_shards, walks_per_shard, seed_base):
     return [(sid, seed_base + sid * walks_per_shard) for sid in range(num_shards)]
+
+
+def birthday_collision_prob(total_dps, dp_bits, n_ord=CURVE125_N_ORD):
+    """Exact negation-map Pollard rho birthday probability 1 - exp(-D^2 / (n_ord / 2^dp_bits))."""
+    if total_dps <= 1:
+        return 0.0
+    # With 2-fold negation, effective space size is n_ord / 2, and DP rate is 2^(-dp_bits),
+    # so pair collision rate is 1 / ((n_ord / 2) / 2^dp_bits) = 2^(dp_bits + 1) / n_ord.
+    lam = (total_dps * (total_dps - 1) * 0.5) * ((2.0 ** (dp_bits + 1)) / float(n_ord))
+    if lam > 700.0:
+        return 1.0
+    return -math.expm1(-lam)
+
+
+def read_dp_header_count(dp_path):
+    """Read (dp_bits, count) from the 24-byte C125 .dpbin header without loading all records."""
+    with open(dp_path, "rb") as fp:
+        raw = fp.read(24)
+    if len(raw) < 24:
+        return None
+    magic, version, dp_bits, tab_sz, count = struct.unpack("<IIIIQ", raw)
+    if magic != 0x35323143 or version not in (2, 3):
+        return None
+    return dp_bits, count
+
+
+def build_solve_cmd(rep_bin, out_dir, qx=None, qy=None):
+    cmd = [str(rep_bin), "solve-many", "--in-dir", str(out_dir)]
+    if qx and qy:
+        cmd.extend(["--qx", qx, "--qy", qy])
+    return cmd
 
 
 def build_worker_cmd(ws_bin, out_file, dp_bits, steps, blocks, batches, seed_base, device, dp_cap,
@@ -44,7 +78,7 @@ def build_worker_cmd(ws_bin, out_file, dp_bits, steps, blocks, batches, seed_bas
 
 def main():
     ap = argparse.ArgumentParser(description="curve125 multi-GPU DP-drain fleet runner")
-    ap.add_argument("cmd", nargs="?", default="plan", choices=("plan", "run", "selftest"))
+    ap.add_argument("cmd", nargs="?", default="plan", choices=("plan", "run", "status", "solve", "selftest"))
     ap.add_argument("--out-dir", default="/tmp/curve125_dps")
     ap.add_argument("--devs", default="0")
     ap.add_argument("--num-shards", type=int, default=4)
@@ -85,7 +119,40 @@ def main():
                                args.dp_bits, args.steps, args.blocks, args.batches,
                                shards[0][1], devs[0], args.dp_cap, args.qx, args.qy, args.no_escape)
         assert cmd[1] == "run" and "--seed-base" in cmd
-        print(f"[PASS] curve125_fleet selftest: {args.num_shards} disjoint shards ({walks_per_shard:,} walks/shard)")
+        scmd = build_solve_cmd(rep_bin, Path(args.out_dir), args.qx, args.qy)
+        assert scmd[1] == "solve-many" and "--in-dir" in scmd
+        p_zero = birthday_collision_prob(0, 20)
+        p_half = birthday_collision_prob(int(math.sqrt(math.log(2.0) * CURVE125_N_ORD / (2 ** 20))), 20)
+        assert p_zero == 0.0 and 0.49 < p_half < 0.51, (p_zero, p_half)
+        print(f"[PASS] curve125_fleet selftest: {args.num_shards} disjoint shards ({walks_per_shard:,} walks/shard), "
+              f"birthday p_half={p_half:.4f}, solve-many cmd OK")
+        return
+
+    if args.cmd == "status":
+        out_dir = Path(args.out_dir)
+        dp_files = sorted(out_dir.glob("*.dpbin")) if out_dir.exists() else []
+        done_files = sorted(out_dir.glob("*.done")) if out_dir.exists() else []
+        tot_dps = 0
+        dp_bits_seen = None
+        for f in dp_files:
+            info = read_dp_header_count(f)
+            if info is not None:
+                dp_bits_seen = info[0]
+                tot_dps += info[1]
+        db = dp_bits_seen if dp_bits_seen is not None else args.dp_bits
+        p_col = birthday_collision_prob(tot_dps, db)
+        e_dps = math.sqrt(math.pi * float(CURVE125_N_ORD) / 4.0) / (2.0 ** db)
+        print(f"=== curve125_fleet status: {out_dir} ===")
+        print(f"  Shards: {len(dp_files)} .dpbin, {len(done_files)} .done")
+        print(f"  DPs:    {tot_dps:,} / ~{e_dps:,.0f} expected (dp_bits={db})")
+        print(f"  P(collision): {p_col * 100.0:.6f}%")
+        return
+
+    if args.cmd == "solve":
+        scmd = build_solve_cmd(rep_bin, Path(args.out_dir), args.qx, args.qy)
+        print(f"[solve] {' '.join(scmd)}")
+        if not args.dry_run:
+            subprocess.run(scmd, check=True)
         return
 
     if args.cmd == "plan":
