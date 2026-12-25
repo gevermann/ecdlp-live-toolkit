@@ -383,6 +383,23 @@ def sylvester_resultant(f_asc: Sequence[int], g_asc: Sequence[int]) -> int:
     return sign * M[n - 1][n - 1]
 
 
+def _build_even42_lll_basis(
+    w: int,
+    dh: int,
+    s2_pows: Sequence[int],
+) -> List[List[int]]:
+    """Build and LLL-reduce the (dh + 1)-dim Even(4,2) lattice for h(m) == V * (w + m) mod P."""
+    dim = dh + 1
+    lat = [[SS384_P] + [0] * (dim - 1)]
+    for j in range(1, dim):
+        row = [0] * dim
+        pw = s2_pows[j >> 1]
+        row[0] = ((-pw) % SS384_P) if (j & 1) == 0 else ((w * pw) % SS384_P)
+        row[j] = 1
+        lat.append(row)
+    return int_lll_nd(lat)
+
+
 def find_side1_lll_split(
     z: Tuple[int, int],
     g: Tuple[int, int],
@@ -414,14 +431,7 @@ def find_side1_lll_split(
         if v0 == 0:
             continue
         w = (u0 * pow(v0, -1, SS384_P)) % SS384_P
-        lat = [[SS384_P] + [0] * (dim - 1)]
-        for j in range(1, dim):
-            row = [0] * dim
-            pw = s2_pows[j >> 1]
-            row[0] = ((-pw) % SS384_P) if (j & 1) == 0 else ((w * pw) % SS384_P)
-            row[j] = 1
-            lat.append(row)
-        B = int_lll_nd(lat)
+        B = _build_even42_lll_basis(w, dh, s2_pows)
         for hv in B:
             val_o = sum(hv[2 * j + 1] * s2_pows[j] for j in range(half_d)) % SS384_P
             if val_o == 0:
@@ -677,17 +687,7 @@ def find_random_vector_descent(
         if v0 == 0:
             continue
         w = (u0 * pow(v0, -1, SS384_P)) % SS384_P
-        lat = [[SS384_P] + [0] * (dim - 1)]
-        for j in range(1, dim):
-            row = [0] * dim
-            pw = s2_pows[j >> 1]
-            if j & 1:
-                row[0] = (pw * w) % SS384_P
-            else:
-                row[0] = (-pw) % SS384_P
-            row[j] = 1
-            lat.append(row)
-        red = int_lll_nd(lat)
+        red = _build_even42_lll_basis(w, dh, s2_pows)
         cands = list(red)
         for _ in range(rand_vecs):
             comb = [0] * dim
@@ -702,6 +702,9 @@ def find_random_vector_descent(
             val_o = sum(h_vec[2 * j + 1] * s2_pows[j] for j in range(half_d)) % SS384_P
             if val_o == 0:
                 continue  # multiple of c(x) or Y(x), unrelated to target z
+            val_e = sum(h_vec[2 * j] * s2_pows[j] for j in range(half_d)) % SS384_P
+            if (val_e - w * val_o) % SS384_P != 0:
+                raise RuntimeError("random vector failed h(m) == V*(w+m) mod P congruence")
             if dh == 3 and h_vec[3] != 0:
                 res = fast_res_even4_deg3(SS384_C0, SS384_C2, SS384_C4, h_vec[0], h_vec[1], h_vec[2], h_vec[3])
             else:

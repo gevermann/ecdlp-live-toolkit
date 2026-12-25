@@ -631,14 +631,101 @@ def init_split_bench(trials=12, seed=298):
     print(f"  Median g-norm: naive {med_n}b -> sublattice-reduced {med_s}b ({med_n - med_s}b reduction, 100% verified mod p)")
 
 
+def _dickman_table(u_max=20.0, m=100):
+    """Precompute Dickman rho(u) lookup table up to u_max using composite trapezoid rule."""
+    h = 1.0 / m
+    vals = [1.0] * (m + 1)
+    for k in range(m + 1, int(u_max * m) + 1):
+        uk = k * h
+        if uk <= 2.0:
+            vals.append(1.0 - math.log(uk))
+            continue
+        s = 0.5 * vals[k - m] + sum(vals[k - m + 1:k])
+        vals.append((h * s) / (uk - 0.5 * h))
+
+    def _rho(u):
+        if u <= 1.0:
+            return 1.0
+        pos = u * m
+        idx = int(pos)
+        if idx + 1 >= len(vals):
+            return vals[-1]
+        frac = pos - idx
+        return vals[idx] * (1.0 - frac) + vals[idx + 1] * frac
+
+    return _rho
+
+
+def print_plan():
+    """Self-consistent MNT4-298 STNFS special-Q factor-base & sieve-only lower-bound model.
+
+    Models g-side special-Q lattice reduction (4D LLL shifts coeffs by q^(1/4):
+    N_g / q stays ~base_ng net 0 bits, while degree-8 N_f grows by +2*log2(q) bits),
+    honest C_2 (Z -> -Z) FB orbit folding, coprime nonzero sampling, and arithmetic-mean
+    Dickman p_smooth. Explicitly uncalibrated (no 4D GPU sieve built yet; excludes cofac & LA).
+    """
+    rho = _dickman_table(u_max=20.0, m=100)
+    rng = random.Random(298)
+    ngs, nfs = [], []
+    for _ in range(2000):
+        a0, a1 = rng.randint(-45, 45), rng.randint(-22, 22)
+        b0, b1 = rng.randint(-45, 45), rng.randint(-22, 22)
+        if (a0 == 0 and a1 == 0) or (b0 == 0 and b1 == 0):
+            continue
+        if math.gcd(a0, a1, b0, b1) != 1:
+            continue
+        ng, nf = eval_norms_ok2((a0, a1), (b0, b1), d1=(777, 315), d2=(1, 0))
+        if ng == 0 or nf == 0:
+            continue
+        ngs.append(abs(ng).bit_length())
+        nfs.append(abs(nf).bit_length())
+    valid = len(ngs)
+    print(f"=== MNT4-298 STNFS Special-Q Model (O_{{K_2}}, C_2 Z->-Z, valid={valid}/2000) ===")
+    print("  NOTE: self-consistent g-side special-Q sieve-only model (excludes cofac, 2-core & LA).")
+    print("  LPB=(b_g,b_f) | C_2 FB | Best (H0,H1) | q_max | E[p_sm]  |  1x5090 sieve-h  | Est. cost @ $0.463–$0.55/hr")
+    sieve_pts_s = 10.0e9
+    for bg, bf in ((34, 33), (36, 35), (38, 37)):
+        li_g = (2.0 ** bg) / (bg * math.log(2.0) - 1.0)
+        li_f = (2.0 ** bf) / (bf * math.log(2.0) - 1.0)
+        fb_orb = (li_g + li_f) / 2.0  # honest C_2 (Z -> -Z), NOT C_4
+        best = None
+        for h0 in (64, 128, 256, 512, 1024):
+            h1 = h0 // 2
+            vol = (2 * h0 + 1) ** 2 * (2 * h1 + 1) ** 2
+            dh = math.log2(h0 / 45.0)
+            for lq in range(24, 48):
+                ps = sum(
+                    rho(max(1.0, (ngb + 4.0 * dh) / float(bg))) *
+                    rho(max(1.0, (nfb + 8.0 * dh + 2.0 * lq) / float(bf)))
+                    for ngb, nfb in zip(ngs, nfs)
+                ) / float(valid)
+                n_sq = ((2.0 ** lq) / (lq * math.log(2.0) - 1.0)) / 2.0
+                rels = n_sq * vol * ps
+                if rels >= 2.0 * fb_orb:
+                    gpu_h = (n_sq * vol) / (sieve_pts_s * 3600.0)
+                    if best is None or gpu_h < best[0]:
+                        best = (gpu_h, h0, h1, lq, ps)
+                    break
+        if best is not None:
+            gpu_h, h0, h1, lq, ps = best
+            print(
+                f"    ({bg},{bf})     | {fb_orb/1e9:5.2f}B | ({h0:3d},{h1:3d})    | 2^{lq:<2d}  | "
+                f"{ps:.2e} | {gpu_h/1e6:11,.2f}M h | ${gpu_h*0.463/1e6:,.1f}M – ${gpu_h*0.55/1e6:,.1f}M"
+            )
+        else:
+            print(f"    ({bg},{bf})     | {fb_orb/1e9:5.2f}B | needs q > 2^47 in this 4D grid")
+
+
 def main():
     ap = argparse.ArgumentParser(description="MNT4-298 STNFS algebraic core & 4D norm sampler")
-    ap.add_argument("cmd", nargs="?", default="selftest", choices=("selftest", "bench", "init-split-bench"))
+    ap.add_argument("cmd", nargs="?", default="selftest", choices=("selftest", "bench", "init-split-bench", "plan"))
     args = ap.parse_args()
     if args.cmd == "bench":
         bench()
     elif args.cmd == "init-split-bench":
         init_split_bench()
+    elif args.cmd == "plan":
+        print_plan()
     else:
         selftest()
 

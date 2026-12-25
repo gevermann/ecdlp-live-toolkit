@@ -302,16 +302,48 @@ def print_plan():
         print(
             f"    {row['dp_bits']:4d} |   2^-{row['dp_bits']:<2d}    | {row['tile_gcs_tb']:12.3f} TB | "
             f"{row['e_tiles']:6.1f} | {row['peak_gcs_tb']:10.3f} TB | 2^{row['elems_log2']:5.2f}    | "
-            f"2^{row['ops_log2']:5.2f} (-{rho_bits - row['ops_log2']:4.2f}b)        | {row['fp_exp']:.2f}"
+            f"2^{row['ops_log2']:5.2f} ({row['ops_log2'] - rho_bits:+.2f}b)        | {row['fp_exp']:.2f}"
+        )
+
+
+def print_mem_sweep():
+    """Compare DP=16..26 GCS tile footprint & bandwidth against real memory/storage tiers."""
+    rows = dp_folded_cost_model(dp_bits_list=(16, 18, 20, 22, 24, 26))
+    hbits = rows[0]["hash_bits"]
+    rho_bits = 0.5 * math.log2(math.pi * R / 12)
+    # Tier capacities (decimal TB) and sustained read/write bandwidths (decimal GB/s)
+    tiers = [
+        ("HBM3e (8x B200)", 1.5, 64_000.0),
+        ("NVMe RAID (1x node)", 30.0, 100.0),
+        ("400GbE cluster (1-link)", 2_000.0, 50.0),
+    ]
+    print(f"=== BLS12-256 DP-Folded Memory-Tier & Bandwidth Sweep (GCS-{hbits}b) ===")
+    print(f"  G_1 GLV-6 rho baseline: 2^{rho_bits:.2f} EC ops (constant RAM)")
+    print("  DP |  Tile GCS | Peak GCS | FFT/CRT vs G1 |  E[FP] | Best fitting tier (tile scan time)")
+    for row in rows:
+        t_gb = row["tile_gcs_tb"] * 1000.0
+        p_tb = row["peak_gcs_tb"]
+        tier_desc = "exceeds 2 PB cluster"
+        for name, cap_tb, bw_gbs in tiers:
+            if p_tb <= cap_tb:
+                scan_s = t_gb / bw_gbs
+                tier_desc = f"{name} ({scan_s:.1f}s/tile)"
+                break
+        tile_str = f"{t_gb:6.1f} GB" if row["tile_gcs_tb"] < 0.1 else f"{row['tile_gcs_tb']:6.2f} TB"
+        print(
+            f"  {row['dp_bits']:2d} | {tile_str} | {p_tb:6.1f}TB | "
+            f"2^{row['ops_log2']:5.2f} ({row['ops_log2']-rho_bits:+.2f}b) | {row['fp_exp']:6.2f} | {tier_desc}"
         )
 
 
 def main():
     ap = argparse.ArgumentParser(description="BLS12-256 cyclic-correlation & GLV-6 parameter verifier/planner")
-    ap.add_argument("cmd", nargs="?", default="selftest", choices=("selftest", "plan"))
+    ap.add_argument("cmd", nargs="?", default="selftest", choices=("selftest", "plan", "mem-sweep"))
     args = ap.parse_args()
     if args.cmd == "plan":
         print_plan()
+    elif args.cmd == "mem-sweep":
+        print_mem_sweep()
     else:
         selftest()
 

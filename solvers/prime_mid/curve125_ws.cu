@@ -741,7 +741,7 @@ void k_curve125_ws(
             fe125 acc = one;
             for (uint32_t i = 0u; i < B_BANK; ++i) {
                 const uint32_t idx = b_off + i * n_walk_threads + wtid;
-                fe125 x = u4_to_fe(wx_buf[idx]);
+                fe125 x = u4_to_fe(c125_load_u4(&wx_buf[idx]));
                 uint32_t j = branch_buf[idx];
                 fe125 dx = fsub125(u4_to_fe(sh_rx[j]), x);
                 if (fe_is_zero(dx)) dx = one;
