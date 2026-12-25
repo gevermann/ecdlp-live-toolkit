@@ -354,11 +354,13 @@ extern "C" int mnt4_cuda_sieve_4d(
 ) {
     init_cuda_s4d();
     if (!g_cuda_ok || !B_flat || !pg || H0 <= 0 || H1 <= 0 || H2 < 0 || H3 < 0 ||
-        max_out < 0 || n_pf < 0 || 2 * H0 > 1024 || n_pg <= 0 || n_pg > 4096 ||
+        max_out < 0 || n_pf < 0 || H0 > 512 || n_pg <= 0 || n_pg > 4096 ||
         (thresh_f > 0 && n_pf > 0 && !pf) || (max_out > 0 && !out_coords)) {
         return -1;
     }
-    if (max_out == 0 || H3 == 0) return 0;
+    if (max_out == 0 || H3 == 0 || H2 == 0) return 0;
+    const u64 n_planes_u64 = (u64)H2 + (u64)(H3 - 1) * 2ULL * (u64)H2;
+    if (n_planes_u64 > 2147483647ULL) return -1;
     for (int i = 0; i < n_pg; i++) {
         if (pg[i].ell == 0u || pg[i].ell > 65535u) return -1;
     }
@@ -423,8 +425,7 @@ extern "C" int mnt4_cuda_sieve_4d(
     P.thresh_g = (u32)std::max(0, thresh_g);
     P.thresh_f = (u32)std::max(0, thresh_f);
     P.max_out = RAW_CAP;
-    P.n_planes = (u32)((u64)H2 + (u64)(H3 - 1) * 2ULL * (u64)H2);
-    if (P.n_planes == 0u) return 0;
+    P.n_planes = (u32)n_planes_u64;
 
     sieve4d_kernel<<<P.n_planes, 256, 0, slot->stream>>>(slot->d_pg, slot->d_pf, P, slot->d_out, slot->d_cnt);
     if (cudaGetLastError() != cudaSuccess) {

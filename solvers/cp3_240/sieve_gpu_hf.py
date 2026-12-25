@@ -1212,24 +1212,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             cancel_event=(None if force else hard_stop),
                         )
                     committed = True
-                    # Update local status before unlinking shards; warn rather than requeue if local replace fails.
-                    try:
-                        os.replace(status_tmp, status_local)
-                    except OSError as exc:
-                        status_tmp.unlink(missing_ok=True)
-                        log(f"WARN: failed to replace local status file {status_local}: {exc}")
-                    if not args.no_upload and not args.keep_local:
-                        for path, _ in batch:
-                            path.unlink(missing_ok=True)
                     with metrics.lock:
                         metrics.shards_uploaded += len(batch)
                     with pending_lock:
                         last_upload_ts[0] = time.time()
                         next_upload_allowed_ts[0] = 0.0
+                    # Update local status before unlinking shards; warn rather than requeue if local cleanup fails.
+                    try:
+                        os.replace(status_tmp, status_local)
+                    except OSError as exc:
+                        try:
+                            status_tmp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        log(f"WARN: failed to replace local status file {status_local}: {exc}")
+                    if not args.no_upload and not args.keep_local:
+                        for path, _ in batch:
+                            try:
+                                path.unlink(missing_ok=True)
+                            except OSError as exc:
+                                log(f"WARN: failed to unlink uploaded shard {path}: {exc}")
                     return True
                 except Exception as exc:
                     if status_tmp is not None:
-                        status_tmp.unlink(missing_ok=True)
+                        try:
+                            status_tmp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                     if not committed:
                         # Re-prepend failed batch so shards are preserved for the next upload attempt
                         with pending_lock:
