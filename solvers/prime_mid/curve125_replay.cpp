@@ -715,8 +715,9 @@ static int cmd_bench_walk(size_t nwalks, uint32_t dp_bits, uint32_t max_steps) {
 
 // Antisymmetric-parity cyclic-group oracle (mirrors curve125 negation walk combinatorics:
 // canonical representative <= (MOD-1)/2, negation flips parity, r=tab_sz random steps c_j,
-// SplitMix64 branch hash) to verify 0 induced 2-cycles, 1/(2r) neg&&nj==j reject rate,
-// (r-1)/(4*r^3) residual 4-cycle rate, and SNAP_MASK optimality.
+// SplitMix64 branch hash) to verify single-bump 1/(2r) neg&&nj==j rejection (leaving only
+// rare double-bump ~1/(8*r^3) 2-cycles), 4-cycle rate ((r-1)/(3*r^3) for interval-sign Z/pZ
+// vs (r-1)/(4*r^3) for independent-parity EC), and SNAP_MASK optimality.
 static int cmd_stat_bls(size_t n_trials, uint32_t tab_sz, uint32_t max_steps) {
     if (n_trials == 0) {
         std::fprintf(stderr, "ERROR: stat-bls n_trials must be > 0\n");
@@ -772,23 +773,30 @@ static int cmd_stat_bls(size_t n_trials, uint32_t tab_sz, uint32_t max_steps) {
     }
     const double r = double(tab_sz);
     const double theo_jnj = 1.0 / (2.0 * r);
-    const double theo_p4  = (r - 1.0) / (4.0 * r * r * r);
+    const double theo_db2 = 1.0 / (8.0 * r * r * r);
+    const double exp_db2  = theo_db2 * double(tot_steps);
+    const double theo_p4_zp = (r - 1.0) / (3.0 * r * r * r); // Z/pZ interval-sign canon (2 * 1/6 = 1/3)
+    const double theo_p4_ec = (r - 1.0) / (4.0 * r * r * r); // EC independent y-parity (2 * 1/8 = 1/4)
     const double obs_jnj  = double(tot_jnj) / double(tot_steps + tot_jnj);
     const double obs_p4_M = 1e6 * double(tot_cyc4) / double(tot_steps);
-    const double theo_p4_M = 1e6 * theo_p4;
+    const double theo_p4_zp_M = 1e6 * theo_p4_zp;
+    const double theo_p4_ec_M = 1e6 * theo_p4_ec;
     std::printf("[stat-bls] trials=%zu r=%u max_steps=%u total_steps=%llu\n",
                 n_trials, tab_sz, max_steps, static_cast<unsigned long long>(tot_steps));
-    std::printf("  induced 2-cycles : %llu (expected 0)\n", static_cast<unsigned long long>(tot_cyc2));
+    std::printf("  induced 2-cycles : %llu (double-bump ~1/(8r^3) exp=%.2f; single-bump 1/(2r) rejected)\n",
+                static_cast<unsigned long long>(tot_cyc2), exp_db2);
     std::printf("  neg&&nj==j rate  : %.6f (theo 1/(2r) = %.6f)\n", obs_jnj, theo_jnj);
-    std::printf("  4-cycle rate     : %.3f /M (theo (r-1)/(4r^3) = %.3f /M, other 3..16-cyc=%llu)\n",
-                obs_p4_M, theo_p4_M, static_cast<unsigned long long>(tot_cyc_other));
-    std::printf("  SNAP_MASK opt M* = sqrt(2c / p_res) using p_res = %.4e:\n", theo_p4);
+    std::printf("  4-cycle rate     : %.3f /M (Z/pZ theo (r-1)/(3r^3) = %.3f /M; EC (r-1)/(4r^3) = %.3f /M; other 3..16-cyc=%llu)\n",
+                obs_p4_M, theo_p4_zp_M, theo_p4_ec_M, static_cast<unsigned long long>(tot_cyc_other));
+    std::printf("  SNAP_MASK opt M* = sqrt(2c / p_res) using EC p_res = %.4e:\n", theo_p4_ec);
     for (double c : {0.5, 1.0, 2.0, 4.0}) {
-        double m_star = std::sqrt(2.0 * c / theo_p4);
-        double ov_1024 = (c / 1024.0 + theo_p4 * 512.0) * 100.0;
+        double m_star = std::sqrt(2.0 * c / theo_p4_ec);
+        double ov_1024 = (c / 1024.0 + theo_p4_ec * 512.0) * 100.0;
         std::printf("    check_cost c=%.1f -> M*=%.0f | overhead@M=1024: %.4f%%\n", c, m_star, ov_1024);
     }
-    return (tot_cyc2 == 0) ? 0 : 1;
+    // Fail loudly on single-bump regressions (~1/(2r)) while allowing rare double-bump ~1/(8r^3) 2-cycles.
+    const double max_db2 = std::max(10.0, 5.0 * exp_db2);
+    return (double(tot_cyc2) <= max_db2) ? 0 : 1;
 }
 
 } // namespace
@@ -833,7 +841,7 @@ int main(int argc, char** argv) {
             return is_solve ? cmd_solve(path, esc_path, has_qx, qx, qy)
                             : cmd_verify(path, esc_path, spot, has_qx, qx, qy);
         }
-        std::fprintf(stderr, "Usage: %s [selftest | bench-walk [N] [DPB] [STEPS] | verify <file.dpbin> [--esc <file.esc>] [--spot N] [--qx HEX --qy HEX] | solve <file.dpbin> [--esc <file.esc>] [--qx HEX --qy HEX]]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s [selftest | stat-bls [N] [R] [STEPS] | bench-walk [N] [DPB] [STEPS] | verify <file.dpbin> [--esc <file.esc>] [--spot N] [--qx HEX --qy HEX] | solve <file.dpbin> [--esc <file.esc>] [--qx HEX --qy HEX]]\n", argv[0]);
         return 2;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "ERROR: %s\n", e.what());

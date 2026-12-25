@@ -119,8 +119,8 @@ jobs:
 
       - name: '[13/15] solvers/prime_mid/curve125_ws.cu (SM=${{ matrix.sm }}, default + C125_V8/GUARD=0)'
         run: |
-          nvcc -O3 -std=c++20 -arch=sm_${{ matrix.sm }} solvers/prime_mid/curve125_ws.cu -o "$RUNNER_TEMP/curve125_ws" -lpthread
-          nvcc -O3 -std=c++20 -arch=sm_${{ matrix.sm }} -DC125_V8=1 -DC125_GUARD=0 solvers/prime_mid/curve125_ws.cu -o "$RUNNER_TEMP/curve125_ws_v8" -lpthread
+          nvcc -O3 -std=c++17 -arch=sm_${{ matrix.sm }} solvers/prime_mid/curve125_ws.cu -o "$RUNNER_TEMP/curve125_ws" -lpthread
+          nvcc -O3 -std=c++17 -arch=sm_${{ matrix.sm }} -DC125_V8=1 -DC125_GUARD=0 solvers/prime_mid/curve125_ws.cu -o "$RUNNER_TEMP/curve125_ws_v8" -lpthread
 
       - name: '[14/15] solvers/mnt4_126 (USE_CUDA=1 SM=${{ matrix.sm }})'
         run: |

@@ -612,7 +612,7 @@ def init_split_bench(trials=12, seed=298):
             [w_wk[0], w_wk[1], 0, 1],
         ]
         red = _lll_int(lat)
-        vec = next((v for v in red if (v[2] != 0 or v[3] != 0)), red[0])
+        vec = next((v for v in red if (v[2] % P != 0 or v[3] % P != 0)), red[0])
         a_el = (vec[0], vec[1])
         b_el = (vec[2], vec[3])
         # Verify exact projective equivalence mod p: (a0 + a1*wk) == (b0 + b1*wk) * w (mod p)
