@@ -1182,23 +1182,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     batch = list(pending_uploads)
                     pending_uploads.clear()
 
-                snap = metrics.snapshot(worker_id, wq.remaining_q(), hw.name, extra_uploaded=len(batch))
-                status_tmp = status_local.with_name(f"{status_local.name}.tmp.{os.getpid()}")
-                status_tmp.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
-
-                files_to_push: List[Tuple[Path, str]] = [
-                    (path, st.repo_path) for path, st in batch
-                ]
-                files_to_push.append((status_tmp, f"{hf_subdir}/status/{worker_id}.json"))
-
-                q_lo = min(st.q0 for _, st in batch)
-                q_hi = max(st.q1 for _, st in batch)
-                batch_rels = sum(st.rels for _, st in batch)
-                msg = (
-                    f"cp3_240 I={args.log_i} sq{args.sqside}: +{len(batch)} shards "
-                    f"({batch_rels:,} canon rels, q=[{q_lo:,},{q_hi:,})) [{worker_id}]"
-                )
+                status_tmp: Optional[Path] = None
+                committed = False
                 try:
+                    snap = metrics.snapshot(worker_id, wq.remaining_q(), hw.name, extra_uploaded=len(batch))
+                    status_tmp = status_local.with_name(f"{status_local.name}.tmp.{os.getpid()}")
+                    status_tmp.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
+
+                    files_to_push: List[Tuple[Path, str]] = [
+                        (path, st.repo_path) for path, st in batch
+                    ]
+                    files_to_push.append((status_tmp, f"{hf_subdir}/status/{worker_id}.json"))
+
+                    q_lo = min(st.q0 for _, st in batch)
+                    q_hi = max(st.q1 for _, st in batch)
+                    batch_rels = sum(st.rels for _, st in batch)
+                    msg = (
+                        f"cp3_240 I={args.log_i} sq{args.sqside}: +{len(batch)} shards "
+                        f"({batch_rels:,} canon rels, q=[{q_lo:,},{q_hi:,})) [{worker_id}]"
+                    )
                     if not args.no_upload:
                         log(f"Committing batch to HF: {msg}")
                         # On forced shutdown under SIGTERM, cap retries so we finish inside Colab's grace window
@@ -1209,25 +1211,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             max_retries=retries,
                             cancel_event=(None if force else hard_stop),
                         )
-                        if not args.keep_local:
-                            for path, _ in batch:
-                                path.unlink(missing_ok=True)
-                    os.replace(status_tmp, status_local)
+                    committed = True
                     with metrics.lock:
                         metrics.shards_uploaded += len(batch)
                     with pending_lock:
                         last_upload_ts[0] = time.time()
                         next_upload_allowed_ts[0] = 0.0
+                    # Update local status before unlinking shards; warn rather than requeue if local cleanup fails.
+                    try:
+                        os.replace(status_tmp, status_local)
+                    except OSError as exc:
+                        try:
+                            status_tmp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        log(f"WARN: failed to replace local status file {status_local}: {exc}")
+                    if not args.no_upload and not args.keep_local:
+                        for path, _ in batch:
+                            try:
+                                path.unlink(missing_ok=True)
+                            except OSError as exc:
+                                log(f"WARN: failed to unlink uploaded shard {path}: {exc}")
                     return True
                 except Exception as exc:
-                    status_tmp.unlink(missing_ok=True)
-                    # Re-prepend failed batch so shards are preserved for the next upload attempt
-                    with pending_lock:
-                        pending_uploads[:0] = batch
-                        next_upload_allowed_ts[0] = time.time() + 120.0
+                    if status_tmp is not None:
+                        try:
+                            status_tmp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    if not committed:
+                        # Re-prepend failed batch so shards are preserved for the next upload attempt
+                        with pending_lock:
+                            pending_uploads[:0] = batch
+                            next_upload_allowed_ts[0] = time.time() + 120.0
+                        log(f"ERROR during batched HF upload (shards preserved on disk; cooldown 120s): {exc}")
+                    else:
+                        log(f"WARN post-commit cleanup error in flush_uploads (commit already succeeded): {exc}")
                     with metrics.lock:
                         metrics.errors += 1
-                    log(f"ERROR during batched HF upload (shards preserved on disk; cooldown 120s): {exc}")
                     return False
             finally:
                 commit_lock.release()
@@ -1239,7 +1260,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 upload_wakeup.clear()
                 if all_done.is_set():
                     break
-                flush_uploads(force=False)
+                try:
+                    flush_uploads(force=False)
+                except Exception as exc:
+                    log(f"ERROR in uploader_loop (continuing): {exc}")
 
         def heartbeat_loop() -> None:
             if args.heartbeat_sec <= 0:
