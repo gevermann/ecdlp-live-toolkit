@@ -157,4 +157,76 @@ inline void read_dp_file(const std::string& path, DpFileHeader& h_out,
     }
 }
 
+static constexpr uint32_t C125_ESC_MAGIC = 0x35323145u; // "E125"
+
+#pragma pack(push, 1)
+struct EscFileHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t count;
+};
+
+struct EscRec {
+    uint64_t seed;       // walk seed that hit a cycle
+    uint32_t batch_step; // raw per-bank step count AFTER which extra doubling P -> 2P occurred
+    uint32_t pad;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(EscFileHeader) == 16, "EscFileHeader must be 16 bytes");
+static_assert(sizeof(EscRec) == 16, "EscRec must be 16 bytes");
+
+inline void write_esc_file(const std::string& path, const std::vector<EscRec>& recs) {
+    EscFileHeader h{C125_ESC_MAGIC, C125_VERSION, uint64_t(recs.size())};
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) throw std::runtime_error("cannot write ESC file: " + path);
+    if (std::fwrite(&h, sizeof(h), 1, fp) != 1 ||
+        (!recs.empty() && std::fwrite(recs.data(), sizeof(EscRec), recs.size(), fp) != recs.size())) {
+        std::fclose(fp);
+        throw std::runtime_error("failed writing ESC file: " + path);
+    }
+    if (std::fclose(fp) != 0) throw std::runtime_error("failed closing ESC file: " + path);
+}
+
+inline void read_esc_file(const std::string& path, std::vector<EscRec>& recs_out) {
+    FILE* fp = std::fopen(path.c_str(), "rb");
+    if (!fp) throw std::runtime_error("cannot read ESC file: " + path);
+    EscFileHeader h{};
+    if (std::fread(&h, sizeof(h), 1, fp) != 1 || h.magic != C125_ESC_MAGIC || h.version != C125_VERSION) {
+        std::fclose(fp);
+        throw std::runtime_error("bad ESC header: " + path);
+    }
+    if (::fseeko(fp, 0, SEEK_END) != 0) {
+        std::fclose(fp);
+        throw std::runtime_error("fseeko failed on ESC file: " + path);
+    }
+    off_t end_pos = ::ftello(fp);
+    if (end_pos < static_cast<off_t>(sizeof(EscFileHeader))) {
+        std::fclose(fp);
+        throw std::runtime_error("truncated ESC file: " + path);
+    }
+    const uint64_t payload = static_cast<uint64_t>(end_pos) - sizeof(EscFileHeader);
+    if (payload % sizeof(EscRec) != 0ULL || h.count != payload / sizeof(EscRec) ||
+        h.count > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(EscRec))) {
+        std::fclose(fp);
+        throw std::runtime_error("ESC file size/count mismatch: " + path);
+    }
+    if (::fseeko(fp, static_cast<off_t>(sizeof(EscFileHeader)), SEEK_SET) != 0) {
+        std::fclose(fp);
+        throw std::runtime_error("fseeko failed on ESC payload: " + path);
+    }
+    recs_out.resize(static_cast<size_t>(h.count));
+    if (!recs_out.empty() &&
+        std::fread(recs_out.data(), sizeof(EscRec), recs_out.size(), fp) != recs_out.size()) {
+        std::fclose(fp);
+        throw std::runtime_error("truncated ESC records: " + path);
+    }
+    if (std::fclose(fp) != 0) throw std::runtime_error("failed closing ESC file: " + path);
+    for (size_t i = 0; i < recs_out.size(); ++i) {
+        if (recs_out[i].pad != 0u || recs_out[i].batch_step == 0u) {
+            throw std::runtime_error("invalid ESC record at index " + std::to_string(i));
+        }
+    }
+}
+
 } // namespace c125_dp

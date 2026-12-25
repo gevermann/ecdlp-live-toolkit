@@ -556,7 +556,7 @@ inline std::vector<UIntN<N>> bm_hgcd_gfr_n(const MontCtxN<N>& f, const std::vect
     const int half = static_cast<int>(n2 / 2);
     Mat2x2<N> T = Mat2x2<N>::identity(f);
     while (r1.deg() >= half) {
-        if (r1.deg() > half + 16 && r0.deg() > 128) {
+        if (r1.deg() > half + 16 && r0.deg() >= 2 * half && r0.deg() > 128) {
             Mat2x2<N> M = poly_hgcd(f, r0, r1);
             mat_apply(f, M, r0, r1);
             T = mat_mul(f, M, T);

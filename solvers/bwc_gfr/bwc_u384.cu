@@ -8,6 +8,7 @@
 //
 // Build: make -C solvers/bwc_gfr bwc_u384 SM=120
 #include "gfr_field_n.hpp"
+#include "bm_hgcd.hpp"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -426,7 +427,7 @@ static void launch_spmv_batch4(const MontCtx384& f, const DeviceSignedBucket& dm
 //   3. Accumulates w = sum_{j=d}^L C[L-j] * M^{j-d} * v in VRAM via k_axpy_384.
 static bool wiedemann_solve_device_384(
     const MontCtx384& f, const DeviceSignedBucket& dm,
-    std::vector<U384>& out_x, uint64_t seed = 0x384ULL, int max_trials = 8)
+    std::vector<U384>& out_x, uint64_t seed = 0x384ULL, int max_trials = 8, bool use_hgcd = true)
 {
     const uint32_t dim = dm.nrows;
     if (dim == 0u || static_cast<uint64_t>(dm.ncols) + static_cast<uint64_t>(dm.nsm) != static_cast<uint64_t>(dim)) {
@@ -471,7 +472,8 @@ static bool wiedemann_solve_device_384(
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaMemcpy(h_seq.data(), d_seq.ptr, seq_len * sizeof(U384), cudaMemcpyDeviceToHost));
 
-        const std::vector<U384> C = berlekamp_massey_gfr_n(f, h_seq);
+        const std::vector<U384> C = use_hgcd ? bm_hgcd_gfr_n(f, h_seq) : berlekamp_massey_gfr_n(f, h_seq);
+        if (C.empty()) continue;
         const size_t L = C.size() - 1u;
         if (L == 0u) continue;
         size_t d = 0u;
@@ -827,7 +829,7 @@ static SignedBucketCsr load_signed_sparse_text(const std::string& path) {
 }
 
 static int cmd_solve(const std::string& mat_path, const std::string& sm_path,
-                     const std::string& out_path, uint64_t seed) {
+                     const std::string& out_path, uint64_t seed, bool use_hgcd) {
     const U384 ss_n = U384::from_hex(SS384_N_HEX);
     const MontCtx384 f = MontCtx384::make(ss_n);
     const SignedBucketCsr m = load_signed_sparse_text(mat_path);
@@ -856,7 +858,7 @@ static int cmd_solve(const std::string& mat_path, const std::string& sm_path,
     const uint32_t dim = m.nrows;
     std::vector<U384> sol(dim);
     auto t0 = std::chrono::steady_clock::now();
-    bool ok = wiedemann_solve_device_384(f, dm, sol, seed);
+    bool ok = wiedemann_solve_device_384(f, dm, sol, seed, 8, use_hgcd);
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!ok || sol.size() != dim) {
         fprintf(stderr, "ERROR: Wiedemann failed to find a nontrivial nullspace vector\n");
@@ -876,8 +878,8 @@ static int cmd_solve(const std::string& mat_path, const std::string& sm_path,
             return 1;
         }
     }
-    printf("[PASS] bwc_u384 solve: dim=%u (%u+%uSM) nnz=%zu in %.3fs (M*x == 0 mod N verified!)\n",
-           dim, m.ncols, sm.nsm, m.nnz(), sec);
+    printf("[PASS] bwc_u384 solve (%s): dim=%u (%u+%uSM) nnz=%zu in %.3fs (M*x == 0 mod N verified!)\n",
+           use_hgcd ? "hgcd-ntt" : "scalar", dim, m.ncols, sm.nsm, m.nnz(), sec);
     if (!out_path.empty()) {
         std::ofstream out(out_path);
         if (!out) {
@@ -901,7 +903,7 @@ int main(int argc, char** argv) {
     try {
         if (argc < 2 || std::string(argv[1]) == "selftest") {
             if (argc > 2) {
-                fprintf(stderr, "Usage: %s [selftest | bench [n] [deg] [iters] | solve --mat <m> --sm <s> [--out <o>] [--seed <k>]]\n", argv[0]);
+                fprintf(stderr, "Usage: %s [selftest | bench [n] [deg] [iters] | solve --mat <m> --sm <s> [--out <o>] [--seed <k>] [--bm hgcd|scalar]]\n", argv[0]);
                 return 2;
             }
             return cmd_selftest();
@@ -913,7 +915,7 @@ int main(int argc, char** argv) {
             return cmd_bench(n, deg, iters);
         }
         if (std::string(argv[1]) == "solve") {
-            std::string mat_path, sm_path, out_path;
+            std::string mat_path, sm_path, out_path, bm_mode = "hgcd";
             uint64_t seed = 0x384ULL;
             for (int i = 2; i < argc; ++i) {
                 std::string a = argv[i];
@@ -925,18 +927,23 @@ int main(int argc, char** argv) {
                 else if (a == "--sm") sm_path = need("--sm");
                 else if (a == "--out") out_path = need("--out");
                 else if (a == "--seed") seed = parse_u64_seed_strict(need("--seed"));
+                else if (a == "--bm") bm_mode = need("--bm");
                 else {
                     fprintf(stderr, "Unknown solve arg: %s\n", a.c_str());
                     return 2;
                 }
             }
-            if (mat_path.empty() || sm_path.empty()) {
-                fprintf(stderr, "Usage: %s solve --mat <m> --sm <s> [--out <o>] [--seed <k>]\n", argv[0]);
+            if (bm_mode != "hgcd" && bm_mode != "scalar") {
+                fprintf(stderr, "ERROR: --bm must be 'hgcd' or 'scalar'\n");
                 return 2;
             }
-            return cmd_solve(mat_path, sm_path, out_path, seed);
+            if (mat_path.empty() || sm_path.empty()) {
+                fprintf(stderr, "Usage: %s solve --mat <m> --sm <s> [--out <o>] [--seed <k>] [--bm hgcd|scalar]\n", argv[0]);
+                return 2;
+            }
+            return cmd_solve(mat_path, sm_path, out_path, seed, bm_mode == "hgcd");
         }
-        fprintf(stderr, "Usage: %s [selftest | bench [n] [deg] [iters] | solve --mat <m> --sm <s> [--out <o>] [--seed <k>]]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [selftest | bench [n] [deg] [iters] | solve --mat <m> --sm <s> [--out <o>] [--seed <k>] [--bm hgcd|scalar]]\n", argv[0]);
         return 2;
     } catch (const std::exception& e) {
         fprintf(stderr, "ERROR: %s\n", e.what());

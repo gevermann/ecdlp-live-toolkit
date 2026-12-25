@@ -853,6 +853,52 @@ __global__ void k_lg(
     for (i32 u5 = lo5; u5 <= hi5; ++u5) emit_u5<MODE>(eb, u5, cap, x5_lo, x5_hi, db, dc, ov, sk);
 }
 
+// Real per-prime log2(p) candidate-emitting kernel for MODE==1 u32 buckets: pk = (lg << 24) | (full & 0xfffff).
+// Processes one 2^20 bucket in 16 sequential 64 KB dynamic-SMEM sub-planes so peak SMEM stays 64 KB
+// while accumulating exact per-prime log-norm weights (no flat constant emit_lg approximation!).
+__global__ void k_apply_u32_64k_smem_emit(
+    const u32* __restrict__ db, const u32* __restrict__ dc, u32 cap, u32 nb,
+    u32 x5_lo, u32 tg, u64* __restrict__ d_out_idx, u32* __restrict__ d_out_cnt, u32 out_cap
+) {
+    extern __shared__ u32 smem[];
+    const u32 b = blockIdx.x;
+    if (b >= nb) return;
+    const u32 cnt = min(dc[b], cap);
+    const u32* src = db + static_cast<size_t>(b) * cap;
+    for (u32 sub = 0u; sub < 16u; ++sub) {
+        const u32 lo = sub << 16;
+        const u32 hi = lo + 65536u;
+        for (u32 i = threadIdx.x; i < 16384u; i += blockDim.x) smem[i] = 0u;
+        __syncthreads();
+        for (u32 i = threadIdx.x; i < cnt; i += blockDim.x) {
+            const u32 pk = src[i];
+            const u32 pos20 = pk & 0xfffffu;
+            if (pos20 >= lo && pos20 < hi) {
+                const u32 pos16 = pos20 - lo;
+                const u32 lg = pk >> 24;
+                atomic_add_u8_sat(&smem[pos16 >> 2], (pos16 & 3u) << 3, lg);
+            }
+        }
+        __syncthreads();
+        for (u32 i = threadIdx.x; i < 16384u; i += blockDim.x) {
+            const u32 w = smem[i];
+            if (!w) continue;
+            #pragma unroll
+            for (u32 k = 0; k < 4u; ++k) {
+                if (((w >> (k * 8u)) & 0xffu) >= tg) {
+                    u32 slot = atomicAdd(d_out_cnt, 1u);
+                    if (slot < out_cap) {
+                        d_out_idx[slot] = (static_cast<u64>(x5_lo) << 30) +
+                                          (static_cast<u64>(b) << 20) +
+                                          static_cast<u64>(lo + i * 4u + k);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // 64 KB dynamic SMEM bucket apply + zero + threshold scan for u16 pos-only buckets.
 __global__ void k_apply_u16_64k_smem(
     const u16* __restrict__ db, const u32* __restrict__ dc, u32 cap, u32 nb,
@@ -1317,6 +1363,7 @@ static int run_selftest(const char* k_str) {
     CUDA_CHECK(cudaMemset(d_sc, 0, sizeof(u32)));
     CUDA_CHECK(cudaFuncSetAttribute(k_apply_u16_64k_smem, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
     CUDA_CHECK(cudaFuncSetAttribute(k_apply_u16_64k_smem_emit, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    CUDA_CHECK(cudaFuncSetAttribute(k_apply_u32_64k_smem_emit, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
     k_apply_u16_64k_smem<<<1, 256, 65536>>>(d_u16, d_cnt, 16u, 1u, 20u, 250u, d_sc);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -1601,6 +1648,7 @@ int main(int argc, char** argv) {
 
     CUDA_CHECK(cudaFuncSetAttribute(k_apply_u16_64k_smem, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
     CUDA_CHECK(cudaFuncSetAttribute(k_apply_u16_64k_smem_emit, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    CUDA_CHECK(cudaFuncSetAttribute(k_apply_u32_64k_smem_emit, cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
     cudaEvent_t e0, e1;
     CUDA_CHECK(cudaEventCreate(&e0));
     CUDA_CHECK(cudaEventCreate(&e1));
@@ -1681,49 +1729,49 @@ int main(int argc, char** argv) {
     }
 
     if (!dump_cands_path.empty()) {
-        // Skip allocating unused u32 benchmark buffers (12.88 GiB) and benchmark passes under --dump-cands.
-        // Live MODE==2 (u16) smoke/candidate-proof emitter on single x5 slice [x5_slice_lo, x5_slice_lo + 1):
-        // note that k_apply_u16_64k_smem_emit uses flat emit_lg hit-count thresholding (no small/gauss tiers).
+        // Skip allocating unused u32 benchmark buffers and benchmark passes under --dump-cands.
+        // Uses MODE==1 (u32 packed pk=(lg<<24)|(full&0xfffff)) + k_apply_u32_64k_smem_emit so EVERY
+        // ideal contributes its REAL rounded log2(p) weight (no flat constant emit_lg approximation!).
         double sum_inv_p = 0.0;
         for (const auto& r : big) sum_inv_p += 1.0 / static_cast<double>(r.ell);
         for (const auto& r : med) sum_inv_p += 1.0 / static_cast<double>(r.ell);
         for (const auto& r : lg) sum_inv_p += 1.0 / static_cast<double>(r.ell);
-        const u32 nb_u16 = 16384u; // 2^30 / 2^16 buckets per x5 plane
-        const u32 est_hits = static_cast<u32>(std::ceil(65536.0 * sum_inv_p * 1.45));
-        const u32 cap_u16 = std::max<u32>(32768u, ((est_hits + 4095u) / 4096u) * 4096u);
-        u16* dbkt16 = nullptr;
-        u32 *dbc16 = nullptr, *d_out_cnt = nullptr;
+        const u32 nb_e = 1024u; // 2^30 / 2^20 buckets per x5 plane
+        const u32 est_hits = static_cast<u32>(std::ceil(1048576.0 * sum_inv_p * 1.45));
+        const u32 cap_e = std::max<u32>(65536u, ((est_hits + 16383u) / 16384u) * 16384u);
+        u32* dbkt_e = nullptr;
+        u32 *dbc_e = nullptr, *d_out_cnt = nullptr;
         u64* d_out_idx = nullptr;
-        CUDA_CHECK(cudaMalloc(&dbkt16, static_cast<size_t>(nb_u16) * cap_u16 * sizeof(u16)));
-        CUDA_CHECK(cudaMalloc(&dbc16, static_cast<size_t>(nb_u16) * sizeof(u32)));
+        CUDA_CHECK(cudaMalloc(&dbkt_e, static_cast<size_t>(nb_e) * cap_e * sizeof(u32)));
+        CUDA_CHECK(cudaMalloc(&dbc_e, static_cast<size_t>(nb_e) * sizeof(u32)));
         CUDA_CHECK(cudaMalloc(&d_out_idx, static_cast<size_t>(max_cands) * sizeof(u64)));
         CUDA_CHECK(cudaMalloc(&d_out_cnt, sizeof(u32)));
-        CUDA_CHECK(cudaMemset(dbc16, 0, static_cast<size_t>(nb_u16) * sizeof(u32)));
+        CUDA_CHECK(cudaMemset(dbc_e, 0, static_cast<size_t>(nb_e) * sizeof(u32)));
         CUDA_CHECK(cudaMemset(dov, 0, sizeof(u32)));
         CUDA_CHECK(cudaMemset(d_out_cnt, 0, sizeof(u32)));
         const u32 xlo = x5_slice_lo, xhi = x5_slice_lo + 1u;
-        if (nb_i) { k_big_cta<2><<<nb_i, big_tpb>>>(dbb, nb_i, cap_u16, xlo, xhi, dbkt16, dbc16, dov, dsk); CUDA_CHECK(cudaGetLastError()); }
-        if (nm) { k_med_flat<2><<<(nm + 7u) / 8u, 256u>>>(dbm, nm, cap_u16, xlo, xhi, dbkt16, dbc16, dov, dsk); CUDA_CHECK(cudaGetLastError()); }
-        if (nl) { k_lg<2><<<(nl + 255u) / 256u, 256u>>>(dbl, nl, cap_u16, xlo, xhi, dbkt16, dbc16, dov, dsk); CUDA_CHECK(cudaGetLastError()); }
-        k_apply_u16_64k_smem_emit<<<nb_u16, 256u, 65536u>>>(
-            dbkt16, dbc16, cap_u16, nb_u16, xlo, emit_lg, emit_tg, d_out_idx, d_out_cnt, max_cands);
+        if (nb_i) { k_big_cta<1><<<nb_i, big_tpb>>>(dbb, nb_i, cap_e, xlo, xhi, dbkt_e, dbc_e, dov, dsk); CUDA_CHECK(cudaGetLastError()); }
+        if (nm) { k_med_flat<1><<<(nm + 7u) / 8u, 256u>>>(dbm, nm, cap_e, xlo, xhi, dbkt_e, dbc_e, dov, dsk); CUDA_CHECK(cudaGetLastError()); }
+        if (nl) { k_lg<1><<<(nl + 255u) / 256u, 256u>>>(dbl, nl, cap_e, xlo, xhi, dbkt_e, dbc_e, dov, dsk); CUDA_CHECK(cudaGetLastError()); }
+        k_apply_u32_64k_smem_emit<<<nb_e, 256u, 65536u>>>(
+            dbkt_e, dbc_e, cap_e, nb_e, xlo, emit_tg, d_out_idx, d_out_cnt, max_cands);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaDeviceSynchronize());
-        u32 ov16 = 0u, n_emit_tot = 0u;
-        CUDA_CHECK(cudaMemcpy(&ov16, dov, sizeof(u32), cudaMemcpyDeviceToHost));
+        u32 ov_e = 0u, n_emit_tot = 0u;
+        CUDA_CHECK(cudaMemcpy(&ov_e, dov, sizeof(u32), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(&n_emit_tot, d_out_cnt, sizeof(u32), cudaMemcpyDeviceToHost));
         const u32 n_copy = std::min(n_emit_tot, max_cands);
         std::vector<u64> h_idx(n_copy);
         if (n_copy) CUDA_CHECK(cudaMemcpy(h_idx.data(), d_out_idx, static_cast<size_t>(n_copy) * sizeof(u64), cudaMemcpyDeviceToHost));
-        cudaFree(dbkt16); cudaFree(dbc16); cudaFree(d_out_idx); cudaFree(d_out_cnt);
+        cudaFree(dbkt_e); cudaFree(dbc_e); cudaFree(d_out_idx); cudaFree(d_out_cnt);
         cudaEventDestroy(e0); cudaEventDestroy(e1);
         cudaFree(dbb); cudaFree(dbm); cudaFree(dbl);
         cudaFree(dV); cudaFree(df); cudaFree(dov); cudaFree(dsk); cudaFree(dsc);
         if (dbkt) cudaFree(dbkt);
         if (dbc) cudaFree(dbc);
-        if (ov16) {
-            std::fprintf(stderr, "ERROR: u16 emit overflowed (ov=%u, cap_u16=%u, sum_inv_p=%.4f); refusing to write truncated %s\n",
-                         ov16, cap_u16, sum_inv_p, dump_cands_path.c_str());
+        if (ov_e) {
+            std::fprintf(stderr, "ERROR: u32 real-lg emit overflowed (ov=%u, cap_e=%u, sum_inv_p=%.4f); refusing to write truncated %s\n",
+                         ov_e, cap_e, sum_inv_p, dump_cands_path.c_str());
             return 1;
         }
         try {
@@ -1742,8 +1790,11 @@ int main(int argc, char** argv) {
                 out_recs.push_back(cr);
             }
             mnt6_ipc::write_cand_file(dump_cands_path, hdr, out_recs);
-            std::printf("  [IPC] u16 emit (cap=%u sum_inv_p=%.3f lg=%u tg=%u ov=0 raw_hits=%u) -> %zu primitive MNT6C159 cands in %s\n",
-                        cap_u16, sum_inv_p, emit_lg, emit_tg, n_emit_tot, out_recs.size(), dump_cands_path.c_str());
+            if (n_emit_tot > max_cands) {
+                std::fprintf(stderr, "  [WARN] truncated emission: raw_hits=%u > max_cands=%u\n", n_emit_tot, max_cands);
+            }
+            std::printf("  [IPC] u32 real-lg emit (cap=%u sum_inv_p=%.3f tg=%u ov=0 raw_hits=%u) -> %zu primitive MNT6C159 cands in %s\n",
+                        cap_e, sum_inv_p, emit_tg, n_emit_tot, out_recs.size(), dump_cands_path.c_str());
         } catch (const std::exception& ex) {
             std::fprintf(stderr, "ERROR: IPC write failed: %s\n", ex.what());
             return 1;
