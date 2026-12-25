@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <random>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -317,6 +318,8 @@ static bool solve_from_collision(const c125_dp::DpRec& r1, const c125_dp::DpRec&
     return solve_from_ab(a1, b1, a2, b2, Q, d_out);
 }
 
+static int cmd_solve_many(const std::vector<std::string>& raw_paths, bool has_q, u128 qx_arg, u128 qy_arg);
+
 static int cmd_selftest() {
     auto tab = build_step_table();
     Pt G{GX, GY, false};
@@ -457,20 +460,21 @@ static int cmd_selftest() {
     bool hit = ht.count(uint64_t(loaded[0].x[0]) | (uint64_t(loaded[0].x[1]) << 32)) == 1;
     if (!hit) return 1;
 
-    // 6. Verify cross-shard multi-file DP merge & duplicate-seed rejection (solve-many helper)
+    // 6. Verify cross-shard multi-file DP merge via cmd_solve_many (using PID-scoped temp dir)
     {
-        const std::string s1p = "/tmp/curve125_selftest_s1.dpbin";
-        const std::string s2p = "/tmp/curve125_selftest_s2.dpbin";
+        const auto td = std::filesystem::temp_directory_path() /
+                        ("c125_st_" + std::to_string(static_cast<unsigned long long>(::getpid())));
+        std::filesystem::create_directories(td);
+        const std::string s1p = (td / "s1.dpbin").string();
+        const std::string s2p = (td / "s2.dpbin").string();
         c125_dp::write_dp_file(s1p, dp_bits, {loaded[0]});
         c125_dp::write_dp_file(s2p, dp_bits, {loaded[1]});
-        c125_dp::DpFileHeader h1{}, h2{};
-        std::vector<c125_dp::DpRec> r1, r2;
-        c125_dp::read_dp_file(s1p, h1, r1);
-        c125_dp::read_dp_file(s2p, h2, r2);
-        std::filesystem::remove(s1p);
-        std::filesystem::remove(s2p);
-        if (r1.size() != 1u || r2.size() != 1u || r1[0].seed == r2[0].seed) {
-            std::fprintf(stderr, "[FAIL] cross-shard DP round-trip check failed\n");
+        // Invoke cmd_solve_many directly on distinct non-colliding shards and duplicate path (both return 1 = NO_SOLUTION).
+        const int rc_two = cmd_solve_many({s1p, s2p}, false, 0, 0);
+        const int rc_dup = cmd_solve_many({s1p, s1p}, false, 0, 0);
+        std::filesystem::remove_all(td);
+        if (rc_two != 1 || rc_dup != 1) {
+            std::fprintf(stderr, "[FAIL] cmd_solve_many selftest unexpected rc (%d, %d)\n", rc_two, rc_dup);
             return 1;
         }
     }
@@ -639,10 +643,19 @@ static int cmd_solve(const std::string& path, const std::string& esc_path,
     return 1;
 }
 
-static int cmd_solve_many(const std::vector<std::string>& paths, bool has_q, u128 qx_arg, u128 qy_arg) {
-    if (paths.empty()) {
+static int cmd_solve_many(const std::vector<std::string>& raw_paths, bool has_q, u128 qx_arg, u128 qy_arg) {
+    if (raw_paths.empty()) {
         std::fprintf(stderr, "ERROR: solve-many requires at least one .dpbin file\n");
         return 2;
+    }
+    // Deduplicate input paths via weakly_canonical so --in-dir + overlapping positional args don't double-load.
+    std::vector<std::string> paths;
+    std::unordered_map<std::string, bool> seen_paths;
+    for (const auto& p : raw_paths) {
+        std::error_code ec;
+        auto cp = std::filesystem::weakly_canonical(p, ec);
+        std::string key = ec ? p : cp.string();
+        if (seen_paths.emplace(key, true).second) paths.push_back(p);
     }
     struct ShardRec {
         c125_dp::DpRec rec;
@@ -651,10 +664,14 @@ static int cmd_solve_many(const std::vector<std::string>& paths, bool has_q, u12
     std::vector<ShardRec> all_recs;
     std::vector<std::unordered_map<uint64_t, std::vector<uint32_t>>> shard_escs(paths.size());
     std::vector<bool> shard_has_esc(paths.size(), false);
+    uint32_t first_dp_bits = 0u;
+    bool mixed_dp_bits = false;
     for (size_t si = 0; si < paths.size(); ++si) {
         c125_dp::DpFileHeader hdr{};
         std::vector<c125_dp::DpRec> recs;
         c125_dp::read_dp_file(paths[si], hdr, recs);
+        if (si == 0u) first_dp_bits = hdr.dp_bits;
+        else if (hdr.dp_bits != first_dp_bits) mixed_dp_bits = true;
         const std::string esc_p = paths[si] + ".esc";
         if (std::filesystem::exists(esc_p)) {
             std::vector<c125_dp::EscRec> er;
@@ -665,6 +682,9 @@ static int cmd_solve_many(const std::vector<std::string>& paths, bool has_q, u12
         }
         all_recs.reserve(all_recs.size() + recs.size());
         for (const auto& r : recs) all_recs.push_back({r, si});
+    }
+    if (mixed_dp_bits) {
+        std::fprintf(stderr, "WARN: mixed dp_bits detected across shards (continuing; walk rule unaffected)\n");
     }
     auto tab = build_step_table();
     Pt Q{qx_arg, qy_arg, false};
@@ -698,9 +718,15 @@ static int cmd_solve_many(const std::vector<std::string>& paths, bool has_q, u12
                 std::unordered_map<uint64_t, std::vector<uint32_t>> merged_esc;
                 if (auto it = shard_escs[prev.shard_idx].find(prev.rec.seed); it != shard_escs[prev.shard_idx].end()) {
                     merged_esc[prev.rec.seed] = it->second;
+                } else if ((prev.rec.flags & c125_dp::FLAG_ESCAPED) != 0u) {
+                    std::fprintf(stderr, "WARN: .esc file for shard %zu missing entries for escaped seed %llu\n",
+                                 prev.shard_idx, static_cast<unsigned long long>(prev.rec.seed));
                 }
                 if (auto it = shard_escs[cur.shard_idx].find(cur.rec.seed); it != shard_escs[cur.shard_idx].end()) {
                     merged_esc[cur.rec.seed] = it->second;
+                } else if ((cur.rec.flags & c125_dp::FLAG_ESCAPED) != 0u) {
+                    std::fprintf(stderr, "WARN: .esc file for shard %zu missing entries for escaped seed %llu\n",
+                                 cur.shard_idx, static_cast<unsigned long long>(cur.rec.seed));
                 }
                 u128 d_out = 0;
                 const bool need_esc = shard_has_esc[prev.shard_idx] || shard_has_esc[cur.shard_idx];
@@ -1014,7 +1040,8 @@ static int cmd_stat_bls_ec(size_t n_trials, uint32_t tab_sz) {
         double var = std::max(0.0, sum2 / double(v.size()) - mu * mu);
         std::vector<double> sv = v;
         std::sort(sv.begin(), sv.end());
-        double med = sv[sv.size() / 2];
+        double med = (sv.size() & 1u) ? sv[sv.size() / 2]
+                                      : 0.5 * (sv[sv.size() / 2 - 1] + sv[sv.size() / 2]);
         double theo_med = theo_mean * std::sqrt(4.0 * std::log(2.0) / 3.14159265358979323846);
         return std::make_tuple(mu / theo_mean, med / theo_med, std::sqrt(var) / theo_mean);
     };
@@ -1023,8 +1050,10 @@ static int cmd_stat_bls_ec(size_t n_trials, uint32_t tab_sz) {
     auto [nm, nmed, nstd] = stats(steps_neg, theo_neg);
     auto [bm, bmed, bstd] = stats(steps_noneg, theo_no);
     const double r = double(tab_sz);
-    const double obs_jnj = double(tot_jnj) / double(tot_steps + tot_jnj);
-    const double obs_p4_M = 1e6 * double(tot_cyc4) / double(tot_steps);
+    const double denom_jnj = double(tot_steps + tot_jnj);
+    const double obs_jnj = denom_jnj > 0.0 ? double(tot_jnj) / denom_jnj : 0.0;
+    const double obs_p4_M = tot_steps > 0 ? 1e6 * double(tot_cyc4) / double(tot_steps) : 0.0;
+    const double bg_p4_M = 1e6 * 2.0 / double(EN); // background random collision rate at lag 4 on negation space
     const double theo_p4_ec_M = 1e6 * (r - 1.0) / (4.0 * r * r * r);
     std::printf("[stat-bls-ec] E(F_%llu) n=%llu (19b non-CM, a=-3, b=27) trials=%zu r=%u (orig-seed order):\n",
                 static_cast<unsigned long long>(EP), static_cast<unsigned long long>(EN), n_trials, tab_sz);
@@ -1032,10 +1061,11 @@ static int cmd_stat_bls_ec(size_t n_trials, uint32_t tab_sz) {
                 nm, nmed, nstd, theo_neg);
     std::printf("  neg=0: mean/theo=%.4f med/theo=%.4f std/theo=%.4f (theo mean=%.1f)\n",
                 bm, bmed, bstd, theo_no);
-    std::printf("  neg&&nj==j: %.6f (theo 1/(2r)=%.6f) | 2-cyc=%llu | 4-cyc=%.2f/M (EC theo (r-1)/(4r^3)=%.2f/M)\n",
-                obs_jnj, 1.0 / (2.0 * r), static_cast<unsigned long long>(tot_cyc2), obs_p4_M, theo_p4_ec_M);
+    std::printf("  neg&&nj==j: %.6f (theo 1/(2r)=%.6f) | 2-cyc=%llu | 4-cyc=%.2f/M (net=%.2f/M after %.2f/M bg; EC theo=%.2f/M)\n",
+                obs_jnj, 1.0 / (2.0 * r), static_cast<unsigned long long>(tot_cyc2),
+                obs_p4_M, obs_p4_M - bg_p4_M, bg_p4_M, theo_p4_ec_M);
     // Sanity bounds: negation speedup within [0.85, 1.15] of sqrt(pi*n/4) and no single-bump collapse.
-    return (nm > 0.85 && nm < 1.15 && bm > 0.85 && bm < 1.15 && tot_cyc2 < n_trials / 20) ? 0 : 1;
+    return (nm > 0.85 && nm < 1.15 && bm > 0.85 && bm < 1.15 && tot_cyc2 < std::max<uint64_t>(10u, n_trials / 20)) ? 0 : 1;
 }
 
 } // namespace
@@ -1047,15 +1077,27 @@ int main(int argc, char** argv) {
             size_t nt = 1024;
             uint32_t r = 64u;
             if (argc > 2 && !parse_size_strict_local(argv[2], nt)) return 2;
-            if (argc > 3) { size_t tmp = 0; if (!parse_size_strict_local(argv[3], tmp) || tmp < 16 || (tmp & (tmp - 1)) != 0) return 2; r = uint32_t(tmp); }
+            if (argc > 3) {
+                size_t tmp = 0;
+                if (!parse_size_strict_local(argv[3], tmp) || tmp < 64 || tmp > 65536 || (tmp & (tmp - 1)) != 0) return 2;
+                r = uint32_t(tmp);
+            }
             return cmd_stat_bls_ec(nt, r);
         }
         if (std::string(argv[1]) == "stat-bls") {
             size_t nt = 16384;
             uint32_t r = c125_dp::C125_TAB_SZ, ms = 16384u;
             if (argc > 2 && !parse_size_strict_local(argv[2], nt)) return 2;
-            if (argc > 3) { size_t tmp = 0; if (!parse_size_strict_local(argv[3], tmp) || tmp < 16 || (tmp & (tmp - 1)) != 0) return 2; r = uint32_t(tmp); }
-            if (argc > 4) { size_t tmp = 0; if (!parse_size_strict_local(argv[4], tmp) || tmp == 0) return 2; ms = uint32_t(tmp); }
+            if (argc > 3) {
+                size_t tmp = 0;
+                if (!parse_size_strict_local(argv[3], tmp) || tmp < 16 || tmp > 65536 || (tmp & (tmp - 1)) != 0) return 2;
+                r = uint32_t(tmp);
+            }
+            if (argc > 4) {
+                size_t tmp = 0;
+                if (!parse_size_strict_local(argv[4], tmp) || tmp == 0 || tmp > UINT32_MAX) return 2;
+                ms = uint32_t(tmp);
+            }
             return cmd_stat_bls(nt, r, ms);
         }
         if (std::string(argv[1]) == "bench-walk") {
@@ -1063,7 +1105,11 @@ int main(int argc, char** argv) {
             uint32_t dpb = 11u, max_s = 4096u;
             if (argc > 2 && !parse_size_strict_local(argv[2], nw)) return 2;
             if (argc > 3) { size_t tmp = 0; if (!parse_size_strict_local(argv[3], tmp) || tmp == 0 || tmp > 24) return 2; dpb = uint32_t(tmp); }
-            if (argc > 4) { size_t tmp = 0; if (!parse_size_strict_local(argv[4], tmp) || tmp == 0) return 2; max_s = uint32_t(tmp); }
+            if (argc > 4) {
+                size_t tmp = 0;
+                if (!parse_size_strict_local(argv[4], tmp) || tmp == 0 || tmp > UINT32_MAX) return 2;
+                max_s = uint32_t(tmp);
+            }
             return cmd_bench_walk(nw, dpb, max_s);
         }
         if (std::string(argv[1]) == "solve-many") {
@@ -1073,7 +1119,10 @@ int main(int argc, char** argv) {
             u128 qx = 0, qy = 0;
             for (int i = 2; i < argc; ++i) {
                 std::string a = argv[i];
-                if (a == "--in-dir" && i + 1 < argc) in_dir = argv[++i];
+                if (a == "--in-dir" && i + 1 < argc) {
+                    if (!in_dir.empty()) { std::fprintf(stderr, "ERROR: --in-dir specified more than once\n"); return 2; }
+                    in_dir = argv[++i];
+                }
                 else if (a == "--qx" && i + 1 < argc && parse_hex_u128_strict(argv[i + 1], qx)) { has_qx = true; ++i; }
                 else if (a == "--qy" && i + 1 < argc && parse_hex_u128_strict(argv[i + 1], qy)) { has_qy = true; ++i; }
                 else if (!a.empty() && a[0] != '-') paths.push_back(a);

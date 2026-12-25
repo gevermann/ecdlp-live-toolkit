@@ -18,33 +18,47 @@ import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
-CURVE125_N_ORD = 0x1fffffffffffffe14e9f5d902b92329  # 123-bit prime subgroup order
+CURVE125_N_ORD = 0x07fffffffffffffff86372349fbba0eb  # 123-bit prime subgroup order (matches curve125_replay.cpp N_ORD)
+C125_MAGIC = 0x35323143
+C125_VERSION = 3
+C125_TAB_SZ = 256
+C125_HDR_BYTES = 24
+C125_REC_BYTES = 56
 
 
 def plan_shards(num_shards, walks_per_shard, seed_base):
     return [(sid, seed_base + sid * walks_per_shard) for sid in range(num_shards)]
 
 
-def birthday_collision_prob(total_dps, dp_bits, n_ord=CURVE125_N_ORD):
-    """Exact negation-map Pollard rho birthday probability 1 - exp(-D^2 / (n_ord / 2^dp_bits))."""
+def rho_collision_prob(total_dps, dp_bits, n_ord=CURVE125_N_ORD):
+    """Exact DP-based negation-map Pollard rho collision probability.
+
+    Each DP represents ~2^dp_bits walk steps (S = D * 2^dp_bits) on the 2-fold negation-map
+    space M = n_ord / 2, giving exponent lam = S^2 / (2M) = D*(D-1)/2 * 2^(2*dp_bits + 1) / n_ord.
+    """
     if total_dps <= 1:
         return 0.0
-    # With 2-fold negation, effective space size is n_ord / 2, and DP rate is 2^(-dp_bits),
-    # so pair collision rate is 1 / ((n_ord / 2) / 2^dp_bits) = 2^(dp_bits + 1) / n_ord.
-    lam = (total_dps * (total_dps - 1) * 0.5) * ((2.0 ** (dp_bits + 1)) / float(n_ord))
+    lam = (total_dps * (total_dps - 1) * 0.5) * ((2.0 ** (2 * dp_bits + 1)) / float(n_ord))
     if lam > 700.0:
         return 1.0
     return -math.expm1(-lam)
 
 
 def read_dp_header_count(dp_path):
-    """Read (dp_bits, count) from the 24-byte C125 .dpbin header without loading all records."""
-    with open(dp_path, "rb") as fp:
-        raw = fp.read(24)
-    if len(raw) < 24:
+    """Validate the 24-byte C125 v3 .dpbin header and exact file size; return (dp_bits, count) or None."""
+    try:
+        st_size = dp_path.stat().st_size
+        if st_size < C125_HDR_BYTES:
+            return None
+        with open(dp_path, "rb") as fp:
+            raw = fp.read(C125_HDR_BYTES)
+    except OSError:
+        return None
+    if len(raw) < C125_HDR_BYTES:
         return None
     magic, version, dp_bits, tab_sz, count = struct.unpack("<IIIIQ", raw)
-    if magic != 0x35323143 or version not in (2, 3):
+    if (magic != C125_MAGIC or version != C125_VERSION or tab_sz != C125_TAB_SZ or
+            not (1 <= dp_bits <= 125) or st_size != C125_HDR_BYTES + C125_REC_BYTES * count):
         return None
     return dp_bits, count
 
@@ -121,38 +135,57 @@ def main():
         assert cmd[1] == "run" and "--seed-base" in cmd
         scmd = build_solve_cmd(rep_bin, Path(args.out_dir), args.qx, args.qy)
         assert scmd[1] == "solve-many" and "--in-dir" in scmd
-        p_zero = birthday_collision_prob(0, 20)
-        p_half = birthday_collision_prob(int(math.sqrt(math.log(2.0) * CURVE125_N_ORD / (2 ** 20))), 20)
+        p_zero = rho_collision_prob(0, 20)
+        e_dps_20 = math.sqrt(math.pi * float(CURVE125_N_ORD) / 4.0) / (2.0 ** 20)
+        p_exp_20 = rho_collision_prob(e_dps_20, 20)
+        p_half = rho_collision_prob(int(math.sqrt(math.log(2.0) * CURVE125_N_ORD) / (2.0 ** 20)), 20)
         assert p_zero == 0.0 and 0.49 < p_half < 0.51, (p_zero, p_half)
+        assert 0.54 < p_exp_20 < 0.55, p_exp_20  # 1 - exp(-pi/4) = 0.5441
         print(f"[PASS] curve125_fleet selftest: {args.num_shards} disjoint shards ({walks_per_shard:,} walks/shard), "
-              f"birthday p_half={p_half:.4f}, solve-many cmd OK")
+              f"rho_col_half={p_half:.4f}, rho_col_exp={p_exp_20:.4f}, solve-many cmd OK")
         return
 
     if args.cmd == "status":
         out_dir = Path(args.out_dir)
-        dp_files = sorted(out_dir.glob("*.dpbin")) if out_dir.exists() else []
-        done_files = sorted(out_dir.glob("*.done")) if out_dir.exists() else []
+        dp_files = sorted(p for p in out_dir.glob("*.dpbin") if p.is_file()) if out_dir.is_dir() else []
+        done_files = sorted(p for p in out_dir.glob("*.done") if p.is_file()) if out_dir.is_dir() else []
         tot_dps = 0
-        dp_bits_seen = None
+        bad_files = []
+        dp_bits_set = set()
         for f in dp_files:
             info = read_dp_header_count(f)
-            if info is not None:
-                dp_bits_seen = info[0]
-                tot_dps += info[1]
-        db = dp_bits_seen if dp_bits_seen is not None else args.dp_bits
-        p_col = birthday_collision_prob(tot_dps, db)
+            if info is None:
+                bad_files.append(f.name)
+                continue
+            dp_bits_set.add(info[0])
+            tot_dps += info[1]
+        if bad_files:
+            print(f"WARN: skipped {len(bad_files)} invalid/corrupt .dpbin shard(s): {', '.join(bad_files[:5])}",
+                  file=sys.stderr)
+        if len(dp_bits_set) > 1:
+            print(f"ERROR: inconsistent dp_bits across shards: {sorted(dp_bits_set)}", file=sys.stderr)
+            sys.exit(2)
+        db = next(iter(dp_bits_set)) if dp_bits_set else args.dp_bits
+        p_col = rho_collision_prob(tot_dps, db)
         e_dps = math.sqrt(math.pi * float(CURVE125_N_ORD) / 4.0) / (2.0 ** db)
         print(f"=== curve125_fleet status: {out_dir} ===")
-        print(f"  Shards: {len(dp_files)} .dpbin, {len(done_files)} .done")
+        print(f"  Shards: {len(dp_files) - len(bad_files)} valid / {len(dp_files)} .dpbin ({len(bad_files)} bad), {len(done_files)} .done")
         print(f"  DPs:    {tot_dps:,} / ~{e_dps:,.0f} expected (dp_bits={db})")
         print(f"  P(collision): {p_col * 100.0:.6f}%")
+        if bad_files:
+            sys.exit(1)
         return
 
     if args.cmd == "solve":
-        scmd = build_solve_cmd(rep_bin, Path(args.out_dir), args.qx, args.qy)
+        out_dir = Path(args.out_dir)
+        scmd = build_solve_cmd(rep_bin, out_dir, args.qx, args.qy)
         print(f"[solve] {' '.join(scmd)}")
         if not args.dry_run:
-            subprocess.run(scmd, check=True)
+            if not out_dir.is_dir():
+                print(f"ERROR: --out-dir does not exist or is not a directory: {out_dir}", file=sys.stderr)
+                sys.exit(2)
+            rc = subprocess.run(scmd).returncode
+            sys.exit(rc)
         return
 
     if args.cmd == "plan":

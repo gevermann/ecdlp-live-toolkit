@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import sys
 
 CALIBRATED = {
     "ss-512": {
@@ -44,10 +46,24 @@ CALIBRATED = {
 }
 
 
+def validate_params(dup_frac: float, merge_keep: float, avg_deg: float, q_decay: float) -> None:
+    if not all(math.isfinite(x) for x in (dup_frac, merge_keep, avg_deg, q_decay)):
+        raise ValueError("all numeric parameters must be finite")
+    if not (0.0 <= dup_frac < 1.0):
+        raise ValueError("dup_frac must satisfy 0 <= dup_frac < 1")
+    if merge_keep <= 0.0:
+        raise ValueError("merge_keep must be > 0")
+    if avg_deg <= 0.0:
+        raise ValueError("avg_deg must be > 0")
+    if q_decay <= 0.0:
+        raise ValueError("q_decay must be > 0")
+
+
 def estimate_curve(cid: str, dup_frac: float = 0.15, merge_keep: float = 0.012,
                    avg_deg: float = 100.0, q_decay: float = 1.0,
                    dph_lo: float = 0.463, dph_hi: float = 0.55) -> dict:
     """Estimate 1x RTX 5090 sieve + Block Wiedemann LA budget using ss-384's 3*N_m^2*deg/eff_Gnz_s rule."""
+    validate_params(dup_frac, merge_keep, avg_deg, q_decay)
     cfg = CALIBRATED[cid]
     sieve_h_lo = (cfg["rels_lo"] * cfg["sec_per_rel"] * q_decay) / 3600.0
     sieve_h_hi = (cfg["rels_hi"] * cfg["sec_per_rel"] * q_decay) / 3600.0
@@ -76,11 +92,11 @@ def estimate_curve(cid: str, dup_frac: float = 0.15, merge_keep: float = 0.012,
     }
 
 
-def sweep_sensitivity(cid: str, dup_frac: float = 0.15) -> list[dict]:
+def sweep_sensitivity(cid: str, dup_frac: float = 0.15, q_decay: float = 1.0) -> list[dict]:
     rows = []
     for mk in (0.008, 0.012, 0.018, 0.025, 0.035):
         for deg in (80.0, 100.0, 120.0):
-            rows.append(estimate_curve(cid, dup_frac=dup_frac, merge_keep=mk, avg_deg=deg))
+            rows.append(estimate_curve(cid, dup_frac=dup_frac, merge_keep=mk, avg_deg=deg, q_decay=q_decay))
     return rows
 
 
@@ -93,7 +109,17 @@ def selftest() -> int:
     assert r2["sieve_h"][0] < r1["sieve_h"][0]
     assert r1["la_h"][0] > 0.0 and r1["la_h"][1] > r1["la_h"][0]
     sw = sweep_sensitivity("ss-512")
+    sw2 = sweep_sensitivity("ss-512", q_decay=2.0)
     assert len(sw) == 15 and sw[-1]["la_h"][1] > sw[0]["la_h"][1]
+    assert abs(sw2[0]["sieve_h"][0] - 2.0 * sw[0]["sieve_h"][0]) < 1e-6
+    for bad in ((1.0, 0.012, 100.0, 1.0), (0.15, 0.0, 100.0, 1.0),
+                (0.15, 0.012, 0.0, 1.0), (0.15, 0.012, 100.0, 0.0),
+                (0.15, 0.012, 100.0, float("nan")), (0.15, 0.012, 100.0, float("inf"))):
+        try:
+            validate_params(*bad)
+            raise AssertionError(f"expected ValueError for {bad}")
+        except ValueError:
+            pass
     print(f"[PASS] estimate_ss512 selftest: ss-512 sieve={r1['sieve_h'][0]/1e3:.1f}k-{r1['sieve_h'][1]/1e3:.1f}k h (+LA {r1['la_h'][0]/1e3:.1f}k-{r1['la_h'][1]/1e3:.1f}k h), "
           f"trapdoor sieve={r2['sieve_h'][0]/1e3:.1f}k-{r2['sieve_h'][1]/1e3:.1f}k h (+LA {r2['la_h'][0]/1e3:.1f}k-{r2['la_h'][1]/1e3:.1f}k h), sweep={len(sw)} pts OK")
     return 0
@@ -110,15 +136,23 @@ def main() -> int:
     args = ap.parse_args()
     if args.cmd == "selftest":
         return selftest()
+    try:
+        validate_params(args.dup_frac, args.merge_keep, args.avg_deg, args.q_decay)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     if args.cmd == "sweep":
         if args.json:
-            payload = {cid: sweep_sensitivity(cid, dup_frac=args.dup_frac) for cid in ("ss-512-trapdoor", "ss-512")}
-            print(json.dumps(payload, indent=2))
+            payload = {
+                cid: sweep_sensitivity(cid, dup_frac=args.dup_frac, q_decay=args.q_decay)
+                for cid in ("ss-512-trapdoor", "ss-512")
+            }
+            print(json.dumps(payload, indent=2, allow_nan=False))
             return 0
         for cid in ("ss-512-trapdoor", "ss-512"):
-            print(f"=== {cid} 2-core/LA sensitivity sweep (dup={args.dup_frac:.2f}) ===")
+            print(f"=== {cid} 2-core/LA sensitivity sweep (dup={args.dup_frac:.2f}, q_decay={args.q_decay:.2f}x) ===")
             print("  keep  | deg |   N_m (M)   |     LA GPU-h     |  LA %  |   Total GPU-h")
-            for r in sweep_sensitivity(cid, dup_frac=args.dup_frac):
+            for r in sweep_sensitivity(cid, dup_frac=args.dup_frac, q_decay=args.q_decay):
                 print(
                     f"  {r['merge_keep']:.3f} | {r['avg_deg']:3.0f} | "
                     f"{r['nm_m'][0]:4.1f}–{r['nm_m'][1]:4.1f}  | "
@@ -133,7 +167,7 @@ def main() -> int:
         for cid in ("ss-512-trapdoor", "ss-512")
     ]
     if args.json:
-        print(json.dumps(results, indent=2))
+        print(json.dumps(results, indent=2, allow_nan=False))
         return 0
     for r in results:
         print(f"=== {r['cid']} ({r['poly']}) ===")

@@ -115,10 +115,13 @@ def selftest():
     print("[PASS] pipeline_mnt6_159 selftest OK!")
 
 
-def plan_sq_shards(q_lo, q_hi, shard_span, num_workers, work_dir):
+def plan_sq_shards(q_lo, q_hi, shard_span, num_workers, work_dir, max_shards=100_000):
     """Partition [q_lo, q_hi) into disjoint special-Q shards with atomic .done sentinels."""
     if q_lo <= 0 or q_hi <= q_lo or shard_span <= 0 or num_workers <= 0:
         raise ValueError("invalid shard range parameters")
+    n_shards = (q_hi - q_lo + shard_span - 1) // shard_span
+    if n_shards > max_shards:
+        raise ValueError(f"shard count {n_shards} exceeds max_shards={max_shards}; increase --shard-span")
     shards = []
     sid = 0
     cur = q_lo
@@ -165,6 +168,9 @@ def main():
             args.emit_lg <= 0 or args.emit_lg > 64 or
             args.emit_tg <= 0 or args.emit_tg > 255):
         print("ERROR: invalid numeric CLI parameters", file=sys.stderr)
+        sys.exit(2)
+    if args.json and not args.plan_shards:
+        print("ERROR: --json is only supported with --plan-shards", file=sys.stderr)
         sys.exit(2)
     if args.plan_shards:
         try:
