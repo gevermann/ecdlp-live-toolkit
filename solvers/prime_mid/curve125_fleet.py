@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Clean-room MIT multi-GPU DP-drain & checkpointed fleet runner for curve125_ws.
 
-Launches disjoint SplitMix64 seed shards across 1..N RTX 5090 GPUs, verifies every
-drained .dpbin shard with `curve125_replay verify`, and writes atomic .done sentinels
-so interrupted campaigns resume with zero duplicate work.
+Launches disjoint SplitMix64 seed shards concurrently across 1..N RTX 5090 GPUs,
+verifies every drained .dpbin shard with `curve125_replay verify`, and writes
+PID-scoped atomic .done sentinels so interrupted campaigns resume with zero overlap.
 
 Zero external dependencies (pure Python 3.9+ stdlib).
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import queue
 import subprocess
 import sys
 
@@ -17,14 +19,12 @@ HERE = Path(__file__).resolve().parent
 
 
 def plan_shards(num_shards, walks_per_shard, seed_base):
-    out = []
-    for sid in range(num_shards):
-        out.append((sid, seed_base + sid * walks_per_shard))
-    return out
+    return [(sid, seed_base + sid * walks_per_shard) for sid in range(num_shards)]
 
 
-def build_worker_cmd(ws_bin, out_file, dp_bits, steps, blocks, batches, seed_base, device, dp_cap):
-    return [
+def build_worker_cmd(ws_bin, out_file, dp_bits, steps, blocks, batches, seed_base, device, dp_cap,
+                     qx=None, qy=None, no_escape=False):
+    cmd = [
         str(ws_bin), "run",
         "--out", str(out_file),
         "--dp-bits", str(dp_bits),
@@ -35,6 +35,11 @@ def build_worker_cmd(ws_bin, out_file, dp_bits, steps, blocks, batches, seed_bas
         "--device", str(device),
         "--dp-cap", str(dp_cap),
     ]
+    if qx and qy:
+        cmd.extend(["--qx", qx, "--qy", qy])
+    if no_escape:
+        cmd.append("--no-escape")
+    return cmd
 
 
 def main():
@@ -49,24 +54,36 @@ def main():
     ap.add_argument("--batches", type=int, default=4)
     ap.add_argument("--dp-cap", type=int, default=65536)
     ap.add_argument("--seed-base", type=int, default=1_000_000)
+    ap.add_argument("--qx", default=None)
+    ap.add_argument("--qy", default=None)
+    ap.add_argument("--no-escape", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
     ws_bin = HERE / "curve125_ws"
     rep_bin = HERE / "curve125_replay"
-    devs = [int(x.strip()) for x in args.devs.split(",") if x.strip() != ""]
-    if not devs or args.num_shards <= 0 or args.blocks <= 0 or args.steps <= 0 or (args.steps & 1):
-        print("ERROR: invalid devs/num-shards/blocks/even steps", file=sys.stderr)
+    try:
+        devs = [int(x.strip()) for x in args.devs.split(",") if x.strip() != ""]
+    except ValueError:
+        print("ERROR: --devs must be comma-separated non-negative integers", file=sys.stderr)
         sys.exit(2)
+    if (not devs or any(d < 0 for d in devs) or args.num_shards <= 0 or args.blocks <= 0 or
+            args.steps <= 0 or (args.steps & 1) or args.batches <= 0 or args.dp_cap <= 0 or
+            not (1 <= args.dp_bits <= 30) or args.seed_base < 0 or
+            bool(args.qx) != bool(args.qy)):
+        print("ERROR: invalid CLI parameters", file=sys.stderr)
+        sys.exit(2)
+
     walks_per_shard = args.blocks * 15 * 32 * 2 * 6
     shards = plan_shards(args.num_shards, walks_per_shard, args.seed_base)
 
     if args.cmd == "selftest":
         assert len(shards) == args.num_shards
-        assert shards[1][1] - shards[0][1] == walks_per_shard
+        if len(shards) >= 2:
+            assert shards[1][1] - shards[0][1] == walks_per_shard
         cmd = build_worker_cmd(ws_bin, Path(args.out_dir) / "s0.dpbin",
                                args.dp_bits, args.steps, args.blocks, args.batches,
-                               shards[0][1], devs[0], args.dp_cap)
+                               shards[0][1], devs[0], args.dp_cap, args.qx, args.qy, args.no_escape)
         assert cmd[1] == "run" and "--seed-base" in cmd
         print(f"[PASS] curve125_fleet selftest: {args.num_shards} disjoint shards ({walks_per_shard:,} walks/shard)")
         return
@@ -75,34 +92,53 @@ def main():
         print(f"=== curve125_fleet plan: {args.num_shards} shards across devs={devs} ===")
         print(f"  walks/shard={walks_per_shard:,} | steps/batch={args.steps} x {args.batches} | dp_bits={args.dp_bits}")
         for sid, sb in shards[:8]:
-            dev = devs[sid % len(devs)]
-            print(f"  shard {sid:04d} (dev {dev}): seed_base={sb}")
+            print(f"  shard {sid:04d} (dev {devs[sid % len(devs)]}): seed_base={sb}")
         if len(shards) > 8:
             print(f"  ... ({len(shards) - 8} more)")
         return
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    for sid, sb in shards:
-        dev = devs[sid % len(devs)]
-        dp_path = out_dir / f"c125_s{sid:04d}_{sb}.dpbin"
-        done_path = out_dir / f"c125_s{sid:04d}_{sb}.done"
-        if done_path.exists() and dp_path.exists():
-            print(f"[skip] shard {sid:04d} already done: {dp_path}")
-            continue
-        cmd = build_worker_cmd(ws_bin, dp_path, args.dp_bits, args.steps, args.blocks,
-                               args.batches, sb, dev, args.dp_cap)
-        vcmd = [str(rep_bin), "verify", str(dp_path)]
-        print(f"[shard {sid:04d}] {' '.join(cmd)}")
-        if args.dry_run:
-            print(f"[verify {sid:04d}] {' '.join(vcmd)}")
-            continue
-        subprocess.run(cmd, check=True)
-        subprocess.run(vcmd, check=True)
-        tmp_done = done_path.with_suffix(".done.tmp")
-        tmp_done.write_text(f"{dp_path.name} seed_base={sb} dp_bits={args.dp_bits}\n")
-        os.replace(tmp_done, done_path)
-    print(f"[PASS] curve125_fleet finished {args.num_shards} shards -> {out_dir}")
+    if args.dry_run:
+        for sid, sb in shards:
+            dev = devs[sid % len(devs)]
+            dp_path = out_dir / f"c125_s{sid:04d}_{sb}.dpbin"
+            cmd = build_worker_cmd(ws_bin, dp_path, args.dp_bits, args.steps, args.blocks,
+                                   args.batches, sb, dev, args.dp_cap, args.qx, args.qy, args.no_escape)
+            print(f"[shard {sid:04d}] {' '.join(cmd)}")
+            print(f"[verify {sid:04d}] {rep_bin} verify {dp_path}")
+        return
+
+    work_q: queue.Queue = queue.Queue()
+    for item in shards:
+        work_q.put(item)
+
+    def worker(dev):
+        while True:
+            try:
+                sid, sb = work_q.get_nowait()
+            except queue.Empty:
+                return
+            dp_path = out_dir / f"c125_s{sid:04d}_{sb}.dpbin"
+            done_path = out_dir / f"c125_s{sid:04d}_{sb}.done"
+            if done_path.exists() and dp_path.exists():
+                print(f"[skip] shard {sid:04d} (dev {dev}) already done: {dp_path}")
+                continue
+            cmd = build_worker_cmd(ws_bin, dp_path, args.dp_bits, args.steps, args.blocks,
+                                   args.batches, sb, dev, args.dp_cap, args.qx, args.qy, args.no_escape)
+            vcmd = [str(rep_bin), "verify", str(dp_path)]
+            print(f"[shard {sid:04d} dev {dev}] {' '.join(cmd)}", flush=True)
+            subprocess.run(cmd, check=True)
+            subprocess.run(vcmd, check=True)
+            tmp_done = done_path.with_name(f"{done_path.name}.{os.getpid()}.tmp")
+            tmp_done.write_text(f"{dp_path.name} seed_base={sb} dp_bits={args.dp_bits}\n")
+            os.replace(tmp_done, done_path)
+
+    with ThreadPoolExecutor(max_workers=len(devs)) as ex:
+        futs = [ex.submit(worker, d) for d in devs]
+        for f in futs:
+            f.result()
+    print(f"[PASS] curve125_fleet finished {args.num_shards} shards across {len(devs)} GPU(s) -> {out_dir}")
 
 
 if __name__ == "__main__":

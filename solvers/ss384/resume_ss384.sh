@@ -73,6 +73,23 @@ run_cmd() {
     fi
 }
 
+if [[ "$STAGE" == "all" && "$NUM_SHARDS" -gt 1 ]]; then
+    echo "ERROR: --stage all with --num-shards > 1 would filter only 1/$NUM_SHARDS of shards. Run --stage sieve per worker, then --stage filter and --stage la once." >&2
+    exit 2
+fi
+
+if [[ "$DRY_RUN" -eq 0 ]]; then
+    if [[ "$STAGE" == "sieve" || "$STAGE" == "all" ]] && [[ ! -x "$LAS_BIN" ]]; then
+        echo "ERROR: missing executable $LAS_BIN (build with make -C solvers/cp3_240 las_gpu SM=120)" >&2; exit 1
+    fi
+    if [[ "$STAGE" == "filter" || "$STAGE" == "all" ]] && [[ ! -x "$FILTER_BIN" ]]; then
+        echo "ERROR: missing executable $FILTER_BIN (build with make -C solvers/ss384 filter_ss384)" >&2; exit 1
+    fi
+    if [[ "$STAGE" == "la" || "$STAGE" == "all" ]] && [[ ! -x "$BWC_BIN" ]]; then
+        echo "ERROR: missing executable $BWC_BIN (build with make -C solvers/bwc_gfr bwc_u384 SM=120)" >&2; exit 1
+    fi
+fi
+
 if [[ "$STAGE" == "plan" || "$STAGE" == "all" ]]; then
     run_cmd python3 "$ROOT/solvers/ss384/shard_ss384.py" plan \
         --q-start "$Q0" --q-end "$Q1" --shard-size "$SHARD_SIZE" \
@@ -90,7 +107,7 @@ fi
 if [[ "$STAGE" == "filter" || "$STAGE" == "all" ]]; then
     run_cmd mkdir -p "$OUT_DIR"
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        echo "+ $FILTER_BIN build $SHARD_DIR/*.rels.gz --mat-out $MAT_OUT --sm-out $SM_OUT --col-map-out $COLMAP_OUT --lpb0-cut $LPB0_CUT --lpb1-cut $LPB1_CUT --markowitz --max-deg 24 --max-weight 185 --threads $THREADS"
+        echo "+ $FILTER_BIN build \"$SHARD_DIR\"/*.rels.gz --mat-out $MAT_OUT --sm-out $SM_OUT --col-map-out $COLMAP_OUT --lpb0-cut $LPB0_CUT --lpb1-cut $LPB1_CUT --markowitz --max-deg 24 --max-weight 185 --threads $THREADS"
     else
         shopt -s nullglob
         SHARDS=("$SHARD_DIR"/*.rels.gz)
@@ -98,6 +115,14 @@ if [[ "$STAGE" == "filter" || "$STAGE" == "all" ]]; then
         if [[ "${#SHARDS[@]}" -eq 0 ]]; then
             echo "ERROR: no .rels.gz shards found in $SHARD_DIR" >&2
             exit 1
+        fi
+        # Ensure Checkpoint A ([128M, 285M)) shards are present before filtering.
+        HAS_CKPT_A=0
+        for s in "${SHARDS[@]}"; do
+            if [[ "$(basename "$s")" == *_128000000_* ]]; then HAS_CKPT_A=1; break; fi
+        done
+        if [[ "$HAS_CKPT_A" -eq 0 ]]; then
+            echo "WARN: no Checkpoint A shard (*_128000000_*) detected in $SHARD_DIR; ensure Checkpoint A (227.2M uniq) is included." >&2
         fi
         "$FILTER_BIN" build "${SHARDS[@]}" \
             --mat-out "$MAT_OUT" --sm-out "$SM_OUT" --col-map-out "$COLMAP_OUT" \
@@ -107,5 +132,6 @@ if [[ "$STAGE" == "filter" || "$STAGE" == "all" ]]; then
 fi
 
 if [[ "$STAGE" == "la" || "$STAGE" == "all" ]]; then
+    echo "# Note: bwc_u384 solve currently uses scalar O(L^2) Berlekamp-Massey; integrate NTT/FLINT half-GCD BM before running at N_m=10M-14M."
     run_cmd "$BWC_BIN" solve --mat "$MAT_OUT" --sm "$SM_OUT" --out "$X_OUT"
 fi

@@ -7,8 +7,8 @@ Stages:
   3. merge   : invoke merge_mnt6_159.py (C_6/Phi_6 folding, purge, Z[omega_6] deg-2 merge, .phi6 + .sm)
   4. la      : bwc_phi6_slab_192 (benchmark CLI: --n N --deg D --slabs 6; .phi6/.sm loader WIP)
 
-Stages 1-3 execute end-to-end; stage 4 prints the exact bwc_phi6_slab_192 benchmark command
-until file-backed .phi6/.sm loading is added to bwc_phi6_slab_192.cu.
+Stages 1-3 execute a single-slice, single-special-Q candidate-proof flow; stage 4 prints the
+exact bwc_phi6_slab_192 benchmark command until file-backed .phi6/.sm loading is added.
 """
 import argparse
 import os
@@ -130,6 +130,13 @@ def main():
     ap.add_argument("--max-cands", type=int, default=4096)
     ap.add_argument("--work-dir", default="/tmp/mnt6_159_work")
     args = ap.parse_args()
+    if (args.q_ell < 0 or args.q_ell >= (1 << 32) or args.x5_lo < 0 or args.x5_lo >= 32 or
+            args.max_cands <= 0 or args.max_cands > 16777216 or
+            args.bg < 100 or args.bg >= (1 << 30) or
+            args.emit_lg <= 0 or args.emit_lg > 64 or
+            args.emit_tg <= 0 or args.emit_tg > 255):
+        print("ERROR: invalid numeric CLI parameters", file=sys.stderr)
+        sys.exit(2)
     if args.plan:
         print_plan()
         return
