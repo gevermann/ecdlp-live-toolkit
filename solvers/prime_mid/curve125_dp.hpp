@@ -222,6 +222,11 @@ inline void read_esc_file(const std::string& path, std::vector<EscRec>& recs_out
         throw std::runtime_error("truncated ESC records: " + path);
     }
     if (std::fclose(fp) != 0) throw std::runtime_error("failed closing ESC file: " + path);
+    for (size_t i = 0; i < recs_out.size(); ++i) {
+        if (recs_out[i].pad != 0u || recs_out[i].batch_step == 0u) {
+            throw std::runtime_error("invalid ESC record at index " + std::to_string(i));
+        }
+    }
 }
 
 } // namespace c125_dp

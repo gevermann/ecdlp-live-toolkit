@@ -105,8 +105,13 @@ def main():
             dp_path = out_dir / f"c125_s{sid:04d}_{sb}.dpbin"
             cmd = build_worker_cmd(ws_bin, dp_path, args.dp_bits, args.steps, args.blocks,
                                    args.batches, sb, dev, args.dp_cap, args.qx, args.qy, args.no_escape)
+            vcmd = [str(rep_bin), "verify", str(dp_path), "--spot", "32"]
+            if not args.no_escape:
+                vcmd.extend(["--esc", str(dp_path) + ".esc"])
+            if args.qx and args.qy:
+                vcmd.extend(["--qx", args.qx, "--qy", args.qy])
             print(f"[shard {sid:04d}] {' '.join(cmd)}")
-            print(f"[verify {sid:04d}] {rep_bin} verify {dp_path}")
+            print(f"[verify {sid:04d}] {' '.join(vcmd)}")
         return
 
     work_q: queue.Queue = queue.Queue()
@@ -129,6 +134,8 @@ def main():
             vcmd = [str(rep_bin), "verify", str(dp_path), "--spot", "32"]
             if not args.no_escape:
                 vcmd.extend(["--esc", str(dp_path) + ".esc"])
+            if args.qx and args.qy:
+                vcmd.extend(["--qx", args.qx, "--qy", args.qy])
             print(f"[shard {sid:04d} dev {dev}] {' '.join(cmd)}", flush=True)
             subprocess.run(cmd, check=True)
             subprocess.run(vcmd, check=True)

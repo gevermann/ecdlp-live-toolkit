@@ -66,9 +66,9 @@ def print_plan():
     print(f"  Total (RTX 5090):                  {p['total_gpu_h_10pct']:,}–{p['total_gpu_h_14pct']:,} GPU-h")
     print(f"  Est. cost @ $0.11/hr:              ${p['total_gpu_h_10pct'] * 0.11:.0f}–${p['total_gpu_h_14pct'] * 0.11:.0f}")
     print(f"  Est. cost @ $0.15/hr:              ${p['total_gpu_h_10pct'] * 0.15:.0f}–${p['total_gpu_h_14pct'] * 0.15:.0f}")
-    print("  Note: stages 1-3 (sieve6d_h32_159 u16 --dump-cands -> cofac_ipc_159 -> merge_mnt6_159)")
-    print("        are wired end-to-end; bwc_phi6_slab_192 currently takes --n/--deg/--slabs")
-    print("        (file-backed .phi6/.sm solver CLI pending before full campaign LA).")
+    print("  Note: stages 1-4 (sieve6d_h32_159 real-lg --dump-cands -> cofac_ipc_159 -> merge_mnt6_159")
+    print("        -> bwc_phi6_slab_192 solve --bm hgcd) are all wired; full-campaign multi-SQ looping")
+    print("        and slabbed W=1 multi-GPU LA scaling remain before a multi-thousand GPU-h run.")
 
 
 def selftest():

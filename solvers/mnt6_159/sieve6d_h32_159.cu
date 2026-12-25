@@ -1790,6 +1790,9 @@ int main(int argc, char** argv) {
                 out_recs.push_back(cr);
             }
             mnt6_ipc::write_cand_file(dump_cands_path, hdr, out_recs);
+            if (n_emit_tot > max_cands) {
+                std::fprintf(stderr, "  [WARN] truncated emission: raw_hits=%u > max_cands=%u\n", n_emit_tot, max_cands);
+            }
             std::printf("  [IPC] u32 real-lg emit (cap=%u sum_inv_p=%.3f tg=%u ov=0 raw_hits=%u) -> %zu primitive MNT6C159 cands in %s\n",
                         cap_e, sum_inv_p, emit_tg, n_emit_tot, out_recs.size(), dump_cands_path.c_str());
         } catch (const std::exception& ex) {

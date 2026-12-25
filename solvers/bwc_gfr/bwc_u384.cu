@@ -473,6 +473,7 @@ static bool wiedemann_solve_device_384(
         CUDA_CHECK(cudaMemcpy(h_seq.data(), d_seq.ptr, seq_len * sizeof(U384), cudaMemcpyDeviceToHost));
 
         const std::vector<U384> C = use_hgcd ? bm_hgcd_gfr_n(f, h_seq) : berlekamp_massey_gfr_n(f, h_seq);
+        if (C.empty()) continue;
         const size_t L = C.size() - 1u;
         if (L == 0u) continue;
         size_t d = 0u;
@@ -902,7 +903,7 @@ int main(int argc, char** argv) {
     try {
         if (argc < 2 || std::string(argv[1]) == "selftest") {
             if (argc > 2) {
-                fprintf(stderr, "Usage: %s [selftest | bench [n] [deg] [iters] | solve --mat <m> --sm <s> [--out <o>] [--seed <k>]]\n", argv[0]);
+                fprintf(stderr, "Usage: %s [selftest | bench [n] [deg] [iters] | solve --mat <m> --sm <s> [--out <o>] [--seed <k>] [--bm hgcd|scalar]]\n", argv[0]);
                 return 2;
             }
             return cmd_selftest();

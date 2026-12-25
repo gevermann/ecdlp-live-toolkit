@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +24,7 @@
 #include <functional>
 #include <random>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "gfr_field_n.hpp"
@@ -229,8 +231,8 @@ __global__ void k_phi6_spmv_sm(
 ) {
     const u32 r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= nrows) return;
-    static const int8_t C0[6] = {1, 0, -1, -1, 0, 1};
-    static const int8_t C1[6] = {0, -1, -1, 0, 1, 1};
+    constexpr int8_t C0[6] = {1, 0, -1, -1, 0, 1};
+    constexpr int8_t C1[6] = {0, -1, -1, 0, 1, 1};
     U192 a0 = U192::zero(), a1 = U192::zero();
     for (u32 i = rp[r], e = rp[r + 1]; i < e; ++i) {
         const u32 c = cols[i];
@@ -245,10 +247,8 @@ __global__ void k_phi6_spmv_sm(
             if (c0 == 1) a0 = f.sub(a0, xv); else if (c0 == -1) a0 = f.add(a0, xv);
             if (c1 == 1) a1 = f.sub(a1, xv); else if (c1 == -1) a1 = f.add(a1, xv);
         } else if (v != 0) {
-            const U192 t0 = f.mul(f.from_i64_mont(static_cast<int64_t>(v) * c0), xv);
-            const U192 t1 = f.mul(f.from_i64_mont(static_cast<int64_t>(v) * c1), xv);
-            a0 = f.add(a0, t0);
-            a1 = f.add(a1, t1);
+            if (c0 != 0) a0 = f.add(a0, f.mul(f.from_i64_mont(static_cast<int64_t>(v) * c0), xv));
+            if (c1 != 0) a1 = f.add(a1, f.mul(f.from_i64_mont(static_cast<int64_t>(v) * c1), xv));
         }
     }
     U192 sum = f.add(a0, f.mul(m_mont, a1));
@@ -426,6 +426,7 @@ static int cmd_solve_phi6(const std::string& phi6_path, const std::string& sm_pa
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaMemcpy(h_seq.data(), d_seq, seq_len * sizeof(U192), cudaMemcpyDeviceToHost));
         const std::vector<U192> C = use_hgcd ? bm_hgcd_gfr_n(f, h_seq) : berlekamp_massey_gfr_n(f, h_seq);
+        if (C.empty()) continue;
         const size_t L = C.size() - 1u;
         if (L == 0u) continue;
         size_t d = 0u;
@@ -480,14 +481,42 @@ static int cmd_solve_phi6(const std::string& phi6_path, const std::string& sm_pa
     std::printf("[PASS] bwc_phi6_slab_192 solve (%s): dim=%u (%u+%uSM) nnz=%zu (M*x == 0 mod R verified!)\n",
                 use_hgcd ? "hgcd-ntt" : "scalar", dim, m.ncols, nsm, m.nnz());
     if (!out_path.empty()) {
-        std::ofstream out(out_path);
-        if (!out) { std::fprintf(stderr, "ERROR: cannot write %s\n", out_path.c_str()); return 1; }
+        const std::string tmp_out = out_path + "." + std::to_string(static_cast<unsigned long>(::getpid())) + ".tmp";
+        std::ofstream out(tmp_out);
+        if (!out) { std::fprintf(stderr, "ERROR: cannot write %s\n", tmp_out.c_str()); return 1; }
         out << "# mnt6-159 bwc_phi6_slab_192 nullspace vector (dim=" << dim << ")\n";
         for (const auto& v : sol) out << f.from_mont(v).to_hex() << "\n";
         out.flush();
-        if (!out.good()) { std::fprintf(stderr, "ERROR: I/O error writing %s\n", out_path.c_str()); return 1; }
+        bool ok_w = out.good();
+        out.close();
+        if (!ok_w || out.fail()) { std::remove(tmp_out.c_str()); std::fprintf(stderr, "ERROR: I/O error writing %s\n", tmp_out.c_str()); return 1; }
+        if (std::rename(tmp_out.c_str(), out_path.c_str()) != 0) {
+            std::remove(tmp_out.c_str());
+            std::fprintf(stderr, "ERROR: rename %s -> %s failed\n", tmp_out.c_str(), out_path.c_str());
+            return 1;
+        }
     }
     return 0;
+}
+
+static u64 parse_u64_seed_strict_phi6(const std::string& tok) {
+    if (tok.empty()) throw std::invalid_argument("empty --seed");
+    int base = 10;
+    size_t start = 0u;
+    if (tok.size() > 2u && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) {
+        base = 16; start = 2u;
+    }
+    if (start == tok.size()) throw std::invalid_argument("invalid --seed: " + tok);
+    for (size_t i = start; i < tok.size(); ++i) {
+        char c = tok[i];
+        bool ok = (c >= '0' && c <= '9') || (base == 16 && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')));
+        if (!ok) throw std::invalid_argument("invalid --seed: " + tok);
+    }
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long v = std::strtoull(tok.c_str(), &end, base);
+    if (errno == ERANGE || !end || *end != '\0') throw std::invalid_argument("out-of-range --seed: " + tok);
+    return static_cast<u64>(v);
 }
 
 int main(int argc, char** argv) {
@@ -500,7 +529,7 @@ int main(int argc, char** argv) {
                 if (a == "--phi6" && i + 1 < argc) phi6_p = argv[++i];
                 else if (a == "--sm" && i + 1 < argc) sm_p = argv[++i];
                 else if (a == "--out" && i + 1 < argc) out_p = argv[++i];
-                else if (a == "--seed" && i + 1 < argc) seed = std::strtoull(argv[++i], nullptr, 0);
+                else if (a == "--seed" && i + 1 < argc) seed = parse_u64_seed_strict_phi6(argv[++i]);
                 else if (a == "--bm" && i + 1 < argc) bm_mode = argv[++i];
                 else {
                     std::fprintf(stderr, "Usage: %s solve --phi6 <m.phi6> [--sm <m.sm>] [--out <x.txt>] [--seed S] [--bm hgcd|scalar]\n", argv[0]);

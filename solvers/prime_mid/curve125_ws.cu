@@ -1073,8 +1073,10 @@ int main(int argc, char** argv) {
         }
         has_q_arg = (has_qx || has_qy);
         if (run_out_path.empty() || r_dp_bits == 0u || r_dp_bits > 30u || r_steps == 0u || (r_steps & 1u) != 0u ||
-            r_blocks == 0u || r_batches == 0u || r_dp_cap == 0u || (has_q_arg && !(has_qx && has_qy))) {
-            std::fprintf(stderr, "Usage: %s run --out <file.dpbin> [--dp-bits 1..30] [--steps even>0] "
+            r_blocks == 0u || r_batches == 0u || r_dp_cap == 0u || (has_q_arg && !(has_qx && has_qy)) ||
+            (r_no_escape && !run_esc_path.empty()) ||
+            static_cast<uint64_t>(r_batches) * static_cast<uint64_t>(r_steps >> 1) > 0xffffffffULL) {
+            std::fprintf(stderr, "Usage: %s run --out <file.dpbin> [--out-esc <file.esc>] [--dp-bits 1..30] [--steps even>0] "
                                  "[--blocks >0] [--batches >0] [--seed-base S] [--device D] [--dp-cap >0] "
                                  "[--qx HEX --qy HEX] [--no-escape]\n", argv[0]);
             return 2;
@@ -1213,6 +1215,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "ERROR: cannot open %s for write\n", tmp_path.c_str());
             cudaFree(dx); cudaFree(dy); cudaFree(db); cudaFree(dseed); cudaFree(dsnap);
             cudaFree(def); cudaFree(ddps); cudaFree(desc); cudaFree(ddp);
+            if (desc_buf) cudaFree(desc_buf);
             cudaFree(drx); cudaFree(dry);
             return 1;
         }
@@ -1226,7 +1229,7 @@ int main(int argc, char** argv) {
         unsigned long long total_esc = 0ULL;
         bool esc_overflow = false;
         std::vector<c125_dp::EscRec> all_escs;
-        for (uint32_t bt = 0u; bt < r_batches && io_ok; ++bt) {
+        for (uint32_t bt = 0u; bt < r_batches && io_ok && total_dropped == 0ULL && !esc_overflow; ++bt) {
             CUDA_CHECK(cudaMemset(ddps, 0, sizeof(unsigned long long)));
             k_curve125_ws<<<r_blocks, WS_THREADS, smem_bytes>>>(
                 dx, dy, db, drx, dry, r_blocks, r_steps, dp_mask, ddps, ddp, r_dp_cap, dseed, step_off, def);
@@ -1289,20 +1292,29 @@ int main(int argc, char** argv) {
                          total_dropped, esc_overflow ? 1 : 0);
             return 1;
         }
+        // Stage and verify .esc BEFORE committing .dpbin so the pair never drifts out of sync.
+        const std::string esc_out = run_esc_path.empty() ? (run_out_path + ".esc") : run_esc_path;
+        const std::string esc_tmp = esc_out + "." + std::to_string(static_cast<unsigned long>(::getpid())) + ".tmp";
+        if (!r_no_escape) {
+            try {
+                c125_dp::write_esc_file(esc_tmp, all_escs);
+            } catch (const std::exception& ex) {
+                std::remove(tmp_path.c_str());
+                std::remove(esc_tmp.c_str());
+                std::fprintf(stderr, "ERROR: failed writing ESC file: %s\n", ex.what());
+                return 1;
+            }
+        }
         if (std::rename(tmp_path.c_str(), run_out_path.c_str()) != 0) {
             std::remove(tmp_path.c_str());
+            if (!r_no_escape) std::remove(esc_tmp.c_str());
             std::fprintf(stderr, "ERROR: rename %s -> %s failed\n", tmp_path.c_str(), run_out_path.c_str());
             return 1;
         }
-        if (!r_no_escape) {
-            const std::string esc_out = run_esc_path.empty() ? (run_out_path + ".esc") : run_esc_path;
-            const std::string esc_tmp = esc_out + "." + std::to_string(static_cast<unsigned long>(::getpid())) + ".tmp";
-            c125_dp::write_esc_file(esc_tmp, all_escs);
-            if (std::rename(esc_tmp.c_str(), esc_out.c_str()) != 0) {
-                std::remove(esc_tmp.c_str());
-                std::fprintf(stderr, "ERROR: rename %s -> %s failed\n", esc_tmp.c_str(), esc_out.c_str());
-                return 1;
-            }
+        if (!r_no_escape && std::rename(esc_tmp.c_str(), esc_out.c_str()) != 0) {
+            std::remove(esc_tmp.c_str());
+            std::fprintf(stderr, "ERROR: rename %s -> %s failed\n", esc_tmp.c_str(), esc_out.c_str());
+            return 1;
         }
         std::printf("[run] curve125_ws dev=%d walks=%zu batches=%u steps/batch=%u dp_bits=%u "
                     "hits=%llu saved=%llu dropped=0 esc=%llu -> %s\n",

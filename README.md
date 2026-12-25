@@ -64,7 +64,7 @@ ecdlp-live-toolkit/
 │   ├── mnt4_126/            # Clean-room MIT Phase-B STNFS descent solver (8D LLL + GMP Bernstein + 4D sieve)
 │   ├── mnt4_298/            # STNFS K_2(disc=17) algebraic core & balanced divisor norm sampler for mnt4-298
 │   ├── mnt6_124/            # Clean-room MIT Phase-B SexTNFS descent solver (CUDA 6D special-Q + GMP)
-│   ├── mnt6_159/            # Algebraic core, H=32 3-tier sieve (live u16 emitter), cofac128, MNT6C159 IPC, Z[omega_6] merger & pipeline driver (Mp2d14)
+│   ├── mnt6_159/            # Algebraic core, H=32 3-tier sieve (real-lg emitter), cofac128, MNT6C159 IPC, Z[omega_6] merger & pipeline driver (Mp2d14)
 │   ├── ss_k2/               # Unified Even(4,2) Conjugation NFS toolkit for ss-128/192/224/256/320 (4D LLL + descent)
 │   ├── ss_128/              # Supersingular k=2 (128-bit) Tate-pairing + T_2(F_p) 2D Lagrange-Gauss lift solver
 │   ├── ss384/               # Exact LLL Even(4,2) selector, C_2+sub-LPB+.rels.gz filter & U384 LA driver for ss-384
