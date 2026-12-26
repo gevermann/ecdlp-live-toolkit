@@ -1615,7 +1615,11 @@ __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_noa_109(u32 *__restri
         const fe d = fe_make(sDD[0*B+idx], sDD[1*B+idx], sDD[2*B+idx], sDD[3*B+idx]);
         acc = d_mm_lazy(acc, d, P, N0);
       }
+#ifdef W109_FINV_OLD
+      fe inv = d_finv_eccp109(acc);
+#else
       fe inv = IS_112 ? d_finv_secp112r1(acc) : d_finv_eccp109(acc);
+#endif
       #pragma unroll 1
       for (int s = SLOTS - 1; s > 0; s--) {
         const u32 idx = (u32)s * 32u + tid;
@@ -2503,6 +2507,7 @@ static u32 gpu_run(Gpu *g, Ctl *h) {
       exit(2);
     }
     used_fast = true;
+#ifndef W109_FINV_OLD
   } else if (is_secp112r1 && g->no_a && g->dpb >= 16u && g->blk == 256u && g->W == 6u && (g->T % 256u) == 0u) {
     k_pwalk_coop_noa_109<256, 6, 3, 1, true><<<grid, 256>>>(g->dS, g->dMXY, g->dCtl, g->dO);
     used_fast = true;
@@ -2515,6 +2520,7 @@ static u32 gpu_run(Gpu *g, Ctl *h) {
   } else if (is_secp112r1 && g->no_a && g->dpb >= 16u && g->blk == 128u && g->W == 6u && (g->T % 128u) == 0u) {
     k_pwalk_coop_noa_109<128, 6, 4, 6, true><<<grid, 128>>>(g->dS, g->dMXY, g->dCtl, g->dO);
     used_fast = true;
+#endif
   } else if (is_eccp109 && g->no_a && g->dpb >= 16u && g->blk == 256u && g->W == 6u && (g->T % 256u) == 0u) {
     k_pwalk_coop_noa_109<256, 6, 3, 1><<<grid, 256>>>(g->dS, g->dMXY, g->dCtl, g->dO);
     used_fast = true;
