@@ -390,7 +390,7 @@ __device__ __forceinline__ fe d_msqr_lazy_fast(fe a, fe p, u32 n0) {
 }
 
 /* Fused Montgomery squaring + (2p - x - mx): computes a^2/2^116 + 2p - x - mx in [0, 4p)
- * for a < 2p, x,mx < p, and p2.l1,p2.l2 >= 1 (true for eccp109 and secp112r1). */
+ * for a < 2p, x,mx < p, and p2.l1,p2.l2 >= 2 (true for eccp109 and secp112r1). */
 __device__ __forceinline__ fe d_msqr_sub2_p2_29(fe a, fe x, fe mx, fe p, fe p2, u32 n0) {
   const u32 a0 = a.l0, a1 = a.l1, a2 = a.l2, a3 = a.l3;
   const u32 a0_2 = a0 << 1, a1_2 = a1 << 1, a2_2 = a2 << 1;
@@ -2094,6 +2094,7 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
         acc = (i == 0u) ? dd : d_mm_lazy(acc, dd, P, N0);
       }
       publish_acc(bank, acc);
+      if (bank == 0u) d_bar_sync_named(grp + 1u, 96u);
     }
   }
   __syncthreads();
