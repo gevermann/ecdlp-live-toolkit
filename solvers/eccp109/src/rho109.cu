@@ -1529,7 +1529,11 @@ __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_noa_109(u32 *__restri
                         : fe_make(0x16cfdaccu, 0x0d6d4879u, 0x0f256701u, 0x001bd579u);
   const fe ONE = IS_112 ? fe_make(0x17d3b63au, 0x0657bd34u, 0x02c300d7u, 0x012289fdu)
                         : fe_make(0x0d4ab925u, 0x147ec438u, 0x1b0bb45eu, 0x0008d67eu);
-  const u32 N0 = IS_112 ? d_cN0_112 : d_cN0;   /* not an immediate: see d_cN0 */
+#ifdef W109_FINV_OLD
+  const u32 N0 = d_cN0;
+#else
+  const u32 N0 = IS_112 ? d_cN0_112 : d_cN0;
+#endif   /* not an immediate: see d_cN0 */
 
   fe X[K], Y[K];
   u32 M[K]; /* bits [12:0]=k, [13]=OFFNZ, [14]=SPEC */
@@ -1750,10 +1754,11 @@ __device__ __forceinline__ fe d_ld_ws(const u32 *S, u32 NW, u32 w, u32 col) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   uint4 r;
   uint64_t policy;
+  const uint64_t gaddr = __cvta_generic_to_global(ptr);
   asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
   asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
                : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
-               : "l"(ptr), "l"(policy)
+               : "l"(gaddr), "l"(policy)
                : "memory");
   return fe_make(r.x, r.y, r.z, r.w);
 #else
@@ -1766,9 +1771,10 @@ __device__ __forceinline__ void d_st_ws(u32 *S, u32 NW, u32 w, u32 col, fe v) {
   uint4 *ptr = ((uint4 *)(S + (size_t)col * NW)) + w;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   uint64_t policy;
+  const uint64_t gaddr = __cvta_generic_to_global(ptr);
   asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
   asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
-               :: "l"(ptr), "r"(v.l0), "r"(v.l1), "r"(v.l2), "r"(v.l3), "l"(policy)
+               :: "l"(gaddr), "r"(v.l0), "r"(v.l1), "r"(v.l2), "r"(v.l3), "l"(policy)
                : "memory");
 #else
   *ptr = make_uint4(v.l0, v.l1, v.l2, v.l3);
@@ -1816,7 +1822,11 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
                         : fe_make(0x16cfdaccu, 0x0d6d4879u, 0x0f256701u, 0x001bd579u);
   const fe ONE = IS_112 ? fe_make(0x17d3b63au, 0x0657bd34u, 0x02c300d7u, 0x012289fdu)
                         : fe_make(0x0d4ab925u, 0x147ec438u, 0x1b0bb45eu, 0x0008d67eu);
+#ifdef W109_FINV_OLD
+  const u32 N0 = d_cN0;
+#else
   const u32 N0 = IS_112 ? d_cN0_112 : d_cN0;
+#endif
 
   fe pp0 = ONE, pp1 = ONE;
 
@@ -1859,8 +1869,12 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
     const fe p1 = d_mm_lazy(a0, a1, P, N0);
     const fe p2 = d_mm_lazy(p1, a2, P, N0);
     const fe p3 = d_mm_lazy(p2, a3, P, N0);
+#ifdef W109_FINV_OLD
+    fe rinv = d_finv_eccp109(d_mm_lazy(p3, a4, P, N0));
+#else
     fe rinv = IS_112 ? d_finv_secp112r1(d_mm_lazy(p3, a4, P, N0))
                      : d_finv_eccp109(d_mm_lazy(p3, a4, P, N0));
+#endif
     grp_at(bank, 4u) = d_fe_to_u4(d_mm_lazy(rinv, p3, P, N0)); rinv = d_mm_lazy(rinv, a4, P, N0);
     grp_at(bank, 3u) = d_fe_to_u4(d_mm_lazy(rinv, p2, P, N0)); rinv = d_mm_lazy(rinv, a3, P, N0);
     grp_at(bank, 2u) = d_fe_to_u4(d_mm_lazy(rinv, p1, P, N0)); rinv = d_mm_lazy(rinv, a2, P, N0);
@@ -2349,7 +2363,50 @@ struct Gpu {
   unsigned dpb;
   int no_a;
   int ws;
+  int ws_attr_done;
 };
+
+#ifdef W109_R116
+static int ws_is_eccp109(const fe &p) {
+  return p.l0 == 0x0d9fb599u && p.l1 == 0x1ada90f3u && p.l2 == 0x1e4ace02u && p.l3 == 0x0037aaf2u;
+}
+static int ws_is_secp112r1(const fe &p) {
+  return p.l0 == 0x1ead208bu && p.l1 == 0x133403b5u && p.l2 == 0x0fd8b8d7u && p.l3 == 0x01b6f855u;
+}
+#endif
+static void validate_ws_early(const w109_ctx *c, int ws, int no_a, unsigned dpb, u32 T, u32 W) {
+  if (!ws) return;
+#ifndef W109_R116
+  (void)c; (void)no_a; (void)dpb; (void)T; (void)W;
+  fprintf(stderr, "rho109: --ws / PRE_WS=1 requires a -DW109_R116 build\n");
+  exit(2);
+#else
+  if (!no_a) { fprintf(stderr, "rho109: --ws / PRE_WS=1 requires --no-a\n"); exit(2); }
+  if (dpb < 16u) { fprintf(stderr, "rho109: --ws / PRE_WS=1 requires dpb >= 16\n"); exit(2); }
+  if (W != 12u || (T % WS109_WALK_T) != 0u) {
+    fprintf(stderr, "rho109: --ws / PRE_WS=1 requires PRE_W=12 and PRE_T a multiple of %u (got T=%u W=%u)\n",
+            WS109_WALK_T, T, W);
+    exit(2);
+  }
+  const fe fp = fe_of_field(c->p);
+  const int ok109 = ws_is_eccp109(fp);
+#ifdef W109_FINV_OLD
+  const int ok112 = 0;
+#else
+  const int ok112 = ws_is_secp112r1(fp);
+#endif
+  if (!ok109 && !ok112) {
+    fprintf(stderr, "rho109: --ws supports eccp109%s only (got %s)\n",
+#ifdef W109_FINV_OLD
+            "",
+#else
+            " and secp112r1",
+#endif
+            c->name);
+    exit(2);
+  }
+#endif
+}
 
 static void gpu_open(int dev) {
   cudaError_t e = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync);
@@ -2411,10 +2468,8 @@ static u32 gpu_run(Gpu *g, Ctl *h) {
   const u32 grid = (g->T + g->blk - 1) / g->blk;
 #ifdef W109_R116
   bool used_fast = false;
-  const bool is_eccp109 = (g->C.p.l0 == 0x0d9fb599u && g->C.p.l1 == 0x1ada90f3u &&
-                           g->C.p.l2 == 0x1e4ace02u && g->C.p.l3 == 0x0037aaf2u);
-  const bool is_secp112r1 = (g->C.p.l0 == 0x1ead208bu && g->C.p.l1 == 0x133403b5u &&
-                             g->C.p.l2 == 0x0fd8b8d7u && g->C.p.l3 == 0x01b6f855u);
+  const bool is_eccp109 = ws_is_eccp109(g->C.p) != 0;
+  const bool is_secp112r1 = ws_is_secp112r1(g->C.p) != 0;
   if (g->ws) {
     if (!g->no_a) { fprintf(stderr, "rho109: --ws requires --no-a\n"); exit(2); }
     if (g->dpb < 16u) { fprintf(stderr, "rho109: --ws requires dpb >= 16\n"); exit(2); }
@@ -2423,28 +2478,29 @@ static u32 gpu_run(Gpu *g, Ctl *h) {
               WS109_WALK_T, g->T, g->W);
       exit(2);
     }
-    if (!is_eccp109 && !is_secp112r1) {
-      fprintf(stderr, "rho109: --ws supports eccp109 and secp112r1 only\n");
-      exit(2);
-    }
     const u32 ws_grid = g->T / WS109_WALK_T;
-    static bool ws_attr_109 = false, ws_attr_112 = false;
+#ifndef W109_FINV_OLD
     if (is_secp112r1) {
-      if (!ws_attr_112) {
+      if (!g->ws_attr_done) {
         CK(cudaFuncSetAttribute(k_pwalk_ws_noa_109<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int)WS109_SMEM_BYTES));
-        ws_attr_112 = true;
+        g->ws_attr_done = 1;
       }
       k_pwalk_ws_noa_109<true><<<ws_grid, WS109_THREADS, WS109_SMEM_BYTES>>>(
           g->dS, (uint16_t *)g->dP, g->dMXY, g->dCtl, g->dO);
-    } else {
-      if (!ws_attr_109) {
+    } else
+#endif
+    if (is_eccp109) {
+      if (!g->ws_attr_done) {
         CK(cudaFuncSetAttribute(k_pwalk_ws_noa_109<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int)WS109_SMEM_BYTES));
-        ws_attr_109 = true;
+        g->ws_attr_done = 1;
       }
       k_pwalk_ws_noa_109<false><<<ws_grid, WS109_THREADS, WS109_SMEM_BYTES>>>(
           g->dS, (uint16_t *)g->dP, g->dMXY, g->dCtl, g->dO);
+    } else {
+      fprintf(stderr, "rho109: --ws does not support this curve/build\n");
+      exit(2);
     }
     used_fast = true;
   } else if (is_secp112r1 && g->no_a && g->dpb >= 16u && g->blk == 256u && g->W == 6u && (g->T % 256u) == 0u) {
@@ -2637,21 +2693,9 @@ static void init_walkers(Gpu *g, const w109_ctx *c, const w109_pt *Q, u64 seed) 
 static void setup_run(Gpu *g, const w109_ctx *c, const w109_pt *Q, u64 seed, u32 node, u32 flags,
                       unsigned dpb, int no_a = 0, int ws_req = 0) {
   const int ws = ws_req || env_u32("PRE_WS", 0) != 0;
-#ifndef W109_R116
-  if (ws) { fprintf(stderr, "rho109: --ws / PRE_WS=1 requires a -DW109_R116 build\n"); exit(2); }
-#else
-  if (ws && !no_a) { fprintf(stderr, "rho109: --ws / PRE_WS=1 requires --no-a\n"); exit(2); }
-  if (ws && dpb < 16u) { fprintf(stderr, "rho109: --ws / PRE_WS=1 requires dpb >= 16\n"); exit(2); }
-#endif
   u32 T, W, it;
   get_geometry(&T, &W, &it, ws);
-#ifdef W109_R116
-  if (ws && (W != 12u || (T % WS109_WALK_T) != 0u)) {
-    fprintf(stderr, "rho109: --ws / PRE_WS=1 requires PRE_W=12 and PRE_T a multiple of %u (got T=%u W=%u)\n",
-            WS109_WALK_T, T, W);
-    exit(2);
-  }
-#endif
+  validate_ws_early(c, ws, no_a, dpb, T, W);
   gpu_alloc(g, c, T, W, it, pick_cap(T * W, it, dpb), dpb, node, flags);
   g->no_a = no_a;
   g->ws = ws;
@@ -3171,10 +3215,11 @@ static int mode_selftest(const char *params, unsigned dpb, double seconds, u32 f
   const u64 run_seed = w109_sm64(&st);
   const u32 node = 5;
   char hb[33];
+  const int ws_eff = ws || env_u32("PRE_WS", 0) != 0;
   fprintf(stderr, "selftest: rng seed 0x%llx, planted d0=%s%s%s\n", (unsigned long long)rseed, w109_hex(d0, hb),
-          no_a ? " (--no-a seed-only)" : "", ws ? " (--ws 15+1)" : "");
+          no_a ? " (--no-a seed-only)" : "", ws_eff ? " (--ws 15+1)" : "");
   Gpu g;
-  setup_run(&g, &c, &Q, run_seed, node, flags, dpb, no_a, ws);
+  setup_run(&g, &c, &Q, run_seed, node, flags, dpb, no_a, ws_eff);
   std::vector<int32_t> lastj(g.NW, -1);
   std::vector<struct dprec> pend, early, resv;
   VerCtx vc;
@@ -3356,6 +3401,10 @@ int main(int argc, char **argv) {
 
   if (!strcmp(mode, "fieldtest")) {
     if (o.npos != 1) { usage(); return 2; }
+    if (o.ws || env_u32("PRE_WS", 0) != 0) {
+      fprintf(stderr, "rho109: --ws / PRE_WS=1 is not used by fieldtest; run `selftest --no-a --ws` instead\n");
+      return 2;
+    }
     return mode_fieldtest(o.pos[0], (int)o.n, (int)o.dev);
   }
   if (!strcmp(mode, "selftest")) {
@@ -3368,6 +3417,12 @@ int main(int argc, char **argv) {
     if (o.npos != 1) { usage(); return 2; }
     static w109_ctx c;
     if (w109_load_params(o.pos[0], &c) != 0) return 1;
+    {
+      const int ws_eff = o.ws || env_u32("PRE_WS", 0) != 0;
+      u32 wT, wW, wIt;
+      get_geometry(&wT, &wW, &wIt, ws_eff);
+      validate_ws_early(&c, ws_eff, o.no_a, o.has_dpb ? (unsigned)o.dpb : W109_DPB_DEFAULT, wT, wW);
+    }
     gpu_open((int)o.dev);
     u64 st = 0xBE9C4109ULL;
     const u128 d0 = rnd_scalar(&c, &st);
@@ -3392,6 +3447,12 @@ int main(int argc, char **argv) {
     int haveQ = 0;
     const u32 flags = W109_FLAGS(o.table, o.epoch);
     if (w109_load_params(o.pos[0], &c) != 0) return 1;
+    {
+      const int ws_eff = o.ws || env_u32("PRE_WS", 0) != 0;
+      u32 wT, wW, wIt;
+      get_geometry(&wT, &wW, &wIt, ws_eff);
+      validate_ws_early(&c, ws_eff, o.no_a, (unsigned)o.dpb, wT, wW);
+    }
     if (!strcmp(o.pos[1], "-") && !strcmp(o.pos[2], "-")) {
       if (!o.table) { fprintf(stderr, "rho109: Q is required unless --table-mode is given\n"); return 2; }
     } else {
