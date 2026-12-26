@@ -116,10 +116,14 @@ static __device__ const u32 d_kt96[101 * 3] = {
 
 
 __device__ __forceinline__ fe32 red1_32(u32 a, u32 b, u32 c) {
-  if (c == P96_2 && b == P96_1 && a >= P96_0) {
-    return {a - P96_0, 0u, 0u};
-  }
-  return {a, b, c};
+  u32 t0, t1, t2, cy;
+  asm("add.cc.u32  %0, %4, 17;\n\t"
+      "addc.cc.u32 %1, %5, 0;\n\t"
+      "addc.cc.u32 %2, %6, 0;\n\t"
+      "addc.u32    %3, 0, 0;"
+      : "=&r"(t0), "=&r"(t1), "=&r"(t2), "=&r"(cy)
+      : "r"(a), "r"(b), "r"(c));
+  return cy ? fe32{t0, t1, t2} : fe32{a, b, c};
 }
 
 __device__ __forceinline__ fe32 crandall_fold96(u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5) {
@@ -143,13 +147,13 @@ __device__ __forceinline__ fe32 crandall_fold96(u32 r0, u32 r1, u32 r2, u32 r3, 
       "addc.u32      %3, 0, 0;"
       : "+r"(r0), "+r"(r1), "+r"(r2), "=r"(ov2)
       : "r"(ov), "r"(c17));
-  // Fold 3 (rare, only when pre-fold >= 2^96 - 289): add 17 with no further carry
-  if (ov2) {
-    asm("add.cc.u32  %0, %0, 17;\n\t"
-        "addc.cc.u32 %1, %1, 0;\n\t"
-        "addc.u32    %2, %2, 0;"
-        : "+r"(r0), "+r"(r1), "+r"(r2));
-  }
+  // Fold 3 (rare, only when pre-fold >= 2^96 - 289): branchless add 17 with no further carry
+  const u32 add17 = ov2 ? 17u : 0u;
+  asm("add.cc.u32  %0, %0, %3;\n\t"
+      "addc.cc.u32 %1, %1, 0;\n\t"
+      "addc.u32    %2, %2, 0;"
+      : "+r"(r0), "+r"(r1), "+r"(r2)
+      : "r"(add17));
   return red1_32(r0, r1, r2);
 }
 
@@ -161,12 +165,12 @@ __device__ __forceinline__ fe32 fadd32(fe32 x, fe32 y) {
       "addc.u32    %3, 0, 0;"
       : "=&r"(a), "=&r"(b), "=&r"(c), "=&r"(cy)
       : "r"(x.a), "r"(x.b), "r"(x.c), "r"(y.a), "r"(y.b), "r"(y.c));
-  if (cy) {
-    asm("add.cc.u32  %0, %0, 17;\n\t"
-        "addc.cc.u32 %1, %1, 0;\n\t"
-        "addc.u32    %2, %2, 0;"
-        : "+r"(a), "+r"(b), "+r"(c));
-  }
+  const u32 add17 = cy ? 17u : 0u;
+  asm("add.cc.u32  %0, %0, %3;\n\t"
+      "addc.cc.u32 %1, %1, 0;\n\t"
+      "addc.u32    %2, %2, 0;"
+      : "+r"(a), "+r"(b), "+r"(c)
+      : "r"(add17));
   return red1_32(a, b, c);
 }
 
@@ -178,45 +182,40 @@ __device__ __forceinline__ fe32 fsub32(fe32 x, fe32 y) {
       "subc.u32    %3, 0, 0;"
       : "=&r"(a), "=&r"(b), "=&r"(c), "=&r"(bw)
       : "r"(x.a), "r"(x.b), "r"(x.c), "r"(y.a), "r"(y.b), "r"(y.c));
-  if (bw) {
-    asm("add.cc.u32  %0, %0, %3;\n\t"
-        "addc.cc.u32 %1, %1, %4;\n\t"
-        "addc.u32    %2, %2, %5;"
-        : "+r"(a), "+r"(b), "+r"(c)
-        : "r"(P96_0), "r"(P96_1), "r"(P96_2));
-  }
+  // For 0 <= x < y < 2^96 - 17, (2^96 + x - y) >= 18 > 17, so subtracting 17 never borrows.
+  const u32 sub17 = bw ? 17u : 0u;
+  asm("sub.cc.u32  %0, %0, %3;\n\t"
+      "subc.cc.u32 %1, %1, 0;\n\t"
+      "subc.u32    %2, %2, 0;"
+      : "+r"(a), "+r"(b), "+r"(c)
+      : "r"(sub17));
   return {a, b, c};
 }
 
 __device__ __forceinline__ fe32 fmul32(fe32 x, fe32 y) {
   u32 r0, r1, r2, r3, r4, r5;
-  // Separate .u64 for every partial product so no 65th-bit carry is ever dropped
-  // (unlike 80-bit where the top limb is < 2^16, here x.c and y.c are full 32-bit words).
-  asm("{\n\t.reg .u64 e0, e1, e2, o1, o1b, m1, m2, o3a, o3b;\n\t.reg .u32 l, h;\n\t"
-      "mul.wide.u32 e0,  %6, %9;\n\t"
-      "mul.wide.u32 e1,  %7, %10;\n\t"
-      "mul.wide.u32 e2,  %8, %11;\n\t"
-      "mul.wide.u32 o1,  %6, %10;\n\t"
-      "mul.wide.u32 o1b, %7, %9;\n\t"
-      "mul.wide.u32 m1,  %6, %11;\n\t"
-      "mul.wide.u32 m2,  %8, %9;\n\t"
-      "mul.wide.u32 o3a, %7, %11;\n\t"
-      "mul.wide.u32 o3b, %8, %10;\n\t"
-      "mov.b64 {%0, %1}, e0;\n\t"
-      "mov.b64 {%2, %3}, e1;\n\t"
-      "mov.b64 {%4, %5}, e2;\n\t"
-      "mov.b64 {l, h}, o1;\n\t"
-      "add.cc.u32  %1, %1, l;\n\taddc.cc.u32 %2, %2, h;\n\t"
-      "mov.b64 {l, h}, o3a;\n\t"
-      "addc.cc.u32 %3, %3, l;\n\taddc.cc.u32 %4, %4, h;\n\taddc.u32 %5, %5, 0;\n\t"
-      "mov.b64 {l, h}, o1b;\n\t"
-      "add.cc.u32  %1, %1, l;\n\taddc.cc.u32 %2, %2, h;\n\taddc.cc.u32 %3, %3, 0;\n\taddc.cc.u32 %4, %4, 0;\n\taddc.u32 %5, %5, 0;\n\t"
-      "mov.b64 {l, h}, m1;\n\t"
-      "add.cc.u32  %2, %2, l;\n\taddc.cc.u32 %3, %3, h;\n\taddc.cc.u32 %4, %4, 0;\n\taddc.u32 %5, %5, 0;\n\t"
-      "mov.b64 {l, h}, m2;\n\t"
-      "add.cc.u32  %2, %2, l;\n\taddc.cc.u32 %3, %3, h;\n\taddc.cc.u32 %4, %4, 0;\n\taddc.u32 %5, %5, 0;\n\t"
-      "mov.b64 {l, h}, o3b;\n\t"
-      "add.cc.u32  %3, %3, l;\n\taddc.cc.u32 %4, %4, h;\n\taddc.u32 %5, %5, 0;\n\t}"
+  // Tight 3x3->6 schoolbook multiply in pure 32-bit PTX (zero .reg .u64, zero extra temps).
+  // Row 0: (r0..r3) = x.a * y; Row 1/2 split lo/hi passes so no carry can escape top limb.
+  asm("mul.lo.u32     %0, %6, %9;\n\t"
+      "mul.hi.u32     %1, %6, %9;\n\t"
+      "mad.lo.cc.u32  %1, %6, %10, %1;\n\t"
+      "madc.hi.u32    %2, %6, %10, 0;\n\t"
+      "mad.lo.cc.u32  %2, %6, %11, %2;\n\t"
+      "madc.hi.u32    %3, %6, %11, 0;\n\t"
+      "mad.lo.cc.u32  %1, %7, %9, %1;\n\t"
+      "madc.lo.cc.u32 %2, %7, %10, %2;\n\t"
+      "madc.lo.cc.u32 %3, %7, %11, %3;\n\t"
+      "addc.u32       %4, 0, 0;\n\t"
+      "mad.hi.cc.u32  %2, %7, %9, %2;\n\t"
+      "madc.hi.cc.u32 %3, %7, %10, %3;\n\t"
+      "madc.hi.u32    %4, %7, %11, %4;\n\t"
+      "mad.lo.cc.u32  %2, %8, %9, %2;\n\t"
+      "madc.lo.cc.u32 %3, %8, %10, %3;\n\t"
+      "madc.lo.cc.u32 %4, %8, %11, %4;\n\t"
+      "addc.u32       %5, 0, 0;\n\t"
+      "mad.hi.cc.u32  %3, %8, %9, %3;\n\t"
+      "madc.hi.cc.u32 %4, %8, %10, %4;\n\t"
+      "madc.hi.u32    %5, %8, %11, %5;"
       : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3), "=&r"(r4), "=&r"(r5)
       : "r"(x.a), "r"(x.b), "r"(x.c), "r"(y.a), "r"(y.b), "r"(y.c));
   return crandall_fold96(r0, r1, r2, r3, r4, r5);
@@ -319,10 +318,10 @@ __device__ __noinline__ fe32 kinv96_t(fe32 x, const u32 *ktab) {
   if (flip) { r0 = s0; r1 = s1; r2 = s2; }
   const u32 rc = r2 >> 31;
   r2 = __funnelshift_l(r1, r2, 1); r1 = __funnelshift_l(r0, r1, 1); r0 <<= 1; k += 1;
-  if (rc) {
-    asm("add.cc.u32 %0, %0, 17;\n\taddc.cc.u32 %1, %1, 0;\n\taddc.u32 %2, %2, 0;"
-        : "+r"(r0), "+r"(r1), "+r"(r2));
-  }
+  const u32 add17 = rc ? 17u : 0u;
+  asm("add.cc.u32 %0, %0, %3;\n\taddc.cc.u32 %1, %1, 0;\n\taddc.u32 %2, %2, 0;"
+      : "+r"(r0), "+r"(r1), "+r"(r2)
+      : "r"(add17));
   fe32 r = red1_32(r0, r1, r2);
   fe32 pr = fsub32({0u, 0u, 0u}, r);
   const u32 *kt = ktab + (k - 96) * 3;

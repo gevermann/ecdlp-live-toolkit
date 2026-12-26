@@ -374,14 +374,12 @@ def build_side0_table_vlog(
         is_log_g = True
 
     checked = 0
+    one_miss: Dict[Tuple[int, int, int], Tuple[int, int]] = {}
     while checked < max_trials:
         b_cands = []
         b_norms = []
         lim = min(batch_size, max_trials - checked)
         for _ in range(lim):
-            if checked == 0:
-                # Test z^1 first? Already randomized; step after reading
-                pass
             checked += 1
             if cand[1] != 0:
                 u_fp = cand[0]
@@ -395,71 +393,103 @@ def build_side0_table_vlog(
                         b_cands.append((e_cur, a_c, b_c, norm0, checked))
                         b_norms.append(norm0)
             cand = curve.fp2_mul(cand, step)
-            e_cur = (e_cur + (1 if not is_log_g else 1)) % N
+            e_cur = (e_cur + 1) % N
         for idx in _batch_smooth_filter(b_norms, fb_prod):
             e_hit, a_c, b_c, norm0, try_num = b_cands[idx]
             facs0 = factor_if_smooth(norm0, max_p0, s0_primes)
             if facs0 is None:
                 continue
             folded = sm_ctx.fold_side0_exact(a_c, b_c, facs0)
-            if any(k not in vlogs for k in folded):
-                continue
-            acc = 0
-            for k, wt in folded.items():
-                acc = (acc + wt * vlogs[k]) % N
-            # Side-0-only lift lives in K_0, so include ONLY side-0's SM term sm_logs[0]!
-            s0, _, _ = sm_ctx.compute_sm_odd(a_c, b_c)
-            acc = (acc + s0 * sm_logs[0]) % N
-            if not is_log_g:
-                return (acc - e_hit * log_g) % N, try_num
-            return (acc * pow(e_hit, -1, N)) % N, try_num
+            missing = [k for k in folded if k not in vlogs]
+            if not missing:
+                acc = sum(wt * vlogs[k] for k, wt in folded.items()) % N
+                # Side-0-only lift lives in K_0, so include ONLY side-0's SM term sm_logs[0]!
+                s0, _, _ = sm_ctx.compute_sm_odd(a_c, b_c)
+                acc = (acc + s0 * sm_logs[0]) % N
+                if not is_log_g:
+                    return (acc - e_hit * log_g) % N, try_num
+                return (acc * pow(e_hit, -1, N)) % N, try_num
+            if len(missing) == 1 and not is_log_g:
+                mk = missing[0]
+                mc = folded[mk] % N
+                if mc == 0:
+                    continue
+                acc = sum(wt * vlogs[k] for k, wt in folded.items() if k != mk) % N
+                s0, _, _ = sm_ctx.compute_sm_odd(a_c, b_c)
+                eff_base = (acc + s0 * sm_logs[0] - e_hit * log_g) % N
+                prev = one_miss.get(mk)
+                if prev is None:
+                    one_miss[mk] = (eff_base, mc)
+                else:
+                    b1, c1 = prev
+                    dc = (c1 - mc) % N
+                    if dc != 0:
+                        log_q = ((eff_base - b1) * pow(dc, -1, N)) % N
+                        return (b1 + c1 * log_q) % N, try_num
     return None
 
 
 # ---------------- Exact 4D Integer LLL, Sylvester Resultant & Side-1 Descent ----------------
 def int_lll_4d(basis: Sequence[Sequence[int]]) -> List[List[int]]:
-    """Exact integer-scaled 4x4 LLL (de Weger / Bareiss Gram-Schmidt; no float64/Fraction overhead)."""
+    """Exact integer-scaled 4x4 LLL (de Weger / Cohen Alg 2.6.7 incremental Bareiss updates)."""
     B = [list(r) for r in basis]
+    mu = [[0] * 4 for _ in range(4)]
+    d = [1] * 5
+    for i in range(4):
+        ri = B[i]
+        for j in range(i + 1):
+            rj = B[j]
+            u = ri[0] * rj[0] + ri[1] * rj[1] + ri[2] * rj[2] + ri[3] * rj[3]
+            for t in range(j):
+                u = (d[t + 1] * u - mu[i][t] * mu[j][t]) // d[t]
+            if j < i:
+                mu[i][j] = u
+            else:
+                d[i + 1] = u
 
-    def gs(rows: List[List[int]]) -> Tuple[List[List[int]], List[int]]:
-        n = 4
-        mu = [[0] * n for _ in range(n)]
-        d = [1] * (n + 1)
-        for i in range(n):
-            for j in range(i + 1):
-                u = (
-                    rows[i][0] * rows[j][0]
-                    + rows[i][1] * rows[j][1]
-                    + rows[i][2] * rows[j][2]
-                    + rows[i][3] * rows[j][3]
-                )
-                for k in range(j):
-                    u = (d[k + 1] * u - mu[i][k] * mu[j][k]) // d[k]
-                if j < i:
-                    mu[i][j] = u
-                else:
-                    d[i + 1] = u
-        return mu, d
-
-    mu, d = gs(B)
     k = 1
     while k < 4:
+        # Size-reduce B[k] against B[j] for j = k-1 down to 0 (incremental O(j) row update)
+        bk = B[k]
+        mk = mu[k]
         for j in range(k - 1, -1, -1):
-            if 2 * abs(mu[k][j]) > d[j + 1]:
-                if mu[k][j] >= 0:
-                    q = (2 * mu[k][j] + d[j + 1]) // (2 * d[j + 1])
+            dj1 = d[j + 1]
+            mkj = mk[j]
+            if 2 * abs(mkj) > dj1:
+                if mkj >= 0:
+                    q = (2 * mkj + dj1) // (2 * dj1)
                 else:
-                    q = -((2 * (-mu[k][j]) + d[j + 1]) // (2 * d[j + 1]))
+                    q = -((2 * (-mkj) + dj1) // (2 * dj1))
                 if q:
-                    for t in range(4):
-                        B[k][t] -= q * B[j][t]
-                    mu, d = gs(B)
+                    bj = B[j]
+                    bk[0] -= q * bj[0]
+                    bk[1] -= q * bj[1]
+                    bk[2] -= q * bj[2]
+                    bk[3] -= q * bj[3]
+                    mk[j] -= q * dj1
+                    mj = mu[j]
+                    for t in range(j):
+                        mk[t] -= q * mj[t]
         # Lovasz condition (delta = 0.99): 100 * (d[k+1]*d[k-1] + mu[k][k-1]^2) >= 99 * d[k]^2
-        if 100 * (d[k + 1] * d[k - 1] + mu[k][k - 1] * mu[k][k - 1]) >= 99 * d[k] * d[k]:
+        lam = mk[k - 1]
+        dk = d[k]
+        dk_m1 = d[k - 1]
+        dk_p1 = d[k + 1]
+        b_new = dk_p1 * dk_m1 + lam * lam
+        if 100 * b_new >= 99 * dk * dk:
             k += 1
         else:
             B[k], B[k - 1] = B[k - 1], B[k]
-            mu, d = gs(B)
+            mm = mu[k - 1]
+            for j in range(k - 1):
+                mk[j], mm[j] = mm[j], mk[j]
+            for i in range(k + 1, 4):
+                mi = mu[i]
+                t = mi[k - 1]
+                mik = mi[k]
+                mi[k - 1] = (lam * t + dk_m1 * mik) // dk
+                mi[k] = (dk_p1 * t - lam * mik) // dk
+            d[k] = b_new // dk
             k = max(k - 1, 1)
     B.sort(key=lambda r: r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3])
     return B
@@ -729,37 +759,78 @@ class Side1DescentCtx:
         return None
 
     def _try_candidate(
-        self, hv: List[int], rn: int, cof: int, st: Counter
-    ) -> Optional[int]:
+        self,
+        hv: List[int],
+        rn: int,
+        cof: int,
+        st: Counter,
+        eh: int = 0,
+        log_g: Optional[int] = None,
+        one_miss: Optional[Dict[Tuple[int, int, int], Tuple[int, int]]] = None,
+        allow_descend: bool = True,
+        deferred: Optional[List[Tuple[int, List[int], int, int, int]]] = None,
+    ) -> Tuple[Optional[int], bool]:
+        """Try one side-1 candidate. Returns (value, is_shifted_log_z)."""
         st["cof_pass"] += 1
         c_facs = [] if cof == 1 else factor_if_smooth(cof, 1 << 28)
         if c_facs is None:
-            return None
+            return None, False
         st["cfac_ok"] += 1
         g = rn // cof
         s_facs = [] if g == 1 else factor_if_smooth(g, self.strip_lim)
         if s_facs is None:
-            return None
+            return None, False
         cnt = Counter(s_facs + c_facs)
         ideals = exact_side1_ideal_weights(self.c_poly, hv, cnt)
         if ideals is None:
             st["nonlin"] += 1
-            return None
-        missing = [k for k, _ in ideals if k not in self.vlogs]
+            return None, False
+        missing = sorted({k for k, _ in ideals if k not in self.vlogs})
         if len(missing) > 2:
             st["too_many_miss"] += 1
-            return None
+            return None, False
+        if not missing:
+            pw1 = _poly_pow_mod([x % self.sm_ctx.N2 for x in hv], self.sm_ctx.exp1, self.sm_ctx.f1, self.sm_ctx.N2)
+            if (pw1[0] - 1) % self.N != 0 or any(pw1[i] % self.N != 0 for i in (1, 2, 3)):
+                return None, False
+            acc = sum(sgn * self.vlogs[key] for key, sgn in ideals) % self.N
+            sm_term = ((pw1[1] // self.N) * self.sm_logs[1] + (pw1[3] // self.N) * self.sm_logs[2]) % self.N
+            return (acc + sm_term) % self.N, False
+        if len(missing) == 1 and log_g is not None and one_miss is not None:
+            pw1 = _poly_pow_mod([x % self.sm_ctx.N2 for x in hv], self.sm_ctx.exp1, self.sm_ctx.f1, self.sm_ctx.N2)
+            if (pw1[0] - 1) % self.N != 0 or any(pw1[i] % self.N != 0 for i in (1, 2, 3)):
+                return None, False
+            mk = missing[0]
+            mc = sum(sgn for k, sgn in ideals if k == mk) % self.N
+            if mc != 0:
+                acc_known = sum(sgn * self.vlogs[k] for k, sgn in ideals if k != mk) % self.N
+                sm_term = ((pw1[1] // self.N) * self.sm_logs[1] + (pw1[3] // self.N) * self.sm_logs[2]) % self.N
+                eff_base = (acc_known + sm_term - eh * log_g) % self.N
+                prev = one_miss.get(mk)
+                if prev is None:
+                    one_miss[mk] = (eff_base, mc)
+                else:
+                    b1, c1 = prev
+                    dc = (c1 - mc) % self.N
+                    if dc != 0:
+                        log_q = ((eff_base - b1) * pow(dc, -1, self.N)) % self.N
+                        st["one_miss_hit"] += 1
+                        return (b1 + c1 * log_q) % self.N, True
+        if not allow_descend:
+            if deferred is not None and len(deferred) < 32:
+                deferred.append((max(k[1] for k in missing), hv, rn, cof, eh))
+            return None, False
         acc = 0
         for key, sgn in ideals:
             lv = self.descend_ideal(key)
             if lv is None:
                 st["desc_fail"] += 1
-                return None
+                return None, False
             acc = (acc + sgn * lv) % self.N
         pw1 = _poly_pow_mod([x % self.sm_ctx.N2 for x in hv], self.sm_ctx.exp1, self.sm_ctx.f1, self.sm_ctx.N2)
         if (pw1[0] - 1) % self.N != 0 or any(pw1[i] % self.N != 0 for i in (1, 2, 3)):
-            return None
-        return (acc + (pw1[1] // self.N) * self.sm_logs[1] + (pw1[3] // self.N) * self.sm_logs[2]) % self.N
+            return None, False
+        return (acc + (pw1[1] // self.N) * self.sm_logs[1] + (pw1[3] // self.N) * self.sm_logs[2]) % self.N, False
 
     def find_vlog(
         self,
@@ -774,14 +845,16 @@ class Side1DescentCtx:
         rng = random.Random(seed)
         e = rng.randrange(1, self.N)
         is_g = g_t is None or log_g is None
+        eff_log_g = None if is_g else log_g
         step_pt = z if is_g else g_t
         cand = curve.fp2_pow(z, e) if is_g else curve.fp2_mul(z, curve.fp2_pow(g_t, e))
         st: Counter = Counter()
+        one_miss: Dict[Tuple[int, int, int], Tuple[int, int]] = {}
         t0 = time.time()
         buf_h: List[List[int]] = []
         buf_n: List[int] = []
         buf_e: List[int] = []
-        c4 = self.sm_ctx.C4
+        c0, c2, c4 = self.c_poly[0], self.c_poly[2], self.c_poly[4]
         skip_s1 = self.sm_ctx.skip_side1_primes
         for step_i in range(max_steps):
             u_fp = cand[0]
@@ -796,11 +869,11 @@ class Side1DescentCtx:
                         [(w * self.s2) % self.P, 0, 0, 1],
                     ]
                 )
-                for c0, c1, c2, c3 in _COMBOS_4D:
-                    hv = [c0 * B[0][j] + c1 * B[1][j] + c2 * B[2][j] + c3 * B[3][j] for j in range(4)]
+                for a0, a1, a2, a3 in _COMBOS_4D:
+                    hv = [a0 * B[0][j] + a1 * B[1][j] + a2 * B[2][j] + a3 * B[3][j] for j in range(4)]
                     if hv[3] == 0 or math.gcd(c4, abs(hv[3])) != 1:
                         continue
-                    rn = abs(fast_res_even4_deg3(self.c_poly[0], self.c_poly[2], c4, hv[0], hv[1], hv[2], hv[3]))
+                    rn = abs(fast_res_even4_deg3(c0, c2, c4, hv[0], hv[1], hv[2], hv[3]))
                     if rn == 0 or (rn & 1) == 0 or (rn % c4) == 0:
                         continue
                     if skip_s1 and any(rn % sp == 0 for sp in skip_s1):
@@ -813,11 +886,37 @@ class Side1DescentCtx:
             if len(buf_n) >= batch_size or step_i == max_steps - 1:
                 st["tot"] += len(buf_n)
                 cofs = _batch_strip_product(buf_n, self.p_prod)
+                deferred: List[Tuple[int, List[int], int, int, int]] = []
+                # Pass 1: try 0-miss and O(1) C_2-folded OneMissTable collisions first (no las_cpu spawn)
                 for hv, rn, cof, eh in zip(buf_h, buf_n, cofs, buf_e):
                     if cof.bit_length() <= self.cof_max_bits:
-                        lv = self._try_candidate(hv, rn, cof, st)
+                        lv, is_shifted = self._try_candidate(
+                            hv, rn, cof, st, eh=eh, log_g=eff_log_g,
+                            one_miss=(None if is_g else one_miss),
+                            allow_descend=False, deferred=deferred,
+                        )
                         if lv is not None:
                             dt = time.time() - t0
+                            if is_shifted:
+                                return lv, dict(st), dt
+                            if is_g and eh == 0:
+                                continue
+                            val = (lv * pow(eh, -1, self.N)) % self.N if is_g else (lv - eh * log_g) % self.N
+                            return val, dict(st), dt
+                # Pass 2: descend smallest-prime deferred candidates via las_cpu
+                if deferred:
+                    deferred.sort(key=lambda item: item[0])
+                    for _mp, hv, rn, cof, eh in deferred:
+                        lv, is_shifted = self._try_candidate(
+                            hv, rn, cof, st, eh=eh, log_g=eff_log_g,
+                            one_miss=None, allow_descend=True,
+                        )
+                        if lv is not None:
+                            dt = time.time() - t0
+                            if is_shifted:
+                                return lv, dict(st), dt
+                            if is_g and eh == 0:
+                                continue
                             val = (lv * pow(eh, -1, self.N)) % self.N if is_g else (lv - eh * log_g) % self.N
                             return val, dict(st), dt
                 buf_h.clear()

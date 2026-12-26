@@ -729,8 +729,10 @@ int main(int argc, char**argv){
     FILE*rf=fopen(raw,"ab"); if(!rf){ perror(raw); return 1; } fseek(rf,0,SEEK_END); long fb=ftell(rf);
     if(fb%16){ fprintf(stderr,"raw file %s is %ld bytes, not a multiple of 16 -- a crash/ENOSPC left a partial record; truncate it before appending\n",raw,fb); fclose(rf); return 1; }   // 
     u64 have=(u64)fb/16;
-    unsigned bT=getenv("PRE_T")?atoi(getenv("PRE_T")):65536, bW=getenv("PRE_W")?atoi(getenv("PRE_W")):32, bIt=getenv("PRE_IT")?atoi(getenv("PRE_IT")):64;
-    gpu_init(bT,bW,bIt,dev); signal(SIGPIPE,SIG_IGN);   // NW=bT*bW must be <= 2^21 (ID_W field); 5090 default NW=2^21
+    unsigned bT=getenv("PRE_T")?atoi(getenv("PRE_T")):262144, bW=getenv("PRE_W")?atoi(getenv("PRE_W")):8, bIt=getenv("PRE_IT")?atoi(getenv("PRE_IT")):128;
+    gpu_init(bT,bW,bIt,dev); signal(SIGPIPE,SIG_IGN);   // NW=bT*bW must be <= 2^21 (ID_W field); default uses fast fe32 pwalk32<8,2> (NW=2^21)
+    if(!getenv("PRE96_LEGACY") && (bT%128u!=0u || (bW!=4u && bW!=8u)))
+      fprintf(stderr,"pre96: WARNING: T=%u W=%u falls back to legacy 4x24 kernel (use W=4 or 8 and T%%128==0 for fast fe32)\n",bT,bW);
     if(g.NW > (1u<<WBITS)){ fprintf(stderr,"NW=%u exceeds 2^WBITS=%u; w would overflow the id -- reduce PRE_T*PRE_W\n",g.NW,1u<<WBITS); fclose(rf); return 1; }   // 
     double t0=now(), last=t0; u64 steps=0, rec0=have; int checked=0;
     while(have<target){
@@ -780,7 +782,7 @@ int main(int argc, char**argv){
   if(!strcmp(mode,"serve")){
     if(argc<3){ fprintf(stderr,"usage: pre96 serve <table.bin> [--devs D,...] [--T T] [--W W]\n"); return 1; }
     std::vector<int> devs;
-    uint32_t T=43520, W=24;
+    uint32_t T=130560, W=8;   // NW=1,044,480; T%128==0 & W==8 activates fast fe32 k_serve96_32<8,2>
     for(int i=3;i<argc;i++){
       if(!strcmp(argv[i],"--devs") && i+1<argc){
         char *s=strdup(argv[++i]);
@@ -794,6 +796,8 @@ int main(int argc, char**argv){
     }
     if(W>32) W=32;
     if(devs.empty()) devs.push_back(0);
+    if(!getenv("PRE96_LEGACY") && (T%128u!=0u || (W!=4u && W!=8u)))
+      fprintf(stderr,"pre96: WARNING: T=%u W=%u falls back to legacy 4x24 kernel (use W=4 or 8 and T%%128==0 for fast fe32)\n",T,W);
     double t0=now(); if(!load_table(argv[2])){ fprintf(stderr,"cannot load %s\n",argv[2]); return 1; }
     fprintf(stderr,"pre96: loaded %llu entries in %.1fs (%zu GPUs, T=%u W=%u)\n",(unsigned long long)tn,now()-t0,devs.size(),T,W);
 
@@ -845,16 +849,20 @@ int main(int argc, char**argv){
           Params pr={c.T,c.W,128u,(unsigned)dpmask,MAXLEN,1024u,0xFFFFFFFFu};
           while(!found.load(std::memory_order_relaxed)){
             CK(cudaMemset(c.dHitCnt,0,8));
+            unsigned n=0;
 #ifndef PRE96_NO_FE32
             if(!getenv("PRE96_LEGACY") && (c.T%128u==0u) && (c.W==4u || c.W==8u)){
               if(c.W==4u) k_serve96_32<4, 4><<<c.T/128u,128>>>(c.dS,c.dM32,c.dToff,c.dTent,c.dHitCnt,c.dHits,c.dHitCnt+1,pr,c.woff);
               else        k_serve96_32<8, 2><<<c.T/128u,128>>>(c.dS,c.dM32,c.dToff,c.dTent,c.dHitCnt,c.dHits,c.dHitCnt+1,pr,c.woff);
               unsigned np[2]={0,0}; CK(cudaMemcpy(np,c.dHitCnt,8,cudaMemcpyDeviceToHost));
+              n=np[0];
               if(np[1]) k_restart32<<<(c.NW+127u)/128u,128u>>>(c.dS,c.dM32,c.NW,pr.jmax);
             } else
 #endif
+            {
               k_serve96<<<grid,blk>>>(c.dS,c.dP,c.dM,c.dToff,c.dTent,c.dHitCnt,c.dHits,pr,c.woff);
-            unsigned n=0; CK(cudaMemcpy(&n,c.dHitCnt,4,cudaMemcpyDeviceToHost));
+              CK(cudaMemcpy(&n,c.dHitCnt,4,cudaMemcpyDeviceToHost));
+            }
             if(n>1024u) n=1024u;
             if(n){
               CK(cudaMemcpy(c.hHits,c.dHits,n*sizeof(Hit96),cudaMemcpyDeviceToHost));
