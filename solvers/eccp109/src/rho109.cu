@@ -195,11 +195,28 @@ __device__ __forceinline__ fe d_s_mneg(fe a, fe m) {
 #define W109_M29 0x1FFFFFFFu
 
 __device__ __forceinline__ u32 d_f_sub4(fe a, fe b, fe &r) {
+#if defined(__CUDA_ARCH__)
+  u32 d0, d1, d2, d3, br;
+  asm("sub.cc.u32  %0, %5, %9;\n\t"
+      "subc.cc.u32 %1, %6, %10;\n\t"
+      "subc.cc.u32 %2, %7, %11;\n\t"
+      "subc.cc.u32 %3, %8, %12;\n\t"
+      "subc.u32    %4, 0, 0;"
+      : "=&r"(d0), "=&r"(d1), "=&r"(d2), "=&r"(d3), "=r"(br)
+      : "r"(a.l0), "r"(a.l1), "r"(a.l2), "r"(a.l3),
+        "r"(b.l0), "r"(b.l1), "r"(b.l2), "r"(b.l3));
+  r.l0 = d0 & W109_M29;
+  r.l1 = d1 & W109_M29;
+  r.l2 = d2 & W109_M29;
+  r.l3 = d3 & W109_M29;
+  return br & 1u;
+#else
   int32_t d = (int32_t)a.l0 - (int32_t)b.l0;          r.l0 = (u32)d & W109_M29;
   d = (int32_t)a.l1 - (int32_t)b.l1 + (d >> 31);      r.l1 = (u32)d & W109_M29;
   d = (int32_t)a.l2 - (int32_t)b.l2 + (d >> 31);      r.l2 = (u32)d & W109_M29;
   d = (int32_t)a.l3 - (int32_t)b.l3 + (d >> 31);      r.l3 = (u32)d & W109_M29;
   return (u32)d >> 31;
+#endif
 }
 __device__ __forceinline__ fe d_f_add4(fe a, fe b) {
   fe r;
@@ -252,63 +269,155 @@ __device__ __forceinline__ fe d_f_sub2_red(fe a, fe b, fe c, fe p) {
   t = d_f_mred(t, p2);
   return d_f_mred(t, p);
 }
+__device__ __forceinline__ u64 d_mulw(u32 a, u32 b) {
+  u64 r; asm("mul.wide.u32 %0, %1, %2;" : "=l"(r) : "r"(a), "r"(b)); return r;
+}
+__device__ __forceinline__ u64 d_madw(u32 a, u32 b, u64 c) {
+  u64 r; asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(r) : "r"(a), "r"(b), "l"(c)); return r;
+}
+__device__ __forceinline__ u64 d_addu(u64 a, u32 b) {
+  u32 lo = (u32)a, hi = (u32)(a >> 32);
+  asm("add.cc.u32 %0, %0, %2; addc.u32 %1, %1, 0;" : "+r"(lo), "+r"(hi) : "r"(b));
+  return (u64)lo | ((u64)hi << 32);
+}
 __device__ __forceinline__ u32 d_shr29(u64 x) {
   return __funnelshift_r((u32)x, (u32)(x >> 32), 29u);
 }
 
-#define D_MM29_ROW(bi) do { \
-    const u32 _b = (bi); \
-    t0 += (u64)a.l0 * _b; \
-    t1 += (u64)a.l1 * _b; \
-    t2 += (u64)a.l2 * _b; \
-    t3 += (u64)a.l3 * _b; \
-    const u32 _m = ((u32)t0 * n0) & W109_M29; \
-    t0 += (u64)_m * p.l0; \
-    t1 += (u64)_m * p.l1 + (u64)d_shr29(t0); \
-    t2 += (u64)_m * p.l2; \
-    t3 += (u64)_m * p.l3; \
-    t0 = t1; t1 = t2; t2 = t3; t3 = 0ULL; \
-  } while (0)
-
 /* Montgomery product a*b/2^116 mod p, inputs < 2p, output < 2p (NOT reduced) */
 __device__ __forceinline__ fe d_mm_lazy(fe a, fe b, fe p, u32 n0) {
-  u64 t0 = 0ULL, t1 = 0ULL, t2 = 0ULL, t3 = 0ULL;
-  D_MM29_ROW(b.l0);
-  D_MM29_ROW(b.l1);
-  D_MM29_ROW(b.l2);
-  D_MM29_ROW(b.l3);
-  const u32 r0 = (u32)t0 & W109_M29; t1 += (u64)d_shr29(t0);
-  const u32 r1 = (u32)t1 & W109_M29; t2 += (u64)d_shr29(t1);
+  u64 t0, t1, t2, t3;
+  {
+    const u32 bi = b.l0;
+    t0 = d_mulw(a.l0, bi); t1 = d_mulw(a.l1, bi);
+    t2 = d_mulw(a.l2, bi); t3 = d_mulw(a.l3, bi);
+    const u32 m = ((u32)t0 * n0) & W109_M29;
+    t0 = d_madw(m, p.l0, t0);
+    t1 = d_madw(m, p.l1, t1);
+    t2 = d_madw(m, p.l2, t2);
+    t3 = d_madw(m, p.l3, t3);
+    t0 = d_addu(t1, d_shr29(t0)); t1 = t2; t2 = t3;
+  }
+  #define D_MM29_ROW_PTX(bi) do { \
+    const u32 _b = (bi); \
+    t0 = d_madw(a.l0, _b, t0); t1 = d_madw(a.l1, _b, t1); \
+    t2 = d_madw(a.l2, _b, t2); t3 = d_mulw(a.l3, _b); \
+    const u32 m = ((u32)t0 * n0) & W109_M29; \
+    t0 = d_madw(m, p.l0, t0); \
+    t1 = d_madw(m, p.l1, t1); \
+    t2 = d_madw(m, p.l2, t2); \
+    t3 = d_madw(m, p.l3, t3); \
+    t0 = d_addu(t1, d_shr29(t0)); t1 = t2; t2 = t3; \
+  } while (0)
+  D_MM29_ROW_PTX(b.l1);
+  D_MM29_ROW_PTX(b.l2);
+  D_MM29_ROW_PTX(b.l3);
+  #undef D_MM29_ROW_PTX
+  const u32 r0 = (u32)t0 & W109_M29; t1 = d_addu(t1, d_shr29(t0));
+  const u32 r1 = (u32)t1 & W109_M29; t2 = d_addu(t2, d_shr29(t1));
   const u32 r2 = (u32)t2 & W109_M29;
   const u32 r3 = d_shr29(t2);
   return fe_make(r0, r1, r2, r3);
 }
 __device__ __forceinline__ fe d_mm(fe a, fe b, fe p, u32 n0) { return d_f_mred(d_mm_lazy(a, b, p, n0), p); }
 
+/* Fused Montgomery product + (p - y): computes a*b/2^116 + p - y in [0, 3p)
+ * for a,b < 2p, y < p, and p.l1,p.l2 >= 1 (true for eccp109 and secp112r1). */
+__device__ __forceinline__ fe d_mm_sub_p_29(fe a, fe b, fe y, fe p, u32 n0) {
+  const u32 ex0 = p.l0 + (1u << 29);
+  const u32 ex1 = p.l1 - 1u + (1u << 29);
+  const u32 ex2 = p.l2 - 1u + (1u << 29);
+  const u32 ex3 = p.l3 - 1u;
+  u64 t0, t1, t2, t3;
+  {
+    const u32 bi = b.l0;
+    t0 = d_mulw(a.l0, bi); t1 = d_mulw(a.l1, bi);
+    t2 = d_mulw(a.l2, bi); t3 = d_mulw(a.l3, bi);
+    const u32 m = ((u32)t0 * n0) & W109_M29;
+    t0 = d_madw(m, p.l0, t0);
+    t1 = d_madw(m, p.l1, t1);
+    t2 = d_madw(m, p.l2, t2);
+    t3 = d_madw(m, p.l3, t3);
+    t0 = d_addu(t1, d_shr29(t0)); t1 = t2; t2 = t3;
+  }
+  #define D_MM29_SUB_ROW(bi, subterm) do { \
+    const u32 _b = (bi); \
+    t0 = d_madw(a.l0, _b, t0); t1 = d_madw(a.l1, _b, t1); \
+    t2 = d_madw(a.l2, _b, t2); t3 = d_madw(a.l3, _b, (subterm)); \
+    const u32 m = ((u32)t0 * n0) & W109_M29; \
+    t0 = d_madw(m, p.l0, t0); \
+    t1 = d_madw(m, p.l1, t1); \
+    t2 = d_madw(m, p.l2, t2); \
+    t3 = d_madw(m, p.l3, t3); \
+    t0 = d_addu(t1, d_shr29(t0)); t1 = t2; t2 = t3; \
+  } while (0)
+  D_MM29_SUB_ROW(b.l1, (u64)(ex0 - y.l0));
+  D_MM29_SUB_ROW(b.l2, (u64)(ex1 - y.l1));
+  D_MM29_SUB_ROW(b.l3, (u64)(ex2 - y.l2));
+  #undef D_MM29_SUB_ROW
+  const u32 r0 = (u32)t0 & W109_M29; t1 = d_addu(t1, d_shr29(t0));
+  const u32 r1 = (u32)t1 & W109_M29; t2 = d_addu(t2, d_shr29(t1));
+  const u32 r2 = (u32)t2 & W109_M29;
+  const u32 r3 = (u32)((u64)(int64_t)(int32_t)(ex3 - y.l3) + (u64)d_shr29(t2));
+  return fe_make(r0, r1, r2, r3);
+}
+
 /* Dedicated radix-2^29 Montgomery squaring a*a/2^116 mod p (26 IMAD.WIDE vs 32) */
 __device__ __forceinline__ fe d_msqr_lazy_fast(fe a, fe p, u32 n0) {
   const u32 a0 = a.l0, a1 = a.l1, a2 = a.l2, a3 = a.l3;
   const u32 a0_2 = a0 << 1, a1_2 = a1 << 1, a2_2 = a2 << 1;
-  u64 s0 = (u64)a0 * a0;
-  u64 s1 = (u64)a0_2 * a1;
-  u64 s2 = (u64)a0_2 * a2 + (u64)a1 * a1;
-  u64 s3 = (u64)a0_2 * a3 + (u64)a1_2 * a2;
-  u64 s4 = (u64)a1_2 * a3 + (u64)a2 * a2;
-  u64 s5 = (u64)a2_2 * a3;
-  u64 s6 = (u64)a3 * a3;
+  u64 s0 = d_mulw(a0, a0);
+  u64 s1 = d_mulw(a0_2, a1);
+  u64 s2 = d_madw(a1, a1, d_mulw(a0_2, a2));
+  u64 s3 = d_madw(a1_2, a2, d_mulw(a0_2, a3));
+  u64 s4 = d_madw(a2, a2, d_mulw(a1_2, a3));
+  u64 s5 = d_mulw(a2_2, a3);
+  u64 s6 = d_mulw(a3, a3);
   u32 m;
   m = ((u32)s0 * n0) & W109_M29;
-  s0 += (u64)m * p.l0; s1 += (u64)m * p.l1 + (u64)d_shr29(s0); s2 += (u64)m * p.l2; s3 += (u64)m * p.l3;
+  s0 = d_madw(m, p.l0, s0); s1 = d_madw(m, p.l1, s1); s2 = d_madw(m, p.l2, s2); s3 = d_madw(m, p.l3, s3); s1 = d_addu(s1, d_shr29(s0));
   m = ((u32)s1 * n0) & W109_M29;
-  s1 += (u64)m * p.l0; s2 += (u64)m * p.l1 + (u64)d_shr29(s1); s3 += (u64)m * p.l2; s4 += (u64)m * p.l3;
+  s1 = d_madw(m, p.l0, s1); s2 = d_madw(m, p.l1, s2); s3 = d_madw(m, p.l2, s3); s4 = d_madw(m, p.l3, s4); s2 = d_addu(s2, d_shr29(s1));
   m = ((u32)s2 * n0) & W109_M29;
-  s2 += (u64)m * p.l0; s3 += (u64)m * p.l1 + (u64)d_shr29(s2); s4 += (u64)m * p.l2; s5 += (u64)m * p.l3;
+  s2 = d_madw(m, p.l0, s2); s3 = d_madw(m, p.l1, s3); s4 = d_madw(m, p.l2, s4); s5 = d_madw(m, p.l3, s5); s3 = d_addu(s3, d_shr29(s2));
   m = ((u32)s3 * n0) & W109_M29;
-  s3 += (u64)m * p.l0; s4 += (u64)m * p.l1 + (u64)d_shr29(s3); s5 += (u64)m * p.l2; s6 += (u64)m * p.l3;
-  const u32 r0 = (u32)s4 & W109_M29; s5 += (u64)d_shr29(s4);
-  const u32 r1 = (u32)s5 & W109_M29; s6 += (u64)d_shr29(s5);
+  s3 = d_madw(m, p.l0, s3); s4 = d_madw(m, p.l1, s4); s5 = d_madw(m, p.l2, s5); s6 = d_madw(m, p.l3, s6); s4 = d_addu(s4, d_shr29(s3));
+  const u32 r0 = (u32)s4 & W109_M29; s5 = d_addu(s5, d_shr29(s4));
+  const u32 r1 = (u32)s5 & W109_M29; s6 = d_addu(s6, d_shr29(s5));
   const u32 r2 = (u32)s6 & W109_M29;
   const u32 r3 = d_shr29(s6);
+  return fe_make(r0, r1, r2, r3);
+}
+
+/* Fused Montgomery squaring + (2p - x - mx): computes a^2/2^116 + 2p - x - mx in [0, 4p)
+ * for a < 2p, x,mx < p, and p2.l1,p2.l2 >= 1 (true for eccp109 and secp112r1). */
+__device__ __forceinline__ fe d_msqr_sub2_p2_29(fe a, fe x, fe mx, fe p, fe p2, u32 n0) {
+  const u32 a0 = a.l0, a1 = a.l1, a2 = a.l2, a3 = a.l3;
+  const u32 a0_2 = a0 << 1, a1_2 = a1 << 1, a2_2 = a2 << 1;
+  const u64 b0 = (u64)((p2.l0 + (2u << 29)) - x.l0 - mx.l0);
+  const u64 b1 = (u64)((p2.l1 - 2u + (2u << 29)) - x.l1 - mx.l1);
+  const u64 b2 = (u64)((p2.l2 - 2u + (2u << 29)) - x.l2 - mx.l2);
+  const u64 b3 = (u64)(int64_t)(int32_t)((p2.l3 - 2u) - x.l3 - mx.l3);
+  u64 s0 = d_mulw(a0, a0);
+  u64 s1 = d_mulw(a0_2, a1);
+  u64 s2 = d_madw(a1, a1, d_mulw(a0_2, a2));
+  u64 s3 = d_madw(a1_2, a2, d_mulw(a0_2, a3));
+  u64 s4 = d_madw(a2, a2, d_madw(a1_2, a3, b0));
+  u64 s5 = d_madw(a2_2, a3, b1);
+  u64 s6 = d_madw(a3, a3, b2);
+  u32 m;
+  m = ((u32)s0 * n0) & W109_M29;
+  s0 = d_madw(m, p.l0, s0); s1 = d_madw(m, p.l1, s1); s2 = d_madw(m, p.l2, s2); s3 = d_madw(m, p.l3, s3); s1 = d_addu(s1, d_shr29(s0));
+  m = ((u32)s1 * n0) & W109_M29;
+  s1 = d_madw(m, p.l0, s1); s2 = d_madw(m, p.l1, s2); s3 = d_madw(m, p.l2, s3); s4 = d_madw(m, p.l3, s4); s2 = d_addu(s2, d_shr29(s1));
+  m = ((u32)s2 * n0) & W109_M29;
+  s2 = d_madw(m, p.l0, s2); s3 = d_madw(m, p.l1, s3); s4 = d_madw(m, p.l2, s4); s5 = d_madw(m, p.l3, s5); s3 = d_addu(s3, d_shr29(s2));
+  m = ((u32)s3 * n0) & W109_M29;
+  s3 = d_madw(m, p.l0, s3); s4 = d_madw(m, p.l1, s4); s5 = d_madw(m, p.l2, s5); s6 = d_madw(m, p.l3, s6); s4 = d_addu(s4, d_shr29(s3));
+  const u32 r0 = (u32)s4 & W109_M29; s5 = d_addu(s5, d_shr29(s4));
+  const u32 r1 = (u32)s5 & W109_M29; s6 = d_addu(s6, d_shr29(s5));
+  const u32 r2 = (u32)s6 & W109_M29;
+  const u32 r3 = (u32)(b3 + (u64)d_shr29(s6));
   return fe_make(r0, r1, r2, r3);
 }
 __device__ __forceinline__ u64 d_pack_lo64(fe x) {
@@ -1728,27 +1837,28 @@ __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_noa_109(u32 *__restri
 
 /* 15+1 Double-Buffered WarpSpec (--no-a --ws) Walk Kernel for ECCp-109 / secp112r1 (W109_R116):
  *   - 512 threads/CTA = 15 walker warps (5 symmetric 3-warp groups) + 1 async inverter warp.
- *   - W = 12 walks/walker-thread split into 2 banks of B_BANK = 6; while walkers step bank (s&1),
+ *   - W = 14 walks/walker-thread split into 2 banks of B_BANK = 7; while walkers step bank (s&1),
  *     warp 15 executes ONE merged d_finv_eccp109/d_finv_secp112r1 over all 5 group products of
  *     bank (s^1).
  *   - Preserves BIT-EXACT -DW109_R116 walk rules with walk109.h and pre_eccp109_21p.bf
  *     (step_digest = d5fededd6918362f, r = 8192 in global/L1 __ldg, cyc_period = 2048, lag = 12).
- *   - Uses 85 KiB dynamic SMEM (<= 99 KiB on sm_89, <= 227 KiB on sm_120):
- *       sh_pref[2][5][15][32] = 75 KiB
- *       sh_grp[2][5][32]      =  5 KiB
- *       sh_comm[10][32]       =  5 KiB
- *   - S[C_X]/S[C_Y] stream through L1::no_allocate + L2::evict_last (sm_80+) so MXY keeps L1;
- *     META (u16, 2 B/walk) lives in the otherwise-unused g->dP buffer (no extra allocation).
+ *   - Uses 97.5 KiB dynamic SMEM (<= 99 KiB on both sm_89 and sm_120) via 2-phase sh_comm[5]:
+ *       sh_pref[2][6][15][32] = 90.0 KiB
+ *       sh_grp[2][5][32]      =  5.0 KiB
+ *       sh_comm[5][32]        =  2.5 KiB
+ *   - S[C_X]/S[C_Y] stream via epoch-stamped L1::no_allocate + L2::evict_last (sm_80+) and
+ *     interleaved MXY uses L1::evict_last + L2::evict_last; META (u16, 2 B/walk) reuses g->dP.
+ *   - Fused excess-borrow 4x29b d_msqr_sub2_p2_29 / d_mm_sub_p_29 + PTX mul/mad.wide + sub.cc.
  *   - Exact parity with k_pwalk_coop_noa_109 across OFF_PEND/OFF_PARK/OFF_DEAD, dx==0,
  *     knext==k rejects, DP emissions, MAXLEN, and short-cycle abandons. */
 static constexpr u32 WS109_W_WALK  = 15u;
 static constexpr u32 WS109_N_GRP   = 5u;
 static constexpr u32 WS109_THREADS = 512u;
-static constexpr u32 WS109_B_BANK  = 6u;
+static constexpr u32 WS109_B_BANK  = 7u;
 static constexpr u32 WS109_SH_PREF = WS109_B_BANK - 1u;
 static constexpr u32 WS109_WALK_T  = WS109_W_WALK * 32u; /* 480 walker threads/CTA */
 static constexpr size_t WS109_SMEM_BYTES =
-    (size_t)(2u * WS109_SH_PREF * WS109_W_WALK * 32u + 2u * WS109_N_GRP * 32u + 10u * 32u) * sizeof(uint4);
+    (size_t)(2u * WS109_SH_PREF * WS109_W_WALK * 32u + 2u * WS109_N_GRP * 32u + WS109_N_GRP * 32u) * sizeof(uint4);
 
 __device__ __forceinline__ uint4 d_fe_to_u4(fe x) { return make_uint4(x.l0, x.l1, x.l2, x.l3); }
 __device__ __forceinline__ fe d_u4_to_fe(uint4 v) { return fe_make(v.x, v.y, v.z, v.w); }
@@ -1785,6 +1895,50 @@ __device__ __forceinline__ void d_st_ws(u32 *S, u32 NW, u32 w, u32 col, fe v) {
 #endif
 }
 
+__device__ __forceinline__ u64 d_ws_pol(void) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  u64 pol; asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol)); return pol;
+#else
+  return 0ULL;
+#endif
+}
+__device__ __forceinline__ fe d_ldm_evlast(const u32 *__restrict__ M, u32 idx, u64 pol) {
+  const uint4 *ptr = (const uint4 *)(M + idx);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  uint4 r;
+  const uint64_t gaddr = __cvta_generic_to_global(ptr);
+  asm("ld.global.nc.L1::evict_last.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+      : "l"(gaddr), "l"(pol));
+  return fe_make(r.x, r.y, r.z, r.w);
+#else
+  (void)pol; const uint4 r = __ldg(ptr); return fe_make(r.x, r.y, r.z, r.w);
+#endif
+}
+__device__ __forceinline__ fe d_ld_ws_pol(const u32 *S, u32 NW, u32 w, u32 col, u64 pol) {
+  const uint4 *ptr = ((const uint4 *)(S + (size_t)col * NW)) + w;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  uint4 r;
+  const uint64_t gaddr = __cvta_generic_to_global(ptr);
+  asm("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+      : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+      : "l"(gaddr), "l"(pol));
+  return fe_make(r.x, r.y, r.z, r.w);
+#else
+  (void)pol; const uint4 r = *ptr; return fe_make(r.x, r.y, r.z, r.w);
+#endif
+}
+__device__ __forceinline__ void d_st_ws_pol(u32 *S, u32 NW, u32 w, u32 col, fe v, u64 pol) {
+  uint4 *ptr = ((uint4 *)(S + (size_t)col * NW)) + w;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const uint64_t gaddr = __cvta_generic_to_global(ptr);
+  asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+               :: "l"(gaddr), "r"(v.l0), "r"(v.l1), "r"(v.l2), "r"(v.l3), "l"(pol));
+#else
+  (void)pol; *ptr = make_uint4(v.l0, v.l1, v.l2, v.l3);
+#endif
+}
+
 __device__ __forceinline__ void d_bar_sync_named(u32 bar_id, u32 nthreads) {
   asm volatile("barrier.sync %0, %1;" :: "r"(bar_id), "r"(nthreads) : "memory");
 }
@@ -1802,9 +1956,9 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
   constexpr u32 LEN_WRAP = LEN_MASK + 1u;
 
   extern __shared__ uint4 smem_ws[];
-  uint4 *sh_pref = smem_ws;                                            /* 2 * 5 * 15 * 32 = 4800 */
+  uint4 *sh_pref = smem_ws;                                            /* 2 * 6 * 15 * 32 = 5760 */
   uint4 *sh_grp  = sh_pref + (2u * WS109_SH_PREF * WS109_W_WALK * 32u);/* 2 * 5 * 32      =  320 */
-  uint4 *sh_comm = sh_grp  + (2u * WS109_N_GRP * 32u);                 /* 10 * 32         =  320 */
+  uint4 *sh_comm = sh_grp  + (2u * WS109_N_GRP * 32u);                 /* 5 * 32          =  160 */
 
   const u32 tid  = threadIdx.x;
   const u32 wid  = tid >> 5;
@@ -1845,15 +1999,18 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
   };
 
   auto publish_acc = [&](u32 bank, fe acc) {
-    const u32 c0 = grp * 2u;
     if (gr == 0u)      grp_at(bank, grp) = d_fe_to_u4(acc);
-    else if (gr == 1u) comm_at(c0)       = d_fe_to_u4(acc);
-    else               comm_at(c0 + 1u)  = d_fe_to_u4(acc);
+    else if (gr == 1u) comm_at(grp)      = d_fe_to_u4(acc);
     d_bar_sync_named(grp + 1u, 96u);
-    const fe o1 = d_u4_to_fe((gr == 0u) ? comm_at(c0) : grp_at(bank, grp));
-    const fe o2 = d_u4_to_fe((gr == 2u) ? comm_at(c0) : comm_at(c0 + 1u));
+    const fe a0_r = (gr != 0u) ? d_u4_to_fe(grp_at(bank, grp)) : acc;
+    const fe a1_r = (gr != 1u) ? d_u4_to_fe(comm_at(grp))      : acc;
+    d_bar_sync_named(grp + 1u, 96u);
+    if (gr == 2u) comm_at(grp) = d_fe_to_u4(acc);
+    d_bar_sync_named(grp + 1u, 96u);
+    const fe a2_r = (gr != 2u) ? d_u4_to_fe(comm_at(grp))      : acc;
+    const fe o1 = (gr == 0u) ? a1_r : a0_r;
+    const fe o2 = (gr == 2u) ? a1_r : a2_r;
     const fe pp = d_mm_lazy(o1, o2, P, N0);
-    d_bar_sync_named(grp + 1u, 96u);
     if (gr == 0u) grp_at(bank, grp) = d_fe_to_u4(d_mm_lazy(acc, pp, P, N0));
     if (bank) pp1 = pp; else pp0 = pp;
   };
@@ -1944,7 +2101,9 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
   __syncthreads();
 
   u32 n_acc = 0u;
+  u64 ws_pol = d_ws_pol();
   for (u32 s = 0u; s < steps; ++s) {
+    asm volatile("" : "+l"(ws_pol) :: "memory");
     const u32 cur = s & 1u;
     const u32 nxt = cur ^ 1u;
 
@@ -1962,11 +2121,11 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
 
         if (__builtin_expect((m & 0x4000u) == 0u, 1)) {
           const u32 k = m & LA_KMASK;
-          fe x = d_ld_ws(S, NW, w, C_X);
+          fe x = d_ld_ws_pol(S, NW, w, C_X, ws_pol);
           const u32 lo10_prev = x.l3 >> LEN_SH;
           x.l3 &= LX_M;
-          fe y = d_ld_ws(S, NW, w, C_Y);
-          const fe mx = d_ldm_ro(MXY, k * 8u), my = d_ldm_ro(MXY, k * 8u + 4u);
+          fe y = d_ld_ws_pol(S, NW, w, C_Y, ws_pol);
+          const fe mx = d_ldm_evlast(MXY, k * 8u, ws_pol), my = d_ldm_evlast(MXY, k * 8u + 4u, ws_pol);
           fe di;
           if (i > 0) {
             di = d_mm_lazy(inv, pref_i, P, N0);
@@ -1975,15 +2134,7 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
             di = inv;
           }
           const fe lam = d_mm_lazy(d_f_sub_lazy(my, y, P), di, P, N0);
-          const fe lam2 = d_msqr_lazy(lam, P, N0);
-          int32_t d0 = (int32_t)P2.l0 + (int32_t)lam2.l0 - (int32_t)x.l0 - (int32_t)mx.l0;
-          const u32 x3_0 = (u32)d0 & W109_M29;
-          d0 = (int32_t)P2.l1 + (int32_t)lam2.l1 - (int32_t)x.l1 - (int32_t)mx.l1 + (d0 >> 29);
-          const u32 x3_1 = (u32)d0 & W109_M29;
-          d0 = (int32_t)P2.l2 + (int32_t)lam2.l2 - (int32_t)x.l2 - (int32_t)mx.l2 + (d0 >> 29);
-          const u32 x3_2 = (u32)d0 & W109_M29;
-          const u32 x3_3 = (u32)((int32_t)P2.l3 + (int32_t)lam2.l3 - (int32_t)x.l3 - (int32_t)mx.l3 + (d0 >> 29));
-          fe x3 = d_f_mred(d_f_mred(fe_make(x3_0, x3_1, x3_2, x3_3), P2), P);
+          fe x3 = d_f_mred(d_f_mred(d_msqr_sub2_p2_29(lam, x, mx, P, P2, N0), P2), P);
           const u64 x3lo = d_pack_lo64(x3), x3hi = d_pack_hi64(x3);
           const u32 knext = d_branchk_lohi(x3lo, x3hi);
           if (__builtin_expect(knext == k, 0)) {
@@ -1997,7 +2148,7 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
               S[C_OFF * NW + w] = noff;
               if (need_fwd) {
                 const u32 ko = (d_branchk(x) + noff) & W109_STEPMASK;
-                const fe mxo = d_ldm_ro(MXY, ko * 8u);
+                const fe mxo = d_ldm_evlast(MXY, ko * 8u, ws_pol);
                 if (__builtin_expect(d_eq(mxo, x), 0)) {
                   META[w] = 0x4000u;
                   S[C_OFF * NW + w] = OFF_PARK;
@@ -2009,14 +2160,13 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
               }
             }
           } else {
-            const fe p1 = d_mm_lazy(lam, d_f_sub_lazy(x, x3, P), P, N0);
-            fe y3 = d_f_mred(d_f_mred(d_f_sub_lazy(p1, y, P), P2), P);
+            fe y3 = d_f_mred(d_f_mred(d_mm_sub_p_29(lam, d_f_sub_lazy(x, x3, P), y, P, N0), P2), P);
             { fe ny, t; d_f_sub4(P, y3, ny); if (d_f_sub4(PH, y3, t)) y3 = ny; }
             if (__builtin_expect((m & 0x2000u) != 0u, 0)) S[C_OFF * NW + w] = 0u;
             n_acc++;
             if (__builtin_expect((((u32)x3lo & dC.dpm_lo) == 0u) && (((u32)(x3lo >> 32) & dC.dpm_hi) == 0u), 0)) {
-              d_st_ws(S, NW, w, C_X, x3);
-              d_st_ws(S, NW, w, C_Y, y3);
+              d_st_ws_pol(S, NW, w, C_X, x3, ws_pol);
+              d_st_ws_pol(S, NW, w, C_Y, y3, ws_pol);
               META[w] = 0x4000u;
               if (d_emit_noa(ctl, out, cap, x3, w, S[C_JF * NW + w] & 0xFFFFu)) {
                 S[C_OFF * NW + w] = OFF_PARK; atomicAdd(&ctl->rst, 1ULL);
@@ -2046,7 +2196,7 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
                 }
               }
               if (need_fwd && __builtin_expect(meta != 0x4000u, 1)) {
-                const fe nmx = d_ldm_ro(MXY, meta * 8u);
+                const fe nmx = d_ldm_evlast(MXY, meta * 8u, ws_pol);
                 if (__builtin_expect(d_eq(nmx, x3), 0)) {
                   meta = 0x4000u;
                   S[C_OFF * NW + w] = OFF_PARK;
@@ -2056,8 +2206,8 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
                 }
               }
               x3.l3 |= (lo10 << LEN_SH);
-              d_st_ws(S, NW, w, C_X, x3);
-              d_st_ws(S, NW, w, C_Y, y3);
+              d_st_ws_pol(S, NW, w, C_X, x3, ws_pol);
+              d_st_ws_pol(S, NW, w, C_Y, y3, ws_pol);
               META[w] = (uint16_t)meta;
             }
           }
@@ -2086,6 +2236,7 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
   }
 
   /* Epilogue: restore clean X.l3 and low len bits in S[C_LLO]. */
+  asm volatile("" ::: "memory");
   if (wid < WS109_W_WALK) {
     for (u32 bank = 0u; bank < 2u; ++bank) {
       for (u32 i = 0u; i < WS109_B_BANK; ++i) {
@@ -2266,7 +2417,7 @@ static u32 env_u32(const char *name, u32 def) {
 static void get_geometry(u32 *T, u32 *W, u32 *it, int ws = 0) {
 #ifdef W109_R116
   if (ws) {
-    *T = env_u32("PRE_T", 81600); *W = env_u32("PRE_W", 12); *it = env_u32("PRE_IT", 1024);
+    *T = env_u32("PRE_T", 81600); *W = env_u32("PRE_W", 14); *it = env_u32("PRE_IT", 1024);
   } else {
     *T = env_u32("PRE_T", 130560); *W = env_u32("PRE_W", 6); *it = env_u32("PRE_IT", 1024);
   }
@@ -2278,7 +2429,7 @@ static void get_geometry(u32 *T, u32 *W, u32 *it, int ws = 0) {
     fprintf(stderr, "rho109: need PRE_T*PRE_W in 1..%u (the id has a 21-bit w field)\n", W109_WMAX);
     exit(2);
   }
-  if (*it == 0 || *it > 1024) { fprintf(stderr, "rho109: PRE_IT must be 1..1024\n"); exit(2); }
+  if (*it == 0 || *it > 4096) { fprintf(stderr, "rho109: PRE_IT must be 1..4096\n"); exit(2); }
 }
 static u32 host_threads(void) {
   long nc = sysconf(_SC_NPROCESSORS_ONLN);
@@ -2387,8 +2538,8 @@ static void validate_ws_early(const w109_ctx *c, int ws, int no_a, unsigned dpb,
 #else
   if (!no_a) { fprintf(stderr, "rho109: --ws / PRE_WS=1 requires --no-a\n"); exit(2); }
   if (dpb < 16u) { fprintf(stderr, "rho109: --ws / PRE_WS=1 requires dpb >= 16\n"); exit(2); }
-  if (W != 12u || (T % WS109_WALK_T) != 0u) {
-    fprintf(stderr, "rho109: --ws / PRE_WS=1 requires PRE_W=12 and PRE_T a multiple of %u (got T=%u W=%u)\n",
+  if (W != 14u || (T % WS109_WALK_T) != 0u) {
+    fprintf(stderr, "rho109: --ws / PRE_WS=1 requires PRE_W=14 and PRE_T a multiple of %u (got T=%u W=%u)\n",
             WS109_WALK_T, T, W);
     exit(2);
   }
@@ -2477,8 +2628,8 @@ static u32 gpu_run(Gpu *g, Ctl *h) {
   if (g->ws) {
     if (!g->no_a) { fprintf(stderr, "rho109: --ws requires --no-a\n"); exit(2); }
     if (g->dpb < 16u) { fprintf(stderr, "rho109: --ws requires dpb >= 16\n"); exit(2); }
-    if (g->W != 12u || (g->T % WS109_WALK_T) != 0u) {
-      fprintf(stderr, "rho109: --ws requires PRE_W=12 and PRE_T a multiple of %u (got T=%u W=%u)\n",
+    if (g->W != 14u || (g->T % WS109_WALK_T) != 0u) {
+      fprintf(stderr, "rho109: --ws requires PRE_W=14 and PRE_T a multiple of %u (got T=%u W=%u)\n",
               WS109_WALK_T, g->T, g->W);
       exit(2);
     }
@@ -3381,12 +3532,12 @@ static void usage(void) {
           "  rho109 walk      <params> <Qx> <Qy> --node N --seed S --dpb B --epoch E --out FILE|DIR [--table-mode]\n"
           "                   [--no-a] [--ws] [--filter FILE.bf] [--dev K] [--max-seconds T] [--stats SEC] [--append]\n"
           "                   (Qx Qy may be \"- -\" with --table-mode; --no-a writes 16-byte .dp16 records;\n"
-          "                   --ws enables the 15+1 double-buffered WarpSpec kernel on W109_R116, requires --no-a and PRE_W=12;\n"
+          "                   --ws enables the 15+1 double-buffered WarpSpec kernel on W109_R116, requires --no-a and PRE_W=14;\n"
           "                   --append resumes an existing non-empty --out file, default refuses it to avoid dup trails)\n"
           "                   --node/--seed/--dpb/--epoch are REQUIRED; E < 2^18 must be NEW on every restart of a node;\n"
           "                   --out DIR writes DIR/node%%03u.e%%05u.dp (or .dp16 with --no-a)\n"
           "  rho109 bench     <params> [--dpb B] [--seconds S] [--no-a] [--ws] [--dev K]\n"
-          "  geometry: env PRE_T, PRE_W, PRE_IT, PRE_BLK, PRE_WS (defaults: %u/%u/%u for R116, 81600/12/1024 for --ws, 65536/32/64 for R128); T*W <= 2^21.  built with r = %u step points\n",
+          "  geometry: env PRE_T, PRE_W, PRE_IT, PRE_BLK, PRE_WS (defaults: %u/%u/%u for R116, 81600/14/1024 for --ws, 65536/32/64 for R128); T*W <= 2^21.  built with r = %u step points\n",
           130560u, 6u, 1024u, W109_NSTEPS);
 }
 
