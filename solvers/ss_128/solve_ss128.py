@@ -72,8 +72,30 @@ def load_ss128_table(path):
     return res
 
 
-# ---------------- Fast Integer Factoring (Smooth Screen) ----------------
+# ---------------- Fast Integer Factoring & Bernstein Batch Strip ----------------
 _SMALL_PRIMES = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97]
+
+
+def _product_tree(vals):
+    tree = [vals]
+    cur = vals
+    while len(cur) > 1:
+        nxt = [cur[i] * cur[i + 1] if i + 1 < len(cur) else cur[i] for i in range(0, len(cur), 2)]
+        tree.append(nxt)
+        cur = nxt
+    return tree
+
+
+def _batch_strip_product(norms, fb_prod):
+    """Strip all prime factors dividing fb_prod (up to p^256) from each norm via remainder tree."""
+    if not norms:
+        return []
+    tree = _product_tree(norms)
+    rems = [fb_prod % tree[-1][0]]
+    for lvl in range(len(tree) - 2, -1, -1):
+        nodes = tree[lvl]
+        rems = [rems[i >> 1] % v for i, v in enumerate(nodes)]
+    return [n // math.gcd(n, pow(r, 256, n)) for n, r in zip(norms, rems)]
 
 
 def _rho_split(n):
@@ -173,7 +195,8 @@ class OneMissTable:
         self.partials = {}
 
     def add(self, key, coeff, base_log):
-        if key[0].bit_length() > self.max_bits:
+        p_val = key[1] if len(key) == 3 else key[0]
+        if p_val.bit_length() > self.max_bits:
             return None
         c = coeff % N
         b = base_log % N
@@ -192,12 +215,49 @@ class OneMissTable:
         return log_z, log_q
 
 
-def lift_log_from_table(z, g_t, tbl, max_prime_bits=24, max_trials=50000, log_g=None, memo=None, seed=None):
-    """Find log(z) mod N via T_2 2D Gauss lifts against tbl (with 1-miss birthday table).
+def _get_fb_prod(logs, memo, fb_prod_cache):
+    n_logs = len(logs)
+    n_memo = len(memo)
+    if (
+        fb_prod_cache is not None
+        and fb_prod_cache.get("n_logs") == n_logs
+        and fb_prod_cache.get("n_memo") == n_memo
+        and "prod" in fb_prod_cache
+    ):
+        return fb_prod_cache["prod"]
+    primes = {2}
+    for p, _r in logs:
+        primes.add(p)
+    for p, _r in memo:
+        primes.add(p)
+    prod = _product_tree(sorted(primes))[-1][0]
+    if fb_prod_cache is not None:
+        fb_prod_cache["n_logs"] = n_logs
+        fb_prod_cache["n_memo"] = n_memo
+        fb_prod_cache["prod"] = prod
+    return prod
+
+
+def lift_log_from_table(
+    z,
+    g_t,
+    tbl,
+    max_prime_bits=24,
+    max_trials=50000,
+    log_g=None,
+    memo=None,
+    seed=None,
+    fb_prod_cache=None,
+    batch_size=256,
+):
+    """Find log(z) mod N via T_2 2D Gauss lifts against tbl.
+
+    Uses incremental g_t stepping (1 fp2_mul per trial instead of fp2_pow),
+    rational-content stripping gcd(a, b), Bernstein remainder-tree batch
+    smoothness screening, and a C_2-folded OneMissTable birthday table.
 
     For (a + b*i) / (a - b*i) == z * g_T^e (mod P):
       log(a + b*i) - log(a - b*i) == log(z) + e * log_g (mod N).
-    Note: conjugate ideal (p, -r) replaces r with (p - r) % p.
     """
     logs = tbl["logs"]
     if memo is None:
@@ -208,64 +268,104 @@ def lift_log_from_table(z, g_t, tbl, max_prime_bits=24, max_trials=50000, log_g=
         log_g = None
     rng = random.Random(seed)
     one_miss = OneMissTable(max_bits=max_prime_bits + 4)
+    fb_prod = _get_fb_prod(logs, memo, fb_prod_cache)
+    one_miss_bits = max_prime_bits + 4
 
-    for _ in range(max_trials):
-        e = rng.randrange(0, N)
-        z_rand = s128.fp2_mul(z, s128.fp2_pow(g_t, e))
-        c = s128.t2_compress(z_rand)
-        if c is None:
-            continue
-        a, b = s128.gauss_lift_t2(c)
-        if a == 0 and b == 0:
-            continue
-        nrm = s128.norm_qi(a, b)
-        facs = factor_if_smooth(nrm, max_prime_bits=max_prime_bits)
-        if facs is None:
-            continue
-        ideals = ideals_from_qi_lift(a, b, facs)
-        if ideals is None:
-            continue
-        # Accumulate log(a + b*i) - log(a - b*i)
-        known_sum = 0
-        unknown = Counter()
-        for p, r, mult in ideals:
-            r_conj = r if (p == 2 or r == p) else (p - r) % p
-            # (a + bi) term (+mult)
-            k_pos = (p, r)
-            lv = logs.get(k_pos)
-            if lv is None:
-                lv = memo.get(k_pos)
-            if lv is not None:
-                known_sum = (known_sum + mult * lv) % N
+    # Randomize starting point once, then step incrementally by 1 fp2_mul per trial.
+    e_cur = rng.randrange(1, N)
+    cand = s128.fp2_mul(z, s128.fp2_pow(g_t, e_cur))
+    checked = 0
+    while checked < max_trials:
+        lim = min(batch_size, max_trials - checked)
+        b_cands = []
+        b_norms = []
+        for _ in range(lim):
+            checked += 1
+            c = s128.t2_compress(cand)
+            if c is not None:
+                a, b = s128.gauss_lift_t2(c)
+                if a != 0 or b != 0:
+                    g_ab = math.gcd(abs(a), abs(b))
+                    if g_ab > 1:
+                        a //= g_ab
+                        b //= g_ab
+                    nrm = s128.norm_qi(a, b)
+                    if nrm > 0:
+                        b_cands.append((e_cur, a, b, nrm))
+                        b_norms.append(nrm)
+            cand = s128.fp2_mul(cand, g_t)
+            e_cur = (e_cur + 1) % N
+        cofs = _batch_strip_product(b_norms, fb_prod)
+        for (e_hit, a, b, nrm), cof in zip(b_cands, cofs):
+            if cof == 1:
+                facs = factor_if_smooth(nrm, max_prime_bits=max_prime_bits)
+                if facs is None:
+                    continue
+            elif (
+                log_g is not None
+                and cof.bit_length() <= one_miss_bits
+                and (cof & 3) == 1
+                and s128.is_prime(cof)
+            ):
+                facs = factor_if_smooth(nrm // cof, max_prime_bits=max_prime_bits)
+                if facs is None:
+                    continue
+                facs[cof] += 1
             else:
-                unknown[k_pos] += mult
-            # -(a - bi) term (-mult)
-            k_neg = (p, r_conj)
-            lv2 = logs.get(k_neg)
-            if lv2 is None:
-                lv2 = memo.get(k_neg)
-            if lv2 is not None:
-                known_sum = (known_sum - mult * lv2) % N
-            else:
-                unknown[k_neg] -= mult
-        # Drop any cancelled unknowns
-        unknown = {k: v % N for k, v in unknown.items() if (v % N) != 0}
-        if not unknown:
-            if log_g is not None:
-                return (known_sum - e * log_g) % N
-            return known_sum, e
-        if len(unknown) == 1 and log_g is not None:
-            key, coeff = next(iter(unknown.items()))
-            eff_base = (known_sum - e * log_g) % N
-            hit = one_miss.add(key, coeff, eff_base)
-            if hit is not None:
-                log_z, log_q = hit
-                memo[key] = log_q
-                return log_z
+                continue
+            ideals = ideals_from_qi_lift(a, b, facs)
+            if ideals is None:
+                continue
+            # Accumulate log(a + b*i) - log(a - b*i), C_2-folding missing split pairs
+            # so a single missing prime p yields len(unknown) == 1 for OneMissTable.
+            known_sum = 0
+            unknown = Counter()
+            for p, r, mult in ideals:
+                r_conj = r if (p == 2 or r == p) else (p - r) % p
+                k_pos = (p, r)
+                k_neg = (p, r_conj)
+                lv1 = logs.get(k_pos)
+                if lv1 is None:
+                    lv1 = memo.get(k_pos)
+                lv2 = logs.get(k_neg)
+                if lv2 is None:
+                    lv2 = memo.get(k_neg)
+                if lv1 is not None:
+                    known_sum = (known_sum + mult * lv1) % N
+                if lv2 is not None:
+                    known_sum = (known_sum - mult * lv2) % N
+                if lv1 is None and lv2 is None:
+                    if k_pos == k_neg:
+                        continue
+                    if r <= r_conj:
+                        unknown[("anti", p, r)] += mult
+                    else:
+                        unknown[("anti", p, r_conj)] -= mult
+                elif lv1 is None:
+                    unknown[("one", p, r)] += mult
+                elif lv2 is None:
+                    unknown[("one", p, r_conj)] -= mult
+            # Drop any cancelled unknowns
+            unknown = {k: v % N for k, v in unknown.items() if (v % N) != 0}
+            if not unknown:
+                if log_g is not None:
+                    return (known_sum - e_hit * log_g) % N
+                if (e_hit + 1) % N == 0 and z == g_t:
+                    continue
+                return known_sum, e_hit
+            if len(unknown) == 1 and log_g is not None:
+                key, coeff = next(iter(unknown.items()))
+                eff_base = (known_sum - e_hit * log_g) % N
+                hit = one_miss.add(key, coeff, eff_base)
+                if hit is not None:
+                    log_z, log_q = hit
+                    if key[0] == "one":
+                        memo[(key[1], key[2])] = log_q
+                    return log_z
     raise RuntimeError(f"lift_log_from_table exhausted {max_trials} trials")
 
 
-def solve_ss128(qx, qy, tbl, max_prime_bits=24, max_trials=50000):
+def solve_ss128(qx, qy, tbl, max_prime_bits=24, max_trials=50000, fb_prod_cache=None):
     """Solve ECDLP on ss-128 for Q = (qx, qy) using precomputed SS128FB1 table."""
     q_pt = (qx % P, qy % P)
     if not s128.ec_is_on_curve(q_pt):
@@ -277,10 +377,14 @@ def solve_ss128(qx, qy, tbl, max_prime_bits=24, max_trials=50000):
     q_t = s128.tate_pairing(q_pt, phi_g)
     log_g = tbl.get("log_g")
     if not log_g or (log_g % N) == 0:
-        log_ge, e_g = lift_log_from_table(g_t, g_t, tbl, max_prime_bits=max_prime_bits, max_trials=max_trials, log_g=None)
+        log_ge, e_g = lift_log_from_table(
+            g_t, g_t, tbl, max_prime_bits=max_prime_bits, max_trials=max_trials, log_g=None, fb_prod_cache=fb_prod_cache
+        )
         log_g = (log_ge * pow((e_g + 1) % N, -1, N)) % N
         tbl["log_g"] = log_g
-    log_q = lift_log_from_table(q_t, g_t, tbl, max_prime_bits=max_prime_bits, max_trials=max_trials, log_g=log_g)
+    log_q = lift_log_from_table(
+        q_t, g_t, tbl, max_prime_bits=max_prime_bits, max_trials=max_trials, log_g=log_g, fb_prod_cache=fb_prod_cache
+    )
     d = (log_q * pow(log_g, -1, N)) % N
     if s128.ec_mul(d, (s128.GX, s128.GY)) == q_pt:
         return d
@@ -318,18 +422,23 @@ def selftest():
         raise AssertionError("expected RuntimeError(exhausted), not silent 0")
     except RuntimeError as exc:
         assert "exhausted" in str(exc), exc
-    # Test OneMissTable algebraic elimination
+    # Test OneMissTable algebraic elimination (legacy 2-tuple + tagged C_2-folded 3-tuple)
     om = OneMissTable(max_bits=28)
     z_true, lq_true = 987654321 % N, 123456789 % N
     assert om.add((17, 4), 1, (z_true - lq_true) % N) is None
     hit = om.add((17, 4), 3, (z_true - 3 * lq_true) % N)
     assert hit == (z_true, lq_true), f"OneMissTable failed: {hit}"
+    assert om.add(("anti", 17, 4), 1, (z_true - lq_true) % N) is None
+    assert om.add(("anti", 17, 4), -1, (z_true + lq_true) % N) == (z_true, lq_true)
+    # Test Bernstein batch strip helper
+    fb_p = _product_tree([2, 3, 5, 7, 11, 13])[-1][0]
+    assert _batch_strip_product([2 * 3 * 5 * 5, 5 * 17, 13 * 13 * 29 * 31], fb_p) == [1, 17, 29 * 31]
     # Test factor_if_smooth + ideals_from_qi_lift
     facs = factor_if_smooth(s128.norm_qi(13, 8), max_prime_bits=24)  # 169 + 64 = 233 (prime, 1 mod 4)
     assert facs is not None and 233 in facs
     ids = ideals_from_qi_lift(13, 8, facs)
     assert ids == [(233, (13 * pow(8, -1, 233)) % 233, 1)]
-    print("[PASS] SS128FB1 round-trip, OneMissTable & Z[i] ideal extraction verified!")
+    print("[PASS] SS128FB1 round-trip, C_2 OneMissTable, batch strip & Z[i] ideal extraction verified!")
 
 
 def main():
@@ -350,19 +459,27 @@ def main():
     tbl = load_ss128_table(args.table)
     print(f"Loaded SS128FB1 table: {len(tbl['logs']):,} ideals, log_g={'cached' if tbl.get('log_g') else 'unset'} ({(time.time()-t0)*1e3:.1f} ms)", file=sys.stderr, flush=True)
 
+    fb_prod_cache = {}
     if args.serve:
+        _get_fb_prod(tbl["logs"], {}, fb_prod_cache)
         print("ready", flush=True)
         for line in sys.stdin:
             parts = line.strip().split()
             if len(parts) < 2:
                 continue
             try:
-                d = solve_ss128(int(parts[0], 0), int(parts[1], 0), tbl, max_prime_bits=args.max_prime_bits)
+                d = solve_ss128(
+                    int(parts[0], 0), int(parts[1], 0), tbl,
+                    max_prime_bits=args.max_prime_bits, fb_prod_cache=fb_prod_cache,
+                )
                 print(f"{d:x}", flush=True)
             except Exception as exc:
                 print(f"ERROR {exc}", flush=True)
     elif args.qx and args.qy:
-        d = solve_ss128(int(args.qx, 0), int(args.qy, 0), tbl, max_prime_bits=args.max_prime_bits)
+        d = solve_ss128(
+            int(args.qx, 0), int(args.qy, 0), tbl,
+            max_prime_bits=args.max_prime_bits, fb_prod_cache=fb_prod_cache,
+        )
         print(f"{d:x}", flush=True)
     else:
         selftest()
