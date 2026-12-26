@@ -1717,6 +1717,371 @@ __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_noa_109(u32 *__restri
   }
   atomicAdd(&ctl->acc, (unsigned long long)n_acc);
 }
+
+/* 15+1 Double-Buffered WarpSpec (--no-a --ws) Walk Kernel for ECCp-109 / secp112r1 (W109_R116):
+ *   - 512 threads/CTA = 15 walker warps (5 symmetric 3-warp groups) + 1 async inverter warp.
+ *   - W = 12 walks/walker-thread split into 2 banks of B_BANK = 6; while walkers step bank (s&1),
+ *     warp 15 executes ONE merged d_finv_eccp109/d_finv_secp112r1 over all 5 group products of
+ *     bank (s^1).
+ *   - Preserves BIT-EXACT -DW109_R116 walk rules with walk109.h and pre_eccp109_21p.bf
+ *     (step_digest = d5fededd6918362f, r = 8192 in global/L1 __ldg, cyc_period = 2048, lag = 12).
+ *   - Uses 85 KiB dynamic SMEM (<= 99 KiB on sm_89, <= 227 KiB on sm_120):
+ *       sh_pref[2][5][15][32] = 75 KiB
+ *       sh_grp[2][5][32]      =  5 KiB
+ *       sh_comm[10][32]       =  5 KiB
+ *   - S[C_X]/S[C_Y] stream through L1::no_allocate + L2::evict_last (sm_80+) so MXY keeps L1;
+ *     META (u16, 2 B/walk) lives in the otherwise-unused g->dP buffer (no extra allocation).
+ *   - Exact parity with k_pwalk_coop_noa_109 across OFF_PEND/OFF_PARK/OFF_DEAD, dx==0,
+ *     knext==k rejects, DP emissions, MAXLEN, and short-cycle abandons. */
+static constexpr u32 WS109_W_WALK  = 15u;
+static constexpr u32 WS109_N_GRP   = 5u;
+static constexpr u32 WS109_THREADS = 512u;
+static constexpr u32 WS109_B_BANK  = 6u;
+static constexpr u32 WS109_SH_PREF = WS109_B_BANK - 1u;
+static constexpr u32 WS109_WALK_T  = WS109_W_WALK * 32u; /* 480 walker threads/CTA */
+static constexpr size_t WS109_SMEM_BYTES =
+    (size_t)(2u * WS109_SH_PREF * WS109_W_WALK * 32u + 2u * WS109_N_GRP * 32u + 10u * 32u) * sizeof(uint4);
+
+__device__ __forceinline__ uint4 d_fe_to_u4(fe x) { return make_uint4(x.l0, x.l1, x.l2, x.l3); }
+__device__ __forceinline__ fe d_u4_to_fe(uint4 v) { return fe_make(v.x, v.y, v.z, v.w); }
+
+__device__ __forceinline__ fe d_ld_ws(const u32 *S, u32 NW, u32 w, u32 col) {
+  const uint4 *ptr = ((const uint4 *)(S + (size_t)col * NW)) + w;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  uint4 r;
+  uint64_t policy;
+  asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+  asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+               : "l"(ptr), "l"(policy)
+               : "memory");
+  return fe_make(r.x, r.y, r.z, r.w);
+#else
+  const uint4 r = *ptr;
+  return fe_make(r.x, r.y, r.z, r.w);
+#endif
+}
+
+__device__ __forceinline__ void d_st_ws(u32 *S, u32 NW, u32 w, u32 col, fe v) {
+  uint4 *ptr = ((uint4 *)(S + (size_t)col * NW)) + w;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  uint64_t policy;
+  asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+  asm volatile("st.global.L1::no_allocate.L2::cache_hint.v4.u32 [%0], {%1,%2,%3,%4}, %5;"
+               :: "l"(ptr), "r"(v.l0), "r"(v.l1), "r"(v.l2), "r"(v.l3), "l"(policy)
+               : "memory");
+#else
+  *ptr = make_uint4(v.l0, v.l1, v.l2, v.l3);
+#endif
+}
+
+__device__ __forceinline__ void d_bar_sync_named(u32 bar_id, u32 nthreads) {
+  asm volatile("barrier.sync %0, %1;" :: "r"(bar_id), "r"(nthreads) : "memory");
+}
+
+template <bool IS_112 = false>
+__global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
+    u32 *__restrict__ S,
+    uint16_t *__restrict__ META,
+    const u32 *__restrict__ MXY,
+    Ctl *__restrict__ ctl,
+    u32 *__restrict__ out) {
+  constexpr u32 LX_M = IS_112 ? 0x01FFFFFFu : LX_MASK;
+  constexpr u32 LEN_SH = IS_112 ? 25u : 22u;
+  constexpr u32 LEN_MASK = IS_112 ? 127u : 1023u;
+  constexpr u32 LEN_WRAP = LEN_MASK + 1u;
+
+  extern __shared__ uint4 smem_ws[];
+  uint4 *sh_pref = smem_ws;                                            /* 2 * 5 * 15 * 32 = 4800 */
+  uint4 *sh_grp  = sh_pref + (2u * WS109_SH_PREF * WS109_W_WALK * 32u);/* 2 * 5 * 32      =  320 */
+  uint4 *sh_comm = sh_grp  + (2u * WS109_N_GRP * 32u);                 /* 10 * 32         =  320 */
+
+  const u32 tid  = threadIdx.x;
+  const u32 wid  = tid >> 5;
+  const u32 lane = tid & 31u;
+  const u32 grp  = wid / 3u;
+  const u32 gr   = wid % 3u;
+  const u32 T    = dC.T;
+  const u32 NW   = T * (2u * WS109_B_BANK);
+  const u32 wtid = blockIdx.x * WS109_WALK_T + tid;
+  const u32 steps = dC.iters * 2u;
+  const u32 cap   = dC.cap;
+  if (steps == 0u) return;
+
+  const fe P   = IS_112 ? fe_make(0x1ead208bu, 0x133403b5u, 0x0fd8b8d7u, 0x01b6f855u)
+                        : fe_make(0x0d9fb599u, 0x1ada90f3u, 0x1e4ace02u, 0x0037aaf2u);
+  const fe P2  = IS_112 ? fe_make(0x1d5a4116u, 0x0668076bu, 0x1fb171afu, 0x036df0aau)
+                        : fe_make(0x1b3f6b32u, 0x15b521e6u, 0x1c959c05u, 0x006f55e5u);
+  const fe PH  = IS_112 ? fe_make(0x1f569045u, 0x199a01dau, 0x17ec5c6bu, 0x00db7c2au)
+                        : fe_make(0x16cfdaccu, 0x0d6d4879u, 0x0f256701u, 0x001bd579u);
+  const fe ONE = IS_112 ? fe_make(0x17d3b63au, 0x0657bd34u, 0x02c300d7u, 0x012289fdu)
+                        : fe_make(0x0d4ab925u, 0x147ec438u, 0x1b0bb45eu, 0x0008d67eu);
+  const u32 N0 = IS_112 ? d_cN0_112 : d_cN0;
+
+  fe pp0 = ONE, pp1 = ONE;
+
+  auto pref_at = [&](u32 bank, u32 slot) -> uint4& {
+    return sh_pref[((bank * WS109_SH_PREF + slot) * WS109_W_WALK + wid) * 32u + lane];
+  };
+  auto grp_at = [&](u32 bank, u32 g) -> uint4& {
+    return sh_grp[(bank * WS109_N_GRP + g) * 32u + lane];
+  };
+  auto comm_at = [&](u32 slot) -> uint4& {
+    return sh_comm[slot * 32u + lane];
+  };
+
+  auto publish_acc = [&](u32 bank, fe acc) {
+    const u32 c0 = grp * 2u;
+    if (gr == 0u)      grp_at(bank, grp) = d_fe_to_u4(acc);
+    else if (gr == 1u) comm_at(c0)       = d_fe_to_u4(acc);
+    else               comm_at(c0 + 1u)  = d_fe_to_u4(acc);
+    d_bar_sync_named(grp + 1u, 96u);
+    const fe o1 = d_u4_to_fe((gr == 0u) ? comm_at(c0) : grp_at(bank, grp));
+    const fe o2 = d_u4_to_fe((gr == 2u) ? comm_at(c0) : comm_at(c0 + 1u));
+    const fe pp = d_mm_lazy(o1, o2, P, N0);
+    d_bar_sync_named(grp + 1u, 96u);
+    if (gr == 0u) grp_at(bank, grp) = d_fe_to_u4(d_mm_lazy(acc, pp, P, N0));
+    if (bank) pp1 = pp; else pp0 = pp;
+  };
+
+  auto acquire_inv = [&](u32 bank) -> fe {
+    const fe ginv = d_u4_to_fe(grp_at(bank, grp));
+    d_bar_sync_named(grp + 1u, 96u);
+    return d_mm_lazy(ginv, bank ? pp1 : pp0, P, N0);
+  };
+
+  auto invert_bank = [&](u32 bank) {
+    const fe a0 = d_u4_to_fe(grp_at(bank, 0u));
+    const fe a1 = d_u4_to_fe(grp_at(bank, 1u));
+    const fe a2 = d_u4_to_fe(grp_at(bank, 2u));
+    const fe a3 = d_u4_to_fe(grp_at(bank, 3u));
+    const fe a4 = d_u4_to_fe(grp_at(bank, 4u));
+    const fe p1 = d_mm_lazy(a0, a1, P, N0);
+    const fe p2 = d_mm_lazy(p1, a2, P, N0);
+    const fe p3 = d_mm_lazy(p2, a3, P, N0);
+    fe rinv = IS_112 ? d_finv_secp112r1(d_mm_lazy(p3, a4, P, N0))
+                     : d_finv_eccp109(d_mm_lazy(p3, a4, P, N0));
+    grp_at(bank, 4u) = d_fe_to_u4(d_mm_lazy(rinv, p3, P, N0)); rinv = d_mm_lazy(rinv, a4, P, N0);
+    grp_at(bank, 3u) = d_fe_to_u4(d_mm_lazy(rinv, p2, P, N0)); rinv = d_mm_lazy(rinv, a3, P, N0);
+    grp_at(bank, 2u) = d_fe_to_u4(d_mm_lazy(rinv, p1, P, N0)); rinv = d_mm_lazy(rinv, a2, P, N0);
+    grp_at(bank, 1u) = d_fe_to_u4(d_mm_lazy(rinv, a0, P, N0)); rinv = d_mm_lazy(rinv, a1, P, N0);
+    grp_at(bank, 0u) = d_fe_to_u4(rinv);
+  };
+
+  /* Prologue: unpack low len bits, retry any OFF_PEND from a prior overflow, build forward
+   * prefixes for both banks (0 and 1), and publish their group products. */
+  if (wid < WS109_W_WALK) {
+    for (u32 bank = 0u; bank < 2u; ++bank) {
+      fe acc = ONE;
+      for (u32 i = 0u; i < WS109_B_BANK; ++i) {
+        const u32 w = (bank * WS109_B_BANK + i) * T + wtid;
+        fe x = d_ld_ws(S, NW, w, C_X);
+        const u32 len0 = S[C_LLO * NW + w];
+        S[C_LLO * NW + w] = len0 & ~LEN_MASK;
+        const u32 off = S[C_OFF * NW + w];
+        u32 meta;
+        fe dd = ONE;
+        if (__builtin_expect(off >= OFF_PARK, 0)) {
+          meta = 0x4000u;
+          if (off == OFF_PEND) {
+            if (d_emit_noa(ctl, out, cap, x, w, S[C_JF * NW + w] & 0xFFFFu)) {
+              S[C_OFF * NW + w] = OFF_PARK;
+              atomicAdd(&ctl->rst, 1ULL);
+            }
+          }
+        } else if (__builtin_expect(off != 0u, 0)) {
+          const u32 k = (d_branchk(x) + off) & W109_STEPMASK;
+          const fe mx = d_ldm_ro(MXY, k * 8u);
+          if (__builtin_expect(d_eq(mx, x), 0)) {
+            meta = 0x4000u;
+            S[C_OFF * NW + w] = OFF_PARK;
+            atomicAdd(&ctl->rst, 1ULL);
+          } else {
+            meta = 0x2000u | k;
+            dd = d_f_sub_lazy(mx, x, P);
+          }
+        } else {
+          const u32 k = d_branchk(x) & LA_KMASK;
+          const fe mx = d_ldm_ro(MXY, k * 8u);
+          if (__builtin_expect(d_eq(mx, x), 0)) {
+            meta = 0x4000u;
+            S[C_OFF * NW + w] = OFF_PARK;
+            atomicAdd(&ctl->rst, 1ULL);
+          } else {
+            meta = k;
+            dd = d_f_sub_lazy(mx, x, P);
+          }
+        }
+        x.l3 |= (len0 & LEN_MASK) << LEN_SH;
+        d_st_ws(S, NW, w, C_X, x);
+        META[w] = (uint16_t)meta;
+        if (i > 0u) pref_at(bank, i - 1u) = d_fe_to_u4(acc);
+        acc = (i == 0u) ? dd : d_mm_lazy(acc, dd, P, N0);
+      }
+      publish_acc(bank, acc);
+    }
+  }
+  __syncthreads();
+  if (wid == WS109_W_WALK) invert_bank(0u);
+  __syncthreads();
+
+  u32 n_acc = 0u;
+  for (u32 s = 0u; s < steps; ++s) {
+    const u32 cur = s & 1u;
+    const u32 nxt = cur ^ 1u;
+
+    if (wid < WS109_W_WALK) {
+      fe inv = acquire_inv(cur);
+      fe next_acc = ONE;
+      const bool need_fwd = (s + 2u < steps);
+
+      #pragma unroll
+      for (int i = (int)WS109_B_BANK - 1; i >= 0; --i) {
+        const u32 w = (cur * WS109_B_BANK + (u32)i) * T + wtid;
+        const u32 m = (u32)META[w];
+        const fe pref_i = (i == 0) ? ONE : d_u4_to_fe(pref_at(cur, (u32)(i - 1)));
+        fe ndx = ONE;
+
+        if (__builtin_expect((m & 0x4000u) == 0u, 1)) {
+          const u32 k = m & LA_KMASK;
+          fe x = d_ld_ws(S, NW, w, C_X);
+          const u32 lo10_prev = x.l3 >> LEN_SH;
+          x.l3 &= LX_M;
+          fe y = d_ld_ws(S, NW, w, C_Y);
+          const fe mx = d_ldm_ro(MXY, k * 8u), my = d_ldm_ro(MXY, k * 8u + 4u);
+          fe di;
+          if (i > 0) {
+            di = d_mm_lazy(inv, pref_i, P, N0);
+            inv = d_mm_lazy(inv, d_f_sub_lazy(mx, x, P), P, N0);
+          } else {
+            di = inv;
+          }
+          const fe lam = d_mm_lazy(d_f_sub_lazy(my, y, P), di, P, N0);
+          const fe lam2 = d_msqr_lazy(lam, P, N0);
+          int32_t d0 = (int32_t)P2.l0 + (int32_t)lam2.l0 - (int32_t)x.l0 - (int32_t)mx.l0;
+          const u32 x3_0 = (u32)d0 & W109_M29;
+          d0 = (int32_t)P2.l1 + (int32_t)lam2.l1 - (int32_t)x.l1 - (int32_t)mx.l1 + (d0 >> 29);
+          const u32 x3_1 = (u32)d0 & W109_M29;
+          d0 = (int32_t)P2.l2 + (int32_t)lam2.l2 - (int32_t)x.l2 - (int32_t)mx.l2 + (d0 >> 29);
+          const u32 x3_2 = (u32)d0 & W109_M29;
+          const u32 x3_3 = (u32)((int32_t)P2.l3 + (int32_t)lam2.l3 - (int32_t)x.l3 - (int32_t)mx.l3 + (d0 >> 29));
+          fe x3 = d_f_mred(d_f_mred(fe_make(x3_0, x3_1, x3_2, x3_3), P2), P);
+          const u64 x3lo = d_pack_lo64(x3), x3hi = d_pack_hi64(x3);
+          const u32 knext = d_branchk_lohi(x3lo, x3hi);
+          if (__builtin_expect(knext == k, 0)) {
+            atomicAdd(&ctl->rej, 1ULL);
+            const u32 noff = S[C_OFF * NW + w] + 1u;
+            if (noff >= W109_NSTEPS) {
+              S[C_OFF * NW + w] = OFF_PARK;
+              META[w] = 0x4000u;
+              atomicAdd(&ctl->rst, 1ULL);
+            } else {
+              S[C_OFF * NW + w] = noff;
+              if (need_fwd) {
+                const u32 ko = (d_branchk(x) + noff) & W109_STEPMASK;
+                const fe mxo = d_ldm_ro(MXY, ko * 8u);
+                if (__builtin_expect(d_eq(mxo, x), 0)) {
+                  META[w] = 0x4000u;
+                  S[C_OFF * NW + w] = OFF_PARK;
+                  atomicAdd(&ctl->rst, 1ULL);
+                } else {
+                  META[w] = (uint16_t)(0x2000u | ko);
+                  ndx = d_f_sub_lazy(mxo, x, P);
+                }
+              }
+            }
+          } else {
+            const fe p1 = d_mm_lazy(lam, d_f_sub_lazy(x, x3, P), P, N0);
+            fe y3 = d_f_mred(d_f_mred(d_f_sub_lazy(p1, y, P), P2), P);
+            { fe ny, t; d_f_sub4(P, y3, ny); if (d_f_sub4(PH, y3, t)) y3 = ny; }
+            if (__builtin_expect((m & 0x2000u) != 0u, 0)) S[C_OFF * NW + w] = 0u;
+            n_acc++;
+            if (__builtin_expect((((u32)x3lo & dC.dpm_lo) == 0u) && (((u32)(x3lo >> 32) & dC.dpm_hi) == 0u), 0)) {
+              d_st_ws(S, NW, w, C_X, x3);
+              d_st_ws(S, NW, w, C_Y, y3);
+              META[w] = 0x4000u;
+              if (d_emit_noa(ctl, out, cap, x3, w, S[C_JF * NW + w] & 0xFFFFu)) {
+                S[C_OFF * NW + w] = OFF_PARK; atomicAdd(&ctl->rst, 1ULL);
+              } else {
+                S[C_OFF * NW + w] = OFF_PEND; atomicAdd(&ctl->def, 1ULL);
+              }
+            } else {
+              u32 lo10 = lo10_prev + 1u;
+              u32 meta = knext;
+              if (__builtin_expect(lo10 == LEN_WRAP || lo10 == W109_CYC_LAG || lo10 == (dC.lim_lo & LEN_MASK), 0)) {
+                u32 base = S[C_LLO * NW + w];
+                if (lo10 == LEN_WRAP) {
+                  lo10 = 0u;
+                  base += LEN_WRAP;
+                  S[C_LLO * NW + w] = base;
+                  if (base == 0u) S[C_LHI * NW + w] += 1u;
+                }
+                const u32 len = base | lo10;
+                const u32 ph = len & (W109_CYC_PERIOD - 1u);
+                const u32 tag = d_cyc_tag_lo(x3lo);
+                if (len == dC.lim_lo && S[C_LHI * NW + w] == dC.lim_hi) {
+                  S[C_OFF * NW + w] = OFF_PARK; meta = 0x4000u; atomicAdd(&ctl->mxl, 1ULL);
+                } else if (ph == 0u) {
+                  S[C_CYC * NW + w] = tag;
+                } else if (ph == W109_CYC_LAG && S[C_CYC * NW + w] == tag) {
+                  S[C_OFF * NW + w] = OFF_PARK; meta = 0x4000u; atomicAdd(&ctl->cyc, 1ULL);
+                }
+              }
+              if (need_fwd && __builtin_expect(meta != 0x4000u, 1)) {
+                const fe nmx = d_ldm_ro(MXY, meta * 8u);
+                if (__builtin_expect(d_eq(nmx, x3), 0)) {
+                  meta = 0x4000u;
+                  S[C_OFF * NW + w] = OFF_PARK;
+                  atomicAdd(&ctl->rst, 1ULL);
+                } else {
+                  ndx = d_f_sub_lazy(nmx, x3, P);
+                }
+              }
+              x3.l3 |= (lo10 << LEN_SH);
+              d_st_ws(S, NW, w, C_X, x3);
+              d_st_ws(S, NW, w, C_Y, y3);
+              META[w] = (uint16_t)meta;
+            }
+          }
+        }
+
+        if (need_fwd) {
+          if (i > 0) pref_at(cur, (u32)(i - 1)) = d_fe_to_u4(ndx);
+          else next_acc = ndx;
+        }
+      }
+
+      if (need_fwd) {
+        fe acc = next_acc;
+        #pragma unroll
+        for (u32 i = 1u; i < WS109_B_BANK; ++i) {
+          const fe ndx = d_u4_to_fe(pref_at(cur, i - 1u));
+          pref_at(cur, i - 1u) = d_fe_to_u4(acc);
+          acc = d_mm_lazy(acc, ndx, P, N0);
+        }
+        publish_acc(cur, acc);
+      }
+    } else {
+      if (s + 1u < steps) invert_bank(nxt);
+    }
+    __syncthreads();
+  }
+
+  /* Epilogue: restore clean X.l3 and low len bits in S[C_LLO]. */
+  if (wid < WS109_W_WALK) {
+    for (u32 bank = 0u; bank < 2u; ++bank) {
+      for (u32 i = 0u; i < WS109_B_BANK; ++i) {
+        const u32 w = (bank * WS109_B_BANK + i) * T + wtid;
+        fe x = d_ld_ws(S, NW, w, C_X);
+        const u32 lo10 = x.l3 >> LEN_SH;
+        x.l3 &= LX_M;
+        d_st_ws(S, NW, w, C_X, x);
+        S[C_LLO * NW + w] |= lo10;
+      }
+    }
+    atomicAdd(&ctl->acc, (unsigned long long)n_acc);
+  }
+}
 #endif
 
 /* ------------------------- test kernels ------------------------------ */
@@ -1880,10 +2245,15 @@ static u32 env_u32(const char *name, u32 def) {
   if (!end || *end || v > 0xFFFFFFFFull) { fprintf(stderr, "rho109: bad %s='%s'\n", name, s); exit(2); }
   return (u32)v;
 }
-static void get_geometry(u32 *T, u32 *W, u32 *it) {
+static void get_geometry(u32 *T, u32 *W, u32 *it, int ws = 0) {
 #ifdef W109_R116
-  *T = env_u32("PRE_T", 130560); *W = env_u32("PRE_W", 6); *it = env_u32("PRE_IT", 1024);
+  if (ws) {
+    *T = env_u32("PRE_T", 81600); *W = env_u32("PRE_W", 12); *it = env_u32("PRE_IT", 1024);
+  } else {
+    *T = env_u32("PRE_T", 130560); *W = env_u32("PRE_W", 6); *it = env_u32("PRE_IT", 1024);
+  }
 #else
+  (void)ws;
   *T = env_u32("PRE_T", 65536); *W = env_u32("PRE_W", 32); *it = env_u32("PRE_IT", 64);
 #endif
   if (*T == 0 || *W == 0 || (u64)*T * (u64)*W > (u64)W109_WMAX) {
@@ -1978,6 +2348,7 @@ struct Gpu {
   u32 node, flags;
   unsigned dpb;
   int no_a;
+  int ws;
 };
 
 static void gpu_open(int dev) {
@@ -2044,7 +2415,39 @@ static u32 gpu_run(Gpu *g, Ctl *h) {
                            g->C.p.l2 == 0x1e4ace02u && g->C.p.l3 == 0x0037aaf2u);
   const bool is_secp112r1 = (g->C.p.l0 == 0x1ead208bu && g->C.p.l1 == 0x133403b5u &&
                              g->C.p.l2 == 0x0fd8b8d7u && g->C.p.l3 == 0x01b6f855u);
-  if (is_secp112r1 && g->no_a && g->dpb >= 16u && g->blk == 256u && g->W == 6u && (g->T % 256u) == 0u) {
+  if (g->ws) {
+    if (!g->no_a) { fprintf(stderr, "rho109: --ws requires --no-a\n"); exit(2); }
+    if (g->dpb < 16u) { fprintf(stderr, "rho109: --ws requires dpb >= 16\n"); exit(2); }
+    if (g->W != 12u || (g->T % WS109_WALK_T) != 0u) {
+      fprintf(stderr, "rho109: --ws requires PRE_W=12 and PRE_T a multiple of %u (got T=%u W=%u)\n",
+              WS109_WALK_T, g->T, g->W);
+      exit(2);
+    }
+    if (!is_eccp109 && !is_secp112r1) {
+      fprintf(stderr, "rho109: --ws supports eccp109 and secp112r1 only\n");
+      exit(2);
+    }
+    const u32 ws_grid = g->T / WS109_WALK_T;
+    static bool ws_attr_109 = false, ws_attr_112 = false;
+    if (is_secp112r1) {
+      if (!ws_attr_112) {
+        CK(cudaFuncSetAttribute(k_pwalk_ws_noa_109<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                (int)WS109_SMEM_BYTES));
+        ws_attr_112 = true;
+      }
+      k_pwalk_ws_noa_109<true><<<ws_grid, WS109_THREADS, WS109_SMEM_BYTES>>>(
+          g->dS, (uint16_t *)g->dP, g->dMXY, g->dCtl, g->dO);
+    } else {
+      if (!ws_attr_109) {
+        CK(cudaFuncSetAttribute(k_pwalk_ws_noa_109<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                (int)WS109_SMEM_BYTES));
+        ws_attr_109 = true;
+      }
+      k_pwalk_ws_noa_109<false><<<ws_grid, WS109_THREADS, WS109_SMEM_BYTES>>>(
+          g->dS, (uint16_t *)g->dP, g->dMXY, g->dCtl, g->dO);
+    }
+    used_fast = true;
+  } else if (is_secp112r1 && g->no_a && g->dpb >= 16u && g->blk == 256u && g->W == 6u && (g->T % 256u) == 0u) {
     k_pwalk_coop_noa_109<256, 6, 3, 1, true><<<grid, 256>>>(g->dS, g->dMXY, g->dCtl, g->dO);
     used_fast = true;
   } else if (is_secp112r1 && g->no_a && g->dpb >= 16u && g->blk == 256u && g->W == 5u && (g->T % 256u) == 0u) {
@@ -2232,20 +2635,43 @@ static void init_walkers(Gpu *g, const w109_ctx *c, const w109_pt *Q, u64 seed) 
 }
 
 static void setup_run(Gpu *g, const w109_ctx *c, const w109_pt *Q, u64 seed, u32 node, u32 flags,
-                      unsigned dpb) {
+                      unsigned dpb, int no_a = 0, int ws_req = 0) {
+  const int ws = ws_req || env_u32("PRE_WS", 0) != 0;
+#ifndef W109_R116
+  if (ws) { fprintf(stderr, "rho109: --ws / PRE_WS=1 requires a -DW109_R116 build\n"); exit(2); }
+#else
+  if (ws && !no_a) { fprintf(stderr, "rho109: --ws / PRE_WS=1 requires --no-a\n"); exit(2); }
+  if (ws && dpb < 16u) { fprintf(stderr, "rho109: --ws / PRE_WS=1 requires dpb >= 16\n"); exit(2); }
+#endif
   u32 T, W, it;
-  get_geometry(&T, &W, &it);
+  get_geometry(&T, &W, &it, ws);
+#ifdef W109_R116
+  if (ws && (W != 12u || (T % WS109_WALK_T) != 0u)) {
+    fprintf(stderr, "rho109: --ws / PRE_WS=1 requires PRE_W=12 and PRE_T a multiple of %u (got T=%u W=%u)\n",
+            WS109_WALK_T, T, W);
+    exit(2);
+  }
+#endif
   gpu_alloc(g, c, T, W, it, pick_cap(T * W, it, dpb), dpb, node, flags);
+  g->no_a = no_a;
+  g->ws = ws;
+#ifdef W109_R116
+  const u32 grid = ws ? (T / WS109_WALK_T) : ((T + g->blk - 1) / g->blk);
+  const u32 blk_disp = ws ? WS109_THREADS : g->blk;
+#else
   const u32 grid = (T + g->blk - 1) / g->blk;
+  const u32 blk_disp = g->blk;
+#endif
   fprintf(stderr,
           "rho109: curve=%s node=%u epoch=%u T=%u W=%u iters=%u (NW=%u, %u blocks x %u threads) dpb=%u cap=%u "
-          "seed=0x%llx r=%u (step table %u KB)%s\n",
-          c->name, node, W109_FLAGS_EPOCH(flags), T, W, it, g->NW, grid, g->blk, dpb, g->capAlloc,
+          "seed=0x%llx r=%u (step table %u KB)%s%s\n",
+          c->name, node, W109_FLAGS_EPOCH(flags), T, W, it, g->NW, grid, blk_disp, dpb, g->capAlloc,
           (unsigned long long)seed, W109_NSTEPS, W109_NSTEPS * 48u / 1024u,
-          (flags & W109_FLAG_TABLE) ? " TABLE-MODE" : "");
-  if (g_sms > 0 && grid * g->blk < 256u * (u32)g_sms)
+          (flags & W109_FLAG_TABLE) ? " TABLE-MODE" : "",
+          ws ? " WS-15+1" : "");
+  if (g_sms > 0 && grid * blk_disp < 256u * (u32)g_sms)
     fprintf(stderr, "rho109: WARNING: only %u blocks x %u threads for %d SMs -- the GPU is under-occupied\n",
-            grid, g->blk, g_sms);
+            grid, blk_disp, g_sms);
   init_walkers(g, c, Q, seed);
 }
 
@@ -2733,7 +3159,8 @@ static void ver_batch(VerCtx *vc, std::vector<struct dprec> &v, int replay, u64 
 
 /* Exit status: 0 ok; 2 record/structure failures; 3 DP-implied rate off by
  * more than 3% (or too few records to tell). */
-static int mode_selftest(const char *params, unsigned dpb, double seconds, u32 flags, u64 rseed, int dev, int no_a) {
+static int mode_selftest(const char *params, unsigned dpb, double seconds, u32 flags, u64 rseed, int dev,
+                         int no_a, int ws) {
   enum { EARLY = 8, RESV = 24 };
   static w109_ctx c;
   if (w109_load_params(params, &c) != 0) return 1;
@@ -2744,11 +3171,10 @@ static int mode_selftest(const char *params, unsigned dpb, double seconds, u32 f
   const u64 run_seed = w109_sm64(&st);
   const u32 node = 5;
   char hb[33];
-  fprintf(stderr, "selftest: rng seed 0x%llx, planted d0=%s%s\n", (unsigned long long)rseed, w109_hex(d0, hb),
-          no_a ? " (--no-a seed-only)" : "");
+  fprintf(stderr, "selftest: rng seed 0x%llx, planted d0=%s%s%s\n", (unsigned long long)rseed, w109_hex(d0, hb),
+          no_a ? " (--no-a seed-only)" : "", ws ? " (--ws 15+1)" : "");
   Gpu g;
-  setup_run(&g, &c, &Q, run_seed, node, flags, dpb);
-  g.no_a = no_a;
+  setup_run(&g, &c, &Q, run_seed, node, flags, dpb, no_a, ws);
   std::vector<int32_t> lastj(g.NW, -1);
   std::vector<struct dprec> pend, early, resv;
   VerCtx vc;
@@ -2841,7 +3267,7 @@ struct Opts {
   const char *pos[4];
   int npos;
   u64 node, seed, dpb, n, dev, epoch;
-  int has_node, has_dpb, has_seed, has_epoch, table, append, no_a;
+  int has_node, has_dpb, has_seed, has_epoch, table, append, no_a, ws;
   double seconds, max_seconds, stats;
   const char *out;
   const char *filter;
@@ -2876,6 +3302,7 @@ static int parse_opts(int argc, char **argv, int first, Opts *o) {
     if (!strcmp(a, "--table-mode")) { o->table = 1; continue; }
     if (!strcmp(a, "--append")) { o->append = 1; continue; }
     if (!strcmp(a, "--no-a")) { o->no_a = 1; continue; }
+    if (!strcmp(a, "--ws")) { o->ws = 1; continue; }
     if (i + 1 >= argc) { fprintf(stderr, "rho109: option %s needs a value\n", a); return 0; }
     const char *v = argv[++i];
     int ok = 1;
@@ -2899,15 +3326,16 @@ static void usage(void) {
   fprintf(stderr,
           "usage:\n"
           "  rho109 fieldtest <params> [--n N] [--dev K]\n"
-          "  rho109 selftest  <params> [--dpb B (16)] [--seconds S] [--table-mode] [--seed S] [--epoch E] [--dev K]\n"
+          "  rho109 selftest  <params> [--dpb B (16)] [--seconds S] [--table-mode] [--no-a] [--ws] [--seed S] [--epoch E] [--dev K]\n"
           "  rho109 walk      <params> <Qx> <Qy> --node N --seed S --dpb B --epoch E --out FILE|DIR [--table-mode]\n"
-          "                   [--no-a] [--filter FILE.bf] [--dev K] [--max-seconds T] [--stats SEC] [--append]\n"
+          "                   [--no-a] [--ws] [--filter FILE.bf] [--dev K] [--max-seconds T] [--stats SEC] [--append]\n"
           "                   (Qx Qy may be \"- -\" with --table-mode; --no-a writes 16-byte .dp16 records;\n"
+          "                   --ws enables the 15+1 double-buffered WarpSpec kernel on W109_R116, requires --no-a and PRE_W=12;\n"
           "                   --append resumes an existing non-empty --out file, default refuses it to avoid dup trails)\n"
           "                   --node/--seed/--dpb/--epoch are REQUIRED; E < 2^18 must be NEW on every restart of a node;\n"
           "                   --out DIR writes DIR/node%%03u.e%%05u.dp (or .dp16 with --no-a)\n"
-          "  rho109 bench     <params> [--dpb B] [--seconds S] [--no-a] [--dev K]\n"
-          "  geometry: env PRE_T, PRE_W, PRE_IT, PRE_BLK (defaults: %u/%u/%u for R116 or 65536/32/64); T*W <= 2^21.  built with r = %u step points\n",
+          "  rho109 bench     <params> [--dpb B] [--seconds S] [--no-a] [--ws] [--dev K]\n"
+          "  geometry: env PRE_T, PRE_W, PRE_IT, PRE_BLK, PRE_WS (defaults: %u/%u/%u for R116, 81600/12/1024 for --ws, 65536/32/64 for R128); T*W <= 2^21.  built with r = %u step points\n",
           130560u, 6u, 1024u, W109_NSTEPS);
 }
 
@@ -2934,7 +3362,7 @@ int main(int argc, char **argv) {
     if (o.npos != 1) { usage(); return 2; }
     const u64 rs = o.has_seed ? o.seed : ((u64)time(NULL) * 0x9E3779B97F4A7C15ULL) ^ (u64)getpid();
     return mode_selftest(o.pos[0], o.has_dpb ? (unsigned)o.dpb : 16u, o.seconds > 0 ? o.seconds : 60.0,
-                         W109_FLAGS(o.table, o.epoch), rs, (int)o.dev, o.no_a);
+                         W109_FLAGS(o.table, o.epoch), rs, (int)o.dev, o.no_a, o.ws);
   }
   if (!strcmp(mode, "bench")) {
     if (o.npos != 1) { usage(); return 2; }
@@ -2945,8 +3373,7 @@ int main(int argc, char **argv) {
     const u128 d0 = rnd_scalar(&c, &st);
     const w109_pt Q = w109_ec_mul(&c, d0, w109_G(&c));
     Gpu g;
-    setup_run(&g, &c, &Q, 0xBE9C4ULL, 0, 0, o.has_dpb ? (unsigned)o.dpb : W109_DPB_DEFAULT);
-    g.no_a = o.no_a;
+    setup_run(&g, &c, &Q, 0xBE9C4ULL, 0, 0, o.has_dpb ? (unsigned)o.dpb : W109_DPB_DEFAULT, o.no_a, o.ws);
     const int rc = run_loop(&g, NULL, o.seconds > 0 ? o.seconds : 30.0, 10.0, "bench", 1);
     gpu_free(&g);
     return rc;
@@ -3041,10 +3468,9 @@ int main(int argc, char **argv) {
     setvbuf(f, NULL, _IOFBF, 1u << 20);
     gpu_open((int)o.dev);
     Gpu g;
-    setup_run(&g, &c, haveQ ? &Q : NULL, o.seed, (u32)o.node, flags, (unsigned)o.dpb);
-    g.no_a = o.no_a;
-    fprintf(stderr, "rho109: walking, out=%s%s%s\n", outpath, o.no_a ? " (--no-a 16B)" : "",
-            bfp ? " (+filter)" : "");
+    setup_run(&g, &c, haveQ ? &Q : NULL, o.seed, (u32)o.node, flags, (unsigned)o.dpb, o.no_a, o.ws);
+    fprintf(stderr, "rho109: walking, out=%s%s%s%s\n", outpath, o.no_a ? " (--no-a 16B)" : "",
+            g.ws ? " (--ws 15+1)" : "", bfp ? " (+filter)" : "");
     int rc = run_loop(&g, f, o.max_seconds, o.stats, "rho109", 0, bfp);
     if (bfp) dpbf_close(&bf);
     if (fflush(f) != 0 || ferror(f)) rc = 1;
