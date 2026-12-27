@@ -10,9 +10,9 @@ Open-source low-latency runners, `drand` GossipSub beacon ingestion, and CUDA / 
 
 ## Results on `ecdlp.live`
 
-The best live results below come from the public leaderboard (`ecdlp.live/api/leaderboard`) **as of 2026-12-12** for the original rows (later additions noted inline). Rankings change daily, so open `docs/hall_of_fame_all.html` for the current standings. "Offline" numbers come from local benchmarks and self-tests on synthetic keys. They leave out beacon fetch, key derivation and network time, so they are not live solve times.
+The best live results below come from the public leaderboard (`ecdlp.live/api/overview`). Original benchmark rows reflect **2026-12-12**, while `eccp-109`, `secp112r1`, `ecdlp-96`, `bn-96`, `mnt4-126`, `mnt6-124`, `bls12-184`, `ss-128`, `char3-*`, and `cp3-240` were refreshed **2026-12-26** (PRs #93–#94). Rankings change daily, so open [docs/hall_of_fame_all.html](docs/hall_of_fame_all.html) for live standings. "Offline" numbers come from local benchmarks and self-tests on synthetic keys — they exclude beacon fetch, key derivation, and network time.
 
-| Curve | Backend in this repo | Precomputed table | Offline benchmark / self-test | Best live result (rank as of 2026-12-12) |
+| Curve | Backend in this repo | Precomputed table | Offline benchmark / self-test | Best live result (see date note above) |
 |---|---|---|---|---|
 | **`ecdlp-36`** | CPU (`pre.c`) | `4 MB` | `< 1 ms` solve | **`205 ms`** wall (all-time #1) |
 | **`ss-36`** | CPU (`pre.c`) | `4 MB` | `< 1 ms` solve | `227 ms` wall (daily #1 on its day) |
@@ -21,23 +21,31 @@ The best live results below come from the public leaderboard (`ecdlp.live/api/le
 | **`ss-68`** | CPU (`pre.c` + `field68.inc`, Montgomery `R=2^128`) | `2.0 GB` (`268M` DPs, `DPBITS=12`) | `98.7 ms` mean / `80.2 ms` median (4 vCPU, 150 targets, 95% CI `87.9-110.7`) | *first attempt 2026-12-13; curve went live that day* |
 | **`ecdlp-64`** | 64-core CPU (`pre.c`); CUDA port `pre64.cu` | `2.0 GiB` (`268M` DPs) | `11–40 ms` (64-core CPU); `~35 Gsteps/s` (`pre64.cu`, 1× RTX 5090) | `431 ms` wall / `11 ms` compute, CPU (daily #1 on its day) |
 | **`ecdlp-80`** | CUDA `sm_120` (`pre80.cu`) + 12-byte sidecar | `25.7 GB` (`3.21B` DPs) + `38.5 GB` sidecar | `30.4 Gsteps/s` per RTX 5090; **`67.5 ms` mean `selftest`** on 8× 5090 (sidecar present; earlier kernel without sidecar was `148 ms`) | `701 ms` wall / `230 ms` compute (daily #1 and first solve that day; all-time #3) |
-| **`ecdlp-96`** | CUDA (`pre96.cu`, `fe32` + cooperative `block_inv96` + deferred `k_restart32`) | `5.7 GiB` (`~765M` DPs) | `hosttest96`, `fieldtest` + `block_inv96` (`0` mismatches), `selftest` (`2000/2000 OK`); RTX 5090: **`29.00 Gsteps/s`** (`W=4`, `2.01×` vs `14.45` legacy) / **`29.57 Gsteps/s`** (`W=8`, `1.73×` vs `17.09`) | `1,668 s` wall (all-time #6 of 13) |
-| **`secp112r1`** | CUDA (`eccp109/src/rho109.cu`, `-DW109_R116`, `kal_secp112r1.inc`, `k_pwalk_coop_noa_109<...,IS_112=true>`) | — | RTX 5090: `fieldtest` (`0` mismatches), `selftest --no-a` (`2.64M` records, `0` bad, `32/32` host replay, rate `1.0005`), **`~18.0 Gsteps/s`** (up from `~12.3`) | Verified GPU + host |
-| **`bn-96`** (6-fold GLV) | CUDA (`bn96/src/rho109.cu`, `-DW109_R96`) + `dpserver109` + `submit_bn96.py` | `22.4 GiB` (`1.0B` DPs) | — | **`217.7 s`** wall (all-time #1) |
-| **`mnt4-126`** (Phase-B STNFS) | CPU C++20 + GMP Bernstein + Apple Metal GPU (`solvers/mnt4_126/`) | `84.2 MB` (`2.63M` ideals, fetched via `fetch_table.py`, growable via `enrich_table.py`) | **`400k` full `2^24` Bernstein norms/s** on M6 CPU (`2–10 s` Stage 5A for `<= 2^40`); `880k` GPU combos/s Metal scorer (`--metal`); end-to-end `d * G == Q` verified on round `34743412` | Verified offline (`d * G == Q`) |
-| **`mnt6-124`** (Phase-B SexTNFS) | CPU C++20 + GMP + CUDA 6D special-Q (`solvers/mnt6_124/`) | `vlogs.bin` + `col_map.bin` (~1.07 GB, fetched via `fetch_table.py`) | `tests/test_mnt6_124.py` & `solve_mnt6.py selftest` pass | Supported by `daily.py` |
-| **`char3-97` / `char3-163`** | C++20 QPA / Block Wiedemann (`solvers/char3/`) | Precomputed FB + `.glog` (`fb_char3_*.bin`) | See [solvers/char3/README.md](solvers/char3/README.md) | Solved live (see leaderboard) |
-| **`bls12-184`** | Cyclic-correlation engine (`solvers/bls12_184/bls12_184_cc.cpp` + `bls12_184_cc_gpu.cu`, `d=2^39.46`, `P=2^24`, `9×50b` CPU / `7×62b` GPU) | `896 MiB` VRAM (all 7 GPU primes) | `bls12_184_cc selftest` (**blind Zig-Zag `P_inf` DLP recovery** on real `G_T` + ASan/UBSan PASS); RTX 5090 `P=2^24`: **`2.63 ms` (`19.2G elem/s`)** | End-to-end verified (toy `d=119k`) |
-| **`ss-128`..`ss-320`** | Unified `Even(4,2)` Conjugation NFS (`solvers/ss_k2/`, **5/5 2-clean polys**) | `SSK2FB01` (`696 KB` for `ss-128`) | `ss-128`: **5/5** blind `d*G == Q` (`med 7.47 s`, `1.22–21.86 s`); `las_gpu` 2-clean: `ss-192` **`20.18 rel/sq`**, `ss-224` **`29.78`**, `ss-256` **`17.62B pts/s`**, `ss-320` **`21.74B pts/s`** | `ss-128` verified offline; all 5/5 polys 2-clean & `las_gpu`-verified |
-| **`cp3-240`** (2D Conjugation NFS) | C++20/CUDA v4 siever + Colab/HF runner (`solvers/cp3_240/`) | HF canonical `autom3.2g` shards | `make -C solvers/cp3_240 test` passes | Solved by `zkgbo` (2026-12-21); siever reusable |
+| **`ecdlp-96`** | CUDA (`pre96.cu`, default `fe32` `3×32` branchless PTX + `block_inv96` + `k_restart32`, PR #94) | `5.7 GiB` (`~765M` DPs) | `hosttest96` (`313,232/0`), `formal/verify_field_ptx.py`, `nvcc` `sm_89`/`sm_120` PASS; pre-PR #94 RTX 5090: **`29.57 Gsteps/s`** (`W=8`, `1.73×` vs legacy; PR #94 PTX not yet re-benchmarked on GPU) | AT #1: `32.08 s` (`Hatted_Magi`); repo run: `1,668 s` |
+| **`secp112r1`** | CUDA (`eccp109/src/rho109.cu`, `-DW109_R116`, `--no-a --ws`, PR #93) | — | RTX 5090 (`500 W`): `selftest --no-a --ws` (`3.70M` recs, `0` bad, ratio `0.9998`), **`29.86 Gsteps/s`** (`15+1` WarpSpec, `0` spills) | AT #1: `29.05 h` (`MAXSIM`, 1 solve) |
+| **`eccp-109`** | CUDA (`eccp109/src/rho109.cu`, `-DW109_R116`, `--no-a --ws`, PR #93) + `dpserver109` + 1 GiB Bloom filter | `21.8 Psteps` (`649M` DPs, `dpb=25`, `0.33%` FP) on HF | RTX 5090 (`500 W`): `fieldtest` ok, `selftest --no-a --ws` (`5.59M` recs, `0` bad, ratio `1.0006`), **`30.24 Gsteps/s`** (`+23.4–23.9%` vs `coop` `24.41–24.50 G/s`, `102` regs, `0` spills) | AT #1: `7.54 h` (`odinfree`, `32× 5090` + HF 21p table; PR #93 projects **`3.75 h` mean / `~$54`**) |
+| **`bn-96`** (6-fold GLV) | CUDA (`bn96/src/rho109.cu`, `-DW109_R96`) + `dpserver109` + `submit_bn96.py` | `22.4 GiB` (`1.0B` DPs) | — | Repo run: `217.7 s`; AT #1: `1.2 m` (`zkgbo`) |
+| **`mnt4-126`** (Phase-B STNFS) | CPU C++20 + GMP Bernstein + Apple Metal GPU (`solvers/mnt4_126/`) | `84.2 MB` (`2.63M` ideals, fetched via `fetch_table.py`, growable via `enrich_table.py`) | **`400k` full `2^24` Bernstein norms/s** on M6 CPU (`2–10 s` Stage 5A for `<= 2^40`); `880k` GPU combos/s Metal scorer (`--metal`); end-to-end `d * G == Q` verified on round `34743412` | AT #1: `2.10 s` (`lockbox`) |
+| **`mnt6-124`** (Phase-B SexTNFS) | CPU C++20 + GMP + CUDA 6D special-Q (`solvers/mnt6_124/`) | `vlogs.bin` + `col_map.bin` (~1.07 GB, fetched via `fetch_table.py`) | `tests/test_mnt6_124.py` & `solve_mnt6.py selftest` pass | AT #1: `3.6 m` (`mjos`) |
+| **`char3-97` / `char3-163`** | C++20 QPA / Block Wiedemann (`solvers/char3/`) | Precomputed FB + `.glog` (`fb_char3_*.bin`) | See [solvers/char3/README.md](solvers/char3/README.md) | **AT #1 (`gunnar`): `3.03 s` / `19.48 s`** |
+| **`bls12-184`** | Cyclic-correlation engine (`solvers/bls12_184/bls12_184_cc.cpp` + `bls12_184_cc_gpu.cu`, `d=2^39.46`, `P=2^24`, `9×50b` CPU / `7×62b` GPU) | `896 MiB` VRAM (all 7 GPU primes) | `bls12_184_cc selftest` (**blind Zig-Zag `P_inf` DLP recovery** on real `G_T` + ASan/UBSan PASS); RTX 5090 `P=2^24`: **`2.63 ms` (`19.2G elem/s`)** | AT #1: `6.51 h` (`hellkama_eu`, 1 solve) |
+| **`ss-128`..`ss-320`** | Unified `Even(4,2)` Conjugation NFS (`solvers/ss_k2/`, **5/5 2-clean polys**) + `solvers/ss_128/` (PR #94: incremental `g_t` stepping, batch strip, `C_2` `OneMissTable`, **`6.07×`** Bareiss `int_lll_4d`) | `SSK2FB01` (`696 KB` for `ss-128`) | `ss-128`: **5/5** blind `d*G == Q` (pre-PR #94 `med 7.47 s`); PR #94 `solve_ss128` **`50,767 trials/s`** host lift; `las_gpu` 2-clean: `ss-192` **`20.18 rel/sq`**, `ss-224` **`29.78`**, `ss-256` **`17.62B pts/s`**, `ss-320` **`21.74B pts/s`** | AT #1 `ss-128`: `228 ms` (`grittygrease`) |
+| **`cp3-240`** (2D Conjugation NFS) | C++20/CUDA v4 siever + Colab/HF runner (`solvers/cp3_240/`) | HF canonical `autom3.2g` shards (`125.5M` rows, ~49% of closure) | `make -C solvers/cp3_240 test` passes | AT #1: `4.9 m` (`hellkama_eu`, 4 solves) |
 
 `daily.py` drives the six small curves (`ecdlp-36/52/64`, `ss-36/52/68`), `ecdlp-80`, `mnt4-126`, and `mnt6-124`. The `bn-96` run used `submit_bn96.py armed-run`. For `ecdlp-96`, this repo has the solver and table tools, but not the multi-GPU orchestration script used for the live run.
 
-### `eccp-109`: tested, not solved by this code
+---
 
-| Curve | Backend | Status |
-|---|---|---|
-| **`eccp-109`** | CUDA (`eccp109/src/rho109.cu`, `-DW109_R116`) + `dpserver109` + 1 GB Bloom filter | `~10.0 Gsteps/s` per RTX 5090; `make -C solvers/eccp109 test` passes. A `21.8 Psteps` table (`649M` DPs at `dpb=25`) and a 1 GB Bloom filter (measured `0.33%` false-positive rate) were built and checked with `0` bad relations. The run was stopped before a collision for budget reasons. (`eccp-109` *has* been solved live by another participant, `Hatted_Magi`, on 2026-12-08.) |
+## Start Here (Root CLI & Make Targets)
+
+```bash
+make help                  # list all targets
+python3 tools/toolkit.py doctor          # check compilers, tools & local tables
+python3 tools/toolkit.py list            # browse curve catalog (docs/curves.json)
+python3 tools/toolkit.py bench-cmd eccp-109  # print exact build/bench commands
+make test-fast             # catalog validation, formal PTX/algebra checks, pre96/ss_k2/ss_128 tests
+make test-all              # full host suite including tests/test_e2e_offline.py
+```
 
 ---
 
@@ -182,9 +190,20 @@ python3 runner/daily.py --curves ecdlp-80
 
 ---
 
+## Open "Beat This" Challenges
+
+Want a crisp, self-contained project to contribute? Try one of these:
+
+1. **GPU speed:** Beat **`30.24 Gsteps/s`** on `eccp-109` (`r = 8192`, `dpb = 25`, 500 W RTX 5090, bit-exact `-DW109_R116` parity), or submit the first **RTX 4090 (`sm_89`) / RTX 3090 (`sm_86`)** WarpSpec and post-PR #94 `pre96` benchmarks via `bash tools/gpu_bench.sh`.
+2. **Low-latency record:** Beat **`228 ms`** on `ss-128` using `solvers/ss_k2/` or `solvers/ss_128/` (`--serve`) + `runner/fastpath.py`.
+3. **Formal verification:** Type-check and extend [formal/EcDlpProofs.lean](formal/EcDlpProofs.lean) in CI with Lean 4 (or add Z3/CBMC checks for `pre80` / `curve125_ws.cu` PTX sequences).
+4. **Algorithmic breakthrough:** Cut `bls12-256` cyclic-correlation storage (`1.39 EB/prime` naive) below practical single-node/cluster memory, or close the `~1.02B` `ss-384` empirical 2-core cliff with better `I`-selection/polyselect.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and the **Benchmark Submission** issue template to share results.
+
 ## Collaborating on `eccp-109` & Benchmarks
 
-`eccp-109` is the most compelling open target in this repo — the solver, distributed DP server, and 1 GiB blocked Bloom filter are verified end-to-end on RTX 5090 (`~10.0 Gs/s` / GPU), and pooling GPU hours across contributors is self-serve with no central bottleneck:
+`eccp-109` is the most compelling open target in this repo — the `15+1` WarpSpec solver (`30.24 G/s` on 500 W RTX 5090), distributed DP server, and 1 GiB blocked Bloom filter are verified end-to-end, and pooling GPU hours across contributors is self-serve with no central bottleneck:
 
 - **Parameters that MUST match across all contributors:**
   - Build flags: `-DW109_R116` and default `W109_STEP_BITS=13` (`r = 8192`)
@@ -208,9 +227,12 @@ python3 runner/daily.py --curves ecdlp-80
 ---
 
 ## Documentation
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — The low-latency submission pipeline, Blackwell `sm_120` CUDA optimizations, product-tree `block_inv80` with Kaliski inversion, 12-byte sidecar design, walker geometry, and the 1 GiB blocked Bloom filter for `eccp-109`.
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Low-latency submission pipeline, Blackwell `sm_120` WarpSpec tuning playbook + negative ablations, `pre96` / `ss-128` / `ss_k2` engineering, and the 3LP NFS joint-tuple cliff.
+- **[docs/ATTACK_LADDER.md](docs/ATTACK_LADDER.md)** — Visual map from every `ecdlp.live` curve family to its fastest known algorithm and solver directory.
 - **[docs/TABLES.md](docs/TABLES.md)** — Exact commands to build, merge, and verify precomputed tables for every curve.
 - **[docs/UNBROKEN_SOTA.md](docs/UNBROKEN_SOTA.md)** — Complete SOTA audit & toolkit matrix for all 24 unbroken `ecdlp.live` curves.
+- **[formal/README.md](formal/README.md)** — Scoped formal proofs (Lean 4) & bit-exact PTX / algebra verifier (`formal/verify_field_ptx.py`).
+- **[CONTRIBUTING.md](CONTRIBUTING.md)** — PR workflow, test/bench commands, and zero-trust shard sharing rules.
 - **[docs/REPO_AUDIT_REPORT.md](docs/REPO_AUDIT_REPORT.md)** — Full-repository correctness, optimization, and benchmark audit report.
 - **[CREDITS.md](CREDITS.md)** — Acknowledgments and upstream references (including Juho Hanhimäki's MIT cyclic-correlation framework implemented in `solvers/bn128_cc/`).
 - **[LICENSE](LICENSE)** — MIT License.
