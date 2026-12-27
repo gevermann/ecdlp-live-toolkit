@@ -62,8 +62,50 @@ In the short-time regime ($\mu t \ll 1$), median solve time scales as $p_{50} \p
 ## 3. Heavy Curves (`bn-96` & `eccp-109`)
 
 - **`bn-96` (`solvers/bn96/`):** Exploits the 6-fold GLV + negation equivalence class ($a=0$, $3 \mid (p-1)$, $3 \mid (n-1)$) with 3-limb PTX CIOS Montgomery arithmetic (`-DW109_R96`), deferred `(A0, A1)` scalar accumulation, GPU start-point init, and `--wait-target` pre-loaded RAM table (`dpserver109`).
-- **`eccp-109` (`solvers/eccp109/`):** Radix-$2^{29}$ 4-limb CIOS Montgomery CUDA walker (`-DW109_R116`, with inline PTX scalar mod-$n$ and CTZ-BGCD inversion, `~10.0 Gs/s` / RTX 5090) paired with a **1 GiB 256-bit Blocked Bloom Filter** (`dpfilter109.h`, `mkfilter109.c`):
+- **`eccp-109` (`solvers/eccp109/`):** Radix-$2^{29}$ 4-limb CIOS Montgomery CUDA walker (`-DW109_R116`, with inline PTX scalar mod-$n$ and CTZ-BGCD inversion) paired with a **1 GiB 256-bit Blocked Bloom Filter** (`dpfilter109.h`, `mkfilter109.c`):
   - For a `21.8 Psteps` (`649M` DP) table, `mkfilter109` packs all keys into a 1 GiB filter (`1024 MiB`, 32-byte blocks) with a measured `0.33%` false-positive rate, checked directly on the worker host (`--filter table_21p.bf`). It emits `FILTER_HIT` lines on stdout for external DP shippers while still recording local `.dp` files, so only ~0.3% of non-matching DPs need to be shipped. (Like any Bloom filter it has no false negatives, so no real table hit is dropped.)
+
+### 3.1 Blackwell (`sm_120`) `15+1` Double-Buffered WarpSpec (`k_pwalk_ws_noa_109`, PR #93)
+
+The opt-in `--ws` / `PRE_WS=1` kernel in `solvers/eccp109/src/rho109.cu` preserves **bit-exact `-DW109_R116` walk parity** with `walk109.h` and the published `21.8 Psteps` HF Bloom filter (`step_digest = d5fededd6918362f`, `dpb = 25`, `step_bits = 13`, `r = 8192`) while reaching **`30.24 Gsteps/s`** on a single 500 W RTX 5090 (**`+23.4–23.9%`** over the Kaliski `coop` baseline `24.41–24.50 G/s`).
+
+**Key microarchitectural lessons:**
+- **Consumer Blackwell `sm_120` caps dynamic SMEM at `99 KiB` (`101,376 B`), NOT `227 KiB`:** Allocating `B_BANK = 7` (`W = 14`) with a naive `sh_comm[10]` buffer hits `100 KiB` and fails `cudaFuncSetAttribute` with `invalid argument`. Switching to a **2-phase `sh_comm[5]`** exchange fits cleanly at **`97.5 KiB`** on both `sm_89` and `sm_120`.
+- **Prologue `bank=0` WAR barrier:** In a double-buffered `15+1` producer/consumer loop, the initial `bank=0` communication slot requires a named barrier (`d_bar_sync_named(grp + 1u, 96u)`) before `bank=1` reuses `comm_at(grp)`.
+- **Fused excess-borrow `4×29b` PTX:** `d_msqr_sub2_p2_29` computes $a^2/2^{116} + 2p - x - m_x \in [0, 4p)$ and `d_mm_sub_p_29` computes $ab/2^{116} + p - y \in [0, 3p)$ directly inside the CIOS reduction loop, paired with PTX `sub.cc`/`subc.cc` in `d_f_sub4` and epoch-stamped streaming `ws_pol`.
+- **Why interleaved `MXY` matters:** Putting `L1::evict_last` + `L2::evict_last` on the interleaved 256 KiB `(mx, my)` table keeps the hot half of each 32 B sector prefetched in L2.
+
+**Measured RTX 5090 progression (`500 W`, `170` SMs, `r=8192`, `dpb=25`, `eccp-109`):**
+
+| Variant | `Gsteps/s` | Delta vs `coop` | Regs / Spills | Notes |
+|---|---:|---:|---|---|
+| Baseline `coop` (`W=6`, `510×256`) | `24.405–24.497` | — | `66` / `224 B` stack | Kaliski almost-inverse + `__constant__ d_cN0` |
+| WS v1 (`B_BANK=6`, `W=12`, C++ `d_mm_lazy`) | `25.318` | `+3.7%` | `96` / `0` | Double-buffered `15+1` WarpSpec |
+| WS v2 (+ PTX `mul/mad.wide` + fused `sub2/sub_p`) | `29.742` | `+21.9%` | `100` / `0` | Epoch-stamped `ws_pol` streaming |
+| WS v3 (+ PTX `sub.cc/subc.cc` in `d_f_sub4`) | `30.354` | `+24.4%` | `100` / `0` | Tighter borrow chain |
+| WS v4 (+ `L1::evict_last` / `L2::evict_last` `MXY`) | `30.469` | `+24.8%` | `100` / `0` | Interleaved `MXY` stays resident |
+| **WS v5 — shipped (`B_BANK=7`, `W=14`, `sh_comm[5]`)** | **`30.238`** (`28s`) | **`+23.4–23.9%`** | **`102` / `0`** | `97.5 KiB <= 99 KiB`; `secp112r1`: **`29.860 G/s`** |
+
+**Negative ablations (what did *not* work):**
+
+| Idea tested | Result | Why it lost |
+|---|---|---|
+| Split `MX`/`MY` with `L1::no_allocate` on `MY` | `29.74 → 25.56 G/s` (**`-14.1%`**) | Loses free 32 B L2 sector prefetch between `mx` and `my` |
+| Shrink `B_BANK` (`b3` / `b4` vs `b6` / `b7`) | `25.35` / `28.41` vs `30.35–30.57 G/s` | Batch-inversion / barrier amortization dominates L1 footprint |
+| Force `2 CTAs/SM` (`__launch_bounds__(512, 2)`, `64` regs) | `b4: 26.12`, `b3: 23.51 G/s` | Spills `152 B/thread` to local memory |
+| `#pragma unroll 1` | `25.41` vs `25.62 G/s` | Higher regs (`108` vs `104`), worse ILP |
+| L1 carveout `0%` / `50%` | `30.35` / `30.26` vs `30.47 G/s` | Default carveout already balances SMEM + L1 |
+
+*(Diagnostic `r=256` WS v1 hit `28.92 G/s`, `+14.2%` vs `r=8192` WS v1 `25.32 G/s`, confirming the remaining ceiling vs tiny-table SMEM kernels is the 256 KiB `MXY` table required for `pre_eccp109_21p.bf` parity.)*
+
+**`32× RTX 5090` projected time & cost (at measured `30.24 G/s` @ `500 W`, `$0.453/GPU-h` OD):**
+- With `21.8 P` HF table (`13.08 P` mean online, Exponential): **`3.75 h` mean (`2.60 h` median)**, **`~$54` mean** (`-53 min` vs `coop`).
+- Fresh / no table (`21.27 P` mean, Rayleigh): **`6.11 h` mean (`5.08 h` median)**, **`~$89` mean** (`-1h 26m` vs `coop`).
+
+### 3.2 `ecdlp-96` (`solvers/pre96/`, PR #94)
+
+- **Word-aligned `3×32` PTX Crandall ($p = 2^{96} - 17$):** `fmul32` uses a 20-instruction pure 32-bit `mul.lo/hi` + `mad/madc` schoolbook 3×3→6 sequence (**zero `.reg .u64` declarations, zero extra temps**); `red1_32`, `crandall_fold96` Fold 3, `fadd32`, `fsub32`, and `kinv96_t`'s post-loop shift are all branchless without loading `P96_0..2`. Verified symbolically and via bit-exact simulator in `formal/verify_field_ptx.py` (live GPU throughput not yet re-benchmarked post-PR #94).
+- **Fixed silent legacy fallback:** Default `build` (`T=262144, W=8, it=128`, `NW=2^21`) and `serve` (`T=130560, W=8`, `NW=1,044,480`) now satisfy `T % 128 == 0 && W in {4, 8}`, dispatching `pwalk32<8,2>` / `k_serve96_32<8,2>` instead of silently falling back to the legacy `4×24` Fermat kernel.
 
 ---
 
@@ -71,8 +113,20 @@ In the short-time regime ($\mu t \ll 1$), median solve time scales as $p_{50} \p
 
 - **`mnt4-126` (`solvers/mnt4_126/`):** Phase-B STNFS descent (8D LLL, GMP Bernstein smoothness, 4D special-Q sieve, CUDA/Metal Stage-5A scoring).
 - **`mnt6-124` (`solvers/mnt6_124/`):** Phase-B SexTNFS descent (CUDA 6D special-Q sieve, shared `rho_cuda.cu` batch Pollard's rho, GMP verification).
-- **`ss-128` (`solvers/ss_128/`):** Supersingular $k=2$ (128-bit) Tate-pairing + $T_2(\mathbb{F}_p)$ 2D Lagrange–Gauss lift solver.
+- **`ss-128` (`solvers/ss_128/`) & `ss_k2` (`solvers/ss_k2/`):** Supersingular $k=2$ Tate-pairing + $T_2(\mathbb{F}_p)$ 2D Lagrange–Gauss lift (`solve_ss128.py`) and unified `Even(4,2)` Conjugation NFS (`solve_ss_k2.py`). PR #94 upgraded both with:
+  - Incremental `g_t` stepping (`1` `fp2_mul`/trial vs `fp2_pow`/trial) and Bernstein remainder-tree batch stripping (`50,767 trials/s` in pure Python on host).
+  - Fixed **`C_2`-folded `OneMissTable`** keying (`("anti", p, r_lo)` vs `("one", p, r)`): previously a missing split prime $p \equiv 1 \pmod 4$ contributed *both* $(p, r)$ and $(p, p-r)$, giving `len(unknown) == 2` so `OneMissTable` never fired.
+  - Incremental **Cohen Alg 2.6.7 Bareiss** Gram–Schmidt updates in `int_lll_4d` (`484.1 ms → 79.8 ms` = **`6.07×` speedup** across 500 64–256b congruence lattices, bit-exact).
+  - Deferred smallest-prime-first `las_cpu` fallback in `Side1DescentCtx.find_vlog`.
 - **`char3-97` / `char3-163` (`solvers/char3/`):** Characteristic-3 QPA + Block Wiedemann / Block CG solvers (see [solvers/char3/README.md](../solvers/char3/README.md)).
 - **`bls12-184` (`solvers/bls12_184/`):** C++20 orbit-batch + 4-step 62-bit NTT solver (see [solvers/bls12_184/README.md](../solvers/bls12_184/README.md)).
 - **`cp3-240` (`solvers/cp3_240/`):** Reusable 2D Conjugation NFS CPU/CUDA v4 siever and Colab/HF runner (see [solvers/cp3_240/README.md](../solvers/cp3_240/README.md)).
 - **`ss512_trapdoor` (`solvers/ss512_trapdoor/`):** Structural & hidden-SNFS trapdoor scanner covering `ss-512-trapdoor` and Vault curve `robinson-1` (`ss-512-j0`).
+
+### 4.1 Why Naive 3LP NFS Estimates Lie (Empirical Joint-Tuple Cliff)
+
+A critical lesson from the `ss-384` and `cp3-240` campaigns:
+- **Never trust independent-Poisson 2-core estimates for 3LP fixed-norm relations.** On `ss-384` (`Even(4,2)`, `I=16`, `mfb0=98, mfb1=112`), fixed norm caps anti-correlate large primes: `P(#non-q >= 2^30 == 0)` is **`3.24%`** vs `10.03%` Poisson, and `max_non_q <= 2^28` is **`0.43%`** vs `3.90%`.
+- At Checkpoint A (`227.2M` unique relations, archived on Hugging Face), `filter_ss384` returned **`after_purge=0`**. Re-running an exact empirical joint-tuple 2-core estimator on real shard tuples revealed a sharp **first-order phase transition** around **`R_uniq ~ 1.02B–1.10B`**: `0.000%` survival below `1.0B`, jumping directly to `14%–30%`.
+- Similarly, **`720-bit` `cp3-240`** requires `~253M–260M` unique rows (`~125.5M` archived on HF) vs only `29.8M` for `744-bit` `mnt6-124`, because dense Cocks–Pinch $p$ blocks Special-NFS (`S`) and prime $k = 3$ blocks Tower-NFS (`exTNFS`).
+- Always run empirical joint-tuple 2-core simulation on real shard output *before* scaling past a small probe!

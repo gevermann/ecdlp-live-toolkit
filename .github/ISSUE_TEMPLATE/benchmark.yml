@@ -1,0 +1,35 @@
+name: Benchmark Submission
+description: Share reproducible GPU or CPU throughput numbers (e.g., RTX 4090 / 5090 / 3090)
+title: "[Bench] <curve/solver> on <hardware>"
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Run `SM=120 bash tools/gpu_bench.sh all` (use `SM=89` for RTX 4090, `SM=86` for RTX 3090) and paste the output below.
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware & Power Limit
+      placeholder: "e.g., 1x RTX 4090 (450 W), CUDA 12.8"
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Git Commit / PR
+      placeholder: "e.g., main @ 048aae2"
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Benchmark Output (Markdown table)
+      placeholder: "Paste output from tools/gpu_bench.sh or solver bench/selftest here"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes / Ablations (optional)
+      placeholder: "Reg count, spills, clock speed, or failed ideas worth documenting"

@@ -264,7 +264,12 @@ jobs:
         with:
           python-version: '3.9'   # the floor the README promises
       - name: byte-compile on the oldest supported Python
-        run: python -m compileall -q runner tools solvers tests
+        run: python -m compileall -q runner tools solvers tests formal
+      - name: validate curve catalog, docs links, and formal PTX/algebra verifier
+        run: |
+          python tools/toolkit.py verify-curves
+          python tools/toolkit.py lint-docs
+          python formal/verify_field_ptx.py
       - name: runner imports with stdlib only
         run: |
           cd runner && python -c "import daily, fastpath, derive_q, ecdlp, drand_sweep"
