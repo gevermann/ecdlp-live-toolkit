@@ -13,7 +13,7 @@
       "solver_dir": "solvers/small",
       "table_note": "4 MB (rebuild locally; HF table predates current pre.c)",
       "best_live_at": "159ms (jok2000)",
-      "build_cmd": "cc -O3 -DBITS=36 solvers/small/pre.c -lpthread -o runner/bin/pre36",
+      "build_cmd": "mkdir -p runner/bin && cc -O3 -DBITS=36 solvers/small/pre.c -lpthread -o runner/bin/pre36",
       "bench_cmd": "python3 tests/test_e2e_offline.py"
     },
     {
@@ -26,7 +26,7 @@
       "solver_dir": "solvers/small",
       "table_note": "4 MB (rebuild locally; HF table predates current pre.c)",
       "best_live_at": "160ms (jok2000)",
-      "build_cmd": "cc -O3 -DSS=36 solvers/small/pre.c -lpthread -o runner/bin/pre_ss36",
+      "build_cmd": "mkdir -p runner/bin && cc -O3 -DSS=36 solvers/small/pre.c -lpthread -o runner/bin/pre_ss36",
       "bench_cmd": "python3 tests/test_e2e_offline.py"
     },
     {
@@ -39,7 +39,7 @@
       "solver_dir": "solvers/small",
       "table_note": "512 MB (rebuild locally; HF table predates current pre.c)",
       "best_live_at": "174ms (jok2000)",
-      "build_cmd": "cc -O3 -DBITS=52 solvers/small/pre.c -lpthread -o runner/bin/pre52",
+      "build_cmd": "mkdir -p runner/bin && cc -O3 -DBITS=52 solvers/small/pre.c -lpthread -o runner/bin/pre52",
       "bench_cmd": "python3 runner/daily.py --rehearse --curves ecdlp-52"
     },
     {
@@ -52,7 +52,7 @@
       "solver_dir": "solvers/small",
       "table_note": "512 MB (rebuild locally; HF table predates current pre.c)",
       "best_live_at": "173ms (jok2000)",
-      "build_cmd": "cc -O3 -DSS=52 solvers/small/pre.c -lpthread -o runner/bin/pre_ss52",
+      "build_cmd": "mkdir -p runner/bin && cc -O3 -DSS=52 solvers/small/pre.c -lpthread -o runner/bin/pre_ss52",
       "bench_cmd": "python3 runner/daily.py --rehearse --curves ss-52"
     },
     {
@@ -65,7 +65,7 @@
       "solver_dir": "solvers/small",
       "table_note": "2.0 GiB (HF pre_ss68_d12_t28.bin verified)",
       "best_live_at": "182ms (jok2000)",
-      "build_cmd": "cc -O3 -DSS=68 solvers/small/pre.c -lpthread -o runner/bin/pre_ss68",
+      "build_cmd": "mkdir -p runner/bin && cc -O3 -DSS=68 solvers/small/pre.c -lpthread -o runner/bin/pre_ss68",
       "bench_cmd": "python3 runner/daily.py --rehearse --curves ss-68"
     },
     {
@@ -78,7 +78,7 @@
       "solver_dir": "solvers/small",
       "table_note": "2.0 GiB (HF pre_ecdlp64.bin verified)",
       "best_live_at": "208ms (rossng)",
-      "build_cmd": "cc -O3 -DBITS=64 solvers/small/pre.c -lpthread -o runner/bin/pre64",
+      "build_cmd": "mkdir -p runner/bin && cc -O3 -DBITS=64 solvers/small/pre.c -lpthread -o runner/bin/pre64",
       "bench_cmd": "python3 runner/daily.py --rehearse --curves ecdlp-64"
     },
     {
@@ -104,7 +104,7 @@
       "solver_dir": "solvers/pre80",
       "table_note": "25.7 GB + 38.5 GB sidecar (HF)",
       "best_live_at": "330ms (odinfree)",
-      "build_cmd": "nvcc -O3 -std=c++17 -arch=sm_120 -I solvers/pre80 solvers/pre80/pre80.cu -o runner/bin/pre80 -lpthread",
+      "build_cmd": "mkdir -p runner/bin && nvcc -O3 -std=c++17 -arch=sm_120 -I solvers/pre80 solvers/pre80/pre80.cu -o runner/bin/pre80 -lpthread",
       "bench_cmd": "SM=120 bash tools/gpu_bench.sh pre80"
     },
     {
@@ -317,7 +317,7 @@
     },
     {
       "id": "ss-384",
-      "track": "pairing",
+      "track": "supersingular",
       "bits": 382,
       "eff_bits": 60,
       "status": "unbroken",
@@ -356,7 +356,7 @@
     },
     {
       "id": "ss-512",
-      "track": "pairing",
+      "track": "supersingular",
       "bits": 510,
       "eff_bits": 70,
       "status": "unbroken",
@@ -364,12 +364,12 @@
       "solver_dir": "solvers/ss512",
       "table_note": "2-clean poly + sieve bench only ($218k-$518k sieve)",
       "best_live_at": "-",
-      "build_cmd": "python3 solvers/ss512/polyselect_ss512.py --help",
-      "bench_cmd": "python3 solvers/ss512/polyselect_ss512.py --help"
+      "build_cmd": "python3 solvers/ss512/polyselect_ss512.py --selftest",
+      "bench_cmd": "python3 solvers/ss512/polyselect_ss512.py --selftest"
     },
     {
       "id": "ss-512-trapdoor",
-      "track": "pairing",
+      "track": "supersingular",
       "bits": 489,
       "eff_bits": 70,
       "status": "unbroken",
@@ -377,8 +377,8 @@
       "solver_dir": "solvers/ss512_trapdoor",
       "table_note": "Eurocrypt 2017 backdoor model; skip compute",
       "best_live_at": "-",
-      "build_cmd": "ls solvers/ss512_trapdoor",
-      "bench_cmd": "ls solvers/ss512_trapdoor"
+      "build_cmd": "python3 -m unittest discover -s solvers/ss512_trapdoor -v",
+      "bench_cmd": "python3 -m unittest discover -s solvers/ss512_trapdoor -v"
     }
   ]
 }

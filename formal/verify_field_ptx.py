@@ -291,9 +291,13 @@ def verify_rho109_fused_29(rng: random.Random) -> None:
                 m = ((t0 & M32) * n0) & M29
                 t0 += m * p[0]; t1 += m * p[1]; t2 += m * p[2]; t3 += m * p[3]
                 assert max(t0, t1, t2, t3) < (1 << 64)
+                assert t0 < (1 << 61), f"d_shr29 u32 overflow: t0={t0}"
                 t0 = t1 + (t0 >> 29); t1 = t2; t2 = t3
+            assert t0 < (1 << 61), f"d_shr29 u32 overflow: t0={t0}"
             r0 = t0 & M29; t1 += t0 >> 29
+            assert t1 < (1 << 61), f"d_shr29 u32 overflow: t1={t1}"
             r1 = t1 & M29; t2 += t1 >> 29
+            assert t2 < (1 << 61), f"d_shr29 u32 overflow: t2={t2}"
             r2 = t2 & M29
             r3 = ((ex3 - y[3]) + (t2 >> 29)) & M32
             out = _from29((r0, r1, r2, r3))
@@ -321,9 +325,13 @@ def verify_rho109_fused_29(rng: random.Random) -> None:
                 m = ((s[i] & M32) * n0) & M29
                 s[i] += m * p[0]; s[i + 1] += m * p[1]; s[i + 2] += m * p[2]; s[i + 3] += m * p[3]
                 assert max(s[i : i + 4]) < (1 << 64)
+                assert s[i] < (1 << 61), f"d_shr29 u32 overflow: s[{i}]={s[i]}"
                 s[i + 1] += s[i] >> 29
+            assert s[4] < (1 << 61), f"d_shr29 u32 overflow: s[4]={s[4]}"
             r0 = s[4] & M29; s[5] += s[4] >> 29
+            assert s[5] < (1 << 61), f"d_shr29 u32 overflow: s[5]={s[5]}"
             r1 = s[5] & M29; s[6] += s[5] >> 29
+            assert s[6] < (1 << 61), f"d_shr29 u32 overflow: s[6]={s[6]}"
             r2 = s[6] & M29
             r3 = (b3 + (s[6] >> 29)) & M32
             out = _from29((r0, r1, r2, r3))
@@ -339,6 +347,7 @@ def verify_rho109_fused_29(rng: random.Random) -> None:
             mm_sub_p(ai, bi, yi)
             msqr_sub2_p2(ai, yi, rng.randrange(p_int))
         msqr_sub2_p2(2 * p_int - 1, p_int - 1, p_int - 1)
+        msqr_sub2_p2(0, p_int - 1, p_int - 1)
     print("[PASS] rho109.cu 4x29b fused d_mm_sub_p_29 & d_msqr_sub2_p2_29: eccp109 + secp112r1 bounds exact")
 
 

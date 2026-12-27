@@ -10,9 +10,9 @@ Open-source low-latency runners, `drand` GossipSub beacon ingestion, and CUDA / 
 
 ## Results on `ecdlp.live`
 
-The best live results below come from the public leaderboard (`ecdlp.live/api/overview`). Original benchmark rows reflect **2026-12-12**, while `eccp-109`, `secp112r1`, `ecdlp-96`, `ss-128`, `char3-*`, and `cp3-240` were refreshed **2026-12-26** (PRs #93–#94). Rankings change daily, so open [docs/hall_of_fame_all.html](docs/hall_of_fame_all.html) for live standings. "Offline" numbers come from local benchmarks and self-tests on synthetic keys — they exclude beacon fetch, key derivation, and network time.
+The best live results below come from the public leaderboard (`ecdlp.live/api/overview`). Original benchmark rows reflect **2026-12-12**, while `eccp-109`, `secp112r1`, `ecdlp-96`, `bn-96`, `mnt4-126`, `mnt6-124`, `bls12-184`, `ss-128`, `char3-*`, and `cp3-240` were refreshed **2026-12-26** (PRs #93–#94). Rankings change daily, so open [docs/hall_of_fame_all.html](docs/hall_of_fame_all.html) for live standings. "Offline" numbers come from local benchmarks and self-tests on synthetic keys — they exclude beacon fetch, key derivation, and network time.
 
-| Curve | Backend in this repo | Precomputed table | Offline benchmark / self-test | Best live result (rank as of 2026-12-12) |
+| Curve | Backend in this repo | Precomputed table | Offline benchmark / self-test | Best live result (see date note above) |
 |---|---|---|---|---|
 | **`ecdlp-36`** | CPU (`pre.c`) | `4 MB` | `< 1 ms` solve | **`205 ms`** wall (all-time #1) |
 | **`ss-36`** | CPU (`pre.c`) | `4 MB` | `< 1 ms` solve | `227 ms` wall (daily #1 on its day) |
@@ -43,7 +43,8 @@ make help                  # list all targets
 python3 tools/toolkit.py doctor          # check compilers, tools & local tables
 python3 tools/toolkit.py list            # browse curve catalog (docs/curves.json)
 python3 tools/toolkit.py bench-cmd eccp-109  # print exact build/bench commands
-make test-fast             # run offline e2e, formal PTX/algebra checks & curve catalog validation
+make test-fast             # catalog validation, formal PTX/algebra checks, pre96/ss_k2/ss_128 tests
+make test-all              # full host suite including tests/test_e2e_offline.py
 ```
 
 ---

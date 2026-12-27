@@ -37,12 +37,13 @@ run_eccp109_variant() {
     nvcc -O3 -std=c++17 -arch="sm_${SM}" -DW109_R116 \
       -I solvers/eccp109/src solvers/eccp109/src/rho109.cu -o "$bin" -lpthread >/dev/null
   fi
-  "$bin" fieldtest "$params" >/dev/null
+  env -u PRE_WS "$bin" fieldtest "$params" >/dev/null
   local out
   # shellcheck disable=SC2086
-  out="$("$bin" bench "$params" --dpb 25 --no-a $extra 2>&1 | tail -n 5)"
+  out="$("$bin" bench "$params" --dpb 25 --no-a $extra 2>&1)"
   local rate
-  rate="$(printf '%s\n' "$out" | grep -oE '[0-9]+\.[0-9]+ ?G ?(steps/)?s' | tail -n1 || echo "see log")"
+  rate="$(printf '%s\n' "$out" | sed -nE 's/.*accepted=[^ ]+ \(([0-9]+\.[0-9]+ G steps\/s)\).*/\1/p' | tail -n1)"
+  rate="${rate:-see log}"
   echo "| \`${label}\` | \`${extra:-coop}\` | \`${rate}\` | \`fieldtest\` ok |"
 }
 
@@ -51,8 +52,10 @@ run_pre96() {
   nvcc -O3 -std=c++17 -arch="sm_${SM}" -I solvers/pre96 solvers/pre96/pre96.cu -o "$bin" -lpthread >/dev/null
   "$bin" fieldtest 0 >/dev/null
   "$bin" selftest 0 >/dev/null
+  local out
+  out="$("$bin" bench 0 8 2>&1)"
   local line
-  line="$("$bin" bench 0 8 | grep 'fe32_block_inv96' | tail -n1 || true)"
+  line="$(printf '%s\n' "$out" | grep 'fe32_block_inv96' | tail -n1 || true)"
   local rate
   rate="$(printf '%s\n' "$line" | grep -oE '[0-9]+\.[0-9]+ Gsteps/s' || echo "see log")"
   echo "| \`ecdlp-96\` | \`fe32_block_inv96 W=8\` | \`${rate}\` | \`fieldtest\`+\`selftest\` ok |"

@@ -113,9 +113,11 @@ def cmd_verify_curves(_args: argparse.Namespace) -> int:
         seen.add(cid)
         if c.get("status") not in {"broken", "unbroken"}:
             errors.append(f"{cid}: invalid status {c.get('status')!r}")
-        sdir = ROOT / c.get("solver_dir", "")
-        if not sdir.is_dir():
-            errors.append(f"{cid}: solver_dir does not exist: {c.get('solver_dir')}")
+        if c.get("track") not in {"prime", "supersingular", "pairing", "char3"}:
+            errors.append(f"{cid}: invalid track {c.get('track')!r}")
+        raw_sdir = c.get("solver_dir", "")
+        if not raw_sdir or not (ROOT / raw_sdir).is_dir():
+            errors.append(f"{cid}: solver_dir does not exist: {raw_sdir!r}")
     if errors:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)

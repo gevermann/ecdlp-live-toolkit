@@ -27,14 +27,14 @@ verify-ptx:
 	$(PYTHON) formal/verify_field_ptx.py
 
 test-fast: check-curves verify-ptx
-	make -C solvers/pre96 test inccheck
-	make -C solvers/ss_k2 test
+	$(MAKE) -C solvers/pre96 test inccheck
+	$(MAKE) -C solvers/ss_k2 PYTHON=$(PYTHON) test
 	$(PYTHON) solvers/ss_128/ss128_algebra.py
 	$(PYTHON) solvers/ss_128/solve_ss128.py --selftest
 
 test-all: test-fast
-	make -C solvers/bn96 test
-	make -C solvers/eccp109 test
+	$(MAKE) -C solvers/bn96 test
+	$(MAKE) -C solvers/eccp109 test
 	$(PYTHON) tests/test_e2e_offline.py
 	$(PYTHON) tests/test_table_lineage.py
 	$(PYTHON) tests/test_audit_regressions.py

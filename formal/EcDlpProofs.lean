@@ -21,8 +21,10 @@ theorem red1_32_correct (x : Nat) (hx : x < 2 ^ 96) :
     have hp : 2 ^ 96 - 17 ≤ x := by omega
     have hlt : x - (2 ^ 96 - 17) < 2 ^ 96 - 17 := by omega
     have hmod : x % (2 ^ 96 - 17) = x - (2 ^ 96 - 17) := by
-      have hsub : x = (2 ^ 96 - 17) + (x - (2 ^ 96 - 17)) := by omega
-      rw [hsub, Nat.add_mod_left, Nat.mod_eq_of_lt hlt]
+      calc x % (2 ^ 96 - 17)
+        _ = ((2 ^ 96 - 17) + (x - (2 ^ 96 - 17))) % (2 ^ 96 - 17) := by congr 1; omega
+        _ = (x - (2 ^ 96 - 17)) % (2 ^ 96 - 17) := Nat.add_mod_left _ _
+        _ = x - (2 ^ 96 - 17) := Nat.mod_eq_of_lt hlt
     omega
   · rename_i hlt
     have hxp : x < 2 ^ 96 - 17 := by omega
@@ -45,7 +47,7 @@ theorem crandall_fold_mod (lo hi : Nat) :
     (lo + hi * 2 ^ 96) % P96
         = (lo + hi * (P96 + 17)) % P96 := by rw [h2]
     _ = ((lo + hi * 17) + P96 * hi) % P96 := by
-          congr 1; omega
+          congr 1; rw [Nat.mul_add, Nat.mul_comm hi P96]; omega
     _ = (lo + hi * 17) % P96 := by
           rw [Nat.add_mul_mod_self_left]
 

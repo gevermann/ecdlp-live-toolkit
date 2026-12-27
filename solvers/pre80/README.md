@@ -7,7 +7,7 @@ Multi-GPU CUDA (and experimental macOS Metal) Bernstein–Lange precomputed Poll
 - **3×32-bit inline PTX Crandall arithmetic** (`2^80 ≡ 65 mod p`) + dedicated 6-product `fsqr`.
 - **Product-tree `block_inv80` + Kaliski `kinv_t`:** 128-thread block-cooperative batch inversion (4 dependent `fmul`s instead of 8).
 - **12-byte `(full_x, scalar)` sidecar:** Cuts replay latency from `~50 ms` to `~6 ms` mean (single 50 ns RAM lookup replaces full table-trail replay).
-- **Verified RTX 5090 numbers (`sm_120`, 600 W):** `60.32 Gsteps/s` `bench` (`--T 87040 --W 4`, 0 spills), `27.9 Gsteps/s` `build`, **`67.5 ms` mean `selftest`** on `8× RTX 5090` with sidecar. See [docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md) §2.
+- **Verified RTX 5090 numbers (`sm_120`, 600 W):** `60.32 Gsteps/s` `bench` (`PRE80_T=87040 PRE80_W=4`, 0 spills), `27.9 Gsteps/s` `build`, **`67.5 ms` mean `selftest`** on `8× RTX 5090` with sidecar. See [docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md) §2.
 
 ## CUDA Build & Run
 
