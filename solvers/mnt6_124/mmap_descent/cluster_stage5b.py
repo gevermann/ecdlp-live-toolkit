@@ -116,7 +116,7 @@ class Stage5bClusterPool:
         local_threads: int = 28,
         remote_workers: Optional[list[dict]] = None,
         verbose: bool = True,
-        startup_timeout_s: float = 15.0,
+        startup_timeout_s: float = 45.0,
     ):
         self.local_dlib = local_dlib
         self.local_threads = local_threads
@@ -181,43 +181,62 @@ class Stage5bClusterPool:
                 f'--threads {ws.threads} --name {ws.name}'
             )
             cmd = [
-                'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5',
+                'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                 '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
                 '-T', cfg['ssh'], remote_cmd,
             ]
-            try:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    bufsize=1,
-                )
-                ws.proc = proc
-                line = _readline_timeout(proc.stdout, self.startup_timeout_s)
-                if not line:
-                    raise RuntimeError('handshake timeout / EOF')
-                msg = json.loads(line)
-                if msg.get('type') != 'ready':
-                    raise RuntimeError(f'bad handshake: {msg}')
-                if not msg.get('has_cuda'):
-                    raise RuntimeError('remote worker reports has_cuda=False')
-                ws.has_cuda = True
-                ws.alive = True
-                if self.verbose:
-                    print(f'  [5b-cluster] {ws.name} ready (CUDA, {ws.threads}t, init={msg.get("init_ms")}ms)', flush=True)
-            except Exception as exc:
-                ws.alive = False
-                if ws.proc is not None:
-                    try:
-                        ws.proc.kill()
-                        ws.proc.wait(timeout=2)
-                    except Exception:
-                        pass
-                    ws.proc = None
-                if self.verbose:
-                    print(f'  [5b-cluster] {ws.name} unavailable ({exc}); continuing without it', flush=True)
+            max_attempts = 3
+            backoffs = (2.0, 4.0)
+            last_exc: Optional[Exception] = None
+            for attempt in range(1, max_attempts + 1):
+                proc = None
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        bufsize=1,
+                    )
+                    ws.proc = proc
+                    line = _readline_timeout(proc.stdout, self.startup_timeout_s)
+                    if not line:
+                        raise RuntimeError('handshake timeout / EOF')
+                    msg = json.loads(line)
+                    if msg.get('type') != 'ready':
+                        raise RuntimeError(f'bad handshake: {msg}')
+                    if not msg.get('has_cuda'):
+                        raise RuntimeError('remote worker reports has_cuda=False')
+                    ws.has_cuda = True
+                    ws.alive = True
+                    if self.verbose:
+                        att_tag = f', attempt={attempt}' if attempt > 1 else ''
+                        print(f'  [5b-cluster] {ws.name} ready (CUDA, {ws.threads}t, init={msg.get("init_ms")}ms{att_tag})', flush=True)
+                    return
+                except Exception as exc:
+                    last_exc = exc
+                    ws.alive = False
+                    if proc is not None:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=2)
+                        except Exception:
+                            pass
+                        for st in (proc.stdin, proc.stdout, proc.stderr):
+                            if st is not None:
+                                try:
+                                    st.close()
+                                except Exception:
+                                    pass
+                        ws.proc = None
+                    if attempt < max_attempts:
+                        delay = backoffs[attempt - 1]
+                        if self.verbose:
+                            print(f'  [5b-cluster] {ws.name} boot attempt {attempt}/{max_attempts} failed ({exc}); retrying in {delay:.0f}s', flush=True)
+                        time.sleep(delay)
+            if self.verbose:
+                print(f'  [5b-cluster] {ws.name} unavailable after {max_attempts} attempts ({last_exc}); continuing without it', flush=True)
 
         boot_threads = [threading.Thread(target=_boot_remote, args=(ws,), daemon=True) for ws in remote_states]
         for t in boot_threads:

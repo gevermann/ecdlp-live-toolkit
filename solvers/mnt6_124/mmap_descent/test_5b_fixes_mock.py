@@ -331,7 +331,8 @@ else:
     so, sn = dict(sigs(src_old)), dict(sigs(src_new))
     # Intentional Stage 5a tuning changed only the default arguments of these two functions
     # (max_p_bits 70->60 / max_rounds 200->400, and max_p_bits 58->60 / cof_lim_bits 235->335).
-    expected_default_changes = {"find_initial_split", "stage5a_kf_split"}
+    # _log_kf_deg3_u gained optional timeout_s / stagnation_timeout_s for suspended-split resume.
+    expected_default_changes = {"find_initial_split", "stage5a_kf_split", "_log_kf_deg3_u"}
     changed = [k for k in so if so[k] != sn.get(k) and k not in expected_default_changes]
     check("all pre-existing function signatures unchanged", not changed, f"changed={changed}; new={[k for k in sn if k not in so]}")
 check("Stage 5a easy-win defaults still present", "0.925" in src_new and "MNT6_5A_EXTRA60_BASES" in src_new)

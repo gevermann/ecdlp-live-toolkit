@@ -76,8 +76,27 @@ JSON files named by environment variables:
   `MNT6_5B_WORKERS` lists extra SSH GPU workers:
   `[{"name": "gpu2", "ssh": "user@gpu2", "threads": 16, "dir": "/path/to/mmap_descent", "rank": 1}]`.
   `MNT6_5B_HOSTS` restricts the pool to a comma-separated subset of names.
+  Remote Stage 5b workers use a 45 s handshake timeout, SSH `ConnectTimeout=10`,
+  and up to 3 boot attempts with 2 s then 4 s backoff. Unreachable hosts are
+  skipped after those retries.
 
-Unreachable hosts are skipped.
+## Stage 5b attempt control
+
+`log_gt` tries up to 12 Stage 5a splits by default (`MNT6_MAX_SPLITS` overrides
+this, including when the caller passed the historical default of 6). A Stage 5b
+attempt is capped at 180 s when any missing root is at least 64 bits, otherwise
+1500 s; `MNT6_5B_ATTEMPT_TIMEOUT_S` overrides that cap.
+
+When an attempt hits its time cap with roots still missing, the split is
+suspended instead of discarded. After `MNT6_MAX_FRESH_5B_ATTEMPTS` fresh
+attempts (default 3), or sooner if fewer than `MNT6_FRESH_5A_MIN_REM_S` seconds
+remain (default 400), suspended splits are resumed shortest-path first (fewest
+missing roots, then smallest largest-missing-root bit length). A resume that
+solves no new root within `MNT6_5B_STAGNATION_TIMEOUT_S` (default 300) is
+abandoned. `MNT6_WINDOW_S` (or `FAILSAFE_S`) is the overall `log_gt` budget in
+seconds (default 5400; `0` disables the budget). Suspended-split state is
+written to `MNT6_SUSPENDED_SPLITS_PATH`, or to `suspended_splits.json` next to
+the descent cache when that variable is unset.
 
 ## Tests
 
@@ -90,6 +109,8 @@ python3 tests_sm_1000.py
 python3 tests_phase2.py
 python3 tests_gate3ab.py
 python3 tests_phase5_dryrun.py     # strict NO_SUBMIT contest dry-run
+python3 test_5b_fixes_mock.py      # Stage 5b descent mock tests
+python3 test_5b_adaptive.py        # adaptive timeout, resume, and worker-retry mocks
 ```
 
 Runtime caches (`data/log_tg.json`, `data/tg_split.json`,

@@ -498,6 +498,25 @@ class _BudgetExhausted(Exception):
     pass
 
 
+class Stage5bSuspended(RuntimeError):
+    """Raised when a Stage 5b attempt hits its time or stagnation cap with roots remaining."""
+
+    def __init__(
+        self,
+        reason: str,
+        missing_roots: list[tuple[int, int, int, int]],
+        solved_count: int,
+        total_roots: int,
+        stagnated: bool = False,
+    ):
+        super().__init__(reason)
+        self.reason = reason
+        self.missing_roots = list(missing_roots)
+        self.solved_count = int(solved_count)
+        self.total_roots = int(total_roots)
+        self.stagnated = bool(stagnated)
+
+
 class DescentSolver:
     def __init__(self, tbl: s6.MmapFBTable, dlib: DescentLib, n_threads: int = DEFAULT_THREADS, verbose: bool = True,
                  cache_path: Optional[str] = None, cluster_stage5a: Optional[bool] = None,
@@ -1242,23 +1261,67 @@ class DescentSolver:
         self.stats["t_5a"] += dt
         return s, uv, pe, ideals
 
-    def _log_kf_deg3_u(self, uv: list[int], ideals: list[tuple[int, int, int, int, int]]) -> int:
+    def _suspended_splits_path(self) -> Optional[str]:
+        env_p = os.environ.get("MNT6_SUSPENDED_SPLITS_PATH", "").strip()
+        if env_p:
+            return env_p
+        if self.cache_path:
+            return os.path.join(os.path.dirname(self.cache_path), "suspended_splits.json")
+        return None
+
+    def _save_suspended_splits(self, suspended: list[dict]):
+        path = self._suspended_splits_path()
+        if not path:
+            return
+        try:
+            parent = os.path.dirname(path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            payload = []
+            for entry in suspended:
+                payload.append({
+                    "s": str(entry["s"]),
+                    "uv": [int(x) for x in entry["uv"]],
+                    "ideals": [[str(p), str(cw), str(cz), int(j), int(e)] for (p, cw, cz, j, e) in entry["ideals"]],
+                    "missing_roots": [[int(side), str(p), str(cw), str(cz)] for (side, p, cw, cz) in entry["missing_roots"]],
+                    "solved_count": int(entry["solved_count"]),
+                    "total_roots": int(entry["total_roots"]),
+                    "attempt": int(entry["attempt"]),
+                    "reason": str(entry["reason"]),
+                    "resumed_count": int(entry["resumed_count"]),
+                    "abandoned": bool(entry["abandoned"]),
+                })
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(payload, f, indent=1)
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    def _log_kf_deg3_u(
+        self,
+        uv: list[int],
+        ideals: list[tuple[int, int, int, int, int]],
+        timeout_s: Optional[float] = None,
+        stagnation_timeout_s: Optional[float] = None,
+    ) -> int:
         """Stage 5b+5c: descend all missing f-side ideals of u(Z) and return 2 * log_f(u) mod R."""
-        missing = sorted(
-            {(1, p, cw, cz) for (p, cw, cz, _, _) in ideals if self.get_vlog((1, p, cw, cz)) is None},
+        all_roots = sorted(
+            {(1, p, cw, cz) for (p, cw, cz, _, _) in ideals},
             key=lambda k: k[1],
         )
-        if self._pool5b is not None and self._pool5b.num_workers >= 2 and len(missing) >= 2:
-            # LPT order (largest prime first) minimizes tail latency across heterogeneous GPUs
-            missing_lpt = list(reversed(missing))
-            n_conc = min(len(missing_lpt), self._pool5b.num_workers)
+        missing = [k for k in all_roots if self.get_vlog(k) is None]
+        if missing:
+            max_root_b = max((k[1].bit_length() for k in missing), default=0)
+            # Sub-64-bit roots get a longer default cap; 64-bit and larger stay at 180s.
+            default_to = "180" if max_root_b >= 64 else "1500"
+            attempt_timeout_s = float(os.environ.get("MNT6_5B_ATTEMPT_TIMEOUT_S", default_to)) if timeout_s is None else float(timeout_s)
             cancel_ev = threading.Event()
-            shared_failed: dict = {}
-            max_root_b = max((k[1].bit_length() for k in missing_lpt), default=0)
-            default_to = "180" if max_root_b >= 64 else "450"
-            attempt_timeout_s = float(os.environ.get("MNT6_5B_ATTEMPT_TIMEOUT_S", default_to))
+            done_ev = threading.Event()
             timed_out = [False]
+            stagnated = [False]
             timer = None
+            watchdog = None
             if attempt_timeout_s > 0:
                 def _on_attempt_timeout():
                     timed_out[0] = True
@@ -1266,37 +1329,92 @@ class DescentSolver:
                 timer = threading.Timer(attempt_timeout_s, _on_attempt_timeout)
                 timer.daemon = True
                 timer.start()
-            if self.verbose:
-                bits_str = ",".join(f"{k[1].bit_length()}b" for k in missing_lpt)
-                print(f"  [5b-cluster] descending {len(missing_lpt)} root ideals ({bits_str}) across {n_conc} concurrent workers ({self._pool5b.num_workers} GPUs, cap={attempt_timeout_s:.0f}s)", flush=True)
+            if stagnation_timeout_s is not None and stagnation_timeout_s > 0:
+                poll_s = max(0.05, min(1.0, stagnation_timeout_s / 4.0))
+
+                def _stagnation_watch():
+                    last_progress = time.monotonic()
+                    prev_rem = sum(1 for k in missing if self.get_vlog(k) is None)
+                    while not done_ev.wait(poll_s):
+                        cur_rem = sum(1 for k in missing if self.get_vlog(k) is None)
+                        if cur_rem < prev_rem:
+                            prev_rem = cur_rem
+                            last_progress = time.monotonic()
+                        elif cur_rem > 0 and (time.monotonic() - last_progress) >= stagnation_timeout_s:
+                            stagnated[0] = True
+                            cancel_ev.set()
+                            return
+
+                watchdog = threading.Thread(target=_stagnation_watch, name="5b-stagnation", daemon=True)
+                watchdog.start()
+
             first_err = None
             try:
-                with ThreadPoolExecutor(max_workers=n_conc) as ex:
-                    futs = {
-                        ex.submit(self.descend_ideal, key, 0, None, shared_failed, False, None, cancel_ev): key
-                        for key in missing_lpt
-                    }
-                    for fut in as_completed(futs):
+                if self._pool5b is not None and self._pool5b.num_workers >= 2 and len(missing) >= 2:
+                    # LPT order (largest prime first) minimizes tail latency across heterogeneous GPUs
+                    missing_lpt = list(reversed(missing))
+                    n_conc = min(len(missing_lpt), self._pool5b.num_workers)
+                    shared_failed: dict = {}
+                    if self.verbose:
+                        bits_str = ",".join(f"{k[1].bit_length()}b" for k in missing_lpt)
+                        stag_str = f", stag={stagnation_timeout_s:.0f}s" if stagnation_timeout_s else ""
+                        print(f"  [5b-cluster] descending {len(missing_lpt)} root ideals ({bits_str}) across {n_conc} concurrent workers ({self._pool5b.num_workers} GPUs, cap={attempt_timeout_s:.0f}s{stag_str})", flush=True)
+                    with ThreadPoolExecutor(max_workers=n_conc) as ex:
+                        futs = {
+                            ex.submit(self.descend_ideal, key, 0, None, shared_failed, False, None, cancel_ev): key
+                            for key in missing_lpt
+                        }
+                        for fut in as_completed(futs):
+                            try:
+                                fut.result()
+                            except Exception as exc:
+                                if first_err is None:
+                                    first_err = exc
+                                    cancel_ev.set()
+                else:
+                    if self.verbose and self._pool5b is not None:
+                        bits_str = ",".join(f"{k[1].bit_length()}b" for k in missing)
+                        stag_str = f", stag={stagnation_timeout_s:.0f}s" if stagnation_timeout_s else ""
+                        print(f"  [5b-cluster] descending {len(missing)} root ideal(s) ({bits_str}) sequentially ({self._pool5b.num_workers} GPUs, cap={attempt_timeout_s:.0f}s{stag_str})", flush=True)
+                    for key in missing:
+                        if cancel_ev.is_set():
+                            break
                         try:
-                            fut.result()
+                            self.descend_ideal(key, depth=0, cancel_event=cancel_ev)
                         except Exception as exc:
                             if first_err is None:
                                 first_err = exc
-                                cancel_ev.set()
+                            cancel_ev.set()
+                            break
             finally:
+                done_ev.set()
                 if timer is not None:
                     timer.cancel()
-            if self.verbose:
-                print(f"  [5b-cluster] summary: {self._pool5b.summary()}", flush=True)
-            if timed_out[0]:
-                raise RuntimeError(f"Stage 5b attempt timeout ({attempt_timeout_s:.0f}s) exceeded")
-            if first_err is not None:
-                raise first_err
-        else:
-            for key in missing:
-                self.descend_ideal(key, depth=0)
+                if watchdog is not None:
+                    watchdog.join(timeout=1.0)
             if self._pool5b is not None and self.verbose:
                 print(f"  [5b-cluster] summary: {self._pool5b.summary()}", flush=True)
+            still_missing = [k for k in all_roots if self.get_vlog(k) is None]
+            solved_count = len(all_roots) - len(still_missing)
+            if still_missing:
+                if stagnated[0]:
+                    raise Stage5bSuspended(
+                        f"Stage 5b stagnation timeout ({stagnation_timeout_s:.0f}s with no new root solved)",
+                        still_missing,
+                        solved_count,
+                        len(all_roots),
+                        stagnated=True,
+                    )
+                if timed_out[0]:
+                    raise Stage5bSuspended(
+                        f"Stage 5b attempt timeout ({attempt_timeout_s:.0f}s) exceeded",
+                        still_missing,
+                        solved_count,
+                        len(all_roots),
+                        stagnated=False,
+                    )
+                if first_err is not None:
+                    raise first_err
         t5c = time.perf_counter()
         u0, u1, u2, u3 = [tuple(uv[3 * i:3 * (i + 1)]) for i in range(4)]
         lf = (-m6.sm_f_deg3_contrib(u0, u1, u2, u3, self.tbl.sm_vlogs)) % R
@@ -1310,15 +1428,128 @@ class DescentSolver:
 
     def log_gt(self, target_gt, max_p_bits: int = 70, seed: int = 20261218, max_split_attempts: int = 6) -> int:
         """Compute virtual log of target_gt in G_T (up to global constant c, modulo R)."""
+        if "MNT6_MAX_SPLITS" in os.environ:
+            max_split_attempts = int(os.environ["MNT6_MAX_SPLITS"])
+        elif max_split_attempts == 6:
+            max_split_attempts = 12  # default raised from 6 when the caller did not override
+        max_fresh_5b = int(os.environ.get("MNT6_MAX_FRESH_5B_ATTEMPTS", "3"))
+        window_s = float(os.environ.get("MNT6_WINDOW_S", os.environ.get("FAILSAFE_S", "5400")))
+        fresh_min_rem_s = float(os.environ.get("MNT6_FRESH_5A_MIN_REM_S", "400"))
+        stagnation_s = float(os.environ.get("MNT6_5B_STAGNATION_TIMEOUT_S", "300"))
+        base_5b_to = float(os.environ.get("MNT6_5B_ATTEMPT_TIMEOUT_S", "1500"))
+        t0 = time.monotonic()
+
+        def _rem_s() -> float:
+            if window_s <= 0:
+                return float("inf")
+            return max(0.0, window_s - (time.monotonic() - t0))
+
+        def _finish_log(s_val: int, log_z: int) -> int:
+            if s_val == 0:
+                return log_z
+            assert self.log_t_g is not None
+            return (log_z - s_val * self.log_t_g) % R
+
         global _STAGE5A_CALL_COUNTER
         last_err = None
-        seen_s: set[int] = set()  # s values whose split already failed Stage 5b in this log_gt call
+        seen_s: set[int] = set()  # s values already tried in Stage 5b (failed or suspended)
+        suspended: list[dict] = []
         _STAGE5A_CALL_COUNTER = (_STAGE5A_CALL_COUNTER + 1) & 0xFFFF
         call_nonce = _STAGE5A_CALL_COUNTER
-        for attempt in range(max_split_attempts):
+
+        def _rank_entry(entry: dict) -> tuple[int, int, int]:
+            missing = [k for k in entry["all_roots"] if self.get_vlog(k) is None]
+            entry["missing_roots"] = missing
+            entry["solved_count"] = len(entry["all_roots"]) - len(missing)
+            max_miss_b = max((k[1].bit_length() for k in missing), default=0)
+            return (len(missing), max_miss_b, -entry["solved_count"])
+
+        def _active_suspended() -> list[dict]:
+            return [e for e in suspended if not e["abandoned"]]
+
+        def _run_resume_phase() -> Optional[int]:
+            nonlocal last_err
+            while True:
+                active = _active_suspended()
+                if not active:
+                    return None
+                active.sort(key=_rank_entry)
+                entry = active[0]
+                rank = _rank_entry(entry)
+                rem = _rem_s()
+                if window_s > 0 and rem <= 0:
+                    return None
+                resume_to = min(base_5b_to, rem) if window_s > 0 else base_5b_to
+                prev_missing = rank[0]
+                if self.verbose:
+                    bits_str = ",".join(f"{k[1].bit_length()}b" for k in entry["missing_roots"]) or "none"
+                    print(
+                        f"  [5b-resume] resuming split s={entry['s']} "
+                        f"(missing={prev_missing} [{bits_str}], solved={entry['solved_count']}/{entry['total_roots']}, "
+                        f"cap={resume_to:.0f}s, stag={stagnation_s:.0f}s)",
+                        flush=True,
+                    )
+                try:
+                    log_z = self._log_kf_deg3_u(
+                        entry["uv"],
+                        entry["ideals"],
+                        timeout_s=resume_to,
+                        stagnation_timeout_s=stagnation_s,
+                    )
+                    return _finish_log(entry["s"], log_z)
+                except Stage5bSuspended as exc:
+                    last_err = exc
+                    entry["missing_roots"] = exc.missing_roots
+                    entry["solved_count"] = exc.solved_count
+                    entry["reason"] = exc.reason
+                    entry["resumed_count"] += 1
+                    made_progress = len(exc.missing_roots) < prev_missing
+                    if exc.stagnated or not made_progress:
+                        entry["abandoned"] = True
+                        if self.verbose:
+                            print(
+                                f"  [5b-resume] abandoning split s={entry['s']} ({exc.reason}; "
+                                f"still missing {len(exc.missing_roots)})",
+                                flush=True,
+                            )
+                    else:
+                        if self.verbose:
+                            print(
+                                f"  [5b-resume] split s={entry['s']} made progress "
+                                f"({prev_missing} -> {len(exc.missing_roots)} missing); re-ranking",
+                                flush=True,
+                            )
+                    self._save_suspended_splits(suspended)
+                except Exception as exc:
+                    last_err = exc
+                    entry["abandoned"] = True
+                    entry["reason"] = str(exc)
+                    if self.verbose:
+                        print(f"  [5b-resume] split s={entry['s']} failed ({exc}); abandoning", flush=True)
+                    self._save_suspended_splits(suspended)
+
+        attempt = 0
+        fresh_5b_attempts = 0
+        while attempt < max_split_attempts:
+            # Fresh Stage 5a+5b attempts run up to max_fresh_5b, unless time is short and suspended splits remain.
+            if fresh_5b_attempts >= max_fresh_5b:
+                res = _run_resume_phase()
+                if res is not None:
+                    return res
+                # Start another fresh Stage 5a search only when no suspended split remains and enough time is left.
+                if _active_suspended() or _rem_s() < fresh_min_rem_s:
+                    break
+            elif _active_suspended() and _rem_s() < fresh_min_rem_s:
+                res = _run_resume_phase()
+                if res is not None:
+                    return res
+                if _rem_s() < fresh_min_rem_s:
+                    break
+
             cur_seed = stage5a_attempt_seed(seed, attempt, call_nonce)
+            attempt += 1
             if self.verbose:
-                print(f"  [5a] split attempt {attempt + 1}/{max_split_attempts} seed=0x{cur_seed:08x}"
+                print(f"  [5a] split attempt {attempt}/{max_split_attempts} seed=0x{cur_seed:08x}"
                       f" exclude_s={len(seen_s)}", flush=True)
             try:
                 s, uv, pe, ideals = self.find_initial_split(target_gt, max_p_bits=max_p_bits, seed=cur_seed,
@@ -1326,27 +1557,60 @@ class DescentSolver:
             except RuntimeError as exc:
                 last_err = exc
                 if self.verbose:
-                    print(f"  [5a] split attempt {attempt + 1}/{max_split_attempts} found no split ({exc}); retrying Stage 5a with fresh seed", flush=True)
+                    print(f"  [5a] split attempt {attempt}/{max_split_attempts} found no split ({exc}); retrying Stage 5a with fresh seed", flush=True)
                 continue
             if int(s) in seen_s:
                 # Defensive: a Stage 5a implementation that ignored exclude_s.
-                last_err = RuntimeError(f"Stage 5a returned already-failed s={s}")
+                last_err = RuntimeError(f"Stage 5a returned already-seen s={s}")
                 if self.verbose:
-                    print(f"  [5a] split attempt {attempt + 1}/{max_split_attempts} returned already-failed s={s}; retrying", flush=True)
+                    print(f"  [5a] split attempt {attempt}/{max_split_attempts} returned already-seen s={s}; retrying", flush=True)
                 continue
+
+            fresh_5b_attempts += 1
+            rem = _rem_s()
+            fresh_to = min(base_5b_to, rem) if (window_s > 0 and rem < base_5b_to) else None
             try:
-                log_z = self._log_kf_deg3_u(uv, ideals)
+                log_z = self._log_kf_deg3_u(uv, ideals, timeout_s=fresh_to)
+            except Stage5bSuspended as exc:
+                last_err = exc
+                seen_s.add(int(s))
+                all_roots = sorted({(1, p, cw, cz) for (p, cw, cz, _, _) in ideals}, key=lambda k: k[1])
+                entry = {
+                    "s": int(s),
+                    "uv": list(uv),
+                    "ideals": list(ideals),
+                    "all_roots": all_roots,
+                    "missing_roots": list(exc.missing_roots),
+                    "solved_count": exc.solved_count,
+                    "total_roots": exc.total_roots,
+                    "attempt": attempt,
+                    "reason": exc.reason,
+                    "resumed_count": 0,
+                    "abandoned": False,
+                }
+                suspended.append(entry)
+                self._save_suspended_splits(suspended)
+                if self.verbose:
+                    bits_str = ",".join(f"{k[1].bit_length()}b" for k in exc.missing_roots)
+                    print(
+                        f"  [5b] split attempt {attempt}/{max_split_attempts} suspended ({exc.reason}); "
+                        f"saved s={s} (solved={exc.solved_count}/{exc.total_roots}, missing=[{bits_str}])",
+                        flush=True,
+                    )
+                continue
             except Exception as exc:
                 last_err = exc
                 seen_s.add(int(s))
                 if self.verbose:
-                    print(f"  [5b] split attempt {attempt + 1}/{max_split_attempts} failed ({exc}); retrying Stage 5a with fresh seed", flush=True)
+                    print(f"  [5b] split attempt {attempt}/{max_split_attempts} failed ({exc}); retrying Stage 5a with fresh seed", flush=True)
                 continue
-            if s == 0:
-                return log_z
-            assert self.log_t_g is not None
-            return (log_z - s * self.log_t_g) % R
-        raise RuntimeError(f"log_gt failed after {max_split_attempts} splits: {last_err}")
+            return _finish_log(int(s), log_z)
+
+        # Resume any suspended splits if the Stage 5a ceiling was hit with work still available.
+        res = _run_resume_phase()
+        if res is not None:
+            return res
+        raise RuntimeError(f"log_gt failed after {attempt} splits ({len(suspended)} suspended): {last_err}")
 
     def ensure_log_tg(self, max_p_bits: int = 70) -> int:
         if self.log_t_g is not None:
