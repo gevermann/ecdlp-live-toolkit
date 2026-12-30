@@ -316,6 +316,73 @@ static int cmd_selftest() {
         unpack_frozen10(pack_frozen10(h39_in, j41_in), h39_out, j41_out);
         CHECK(h39_out == h39_in && j41_out == j41_in, "FrozenShard10 max-d round-trip exact");
 
+        // 48-bit packer (6 B/elem) round-trip + CAND_2619B_P20x25 6x<2^48 Hoeffding check
+        {
+            uint64_t in48[8], out48[8];
+            uint8_t packed48[48];
+            for (int i = 0; i < 8; ++i) in48[i] = rng() & ((1ULL << 48) - 1ULL);
+            pack8_48bit(in48, packed48);
+            unpack8_48bit(packed48, out48);
+            for (int i = 0; i < 8; ++i) CHECK(out48[i] == in48[i], "pack8_48bit round-trip exact");
+            const U128 om2619 = BN128_OMEGA_2619B;
+            const U128 p_mr_chk = modr.reduce(ctx.fp.m);
+            const U128 d2619{PRESET_BN128_CAND2619B.d_ord(), 0};
+            const U128 n2619{PRESET_BN128_CAND2619B.n_orb(), 0};
+            const U128 one128{1, 0};
+            CHECK(modr.pow_std(om2619, d2619) == one128 &&
+                  modr.pow_std(om2619, n2619) == p_mr_chk,
+                  "CAND_2619B_P20x25 omega exact");
+            const uint64_t step2619 = 66925363200ULL;
+            for (const auto& ps : BN128_PRIMES48_2619B) {
+                CHECK(ps.q < (1ULL << 48) && (ps.q - 1ULL) % step2619 == 0ULL,
+                      "BN128_PRIMES48_2619B divisibility exact");
+            }
+        }
+
+        // Branchless half_q Rader-7/13/37 exactness vs direct DFT matrix (fwd + inv)
+        {
+            const uint64_t qr = 1111012823531521ULL; // prime divisible by 36 (Rader-7/13/37)
+            const uint64_t gr = 17ULL;
+            for (uint32_t M : {7u, 13u, 37u}) {
+                const uint64_t root = powmod64(gr, (qr - 1ULL) / M, qr);
+                const uint64_t iroot = invmod64(root, qr);
+                const uint64_t invM = invmod64(M, qr);
+                GenericDFTPlan dp;
+                dp.init(qr, M, root);
+                CHECK(dp.use_rader, "GenericDFTPlan activated half_q Rader");
+                std::vector<uint64_t> x(M), got_f(M), got_i(M);
+                for (uint32_t j = 0; j < M; ++j) x[j] = rng() % qr;
+                dp.apply(x.data(), got_f.data(), false);
+                dp.apply(x.data(), got_i.data(), true);
+                for (uint32_t k = 0; k < M; ++k) {
+                    uint64_t rf = 0, ri = 0;
+                    for (uint32_t j = 0; j < M; ++j) {
+                        rf = add_mod_q(rf, mulmod64(x[j], powmod64(root, (uint64_t)j * k % M, qr), qr), qr);
+                        ri = add_mod_q(ri, mulmod64(x[j], powmod64(iroot, (uint64_t)j * k % M, qr), qr), qr);
+                    }
+                    ri = mulmod64(ri, invM, qr);
+                    CHECK(got_f[k] == rf && got_i[k] == ri, "half_q Rader fwd/inv exact");
+                }
+            }
+        }
+
+        // V2 FZ12 coarse_sum[4096] index + WriteOnceIndex43Sidecar round-trip
+        {
+            std::vector<uint32_t> tops = {0u, 123u, 4095u, 4096u, 500000u, (1u << 24) - 1u};
+            const FZ12Index idx = FZ12Index::build_from_sorted_h24(tops);
+            const auto ser = idx.serialize_header_and_coarse();
+            FZ12Index dec;
+            CHECK(dec.deserialize_header_and_coarse(ser.data(), ser.size()), "FZ12 deserialize exact");
+            CHECK(dec.seek_coarse(0u) == 0u && dec.seek_coarse(4096u) == 3u && dec.seek_coarse((1u << 24) - 1u) == 5u,
+                  "FZ12 coarse_sum seek exact");
+
+            std::vector<uint64_t> idxs = {0ULL, 1ULL, 123456789ULL, PRESET_BN128_CAND2619B.d_ord() - 1ULL, (1ULL << 43) - 1ULL};
+            WriteOnceIndex43Sidecar sc;
+            sc.encode(idxs);
+            for (size_t i = 0; i < idxs.size(); ++i) CHECK(sc.get(i) == idxs[i], "WriteOnceIndex43Sidecar exact");
+        }
+        printf("  [ok] pack8_48bit, CAND_2619B_P20x25 (6x48b), half_q Rader-7/13/37, FZ12, & Index43 exact!\n");
+
         // Crash-resume E2E: run tile 0 only, save checkpoint, resume on tile 1 -> EXACT secret a!
         const SplitPreset& pr = PRESET_BN128_TEST;
         const U128 omega = find_bn128_omega(modr, pr.d_ord());

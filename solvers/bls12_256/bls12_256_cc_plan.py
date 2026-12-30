@@ -11,8 +11,16 @@ Key SOTA finding:
   with primitive d-th root omega satisfying omega^(d/12) == p (mod r).
 
   Operation-count complexity drops from ~2^84.84 (G_1 GLV-6 rho, ex-walk overhead) to ~2^57.62
-  (cyclic correlation), though a single 12x50b bit-packed tile requires ~1.39 EB/prime
-  (~16.65 EB/tile), making it practically memory-bound absent a new memory-reduced variant.
+  (cyclic correlation), though a single 11x50b Hoeffding-bounded tile requires ~1.39 EB/prime
+  (~15.26 EB/tile; 12x50b deterministic ~16.65 EB/tile), making it practically memory-bound
+  absent a new memory-reduced variant.
+
+Credits:
+  - Hoeffding-bounded CRT prime relaxation, DP-free Freeze-and-Stream law (Thm. 4.2:
+    T * d * S_disk = O~(r)), and write-once index sidecar (GR + index) credited to
+    Juho Hanhimaki (MIT License):
+      https://github.com/juho-hanhimaki/cyclic-correlation-gaussian-period-dlp
+      https://github.com/juho-hanhimaki/bls12-184-campaign
 
 Zero external dependencies (pure Python 3.9+ stdlib).
 """
@@ -138,6 +146,64 @@ def find_mixed_radix_crt_primes(bits, count, a=11, b=4, c=3, extra_odd=1):
     return find_crt_primes(bits, count, step=smooth), smooth
 
 
+def centered_rms_bits():
+    """Return log2(sqrt(d) * (p^2 - 1) / 12), the centered cyclic-correlation RMS bound."""
+    return 0.5 * math.log2(D) + 2.0 * math.log2(P) - math.log2(12.0)
+
+
+def hoeffding_crt_summary(primes):
+    """Evaluate Hoeffding wrap-around margin (Q/2)/RMS for a CRT prime list."""
+    log2_q = sum(math.log2(q) for q in primes)
+    rms_bits = centered_rms_bits()
+    sigma_bits = (log2_q - 1.0) - rms_bits
+    sigma_ratio = 2.0 ** sigma_bits
+    # Heuristic independent-centered-coordinate exponent & conservative per-orbit (/12) exponent:
+    exp_indep = -0.5 * (sigma_ratio ** 2)
+    exp_orbit = exp_indep / 12.0
+    return {
+        "count": len(primes),
+        "log2_q": log2_q,
+        "rms_bits": rms_bits,
+        "sigma_bits": sigma_bits,
+        "sigma_ratio": sigma_ratio,
+        "exp_indep": exp_indep,
+        "exp_orbit": exp_orbit,
+    }
+
+
+def freeze_and_stream_model(disk_tb_tiers=(120.0, 138.2, 1000.0, 1_000_000.0)):
+    """DP-free Freeze-and-Stream law (Thm. 4.2, Hanhimaki): T * d * S_disk = O~(r).
+
+    Also estimates GR + write-once 58-bit index sidecar tile footprint (zero replay on Scan):
+      - hash_bits = 115 (birthday-safe over 2*R/D), delta-coded GR ~ (115 - log2(D) + 1.55) b/e
+      - write-once index sidecar = ceil(log2(D)) = 58 b/e (never read during Scan!)
+    """
+    d_bits = math.log2(D)
+    n_c = float(R - 1) / float(D)
+    hash_bits = int(math.ceil(math.log2(2.0 * R / float(D))))
+    gr_bpe = (hash_bits - d_bits + 1.44 + 0.11) / 8.0
+    idx_bpe = math.ceil(d_bits) / 8.0
+    tile_gr_eb = (float(D) * gr_bpe) / 1e18
+    tile_idx_eb = (float(D) * idx_bpe) / 1e18
+    tile_total_eb = tile_gr_eb + tile_idx_eb
+    rows = []
+    for s_tb in disk_tb_tiers:
+        s_eb = s_tb / 1e6
+        s_recs = (s_eb * 1e18) / (gr_bpe + idx_bpe)
+        t_tiles = n_c / (float(D) * s_recs)
+        rows.append({
+            "disk_tb": s_tb,
+            "s_recs_log2": math.log2(s_recs),
+            "e_stream_tiles_log2": math.log2(max(1.0, t_tiles)),
+            "work_elems_log2": math.log2(max(1.0, t_tiles * float(D))),
+            "tile_gr_eb": tile_gr_eb,
+            "tile_idx_eb": tile_idx_eb,
+            "tile_total_eb": tile_total_eb,
+            "fits_one_tile": s_eb >= 2.0 * tile_total_eb,
+        })
+    return rows
+
+
 def dp_folded_cost_model(dp_bits_list=(0, 8, 12, 16, 20, 24), hash_bits=None):
     """Compute DP-folded Zig-Zag storage, bandwidth, and compute trade-off for BLS12-256.
 
@@ -229,6 +295,15 @@ def selftest():
     assert log50_mr > det_bits + 2.0
     assert log62_mr > det_bits + 2.0
 
+    # 4b. Hoeffding-bounded CRT relaxation (Hanhimaki): drops 1 full prime on BOTH CPU (11x50b) and GPU (9x62b)!
+    #     Las Vegas g^a == z verification prevents any false positive; wrap-around can only cause a false negative.
+    hf_cpu = hoeffding_crt_summary(p50_mr[:11])
+    hf_gpu = hoeffding_crt_summary(p62_mr[:9])
+    assert hf_cpu["count"] == 11 and hf_cpu["sigma_ratio"] > 4000.0, f"CPU Hoeffding margin low: {hf_cpu}"
+    assert hf_gpu["count"] == 9 and hf_gpu["sigma_ratio"] > 1_000_000.0, f"GPU Hoeffding margin low: {hf_gpu}"
+    fs_rows = freeze_and_stream_model()
+    assert len(fs_rows) == 4 and fs_rows[0]["tile_total_eb"] > 1.0 and not fs_rows[0]["fits_one_tile"]
+
     # 5. DP-folded storage/bandwidth cost model sanity (birthday-safe hash_bits >= 115)
     dp_rows = dp_folded_cost_model()
     assert dp_rows[0]["hash_bits"] >= 115
@@ -261,6 +336,7 @@ def selftest():
         f"omega^(d/12)==p mod r, det<{det_bits:.2f}b, "
         f"single-P pow2 min_lcm=2^{math.log2(min_lcm):.2f} (0 primes<2^50; max {max_p62_single}/10 primes<2^62={log62_single:.2f}b < det), "
         f"Bluestein 5-smooth 12x50b={log50_mr:.2f}b / 10x62b={log62_mr:.2f}b, "
+        f"Hoeffding 11x50b={hf_cpu['log2_q']:.2f}b ({hf_cpu['sigma_ratio']:.0f}s) / 9x62b={hf_gpu['log2_q']:.2f}b ({hf_gpu['sigma_ratio']:.0f}s), "
         f"DP20 GCS-{dp20['hash_bits']}b tile={dp20['tile_gcs_tb']:.2f}TB (E[FP]={dp20['fp_exp']:.2f}) "
         f"@ 2^{dp20['elems_log2']:.2f} tile-elems (2^{dp20['ops_log2']:.2f} FFT/CRT ops), G1 GLV-6 verified!"
     )
@@ -277,21 +353,27 @@ def print_plan():
     p62_mr, _ = find_mixed_radix_crt_primes(62, 10, a=11, b=4, c=3, extra_odd=1)
     p50_hyb, hyb_step = find_mixed_radix_crt_primes(50, 12, a=11, b=4, c=3, extra_odd=9001)
     dt_search = time.perf_counter() - t0
+    hf_cpu = hoeffding_crt_summary(p50_mr[:11])
+    hf_gpu = hoeffding_crt_summary(p62_mr[:9])
 
     tile_1p_eb = (D * 6.25) / 1e18
     tile_12p_eb = tile_1p_eb * 12
+    tile_11p_eb = tile_1p_eb * 11
     print("=== BLS12-256 SOTA Analysis & Mixed-Radix/DP-Folded Prototype ===")
     print(f"  p = {P.bit_length()}b, r = {R.bit_length()}b, log2(p)/log2(r) = {math.log2(P)/math.log2(R):.4f} (> 4/3: L=1 CC regime)")
     print(f"  d = {D:,} (2^{math.log2(D):.3f}, {D / (R**(1/3)):.2f}x r^(1/3))")
     print(f"  omega = {hex(OMEGA)}  (omega^(d/12) == p mod r)")
-    print(f"  det bound: d*(p-1)^2 < 2^{det_bits:.2f}")
+    print(f"  det bound: d*(p-1)^2 < 2^{det_bits:.2f} | centered RMS sigma = 2^{hf_cpu['rms_bits']:.2f}")
     print(f"  Single-P pow2 obstruction (v_2(D)=3): min lcm(12*n1, P) = {min_lcm:,} (2^{math.log2(min_lcm):.2f} >= D/4)")
     print(f"    => 0 primes < 2^50 AND only {len(p62_single)} primes < 2^62 (prod 2^{sum(math.log2(q) for q in p62_single):.2f} < {det_bits:.2f}b)!")
     print(f"  Mixed-radix/Bluestein CRT (5-smooth M={smooth_m:,}=2^11*3^4*5^3, found in {dt_search*1e3:.2f}ms):")
-    print(f"    CPU IFMA52 (5-smooth): 12 x <2^50b (prod 2^{sum(math.log2(q) for q in p50_mr):.2f}), 4q < 2^52")
+    print(f"    CPU IFMA52 (det 12p):  12 x <2^50b (prod 2^{sum(math.log2(q) for q in p50_mr):.2f}), 4q < 2^52")
+    print(f"    CPU IFMA52 (HF  11p):  11 x <2^50b (prod 2^{hf_cpu['log2_q']:.2f}, (Q/2)/sigma = 2^{hf_cpu['sigma_bits']:.2f} = {hf_cpu['sigma_ratio']:.0f}x)")
     print(f"    CPU IFMA52 (9001*M):   12 x <2^50b (step=2^{math.log2(hyb_step):.2f}, prod 2^{sum(math.log2(q) for q in p50_hyb):.2f})")
-    print(f"    GPU REG    (5-smooth): 10 x <2^62b (prod 2^{sum(math.log2(q) for q in p62_mr):.2f})")
-    print(f"  Unfiltered 12p tile = {tile_12p_eb:.2f} EB ({tile_1p_eb:.2f} EB/prime)")
+    print(f"    GPU REG    (det 10p):  10 x <2^62b (prod 2^{sum(math.log2(q) for q in p62_mr):.2f})")
+    print(f"    GPU REG    (HF   9p):   9 x <2^62b (prod 2^{hf_gpu['log2_q']:.2f}, (Q/2)/sigma = 2^{hf_gpu['sigma_bits']:.2f} = {hf_gpu['sigma_ratio']:.0f}x)")
+    print(f"  Unfiltered tile = {tile_12p_eb:.2f} EB (12p det) / {tile_11p_eb:.2f} EB (11p HF) ({tile_1p_eb:.2f} EB/prime)")
+    print(f"  (Credits: Hoeffding CRT & Freeze-and-Stream law by Juho Hanhimaki, MIT License.)")
     print(f"  G_1 GLV-6 rho: ~sqrt(pi*r/12) = 2^{0.5 * math.log2(math.pi * R / 12):.2f} EC ops (constant RAM)")
     dp_rows = dp_folded_cost_model()
     hbits = dp_rows[0]["hash_bits"]
@@ -336,14 +418,31 @@ def print_mem_sweep():
         )
 
 
+def print_freeze_stream():
+    """Print DP-free Freeze-and-Stream (Thm. 4.2) storage-wall comparison for BLS12-256."""
+    rows = freeze_and_stream_model()
+    print("=== BLS12-256 DP-Free Freeze-and-Stream Law (T * d * S_disk = O~(r), Hanhimaki Thm. 4.2) ===")
+    print(f"  1 tile (GR-115b): {rows[0]['tile_gr_eb']:.2f} EB | write-once 58b index sidecar: {rows[0]['tile_idx_eb']:.2f} EB | total: {rows[0]['tile_total_eb']:.2f} EB")
+    print("  Note: index sidecar is write-once (never read during Scan, zero replay of non-colliding records).")
+    print("  Disk S_disk | log2(S_recs) | log2(E[M_stream]) | log2(Work elems) | Fits 2 tiles?")
+    for row in rows:
+        label = f"{row['disk_tb']:9.1f} TB" if row["disk_tb"] < 1e5 else f"{row['disk_tb']/1e6:8.1f} EB"
+        print(
+            f"  {label} | {row['s_recs_log2']:12.2f} | {row['e_stream_tiles_log2']:17.2f} | "
+            f"{row['work_elems_log2']:16.2f} | {'YES' if row['fits_one_tile'] else 'NO (needs DP/mem-cut)'}"
+        )
+
+
 def main():
     ap = argparse.ArgumentParser(description="BLS12-256 cyclic-correlation & GLV-6 parameter verifier/planner")
-    ap.add_argument("cmd", nargs="?", default="selftest", choices=("selftest", "plan", "mem-sweep"))
+    ap.add_argument("cmd", nargs="?", default="selftest", choices=("selftest", "plan", "mem-sweep", "freeze-stream"))
     args = ap.parse_args()
     if args.cmd == "plan":
         print_plan()
     elif args.cmd == "mem-sweep":
         print_mem_sweep()
+    elif args.cmd == "freeze-stream":
+        print_freeze_stream()
     else:
         selftest()
 

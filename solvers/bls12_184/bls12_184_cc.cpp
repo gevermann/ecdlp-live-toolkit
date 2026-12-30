@@ -215,6 +215,66 @@ static int run_selftest() {
         printf("[PASS] 6b. Blind s=5 Frobenius orbit Zig-Zag DLP recovery EXACT (checks=%llu, fp=%llu)\n",
                (unsigned long long)ores.bsgs_checks, (unsigned long long)ores.false_positives);
     }
+
+    // 7. Verify CAND_730B_P20 preset (8x<2^50 Hoeffding CRT, omega, and half_q Rader-7/13/37)
+    {
+        const Fr om730{{BLS12_184_CAND730_OMEGA_LO, BLS12_184_CAND730_OMEGA_HI}};
+        if (!fr_eq(fr_pow_u64(c, om730, BLS12_184_CAND730_D / 12ULL), p_mod_r) ||
+            !fr_eq(fr_pow_u64(c, om730, BLS12_184_CAND730_D), fr_one_canon())) {
+            fprintf(stderr, "FAIL: CAND_730B_P20 omega mismatch\n");
+            return 1;
+        }
+        std::vector<uint64_t> q730;
+        const uint64_t step730 = 1175674945536ULL; // lcm(12*481*259, 2^20, 36)
+        double log2q = 0.0;
+        for (const auto& ps : BLS12_184_CAND730_PRIMES50) {
+            if (ps.q >= (1ULL << 50) || (ps.q - 1ULL) % step730 != 0ULL) {
+                fprintf(stderr, "FAIL: CAND_730B_P20 prime divisibility/size failed\n");
+                return 1;
+            }
+            q730.push_back(ps.q);
+            log2q += std::log2(static_cast<double>(ps.q));
+        }
+        const double p_approx = static_cast<double>(c.p.v[2]) * std::ldexp(1.0, 128) +
+                                static_cast<double>(c.p.v[1]) * std::ldexp(1.0, 64) +
+                                static_cast<double>(c.p.v[0]);
+        const double rms_bits = 0.5 * std::log2(static_cast<double>(BLS12_184_CAND730_D)) +
+                                2.0 * std::log2(p_approx) - std::log2(12.0);
+        const double sigma = std::pow(2.0, (log2q - 1.0) - rms_bits);
+        if (sigma < 40000.0) {
+            fprintf(stderr, "FAIL: CAND_730B_P20 Hoeffding margin too small: %.1f\n", sigma);
+            return 1;
+        }
+        // Verify 8-prime ExplicitCRT184 R_M^{-2} exactness on 16 random pairs
+        ExplicitCRT184 crt8;
+        crt8.init(c, q730, true);
+        for (int t = 0; t < 16; ++t) {
+            const Fr e1{{rng(), rng() % c.r.v[1]}};
+            const Fr e2{{rng(), rng() % c.r.v[1]}};
+            const Fp12 X = fp12_pow_fr(c, g, e1);
+            const Fp12 Z = fp12_pow_fr(c, g, e2);
+            Fp xm[12], zm[12];
+            ke.to_normal12(X, xm, true);
+            ke.to_dual12(Z, zm, true);
+            uint64_t col[8];
+            for (size_t s = 0; s < 8; ++s) {
+                const uint64_t qs = q730[s];
+                const uint64_t t64 = static_cast<uint64_t>((static_cast<unsigned __int128>(1) << 64) % qs);
+                uint64_t acc = 0ULL;
+                for (int u = 0; u < 12; ++u) {
+                    const uint64_t a = fp_centered_mod_q(c, xm[u], half_p, qs, t64);
+                    const uint64_t b = fp_centered_mod_q(c, zm[u], half_p, qs, t64);
+                    acc = bn128_cc::add_mod_q(acc, bn128_cc::mulmod64(a, b, qs), qs);
+                }
+                col[s] = acc;
+            }
+            if (!fp_eq(crt8.reconstruct(col), ke.frob_trace_std(fp12_mul(c, X, Z)))) {
+                fprintf(stderr, "FAIL: CAND_730B_P20 8-prime CRT mismatch at t=%d\n", t);
+                return 1;
+            }
+        }
+        printf("[PASS] 7. CAND_730B_P20 (8x<2^50 Hoeffding, %.0f sigma, omega & R_M^{-2} CRT 16/16) EXACT!\n", sigma);
+    }
     printf("ALL BLS12-184 CYCLIC-CORRELATION TESTS PASSED!\n");
     return 0;
 }

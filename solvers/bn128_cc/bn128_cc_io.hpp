@@ -657,6 +657,108 @@ inline void unpack_frozen10(const FrozenRec10& r, uint64_t& h39, uint64_t& j41) 
 }
 
 // ============================================================================
+// FrozenShard10 V2 ('FZ12') with Embedded 32 KiB coarse_sum[4096] Merge Index
+// (Hanhimaki bls12-184-campaign crt_bucket.hpp, MIT License):
+//   - Allows O(1) seek per 4096-bucket coarse block during single-pass K-tile merge!
+// ============================================================================
+static constexpr uint32_t FZ12_MAGIC = 0x32315A46U; // 'FZ12'
+static constexpr size_t   FZ12_COARSE_SHIFT = 12;
+static constexpr size_t   FZ12_N_COARSE = 4096; // 2^24 / 2^12
+
+struct FZ12Header {
+    uint32_t magic = FZ12_MAGIC;
+    uint32_t pfx_bits = 24;
+    uint64_t num_recs = 0;
+    uint64_t num_overflow = 0;
+    uint64_t reserved = 0;
+};
+static_assert(sizeof(FZ12Header) == 32, "FZ12Header must be 32 bytes");
+
+struct FZ12Index {
+    FZ12Header hdr{};
+    std::array<uint64_t, FZ12_N_COARSE> coarse_sum{};
+
+    // Build prefix counts (24-bit top bucket) into coarse_sum[0..4095] (cumulative start offsets).
+    static FZ12Index build_from_sorted_h24(const std::vector<uint32_t>& sorted_top24) {
+        FZ12Index idx;
+        idx.hdr.magic = FZ12_MAGIC;
+        idx.hdr.pfx_bits = 24;
+        idx.hdr.num_recs = static_cast<uint64_t>(sorted_top24.size());
+        std::array<uint64_t, FZ12_N_COARSE> counts{};
+        for (uint32_t b : sorted_top24) {
+            const uint32_t cb = (b & ((1u << 24) - 1u)) >> FZ12_COARSE_SHIFT;
+            counts[cb]++;
+        }
+        uint64_t run = 0;
+        for (size_t i = 0; i < FZ12_N_COARSE; ++i) {
+            idx.coarse_sum[i] = run;
+            run += counts[i];
+        }
+        return idx;
+    }
+
+    // O(1) lower-bound start offset for any 24-bit prefix bucket.
+    inline uint64_t seek_coarse(uint32_t top24) const noexcept {
+        return coarse_sum[(top24 & ((1u << 24) - 1u)) >> FZ12_COARSE_SHIFT];
+    }
+
+    std::vector<uint8_t> serialize_header_and_coarse() const {
+        std::vector<uint8_t> buf(sizeof(FZ12Header) + sizeof(uint64_t) * FZ12_N_COARSE);
+        std::memcpy(buf.data(), &hdr, sizeof(FZ12Header));
+        std::memcpy(buf.data() + sizeof(FZ12Header), coarse_sum.data(), sizeof(uint64_t) * FZ12_N_COARSE);
+        return buf;
+    }
+
+    bool deserialize_header_and_coarse(const uint8_t* data, size_t len) noexcept {
+        if (len < sizeof(FZ12Header) + sizeof(uint64_t) * FZ12_N_COARSE) return false;
+        std::memcpy(&hdr, data, sizeof(FZ12Header));
+        if (hdr.magic != FZ12_MAGIC || hdr.pfx_bits != 24) return false;
+        std::memcpy(coarse_sum.data(), data + sizeof(FZ12Header), sizeof(uint64_t) * FZ12_N_COARSE);
+        return true;
+    }
+};
+
+// ============================================================================
+// Write-Once 43-Bit Index Sidecar (paired with GR78 Golomb-Rice frozen tiles,
+// Hanhimaki BN-128 #3829, MIT License):
+//   - Never read during Scan (only fetched at exact candidate hit position pos!)
+//   - Eliminates replaying entire tiles on false positives / candidate checks.
+// ============================================================================
+struct WriteOnceIndex43Sidecar {
+    std::vector<uint8_t> bytes;
+    uint64_t count = 0;
+
+    static constexpr uint64_t MASK43 = (1ULL << 43) - 1ULL;
+
+    void encode(const std::vector<uint64_t>& indices) {
+        count = static_cast<uint64_t>(indices.size());
+        const uint64_t total_bits = count * 43ULL;
+        bytes.assign(static_cast<size_t>((total_bits + 63ULL) / 64ULL) * 8ULL, 0u);
+        for (uint64_t i = 0; i < count; ++i) {
+            const uint64_t val = indices[static_cast<size_t>(i)] & MASK43;
+            const uint64_t bit_off = i * 43ULL;
+            const size_t byte_off = static_cast<size_t>(bit_off >> 3);
+            const unsigned shift = static_cast<unsigned>(bit_off & 7ULL);
+            const unsigned __int128 cur = static_cast<unsigned __int128>(val) << shift;
+            for (size_t k = 0; k < 7 && byte_off + k < bytes.size(); ++k) {
+                bytes[byte_off + k] |= static_cast<uint8_t>((cur >> (8 * k)) & 0xFFu);
+            }
+        }
+    }
+
+    inline uint64_t get(uint64_t i) const noexcept {
+        const uint64_t bit_off = i * 43ULL;
+        const size_t byte_off = static_cast<size_t>(bit_off >> 3);
+        const unsigned shift = static_cast<unsigned>(bit_off & 7ULL);
+        unsigned __int128 cur = 0;
+        for (size_t k = 0; k < 7 && byte_off + k < bytes.size(); ++k) {
+            cur |= static_cast<unsigned __int128>(bytes[byte_off + k]) << (8 * k);
+        }
+        return static_cast<uint64_t>(cur >> shift) & MASK43;
+    }
+};
+
+// ============================================================================
 // Atomic Campaign Checkpoint State (JSON, Spot-preemption safe)
 // ============================================================================
 struct CampaignState {

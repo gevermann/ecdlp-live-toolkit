@@ -2,8 +2,10 @@
 // CRT prime sets, optimal 3-level splitting presets, and exact Zig-Zag / Freeze-and-Stream planner.
 //
 // Credits:
-//   - Cyclic-correlation splitting, 50-bit Harvey-lazy primes, and online Zig-Zag P_inf
-//     expected stopping formula credited to Juho Hanhimaki (MIT License):
+//   - Cyclic-correlation splitting, 50-bit Harvey-lazy primes, CAND_2619B_P20x25
+//     scale-out split (12*4255*4*12821227, P=2^20*5^2), 6x48-bit Hoeffding-bounded CRT,
+//     GR78 + write-once 43b index sidecar, Freeze-and-Stream (live #3829, 10.05 h / $114.50),
+//     and online Zig-Zag P_inf expected stopping formula credited to Juho Hanhimaki (MIT License):
 //       https://github.com/juho-hanhimaki/cyclic-correlation-gaussian-period-dlp
 //       https://github.com/juho-hanhimaki/bls12-184-campaign
 #pragma once
@@ -127,6 +129,26 @@ static constexpr std::array<PrimeSpec, NUM_GPU_PRIMES62> BN128_PRIMES62 = {{
     {4611666799723806721ULL, 14ULL},
 }};
 
+// ============================================================================
+// CAND_2619B_P20x25 Scale-Out Preset (Hanhimaki #3829: 15x L32aos_v4, 10.05h / $114.50)
+//   - d = 2,618,607,402,480 = 12 * 4,255 * 4 * 12,821,227 (2^41.252, 2x larger d => 4.1x lower E[M]!)
+//   - P = 2^20 * 5^2 = 26,214,400 = 1,280 * 20,480 (L2/L3-resident sub-transforms)
+//   - 6 x <2^48 Hoeffding-bounded CRT primes (6 B/elem packed vs 6.25 B/elem at 50b!)
+//     lcm(12*4255*4, 2^20*5^2) = 66,925,363,200 | (q - 1)
+//     log2(Q) = 287.951 vs RMS sigma = 2^271.041 -> (Q/2)/sigma = 2^15.91 (61,561 sigma!)
+//     Exact omega^(d/12) == p mod r (kappa = 1): 0x5854b9191ea9788764df223613e1d659
+// ============================================================================
+static constexpr size_t NUM_CPU_PRIMES48 = 6;
+static constexpr std::array<PrimeSpec, NUM_CPU_PRIMES48> BN128_PRIMES48_2619B = {{
+    {281153450803201ULL, 26ULL},
+    {281086525440001ULL, 11ULL},
+    {280417271808001ULL,  7ULL},
+    {280149570355201ULL, 11ULL},
+    {279413391360001ULL,  7ULL},
+    {277071003648001ULL,  7ULL},
+}};
+static constexpr U128 BN128_OMEGA_2619B{0x64df223613e1d659ULL, 0x5854b9191ea97887ULL};
+
 struct SplitPreset {
     const char* name;
     uint64_t n1a;
@@ -144,6 +166,12 @@ struct SplitPreset {
 // Full-scale optimal bn-128 preset (d = 2^40.252, kappa = 1 exact, P = 2^25!).
 static constexpr SplitPreset PRESET_BN128_FULL = {
     "BN128_1P31T_P25", 370ULL, 23ULL, 12821227ULL, (1ULL << 25), 1ULL, 1ULL
+};
+
+// Multi-node cluster scale-out preset (Hanhimaki #3829: d = 2^41.252, P = 2^20 * 5^2).
+// Cuts E[M] from 21.64 -> 5.23 (-40% total work) using 6 x <2^48 Hoeffding-bounded CRT primes.
+static constexpr SplitPreset PRESET_BN128_CAND2619B = {
+    "CAND_2619B_P20x25", 4255ULL, 4ULL, 12821227ULL, (1ULL << 20) * 25ULL, 1ULL, 1ULL
 };
 
 // Real bn-128 self-test preset exercising even n1a=10 (2*5), Rader n1b=23, inner n2=37, P=128,
@@ -287,6 +315,25 @@ inline void print_bn128_plan() {
     row("2-Vtx    + FrozenShard10",      2.0 * one_vtx_50_tb, tile_fz10_tb, 12, 1.0, 0.0);
     row("Option-A + FrozenShard10 (inf)",optA_50_tb, tile_fz10_tb, 20, 1.0, 0.0);
     (void)n;
+    printf("-----------------------------------------------------------------------------\n");
+    // Multi-VM cluster cubic r/d^3 scale-out comparison (CAND_2619B_P20x25, 6x48b packed = 6 B/elem):
+    const SplitPreset& p2 = PRESET_BN128_CAND2619B;
+    const double d2 = static_cast<double>(p2.d_ord());
+    const double gr78_bpe = (78.0 - std::log2(d2) + 1.44 + 0.11) / 8.0; // ~4.79 B/e
+    const double idx43_bpe = 43.0 / 8.0;                                 // 5.375 B/e (write-once sidecar!)
+    const double tile2_gr78_tb = (d2 * gr78_bpe) / 1e12;
+    const double tile2_idx43_tb = (d2 * idx43_bpe) / 1e12;
+    const double one_p48_tb = (d2 * 6.0) / 1e12;
+    auto ez2 = compute_zigzag_expectation(p2.d_ord(), BN128_R, 4);
+    printf("Cluster Scale-Out: %s (d=2^%.3f, 6x<2^48 Hoeffding = 2^287.95, 61,561s)\n",
+           p2.name, std::log2(d2));
+    printf("  1 prime (48b packed): %.2f TB | 1 vtx (6p): %.2f TB | P = 2^20 * 5^2 (1280 x 20480)\n",
+           one_p48_tb, 6.0 * one_p48_tb);
+    printf("  GR78 frozen tile: %.2f TB (+ %.2f TB write-once 43b sidecar; zero replay on Scan!)\n",
+           tile2_gr78_tb, tile2_idx43_tb);
+    printf("  15x L32aos_v4 (345.5 TB NVMe, Freeze-and-Stream M0=4): E[M]=%.2f, E[F]=%.2f, Work=%.2f T\n",
+           ez2.e_tiles, ez2.e_vertices, ez2.e_tiles * d2 / 1e12);
+    printf("  (Credits: Hanhimaki #3829 live break: 6 tiles, 10.05 h / $114.50 Spot, 244.4 GB/s F&S peak.)\n");
     printf("=============================================================================\n");
 }
 
