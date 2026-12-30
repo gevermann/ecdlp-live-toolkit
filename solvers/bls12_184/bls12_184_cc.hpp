@@ -39,6 +39,12 @@ static constexpr bn128_cc::SplitPreset PRESET_BLS12_184_FULL = {
     "BLS12_184_756G_P24", 148ULL, 67ULL, 6355609ULL, (1ULL << 24), 1ULL, 1ULL
 };
 
+// Zen 5 L3-resident optimal preset (Juho Hanhimaki, MIT License; bls12-184-campaign):
+//   d = 730,869,612,564 = 12 * 481 * 259 * 488,893, P = 2^20 (16 MiB A+B pair fits in 32 MiB L3!)
+static constexpr bn128_cc::SplitPreset PRESET_BLS12_184_CAND730B = {
+    "CAND_730B_P20", 481ULL, 259ULL, 488893ULL, (1ULL << 20), 1ULL, 1ULL
+};
+
 // Real bls12-184 self-test preset: d = 12 * 4 * 37 * 67 = 118,992 (kappa = 1, P = 256).
 // Uses the exact same 9x<2^50 primes and real order-118,992 subgroup of bls12-184 F_r*!
 static constexpr bn128_cc::SplitPreset PRESET_BLS12_184_TEST = {
@@ -49,6 +55,15 @@ inline std::vector<bn128_cc::PrimeSpec> make_cpu_prime_specs() {
     std::vector<bn128_cc::PrimeSpec> out;
     out.reserve(BLS12_184_PRIMES50.size());
     for (const auto& ps : BLS12_184_PRIMES50) {
+        out.push_back(bn128_cc::PrimeSpec{ps.q, ps.prim_root});
+    }
+    return out;
+}
+
+inline std::vector<bn128_cc::PrimeSpec> make_cand730_prime_specs() {
+    std::vector<bn128_cc::PrimeSpec> out;
+    out.reserve(BLS12_184_CAND730_PRIMES50.size());
+    for (const auto& ps : BLS12_184_CAND730_PRIMES50) {
         out.push_back(bn128_cc::PrimeSpec{ps.q, ps.prim_root});
     }
     return out;
@@ -570,21 +585,40 @@ inline void print_bls12_184_plan() {
     const double prime50_tb = d * 6.25 / 1e12;
     const double gcs87_tb = d * (87.0 / 8.0) / 1e12;
     const double froz10_tb = d * 10.0 / 1e12;
+    const double d730 = static_cast<double>(BLS12_184_CAND730_D);
+    const double p50_730_tb = d730 * 6.25 / 1e12;
+    const double froz10_730_tb = d730 * 10.08 / 1e12; // incl. 16.8 MB FZ12 prefix + 32 KiB coarse_sum
     printf("=== bls12-184 Cyclic-Correlation Blueprint ===\n");
     printf("p = 184b, r = 124b (log2(p)/log2(r) = 1.4872 > 4/3 => L = 1)\n");
-    printf("d = %llu (2^%.3f) = 12 * %llu * %llu * %llu (kappa = 1, P = 2^%d)\n",
+    printf("\n[1] Deterministic Preset: BLS12_184_756G_P24 (9x50b CPU / 7x62b GPU)\n");
+    printf("  d = %llu (2^%.3f) = 12 * %llu * %llu * %llu (kappa = 1, P = 2^%d)\n",
            (unsigned long long)BLS12_184_D, std::log2(d),
            (unsigned long long)BLS12_184_N1, (unsigned long long)BLS12_184_N2,
            (unsigned long long)BLS12_184_N3, BLS12_184_LOG2_P);
-    printf("omega (w^(d/12) == p mod r): 0x%016llx%016llx\n",
+    printf("  omega (w^(d/12) == p mod r): 0x%016llx%016llx\n",
            (unsigned long long)BLS12_184_OMEGA_HI, (unsigned long long)BLS12_184_OMEGA_LO);
-    printf("Determinant bound: d * (p - 1)^2 < 2^406.46\n");
-    printf("CPU CRT: 9 x <2^50 Harvey-lazy (log2 prod = 449.95 > 406.46, 4q < 2^52)\n");
-    printf("GPU CRT: 7 x <2^62 REG-256      (log2 prod = 434.00 > 406.46, 896 MiB VRAM @ P=2^24)\n");
-    printf("Single 50b packed prime (d * 6.25 B): %.2f TB | 1 vertex (9p): %.2f TB\n",
-           prime50_tb, 9.0 * prime50_tb);
-    printf("Single frozen tile: FrozenShard10 = %.2f TB | GCS-87b (~10.9 B/rec) = %.2f TB\n",
-           froz10_tb, gcs87_tb);
+    printf("  Determinant bound: d * (p - 1)^2 < 2^406.46\n");
+    printf("  CPU CRT: 9 x <2^50 Harvey-lazy (log2 prod = 449.95 > 406.46, 4q < 2^52)\n");
+    printf("  GPU CRT: 7 x <2^62 REG-256      (log2 prod = 434.00 > 406.46, 896 MiB VRAM @ P=2^24)\n");
+    printf("  1 prime (50b packed): %.2f TB | 1 vertex (9p): %.2f TB | FrozenShard10: %.2f TB | GCS-87b: %.2f TB\n",
+           prime50_tb, 9.0 * prime50_tb, froz10_tb, gcs87_tb);
+    printf("\n[2] L3-Resident Hoeffding Preset: CAND_730B_P20 (8x50b CPU, 16 MiB A+B L3 pair!)\n");
+    printf("  d = %llu (2^%.3f) = 12 * %llu (13*37) * %llu (7*37) * %llu (P = 2^%d)\n",
+           (unsigned long long)BLS12_184_CAND730_D, std::log2(d730),
+           (unsigned long long)BLS12_184_CAND730_N1A, (unsigned long long)BLS12_184_CAND730_N1B,
+           (unsigned long long)BLS12_184_CAND730_N2, BLS12_184_CAND730_LOG2_P);
+    printf("  omega: 0x%016llx%016llx\n",
+           (unsigned long long)BLS12_184_CAND730_OMEGA_HI, (unsigned long long)BLS12_184_CAND730_OMEGA_LO);
+    printf("  CPU CRT: 8 x <2^50 Hoeffding (log2 prod = 399.53 vs RMS 383.13 => 2^15.40 = 43,336 sigma)\n");
+    printf("  1 prime (50b packed): %.2f TB | 1 vertex (8p): %.2f TB | 2-vtx Zig-Zag: %.2f TB\n",
+           p50_730_tb, 8.0 * p50_730_tb, 16.0 * p50_730_tb);
+    printf("  V2 FZ12 FrozenShard10 (32 KiB coarse_sum): %.2f TB/tile\n", froz10_730_tb);
+    printf("  - Azure L160iaos_v5 (138.2 TB NVMe, b=28 384 GiB comb, M0=8, 134.0 TB peak): @hellkama_eu #3637 6.46h/$34.63 (3 tiles)\n");
+    printf("  - AWS i7ie.48xlarge (120.0 TB NVMe, b=27 comb): @odin_free #4267 16h25m (Day3)\n");
+    printf("  - §7 headroom vs frozen v1 (~114 -> ~54-61 min/tile, 1.9-2.1x):\n");
+    printf("      * Separate conv_p{s}.bin + immediate unlink (avoids ~29%% same-inode O_DIRECT stall at M0=7)\n");
+    printf("      * L2-tile 259-way DRAM transpose & 46,176-way Phase 1/3+4 pack/unpack\n");
+    printf("      * Replicate signed comb per vNUMA node & keep 60/20 Scan+P1 overlap on m >= 7\n");
     printf("Note: on RTX 5090, bls12_184_cc_gpu P=2^24 = 2.63 ms/conv (19.2 G elem/s, ~140x faster/elem than legacy CPU NTT).\n");
 }
 

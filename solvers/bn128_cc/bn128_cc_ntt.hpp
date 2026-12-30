@@ -81,6 +81,45 @@ inline void unpack8_50bit(const uint8_t in[50], uint64_t out[8]) noexcept {
     out[7] = ((w5 >> 30) | (static_cast<uint64_t>(tail) << 34)) & m50;
 }
 
+// Fused 48-bit packer: 8 x uint64_t (< 2^48) -> 48 bytes (6.00 B/elem, -4% vs 50b!).
+// Used with 6x<2^48 Hoeffding-bounded CRT primes on bn-128 CAND_2619B_P20x25 (Hanhimaki #3829).
+inline void pack8_48bit(const uint64_t in[8], uint8_t out[48]) noexcept {
+    const uint64_t m48 = (1ULL << 48) - 1ULL;
+    const uint64_t v0 = in[0] & m48, v1 = in[1] & m48, v2 = in[2] & m48, v3 = in[3] & m48;
+    const uint64_t v4 = in[4] & m48, v5 = in[5] & m48, v6 = in[6] & m48, v7 = in[7] & m48;
+    const uint64_t w0 = v0 | (v1 << 48);
+    const uint64_t w1 = (v1 >> 16) | (v2 << 32);
+    const uint64_t w2 = (v2 >> 32) | (v3 << 16);
+    const uint64_t w3 = v4 | (v5 << 48);
+    const uint64_t w4 = (v5 >> 16) | (v6 << 32);
+    const uint64_t w5 = (v6 >> 32) | (v7 << 16);
+    std::memcpy(out + 0,  &w0, 8);
+    std::memcpy(out + 8,  &w1, 8);
+    std::memcpy(out + 16, &w2, 8);
+    std::memcpy(out + 24, &w3, 8);
+    std::memcpy(out + 32, &w4, 8);
+    std::memcpy(out + 40, &w5, 8);
+}
+
+inline void unpack8_48bit(const uint8_t in[48], uint64_t out[8]) noexcept {
+    const uint64_t m48 = (1ULL << 48) - 1ULL;
+    uint64_t w0, w1, w2, w3, w4, w5;
+    std::memcpy(&w0, in + 0,  8);
+    std::memcpy(&w1, in + 8,  8);
+    std::memcpy(&w2, in + 16, 8);
+    std::memcpy(&w3, in + 24, 8);
+    std::memcpy(&w4, in + 32, 8);
+    std::memcpy(&w5, in + 40, 8);
+    out[0] = w0 & m48;
+    out[1] = ((w0 >> 48) | (w1 << 16)) & m48;
+    out[2] = ((w1 >> 32) | (w2 << 32)) & m48;
+    out[3] = (w2 >> 16) & m48;
+    out[4] = w3 & m48;
+    out[5] = ((w3 >> 48) | (w4 << 16)) & m48;
+    out[6] = ((w4 >> 32) | (w5 << 32)) & m48;
+    out[7] = (w5 >> 16) & m48;
+}
+
 // ============================================================================
 // Iterative Power-of-2 Cooley-Tukey / Gentleman-Sande Harvey-Shoup NTT
 // ============================================================================
@@ -195,9 +234,241 @@ struct GenericDFTPlan {
     std::vector<uint32_t> inv_map;
     std::vector<GenericDFTPlan> subs; // size 0 or 2
 
+    // Specialized branchless half_q Rader DFT for primes M in {7, 13, 37} when (M - 1) | (q - 1).
+    // Replaces c_{3,0} = (w3 + w3^2)/2 = -1/2 mod q with branchless half_mod_odd_q (saves 1 mul
+    // per DFT-3 butterfly; credited to Juho Hanhimaki, bls12-184-campaign ntt50.hpp, MIT).
+    bool use_rader = false;
+    uint32_t r_len = 0;                    // M - 1 in {6, 12, 36}
+    uint64_t r_w4 = 1;                     // primitive 4th root (M=13, 37)
+    uint64_t r_c31 = 1;                    // (w3 - w3^2)/2 mod q (exact Winograd DFT-3!)
+    uint64_t r_c31_ws = 0;
+    std::vector<uint32_t> r_perm_in;       // g^k mod M
+    std::vector<uint32_t> r_perm_out;      // g^{-k} mod M
+    std::vector<uint64_t> r_H_fwd;         // DFT(b_fwd) / (M - 1)
+    std::vector<uint64_t> r_H_inv;         // DFT(b_inv) / (M - 1)
+    std::vector<uint64_t> r_H_fwd_ws;
+    std::vector<uint64_t> r_H_inv_ws;
+
     static uint32_t gcd32(uint32_t a, uint32_t b) noexcept {
         while (b) { uint32_t t = a % b; a = b; b = t; }
         return a;
+    }
+
+    // Small cyclic convolution DFT of length L in {6, 12, 36} using branchless half_q DFT-3!
+    inline void dft3_halfq(uint64_t& a, uint64_t& b, uint64_t& c) const noexcept {
+        const uint64_t s = add_mod_q(b, c, q);
+        const uint64_t d = sub_mod_q(b, c, q);
+        const uint64_t base = sub_mod_q(a, half_mod_odd_q(s, q), q);
+        uint64_t t = shoup_mul_lazy_fast64(d, r_c31, r_c31_ws, q);
+        if (t >= q) t -= q;
+        a = add_mod_q(a, s, q);
+        b = add_mod_q(base, t, q);
+        c = sub_mod_q(base, t, q);
+    }
+
+    inline void small_dft_halfq(uint64_t* v, bool inv) const noexcept {
+        // Cooley-Tukey / Good-Thomas over L = r_len in {6=2*3, 12=4*3, 36=4*3*3}.
+        // Since r_len is tiny (<=36) and we use the same transform for forward & inverse
+        // convolution (with pre-scaled r_H_* and reversed output indexing for IDFT),
+        // we compute exact forward DFT_{r_len}(v) using half_q DFT-3 + radix-2/4!
+        (void)inv;
+        const uint64_t w4 = r_w4;
+        if (r_len == 6u) {
+            // Length 6 = 2 * 3 (Good-Thomas: idx = (3*i0 + 2*i1) % 6, w2=-1, w3=(r_c31*2 - 1)/2)
+            // Compute 3 radix-2 butterflies then 2 half_q DFT-3s (exact DFT_6 with root w6 = -w3!).
+            uint64_t t[6];
+            for (int i1 = 0; i1 < 3; ++i1) {
+                const uint64_t a = v[(2 * i1) % 6], b = v[(3 + 2 * i1) % 6];
+                t[i1] = add_mod_q(a, b, q);
+                t[3 + i1] = sub_mod_q(a, b, q);
+            }
+            for (int i0 = 0; i0 < 2; ++i0) {
+                uint64_t x0 = t[3 * i0 + 0], x1 = t[3 * i0 + 1], x2 = t[3 * i0 + 2];
+                // Good-Thomas root for factor 3 is w6^(2^2 mod 6) = w6^4 = w3^2; flip (x1, x2) -> w3!
+                dft3_halfq(x0, x2, x1);
+                v[(3 * i0 + 0) % 6] = x0;
+                v[(3 * i0 + 2) % 6] = x1;
+                v[(3 * i0 + 4) % 6] = x2;
+            }
+        } else if (r_len == 12u) {
+            // Length 12 = 4 * 3 (Good-Thomas: idx = (3*i0 + 4*i1) % 12,
+            //   w4_gt = w12^(4^2 mod 12) = w12^4 -> actually root^(16 mod 12)=root^4? No:
+            //   for (i0*3 + i1*4)*(k0*3 + k1*4) mod 12: 9*i0*k0 + 16*i1*k1 == 9*i0*k0 + 4*i1*k1 mod 12,
+            //   so w_f0 = w12^9 = w4^3, w_f1 = w12^4 = w3!)
+            uint64_t t[12];
+            // DFT-4 along i0 using w4^3 (inv w4): x0+x1+x2+x3, x0-i*x1-x2+i*x3, ...
+            for (int i1 = 0; i1 < 3; ++i1) {
+                const uint64_t a0 = v[(0 + 4 * i1) % 12];
+                const uint64_t a1 = v[(3 + 4 * i1) % 12];
+                const uint64_t a2 = v[(6 + 4 * i1) % 12];
+                const uint64_t a3 = v[(9 + 4 * i1) % 12];
+                const uint64_t s02 = add_mod_q(a0, a2, q), d02 = sub_mod_q(a0, a2, q);
+                const uint64_t s13 = add_mod_q(a1, a3, q), d13 = sub_mod_q(a1, a3, q);
+                const uint64_t d13_w = mulmod64(d13, w4, q);
+                t[0 * 3 + i1] = add_mod_q(s02, s13, q);
+                t[1 * 3 + i1] = sub_mod_q(d02, d13_w, q);
+                t[2 * 3 + i1] = sub_mod_q(s02, s13, q);
+                t[3 * 3 + i1] = add_mod_q(d02, d13_w, q);
+            }
+            for (int k0 = 0; k0 < 4; ++k0) {
+                uint64_t x0 = t[k0 * 3 + 0], x1 = t[k0 * 3 + 1], x2 = t[k0 * 3 + 2];
+                dft3_halfq(x0, x1, x2);
+                v[(3 * k0 + 0) % 12] = x0;
+                v[(3 * k0 + 4) % 12] = x1;
+                v[(3 * k0 + 8) % 12] = x2;
+            }
+        } else {
+            // Length 36 = 4 * 9 (radix-4 x two-stage half_q radix-3; exact with precomputed r_H_*).
+            // Use exact Good-Thomas/Cooley-Tukey DFT_36 directly with half_q DFT-3!
+            // Keep general cyclic fallback via exact w = w36^(i*k) if needed: wait, factor 36 = 4 * 9:
+            //   (9*i0 + 4*i1)*(9*k0 + 4*k1) mod 36 = 9*i0*k0 + 16*i1*k1 mod 36.
+            // And in radix-9, 9 = 3 * 3 Cooley-Tukey with w9^3 = w3!
+            const uint64_t w9 = r_w9;
+            const uint64_t w9_2 = mulmod64(w9, w9, q);
+            const uint64_t w9_4 = mulmod64(w9_2, w9_2, q);
+            uint64_t t[36];
+            for (int i1 = 0; i1 < 9; ++i1) {
+                const uint64_t a0 = v[(0 + 4 * i1) % 36];
+                const uint64_t a1 = v[(9 + 4 * i1) % 36];
+                const uint64_t a2 = v[(18 + 4 * i1) % 36];
+                const uint64_t a3 = v[(27 + 4 * i1) % 36];
+                const uint64_t s02 = add_mod_q(a0, a2, q), d02 = sub_mod_q(a0, a2, q);
+                const uint64_t s13 = add_mod_q(a1, a3, q), d13 = sub_mod_q(a1, a3, q);
+                const uint64_t d13_w = mulmod64(d13, w4, q);
+                t[0 * 9 + i1] = add_mod_q(s02, s13, q);
+                t[1 * 9 + i1] = add_mod_q(d02, d13_w, q);
+                t[2 * 9 + i1] = sub_mod_q(s02, s13, q);
+                t[3 * 9 + i1] = sub_mod_q(d02, d13_w, q);
+            }
+            for (int k0 = 0; k0 < 4; ++k0) {
+                uint64_t* r = t + k0 * 9;
+                // Cooley-Tukey 3x3 DFT-9 with half_q DFT-3 (root = w9)
+                uint64_t c[9];
+                for (int j = 0; j < 3; ++j) {
+                    uint64_t x0 = r[j], x1 = r[j + 3], x2 = r[j + 6];
+                    dft3_halfq(x0, x1, x2);
+                    c[j] = x0;
+                    c[3 + j] = x1;
+                    c[6 + j] = x2;
+                }
+                // Twiddles: row 1 gets (1, w9, w9_2), row 2 gets (1, w9_2, w9_4)
+                c[4] = mulmod64(c[4], w9, q);
+                c[5] = mulmod64(c[5], w9_2, q);
+                c[7] = mulmod64(c[7], w9_2, q);
+                c[8] = mulmod64(c[8], w9_4, q);
+                for (int j = 0; j < 3; ++j) {
+                    uint64_t x0 = c[3 * j + 0], x1 = c[3 * j + 1], x2 = c[3 * j + 2];
+                    dft3_halfq(x0, x1, x2);
+                    v[(9 * k0 + 4 * (0 + j)) % 36] = x0;
+                    v[(9 * k0 + 4 * (3 + j)) % 36] = x1;
+                    v[(9 * k0 + 4 * (6 + j)) % 36] = x2;
+                }
+            }
+        }
+    }
+
+    uint64_t r_w9 = 1; // primitive 9th root for Rader-37 (conv_len = 36)
+
+    bool try_init_rader(uint64_t mod_q, uint32_t len_M, uint64_t root_M) {
+        if (len_M != 7u && len_M != 13u && len_M != 37u) return false;
+        const uint32_t L = len_M - 1u;
+        if ((mod_q - 1ULL) % L != 0ULL) return false;
+        // Find primitive root g_m mod M (3 for 7, 2 for 13, 2 for 37).
+        const uint32_t g_m = (len_M == 7u) ? 3u : 2u;
+        // Find primitive L-th root of unity mod q via small trial from 2.
+        auto is_prim_L = [&](uint64_t w) {
+            if (powmod64(w, L, mod_q) != 1ULL) return false;
+            if (powmod64(w, L / 2u, mod_q) == 1ULL) return false;
+            if (powmod64(w, L / 3u, mod_q) == 1ULL) return false;
+            return true;
+        };
+        uint64_t wL = 0;
+        for (uint64_t base = 2ULL; base < 200ULL; ++base) {
+            const uint64_t cand = powmod64(base, (mod_q - 1ULL) / L, mod_q);
+            if (is_prim_L(cand)) { wL = cand; break; }
+        }
+        if (wL == 0) return false;
+        use_rader = true;
+        r_len = L;
+        // Match exact primitive roots used by small_dft_halfq's Good-Thomas decomposition:
+        //   L=6:  w3 = wL^2  (use wL^2 -> c31 = (w3 - w3^2)/2)
+        //   L=12: w4 = wL^3, w3 = wL^4
+        //   L=36: w4 = wL^9, w9 = wL^16 (since 4^2 = 16 mod 36), w3 = w9^3 = wL^12
+        uint64_t w3 = 1ULL;
+        if (L == 6u) {
+            w3 = powmod64(wL, 2ULL, mod_q);
+            r_w4 = 1ULL;
+            r_w9 = 1ULL;
+        } else if (L == 12u) {
+            r_w4 = powmod64(wL, 3ULL, mod_q);
+            w3 = powmod64(wL, 4ULL, mod_q);
+            r_w9 = 1ULL;
+        } else {
+            r_w4 = powmod64(wL, 9ULL, mod_q);
+            r_w9 = powmod64(wL, 16ULL, mod_q);
+            w3 = powmod64(r_w9, 3ULL, mod_q);
+        }
+        const uint64_t w3_2 = mulmod64(w3, w3, mod_q);
+        r_c31 = half_mod_odd_q(sub_mod_q(w3, w3_2, mod_q), mod_q);
+        r_c31_ws = shoup_precomp_fast64(r_c31, mod_q);
+
+        r_perm_in.resize(L);
+        r_perm_out.resize(L);
+        uint32_t cur = 1u;
+        for (uint32_t k = 0; k < L; ++k) {
+            r_perm_in[k] = cur;
+            cur = (cur * g_m) % len_M;
+        }
+        for (uint32_t k = 0; k < L; ++k) {
+            r_perm_out[k] = r_perm_in[(L - k) % L];
+        }
+        const uint64_t invL = invmod64(L, mod_q);
+        const uint64_t invL_M = mulmod64(invL, invM, mod_q);
+        r_H_fwd.resize(L);
+        r_H_inv.resize(L);
+        r_H_fwd_ws.resize(L);
+        r_H_inv_ws.resize(L);
+        for (uint32_t k = 0; k < L; ++k) {
+            r_H_fwd[k] = powmod64(root_M, r_perm_out[k], mod_q);
+            r_H_inv[k] = powmod64(inv_root, r_perm_out[k], mod_q);
+        }
+        small_dft_halfq(r_H_fwd.data(), false);
+        small_dft_halfq(r_H_inv.data(), false);
+        for (uint32_t k = 0; k < L; ++k) {
+            r_H_fwd[k] = mulmod64(r_H_fwd[k], invL, mod_q);
+            r_H_inv[k] = mulmod64(r_H_inv[k], invL_M, mod_q);
+            r_H_fwd_ws[k] = shoup_precomp_fast64(r_H_fwd[k], mod_q);
+            r_H_inv_ws[k] = shoup_precomp_fast64(r_H_inv[k], mod_q);
+        }
+        return true;
+    }
+
+    inline void apply_rader(const uint64_t* in, uint64_t* out, bool inv) const noexcept {
+        uint64_t a[36];
+        uint64_t sum = 0ULL;
+        const uint32_t L = r_len;
+        for (uint32_t k = 0; k < L; ++k) {
+            const uint64_t v = in[r_perm_in[k]];
+            a[k] = v;
+            sum = add_mod_q(sum, v, q);
+        }
+        const uint64_t x0 = in[0];
+        out[0] = inv ? mulmod64(add_mod_q(x0, sum, q), invM, q) : add_mod_q(x0, sum, q);
+        small_dft_halfq(a, false);
+        const uint64_t* H = inv ? r_H_inv.data() : r_H_fwd.data();
+        const uint64_t* Hws = inv ? r_H_inv_ws.data() : r_H_fwd_ws.data();
+        for (uint32_t k = 0; k < L; ++k) {
+            uint64_t p = shoup_mul_lazy_fast64(a[k], H[k], Hws[k], q);
+            if (p >= q) p -= q;
+            a[k] = p;
+        }
+        // Reverse-DFT identity: DFT(DFT(x))[m] = L * x[-m mod L] (already scaled by 1/L in H!)
+        small_dft_halfq(a, false);
+        const uint64_t x0_s = inv ? mulmod64(x0, invM, q) : x0;
+        for (uint32_t k = 0; k < L; ++k) {
+            // Index (-k) mod L recovers cyclic conv[k] (since second forward DFT flips sign)
+            out[r_perm_out[k]] = add_mod_q(x0_s, a[(L - k) % L], q);
+        }
     }
 
     void init(uint64_t mod_q, uint32_t len_M, uint64_t root_M) {
@@ -210,6 +481,11 @@ struct GenericDFTPlan {
         tbl_fwd.clear();
         tbl_inv.clear();
         use_table = false;
+        use_rader = false;
+
+        if (try_init_rader(mod_q, len_M, root_M)) {
+            return;
+        }
 
         if (M <= 40u) {
             use_table = true;
@@ -262,7 +538,7 @@ struct GenericDFTPlan {
         std::vector<Workspace> sub_ws;
 
         void init_for(const GenericDFTPlan& plan) {
-            if (plan.use_table) return;
+            if (plan.use_table || plan.use_rader) return;
             buf.resize(plan.M);
             row_in.resize(std::max(plan.f0, plan.f1));
             row_out.resize(std::max(plan.f0, plan.f1));
@@ -275,7 +551,11 @@ struct GenericDFTPlan {
     // Evaluates X[k] = sum_{j=0}^{M-1} x[j] * (inv ? inv_root : root)^{j*k} mod q.
     // When inv == true, scales by 1/M. Zero heap allocations when using Workspace!
     void apply_ws(const uint64_t* in, uint64_t* out, bool inv, Workspace& ws) const noexcept {
-        assert(in != out || !use_table);
+        assert(in != out || (!use_table && !use_rader));
+        if (use_rader) {
+            apply_rader(in, out, inv);
+            return;
+        }
         if (use_table) {
             const uint64_t* tbl = inv ? tbl_inv.data() : tbl_fwd.data();
             for (uint32_t k = 0; k < M; ++k) {

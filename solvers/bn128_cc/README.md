@@ -13,10 +13,10 @@ Clean-room MIT implementation of the **multiplicative-shift cyclic-correlation G
 5. **1-slot rolling Zig-Zag `P_∞` + `Option-A` + `GCS-87b` / `FrozenShard10` planner** fitting **`bn-128` on a single `138 TB` local-NVMe node (`136.6 TB` peak, `M0 = 9`, `E[M] = 13.61`, zero remote upload bottleneck)**.
 
 ## Credits
-- **Juho Hanhimäki** — Multiplicative-shift cyclic correlation, ≤14-mul Kummer $\sigma^2$-eigenbasis conversion (Prop. 3.3), zero-cost `R_M^{-2}` cancellation, signed-digit free-inversion comb (Lemma 3.8), Comb-Powered Frobenius Direct Torsor-BSGS (Lemma 3.9), 50-bit Harvey-lazy packing, and Zig-Zag `P_∞` / Option-A scheduling (`MIT License`):
+- **Juho Hanhimäki** (`@hellkama_eu`) — Multiplicative-shift cyclic correlation, ≤14-mul Kummer $\sigma^2$-eigenbasis conversion (Prop. 3.3), zero-cost `R_M^{-2}` cancellation, signed-digit free-inversion comb (Lemma 3.8), Comb-Powered Frobenius Direct Torsor-BSGS (Lemma 3.9), 50-bit Harvey-lazy packing, **`CAND_2619B_P20x25`** (`12 * 4,255 * 4 * 12,821,227`, `P = 2^20 * 5^2`), `6×48b` Hoeffding-bounded CRT (`6 B/elem`, `pack8_48bit`), branchless `half_q` `Rader-7/13/37`, V2 `'FZ12'` `FrozenShard10` (`32 KiB` `coarse_sum[4096]`), `GR78` + write-once `43`-bit index sidecar (`WriteOnceIndex43Sidecar`), live Freeze-and-Stream (`#3829`, `10.05 h / $114.50` on `15× L32aos_v4`), and Zig-Zag `P_∞` / Option-A scheduling (`MIT License`):
   - [`juho-hanhimaki/cyclic-correlation-gaussian-period-dlp`](https://github.com/juho-hanhimaki/cyclic-correlation-gaussian-period-dlp)
   - [`juho-hanhimaki/bls12-184-campaign`](https://github.com/juho-hanhimaki/bls12-184-campaign)
-- **Gautam Botrel** — Prior `G_T` Gaussian-period cube-root framework (`orbit-batch`).
+- **Gautam Botrel** — Prior `G_T` Gaussian-period cube-root framework (`orbit-batch`, `gbotrel/papers`).
 
 ## Build & Test
 
@@ -95,12 +95,12 @@ All host selftests (`Mod128`, `F_{p^12}`, Kummer `≤14`-mul primal/dual trace `
 
 ### Single-Thread Host Microbenchmarks (Measured)
 
-| Benchmark | Linux x86_64 (1T, portable) | macOS ARM64 (1T) |
-|---|---:|---:|
-| `comb12` + Kummer `to_normal12` | `0.038 M leaves/s` | `0.170 M leaves/s` |
-| `50b` Harvey-Shoup NTT `P = 2^20` (`fwd+inv`) | `65.89 ms` (`31.8 M elem/s`) | `12.03 ms` (`174.3 M elem/s`) |
-| `50`-bit fused pack (`6.25 B/elem`) | `5.88 GB/s` | `11.56 GB/s` |
-| `6`-prime Explicit-CRT | `4.54 M recs/s` | `23.94 M recs/s` |
+| Benchmark | Linux x86_64 (1T, portable) | Linux x86_64 (1T, AVX-512 IFMA52 i7-11800H) | macOS ARM64 (1T) |
+|---|---:|---:|---:|
+| `comb12` + Kummer `to_normal12` | `0.038 M leaves/s` | `0.062 M leaves/s` | `0.133–0.170 M leaves/s` |
+| `50b` Harvey-Shoup NTT `P = 2^20` (`fwd+inv`) | `65.89 ms` (`31.8 M elem/s`) | **`20.03 ms` (`104.7 M elem/s`, `3.29×`)** | `12.03–21.02 ms` (`99.8–174.3 M elem/s`) |
+| `50`-bit fused pack (`6.25 B/elem`) | `5.88 GB/s` | **`10.56 GB/s`** | `10.55–11.56 GB/s` |
+| `6`-prime Explicit-CRT | `4.54 M recs/s` | **`13.18 M recs/s`** | `16.45–23.94 M recs/s` |
 
 ### GPU `5 × 62-bit` Inner-NTT Suite (`NVIDIA A100-SXM4-40GB`, `sm_80`, Measured)
 

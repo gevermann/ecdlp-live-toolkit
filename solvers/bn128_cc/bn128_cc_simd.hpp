@@ -273,4 +273,19 @@ inline void dif_butterfly_batch8_50(
 #endif
 }
 
+// Branchless division-by-2 mod odd prime q (used to replace c_{3,0} = (w3+w3^2)/2 = -1/2 mod q
+// in DFT-3 and Rader-7/13/37 butterflies, saving 1 Shoup mul per butterfly; Hanhimaki ntt50.hpp).
+inline uint64_t half_mod_odd_q(uint64_t x, uint64_t q) noexcept {
+    // Assumes x in [0, q). Exact branchless: (x >> 1) + ((x & 1) * ((q + 1) >> 1)).
+    return (x >> 1) + ((x & 1ULL) * ((q + 1ULL) >> 1));
+}
+
+#if BN128_CC_HAS_AVX512_IFMA
+inline __m512i half_mod_odd_q_x8(__m512i x, __m512i vq_p1_half) noexcept {
+    const __m512i one = _mm512_set1_epi64(1);
+    const __mmask8 odd = _mm512_test_epi64_mask(x, one);
+    return _mm512_mask_add_epi64(_mm512_srli_epi64(x, 1), odd, _mm512_srli_epi64(x, 1), vq_p1_half);
+}
+#endif
+
 } // namespace bn128_cc
