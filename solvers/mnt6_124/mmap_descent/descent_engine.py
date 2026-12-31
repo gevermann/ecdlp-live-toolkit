@@ -1304,20 +1304,31 @@ class DescentSolver:
             max_root_b = max((k[1].bit_length() for k in missing), default=0)
             # Sub-64-bit roots get a longer default cap; 64-bit and larger stay at 180s.
             default_to = "180" if max_root_b >= 64 else "1500"
-            attempt_timeout_s = float(os.environ.get("MNT6_5B_ATTEMPT_TIMEOUT_S", default_to)) if timeout_s is None else float(timeout_s)
+            # timeout_s is None: use the configured default cap.  An explicit timeout
+            # of 0 (expired log_gt window) must fire immediately; it must never mean
+            # "unlimited".  A non-positive configured default still disables the cap.
+            if timeout_s is None:
+                attempt_timeout_s = float(os.environ.get("MNT6_5B_ATTEMPT_TIMEOUT_S", default_to))
+                timeout_enabled = attempt_timeout_s > 0
+            else:
+                attempt_timeout_s = float(timeout_s)
+                timeout_enabled = True
             cancel_ev = threading.Event()
             done_ev = threading.Event()
             timed_out = [False]
             stagnated = [False]
             timer = None
             watchdog = None
-            if attempt_timeout_s > 0:
+            if timeout_enabled:
                 def _on_attempt_timeout():
                     timed_out[0] = True
                     cancel_ev.set()
-                timer = threading.Timer(attempt_timeout_s, _on_attempt_timeout)
-                timer.daemon = True
-                timer.start()
+                if attempt_timeout_s <= 0:
+                    _on_attempt_timeout()
+                else:
+                    timer = threading.Timer(attempt_timeout_s, _on_attempt_timeout)
+                    timer.daemon = True
+                    timer.start()
             if stagnation_timeout_s is not None and stagnation_timeout_s > 0:
                 poll_s = max(0.05, min(1.0, stagnation_timeout_s / 4.0))
 
@@ -1520,6 +1531,10 @@ class DescentSolver:
         attempt = 0
         fresh_5b_attempts = 0
         while attempt < max_split_attempts:
+            # An expired window must stop fresh Stage 5a/5b work.  rem==0 used to
+            # become fresh_to=0.0, which _log_kf_deg3_u treated as "no timeout".
+            if window_s > 0 and _rem_s() <= 0:
+                break
             # Fresh Stage 5a+5b attempts run up to max_fresh_5b, unless time is short and suspended splits remain.
             if fresh_5b_attempts >= max_fresh_5b:
                 res = _run_resume_phase()
