@@ -22,6 +22,11 @@ struct SplitPrimeC {
     u32 p;
     float log2p;
     u64 barrett; // floor(2^64 / p)
+    u32 tau0, tau1;
+    u32 tau20, tau21;
+    u32 tau30, tau31;
+    u32 m7;
+    u32 pad;
 };
 
 struct EnumParamsC {
@@ -89,7 +94,9 @@ __device__ __forceinline__ void km32b_c(u32 a0, u32 a1, u32 b0, u32 b1,
     r1 = barrett_mod_c(t1, p, mu);
 }
 
-__device__ __forceinline__ u32 nf_deg3_mod_p_c(const i64 v[8], u32 p, u64 mu) {
+__device__ __forceinline__ u32 nf_deg3_mod_p_c(const i64 v[8], const SplitPrimeC &sp) {
+    const u32 p = sp.p;
+    const u64 mu = sp.barrett;
     u32 a[8];
     for (int i = 0; i < 8; i++) {
         i64 vi = v[i];
@@ -113,29 +120,22 @@ __device__ __forceinline__ u32 nf_deg3_mod_p_c(const i64 v[8], u32 p, u64 mu) {
     km32b_c(a[6], a[7], a[6], a[7], p, mu, t0, t1);
     c30 = t0 ? (p - t0) : 0u;
     c31 = t1 ? (p - t1) : 0u;
-    u32 tau0 = barrett_mod_c(17ULL, p, mu);
-    u32 tau1 = barrett_mod_c((u64)(p - barrett_mod_c(5ULL, p, mu)), p, mu);
-    u32 tau20 = barrett_mod_c(464ULL, p, mu);
-    u32 tau21 = barrett_mod_c((u64)(p - barrett_mod_c(145ULL, p, mu)), p, mu);
-    u32 tau30 = barrett_mod_c(12963ULL, p, mu);
-    u32 tau31 = barrett_mod_c((u64)(p - barrett_mod_c(4060ULL, p, mu)), p, mu);
     u32 u0, u1, w0, w1, z0, z1;
-    km32b_c(c20, c21, tau20, tau21, p, mu, u0, u1);
-    km32b_c(c30, c31, tau30, tau31, p, mu, w0, w1);
-    km32b_c(c20, c21, tau0, tau1, p, mu, z0, z1);
+    km32b_c(c20, c21, sp.tau20, sp.tau21, p, mu, u0, u1);
+    km32b_c(c30, c31, sp.tau30, sp.tau31, p, mu, w0, w1);
+    km32b_c(c20, c21, sp.tau0, sp.tau1, p, mu, z0, z1);
     u32 p00 = barrett_mod_c((u64)(c00 + p - u0 + w0), p, mu);
     u32 p01 = barrett_mod_c((u64)(c01 + p - u1 + w1), p, mu);
     u32 p10 = barrett_mod_c((u64)(c10 + p - z0), p, mu);
     u32 p11 = barrett_mod_c((u64)(c11 + p - z1), p, mu);
     km32b_c(p00, p01, p00, p01, p, mu, t0, t1);
     km32b_c(p00, p01, p10, p11, p, mu, u0, u1);
-    km32b_c(u0, u1, tau0, tau1, p, mu, w0, w1);
+    km32b_c(u0, u1, sp.tau0, sp.tau1, p, mu, w0, w1);
     km32b_c(p10, p11, p10, p11, p, mu, u0, u1);
-    km32b_c(u0, u1, tau20, tau21, p, mu, z0, z1);
+    km32b_c(u0, u1, sp.tau20, sp.tau21, p, mu, z0, z1);
     u32 n0 = barrett_mod_c((u64)(t0 + p - w0 + z0), p, mu);
     u32 n1 = barrett_mod_c((u64)(t1 + p - w1 + z1), p, mu);
-    u32 m7 = barrett_mod_c((u64)(p - barrett_mod_c(7ULL, p, mu)), p, mu);
-    u64 val = (u64)n0 * n0 + (u64)n0 * n1 + (u64)m7 * n1 * n1;
+    u64 val = (u64)n0 * n0 + (u64)n0 * n1 + (u64)sp.m7 * n1 * n1;
     return barrett_mod_c(val, p, mu);
 }
 
@@ -169,7 +169,7 @@ __global__ void stage5a_enum_score_cuda_kernel(
 
     float score = 0.0f;
     for (u32 i = 0; i < P.n_primes; i++) {
-        if (nf_deg3_mod_p_c(v, c_primes[i].p, c_primes[i].barrett) == 0u) {
+        if (nf_deg3_mod_p_c(v, c_primes[i]) == 0u) {
             score += c_primes[i].log2p;
         }
     }
@@ -267,7 +267,18 @@ void init_cuda_5a() {
         for (u32 p = 2; p <= LIM && ps.size() < 256; p++) {
             if (!is_p[p] || !is_f_split_h(p)) continue;
             u64 mu = (u64)(((__uint128_t)1 << 64) / p);
-            ps.push_back({p, std::log2f((float)p), mu});
+            SplitPrimeC sp{};
+            sp.p = p;
+            sp.log2p = std::log2f((float)p);
+            sp.barrett = mu;
+            sp.tau0 = 17u % p;
+            sp.tau1 = (p - (5u % p)) % p;
+            sp.tau20 = 464u % p;
+            sp.tau21 = (p - (145u % p)) % p;
+            sp.tau30 = 12963u % p;
+            sp.tau31 = (p - (4060u % p)) % p;
+            sp.m7 = (p - (7u % p)) % p;
+            ps.push_back(sp);
         }
         g_s5a_n_primes = (u32)ps.size();
 

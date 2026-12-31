@@ -213,8 +213,12 @@ kernel void sieve4d_kernel(
                     uint ell = (uint)ell_f[m];
                     uint idx = (uint)idx_f[m];
                     uint lg  = (uint)lg_f[m];
-                    for (uint pos = idx; pos < L0; pos += ell) {
-                        atomic_fetch_add_explicit(&sf[pos], lg, memory_order_relaxed);
+                    if (ell < L0) {
+                        for (uint pos = idx; pos < L0; pos += ell) {
+                            atomic_fetch_add_explicit(&sf[pos], lg, memory_order_relaxed);
+                        }
+                    } else if (idx < L0) {
+                        atomic_fetch_add_explicit(&sf[idx], lg, memory_order_relaxed);
                     }
                     idx += (uint)s1_f[m];
                     if (idx >= ell) idx -= ell;

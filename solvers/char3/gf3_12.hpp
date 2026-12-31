@@ -97,9 +97,20 @@ struct GF3_12 {
         return (s >= QM1) ? (s - QM1) : s;
     }
 
+    // Exact division-free reduction mod QM1 = 531440 for s < 2^44 (exact up to 38,984,293,508,159):
+    // ceil(2^64 / 531440) = 34710868722170; QM1 * INV_QM1_CEIL - 2^64 = 473,184 < 2^19.
+    static constexpr uint64_t INV_QM1_CEIL = 34710868722170ULL;
+    static inline uint32_t mod_qm1_fast(uint64_t s) {
+        uint64_t q = static_cast<uint64_t>((static_cast<unsigned __int128>(s) * INV_QM1_CEIL) >> 64);
+        return static_cast<uint32_t>(s - q * QM1);
+    }
+
     static inline uint32_t cube(uint32_t a) {
         if (a == ZERO) return ZERO;
-        return static_cast<uint32_t>((uint64_t(a) * 3u) % QM1);
+        uint32_t s = a + a + a;
+        if (s >= QM1) s -= QM1;
+        if (s >= QM1) s -= QM1;
+        return s;
     }
 
     static inline uint32_t pow(uint32_t a, uint64_t e) {
@@ -112,29 +123,29 @@ struct GF3_12 {
     static inline uint32_t frob3(uint32_t a) { return cube(a); }
     static inline uint32_t frob9(uint32_t a) {
         if (a == ZERO) return ZERO;
-        return static_cast<uint32_t>((uint64_t(a) * 9u) % QM1);
+        return mod_qm1_fast(uint64_t(a) * 9u);
     }
     static inline uint32_t frob27(uint32_t a) {
         if (a == ZERO) return ZERO;
-        return static_cast<uint32_t>((uint64_t(a) * 27u) % QM1);
+        return mod_qm1_fast(uint64_t(a) * 27u);
     }
     static inline uint32_t frob81(uint32_t a) {
         if (a == ZERO) return ZERO;
-        return static_cast<uint32_t>((uint64_t(a) * 81u) % QM1);
+        return mod_qm1_fast(uint64_t(a) * 81u);
     }
     static inline uint32_t frob729(uint32_t a) {
         if (a == ZERO) return ZERO;
-        return static_cast<uint32_t>((uint64_t(a) * 729u) % QM1);
+        return mod_qm1_fast(uint64_t(a) * 729u);
     }
     // Inverse of frob81: a^(81^2) = a^(6561) since (81)^3 = 3^12 = 1 on GF(3^12)*
     static inline uint32_t inv_frob81(uint32_t a) {
         if (a == ZERO) return ZERO;
-        return static_cast<uint32_t>((uint64_t(a) * 6561u) % QM1);
+        return mod_qm1_fast(uint64_t(a) * 6561u);
     }
     // Cube root: a^(3^11) = a^177147
     static inline uint32_t cbrt(uint32_t a) {
         if (a == ZERO) return ZERO;
-        return static_cast<uint32_t>((uint64_t(a) * 177147u) % QM1);
+        return mod_qm1_fast(uint64_t(a) * 177147u);
     }
 
     inline uint32_t add(uint32_t a, uint32_t b) const {

@@ -150,6 +150,62 @@ __device__ __forceinline__ u128c mont_mul128(u128c a, u128c b, u128c n, u64 n0in
     return res;
 }
 
+// 2-limb CIOS Montgomery squaring: returns (a * a * 2^-128) mod n, for odd n < 2^126 (3 of 4 product muls).
+__device__ __forceinline__ u128c mont_sqr128(u128c a, u128c n, u64 n0inv) {
+    u64 p0 = a.lo * a.lo;
+    u64 p1 = __umul64hi(a.lo, a.lo);
+    u64 c0 = a.lo * a.hi;
+    u64 c1 = __umul64hi(a.lo, a.hi);
+    u64 p2 = a.hi * a.hi;
+    u64 p3 = __umul64hi(a.hi, a.hi);
+    // Add 2 * (c1, c0) into (p3, p2, p1)
+    u64 t1 = p1 + c0;
+    u64 cy = (t1 < p1) ? 1ULL : 0ULL;
+    u64 t1b = t1 + c0;
+    cy += (t1b < t1) ? 1ULL : 0ULL;
+    p1 = t1b;
+    u64 t2 = p2 + c1;
+    u64 cy2 = (t2 < p2) ? 1ULL : 0ULL;
+    u64 t2b = t2 + c1;
+    cy2 += (t2b < t2) ? 1ULL : 0ULL;
+    u64 t2c = t2b + cy;
+    cy2 += (t2c < t2b) ? 1ULL : 0ULL;
+    p2 = t2c;
+    p3 += cy2;
+    // Reduction step 0
+    u64 m = p0 * n0inv;
+    u64 mn0_lo = m * n.lo, mn0_hi = __umul64hi(m, n.lo);
+    u64 s0 = p0 + mn0_lo;
+    u64 rc = mn0_hi + (s0 < p0 ? 1ULL : 0ULL);
+    u64 mn1_lo = m * n.hi, mn1_hi = __umul64hi(m, n.hi);
+    u64 u1 = p1 + mn1_lo;
+    u64 ca = (u1 < p1 ? 1ULL : 0ULL);
+    u64 v1 = u1 + rc;
+    u64 cb = (v1 < u1 ? 1ULL : 0ULL);
+    p0 = v1;
+    u64 u2 = p2 + mn1_hi;
+    u64 cc = (u2 < p2 ? 1ULL : 0ULL);
+    u64 v2 = u2 + ca + cb;
+    cc += (v2 < u2 ? 1ULL : 0ULL);
+    p1 = v2;
+    u64 p2n = p3 + cc;
+    // Reduction step 1
+    m = p0 * n0inv;
+    mn0_lo = m * n.lo; mn0_hi = __umul64hi(m, n.lo);
+    s0 = p0 + mn0_lo;
+    rc = mn0_hi + (s0 < p0 ? 1ULL : 0ULL);
+    mn1_lo = m * n.hi; mn1_hi = __umul64hi(m, n.hi);
+    u1 = p1 + mn1_lo;
+    ca = (u1 < p1 ? 1ULL : 0ULL);
+    v1 = u1 + rc;
+    cb = (v1 < u1 ? 1ULL : 0ULL);
+    u128c res;
+    res.lo = v1;
+    res.hi = p2n + mn1_hi + ca + cb;
+    if (u128_ge(res, n)) res = u128_sub(res, n);
+    return res;
+}
+
 __global__ void rho128_batch_kernel(
     const u64 *__restrict__ n_lo,
     const u64 *__restrict__ n_hi,
@@ -174,16 +230,25 @@ __global__ void rho128_batch_kernel(
         }
         return;
     }
-    if (n.hi >= (1ULL << 62)) return;
+    if (n.hi >= (1ULL << 62) || (n.hi == 0ULL && n.lo == 1ULL)) return;
 
     // n0inv = -n.lo^-1 mod 2^64
     u64 inv = 1ULL;
     for (int i = 0; i < 6; i++) inv *= 2ULL - n.lo * inv;
     u64 n0inv = 0ULL - inv;
 
-    // R = 2^128 mod n
-    u128c rmod = {1ULL, 0ULL};
-    for (int i = 0; i < 128; i++) {
+    // R = 2^128 mod n via bitlen(n): only 2..4 doublings for 124..126-bit inputs (vs 128).
+    int lz = n.hi ? __clzll((long long)n.hi) : (64 + __clzll((long long)n.lo));
+    int b = 128 - lz;
+    u128c rmod;
+    if (b >= 64) {
+        u128c powb = {0ULL, (1ULL << (b - 64))};
+        rmod = u128_sub(powb, n);
+    } else {
+        u128c powb = {(1ULL << b), 0ULL};
+        rmod = u128_sub(powb, n);
+    }
+    for (int i = 0; i < lz; i++) {
         rmod = u128_add_mod(rmod, rmod, n);
     }
     // x0 = 2 in Montgomery form, c = 1 in Montgomery form
@@ -198,14 +263,14 @@ __global__ void rho128_batch_kernel(
     while (d.lo == 1ULL && d.hi == 0ULL && steps < max_steps) {
         x = y;
         for (u32 i = 0u; i < r && steps < max_steps; i++, steps++) {
-            y = u128_add_mod(mont_mul128(y, y, n, n0inv), c_m, n);
+            y = u128_add_mod(mont_sqr128(y, n, n0inv), c_m, n);
         }
         u32 k = 0u;
         while (k < r && d.lo == 1ULL && d.hi == 0ULL && steps < max_steps) {
             ys = y;
             u32 lm = (r - k < 128u) ? (r - k) : 128u;
             for (u32 i = 0u; i < lm; i++) {
-                y = u128_add_mod(mont_mul128(y, y, n, n0inv), c_m, n);
+                y = u128_add_mod(mont_sqr128(y, n, n0inv), c_m, n);
                 u128c diff = u128_abs_diff(x, y);
                 q = mont_mul128(q, diff, n, n0inv);
             }
@@ -218,7 +283,7 @@ __global__ void rho128_batch_kernel(
 
     if (d.lo == n.lo && d.hi == n.hi) {
         for (u32 bt = 0u; bt < 256u; bt++) {
-            ys = u128_add_mod(mont_mul128(ys, ys, n, n0inv), c_m, n);
+            ys = u128_add_mod(mont_sqr128(ys, n, n0inv), c_m, n);
             u128c diff = u128_abs_diff(x, ys);
             d = u128_gcd(diff, n);
             if (d.lo != 1ULL || d.hi != 0ULL) break;
