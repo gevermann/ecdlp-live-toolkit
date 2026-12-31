@@ -40,7 +40,7 @@ flowchart TD
 |---|---|---|---|
 | **Test everything on a laptop in 25 s** | `ecdlp-36`, `ss-36` | `solvers/small/` | Zero dependencies; `python3 tests/test_e2e_offline.py` runs end-to-end. |
 | **Learn sub-second networking & `drand` racing** | `ecdlp-36`..`64`, `ss-36`..`68`, `ss-128` | `runner/` + `tools/drand_pubsub/` | Live records sit at `159–228 ms`; pure RTT, NTP, TLS, and pre-warming engineering. |
-| **Study Blackwell `sm_120` CUDA tuning** | `eccp-109`, `secp112r1`, `ecdlp-80`, `ecdlp-96` | `solvers/eccp109/`, `solvers/pre80/`, `solvers/pre96/` | Best-in-repo PTX arithmetic, `15+1` double-buffered WarpSpec (`30.24 G/s`), `block_inv`, and Blocked Bloom filters. |
+| **Study Blackwell `sm_120` CUDA tuning** | `eccp-109`, `secp112r1`, `ecdlp-80`, `ecdlp-96` | `solvers/eccp109/`, `solvers/pre80/`, `solvers/pre96/` | Best-in-repo PTX arithmetic, `15+1` double-buffered WarpSpec (`32.67 G/s` @ 500 W PR #108, `35.45 G/s` @ 600 W PR #100), `block_inv`, and Blocked Bloom filters. |
 | **Study pairing-field NFS & LLL descent** | `ss-128`, `mnt4-126`, `mnt6-124`, `ss-384` | `solvers/ss_128/`, `solvers/ss_k2/`, `solvers/mnt4_126/`, `solvers/mnt6_124/`, `solvers/ss384/` | Clean Python/C++ implementations of Tate/$T_2$ lifts, `C_2`-folded `OneMissTable`, Cohen Alg 2.6.7 LLL, and Block Wiedemann. |
 | **Explore cyclic-correlation NTT attacks** | `bn-128`, `bls12-184`, `bls12-256` | `solvers/bn128_cc/`, `solvers/bls12_184/`, `solvers/bls12_256/` | Exact Gaussian-period reductions cutting complexity from `r^(1/2)` to `r^(1/3)` (when `r - 1` cooperates). |
 | **Chase an unbroken first solve** | `ss-384`, `mnt6-159`, `curve125` | `solvers/ss384/`, `solvers/mnt6_159/`, `solvers/prime_mid/` | Lowest-cost unbroken targets (`$475–$799`, `$1,981–$2,460`, `~$6.9k–$9.2k`); see [UNBROKEN_SOTA.md](UNBROKEN_SOTA.md). |
@@ -51,7 +51,7 @@ flowchart TD
 |---|---:|---:|---:|---|---|
 | `ecdlp-96` | 96 | 96 | 48 | BL precomputed rho | No pairing or endomorphism beyond $\pm P$; cost splits between offline table and online walk. |
 | `bn-96` | 96 | 96 | 47 | 6-fold GLV rho | `a = 0`, $3 \mid (p-1)$, $3 \mid (n-1)$ cuts rho work by $\sqrt{3}$. |
-| `eccp-109` | 109 | 109 | 54 | `15+1` WarpSpec rho | Pure generic curve; `32× RTX 5090` + HF `21.8P` table projects **`3.75 h` mean (`~$54`)**. |
+| `eccp-109` | 109 | 109 | 54 | `15+1` WarpSpec rho | Pure generic curve; `32× RTX 5090` + HF `110.82P` table projects **`40.5 min` mean (`~$10`)**. |
 | `ss-128` | 128 | 126 | 34 | `Even(4,2)` Conj. NFS | Embedding degree $k = 2$ drops DLP into $\mathbb{F}_{p^2}$ (`256b` target field, `~2 MB` table, `< 228 ms` online). |
 | `ss-384` | 384 | 382 | 60 | `Even(4,2)` Conj. NFS | `768b` $\mathbb{F}_{p^2}$ field; sharp empirical 3LP 2-core cliff at `~1.02B` unique rows. |
 | `mnt6-124` | 124 | 124 | 54 | SexTNFS (`k=6`) | `744b` $\mathbb{F}_{p^6}$ field needs only `29.8M` rels (sparse polynomial + $C_6$ tower). |

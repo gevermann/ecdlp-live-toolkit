@@ -22,8 +22,8 @@ The best live results below come from the public leaderboard (`ecdlp.live/api/ov
 | **`ecdlp-64`** | 64-core CPU (`pre.c`); CUDA port `pre64.cu` | `2.0 GiB` (`268M` DPs) | `11–40 ms` (64-core CPU); **`36.57 Gsteps/s`** (`pre64.cu` `W=4`, RTX 5090 600W, PR #100, `+5.3%`) | `431 ms` wall / `11 ms` compute, CPU (daily #1 on its day) |
 | **`ecdlp-80`** | CUDA `sm_120` (`pre80.cu`, `15+1` WarpSpec default, PR #100) + 12-byte sidecar | `25.7 GB` (`3.21B` DPs) + `38.5 GB` sidecar | **`70.69 Gsteps/s`** (`W=8, T=81600`, RTX 5090 600W, PR #100, `+30.1%` vs `54.34` legacy `W=4`); `67.5 ms` mean `selftest` on 8× 5090 (pre-PR #100) | `701 ms` wall / `230 ms` compute (daily #1 and first solve that day; all-time #3) |
 | **`ecdlp-96`** | CUDA (`pre96.cu`, `15+1` WarpSpec `k_pwalk96_ws` + `fe32` `3×32` PTX, PR #94/#100) | `5.7 GiB` (`~765M` DPs) | RTX 5090 600W (PR #100): **`59.24 Gsteps/s`** (`W=8, T=81600`, `2.08×` vs `28.42`, `4.06×` vs legacy `14.61`); `hosttest96` + `verify_field_ptx.py` PASS | AT #1: `32.08 s` (`Hatted_Magi`); repo run: `1,668 s` |
-| **`secp112r1`** | CUDA (`eccp109/src/rho109.cu`, `-DW109_R116`, `--no-a --ws`, PR #93/#100) | — | RTX 5090 (`500 W`, PR #93): **`29.86 Gsteps/s`** (`15+1` WarpSpec, `0` spills); `selftest` `3.70M` recs, `0` bad | AT #1: `29.05 h` (`MAXSIM`, 1 solve) |
-| **`eccp-109`** | CUDA (`eccp109/src/rho109.cu`, `-DW109_R116`, `--no-a --ws`, `REG_META=1`, PR #93/#100) + `dpserver109` + 1 GiB Bloom filter | `21.8 Psteps` (`649M` DPs, `dpb=25`, `0.33%` FP) on HF | RTX 5090 600W (PR #100): **`35.449 Gsteps/s`** (peak `35.584`, `+4.6–5.0%` vs `33.897`, `500 W` PR #93 was `30.24`); `selftest` `2.62M` recs, `0` bad | AT #1: `7.54 h` (`odinfree`, `32× 5090` + HF 21p table) |
+| **`secp112r1`** | CUDA (`eccp109/src/rho109.cu`, `-DW109_R116`, `--no-a --ws`, PR #93/#100/#108) | — | RTX 5090 (`500 W`, PR #108): **`32.13 Gsteps/s`** (`+2.09%` vs `31.47`, `WS109_K_REG=3`, `0` spills; PR #93 was `29.86`); `selftest` `29.1M` recs, `0` bad | AT #1: `29.05 h` (`MAXSIM`, 1 solve) |
+| **`eccp-109`** | CUDA (`eccp109/src/rho109.cu`, `-DW109_R116`, `--no-a --ws`, `REG_META=1`, PR #93/#100/#108) + `dpserver109` + 8 GiB Bloom filter | `110.82 Psteps` (`3.303B` DPs, `dpb=25`, `0.033%` FP) on HF (`pre_eccp109_110p_8g.bf`; also `4 GiB` `92.72 P` / `1 GiB` `21.8 P`) | RTX 5090 `600 W` (PR #100): **`35.449 Gsteps/s`** (peak `35.584`); `500 W` (PR #108): **`32.67 Gsteps/s`** (`+2.14%` vs `31.99`, PR #93 was `30.24`); `selftest` `29.8M` recs, `0` bad | AT #1: `7.54 h` (`odinfree`, `32× 5090` + HF 21p table) |
 | **`bn-96`** (6-fold GLV) | CUDA (`bn96/src/rho109.cu`, `-DW109_R96`, `15+1` WarpSpec, PR #100) + `dpserver109` + `submit_bn96.py` | `22.4 GiB` (`1.0B` DPs) | RTX 5090 600W (PR #100): **`21.542 Gsteps/s`** (`WS96_B_BANK=4, T=81600`, **`2.54×`** vs `8.491`) | Repo run: `217.7 s`; AT #1: `1.2 m` (`zkgbo`) |
 | **`mnt4-126`** (Phase-B STNFS) | CPU C++20 + GMP Bernstein + Apple Metal / CUDA GPU (`solvers/mnt4_126/`) | `84.2 MB` (`2.63M` ideals, fetched via `fetch_table.py`, growable via `enrich_table.py`) | **`400k` full `2^24` Bernstein norms/s** on M6 CPU; RTX 5090 (this PR): `rho_cuda` `1.074×` (`65,536` 124b), `stage5a_cuda` **`1.22×`**; end-to-end `d * G == Q` verified on round `34743412` | AT #1: `2.10 s` (`lockbox`) |
 | **`mnt6-124`** (Phase-B SexTNFS) | CPU C++20 + GMP + CUDA 6D special-Q (`solvers/mnt6_124/`, shared `rho_cuda.cu`, CIOS `descent6d.cpp`) | `vlogs.bin` + `col_map.bin` (~1.07 GB, fetched via `fetch_table.py`) | M6 (this PR): `descent6d` `fp_mul` **`9.53×`**, `fp_inv` **`25.60×`**; `tests/test_mnt6_124.py` & CUDA `sm_120` build PASS | AT #1: `3.6 m` (`mjos`) |
@@ -67,7 +67,7 @@ ecdlp-live-toolkit/
 │   ├── pre80/               # pre80.cu (PTX field arithmetic, 32-group inversion, 12-byte sidecar) & Metal port
 │   ├── pre96/               # pre96.cu + hosttest96.c (ecdlp-96)
 │   ├── bn96/                # 6-fold GLV CUDA walker, dpserver, and midnight submitter (fork of eccp109/)
-│   ├── eccp109/             # 109-bit CUDA walker, dpserver, and 1 GiB Blocked Bloom Filter (incl. secp112r1 host params)
+│   ├── eccp109/             # 109-bit CUDA walker, dpserver, and 8 GiB Blocked Bloom Filter (incl. secp112r1 host params)
 │   ├── prime_mid/           # curve125_ws.cu (15+1 WarpSpec + DP/fleet) + 3x64b prototype (eccp-131, secp144k1, p160, bn-160, p192)
 │   ├── mnt4_126/            # Clean-room MIT Phase-B STNFS descent solver (8D LLL + GMP Bernstein + 4D sieve)
 │   ├── mnt4_298/            # STNFS K_2(disc=17) algebraic core & balanced divisor norm sampler for mnt4-298
@@ -195,7 +195,7 @@ python3 runner/daily.py --curves ecdlp-80
 
 Want a crisp, self-contained project to contribute? Try one of these:
 
-1. **GPU speed:** Beat **`35.45 Gsteps/s`** on `eccp-109` (`r = 8192`, `dpb = 25`, 600 W RTX 5090, bit-exact `-DW109_R116` parity; `30.24 G/s` at 500 W), or submit the first **RTX 4090 (`sm_89`) / RTX 3090 (`sm_86`)** WarpSpec `pre80`/`pre96`/`bn96`/`eccp109` benchmarks via `bash tools/gpu_bench.sh`.
+1. **GPU speed:** Beat **`35.45 Gsteps/s`** on `eccp-109` (`r = 8192`, `dpb = 25`, 600 W RTX 5090, bit-exact `-DW109_R116` parity; `32.67 G/s` at 500 W post-PR #108), or submit the first **RTX 4090 (`sm_89`) / RTX 3090 (`sm_86`)** WarpSpec `pre80`/`pre96`/`bn96`/`eccp109` benchmarks via `bash tools/gpu_bench.sh`.
 2. **Low-latency record:** Beat **`228 ms`** on `ss-128` using `solvers/ss_k2/` or `solvers/ss_128/` (`--serve`) + `runner/fastpath.py`.
 3. **Formal verification:** Type-check and extend [formal/EcDlpProofs.lean](formal/EcDlpProofs.lean) in CI with Lean 4 (or add Z3/CBMC checks for `pre80` / `curve125_ws.cu` PTX sequences).
 4. **Algorithmic breakthrough:** Cut `bls12-256` cyclic-correlation storage (`1.39 EB/prime` naive) below practical single-node/cluster memory, or close the `~1.02B` `ss-384` empirical 2-core cliff with better `I`-selection/polyselect.
@@ -204,7 +204,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and the **Benchmark Submission** issue te
 
 ## Collaborating on `eccp-109` & Benchmarks
 
-`eccp-109` is the most compelling open target in this repo — the `15+1` WarpSpec solver (`30.24 G/s` on 500 W RTX 5090), distributed DP server, and 1 GiB blocked Bloom filter are verified end-to-end, and pooling GPU hours across contributors is self-serve with no central bottleneck:
+`eccp-109` is the most compelling open target in this repo — the `15+1` WarpSpec solver (`32.67 G/s` at 500 W post-PR #108; `35.45 G/s` at 600 W PR #100), distributed DP server, and `8.0 GiB` `110.82 Psteps` blocked Bloom filter (`pre_eccp109_110p_8g.bf`, `3.303B` DPs incl. `jok2000`'s `70.93 Psteps` MIT shards + solved `2026-12-11` [proof #4322](https://ecdlp.live/proof/4322)) are verified end-to-end, and pooling GPU hours across contributors is self-serve with no central bottleneck:
 
 - **Parameters that MUST match across all contributors:**
   - Build flags: `-DW109_R116` and default `W109_STEP_BITS=13` (`r = 8192`)
@@ -213,7 +213,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and the **Benchmark Submission** issue te
 - **No waiting for assignments:**
   - Because `dpserver109` and `mkfilter109` support cross-seed table shards, picking any random 64-bit `--seed` (and incrementing `--epoch` on restarts) automatically produces 100% disjoint walks with zero overlap — or claim an open `--node` range (`0..255`) in a GitHub Discussion.
 - **Zero-trust shard pooling:**
-  - Don't commit multi-GB shards to git PRs — share `.dp` / `.dp16` + `.manifest` files via a Pull Request on **[huggingface.co/datasets/gevermann/ecdlp-live-tables](https://huggingface.co/datasets/gevermann/ecdlp-live-tables)** or a download link in a GitHub Issue/Discussion. Every shard is independently verified with `dpserver109 verify` before merging into the shared table and updated 1 GiB `mkfilter109` Bloom filter.
+  - Don't commit multi-GB shards to git PRs — share `.dp` / `.dp16` + `.manifest` files via a Pull Request on **[huggingface.co/datasets/gevermann/ecdlp-live-tables](https://huggingface.co/datasets/gevermann/ecdlp-live-tables)** or a download link in a GitHub Issue/Discussion. Every shard is independently verified with `dpserver109 verify` before merging into the shared table and updated `mkfilter109` Bloom filter.
 - **Want to collaborate or share benchmarks?**
   - Open a GitHub Issue / PR (especially `SM=89` / `SM=86` `tests/test_cuda_e2e.sh` numbers or kernel/table optimizations) or reach out on X at **[@dadstrengthday](https://x.com/dadstrengthday)**.
 
