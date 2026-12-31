@@ -871,6 +871,7 @@ inline std::vector<UIntN<N>> berlekamp_massey_gfr_n(const MontCtxN<N>& f,
     std::vector<Uint> C = {f.one};
     std::vector<Uint> B = {f.one};
     Uint b = f.one;
+    Uint inv_b = f.one;
     size_t L = 0;
     size_t m = 1;
     for (size_t n = 0; n < s.size(); ++n) {
@@ -880,13 +881,14 @@ inline std::vector<UIntN<N>> berlekamp_massey_gfr_n(const MontCtxN<N>& f,
             ++m;
         } else {
             std::vector<Uint> T = C;
-            Uint coef = f.mul(d, f.inv_mod(b));
+            Uint coef = f.mul(d, inv_b);
             if (C.size() < B.size() + m) C.resize(B.size() + m, Uint::zero());
             for (size_t i = 0; i < B.size(); ++i) C[i + m] = f.sub(C[i + m], f.mul(coef, B[i]));
             if (2 * L <= n) {
                 L = n + 1 - L;
                 B = std::move(T);
                 b = d;
+                inv_b = f.inv_mod(b);
                 m = 1;
             } else {
                 ++m;

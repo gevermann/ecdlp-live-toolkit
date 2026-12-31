@@ -86,8 +86,8 @@ def _product_tree(vals):
     return tree
 
 
-def _batch_strip_product(norms, fb_prod):
-    """Strip all prime factors dividing fb_prod (up to p^256) from each norm via remainder tree."""
+def _batch_strip_product(norms, fb_prod, odd_exp=256):
+    """Strip all prime factors dividing fb_prod (up to p^odd_exp) from each norm via remainder tree."""
     if not norms:
         return []
     tree = _product_tree(norms)
@@ -95,7 +95,7 @@ def _batch_strip_product(norms, fb_prod):
     for lvl in range(len(tree) - 2, -1, -1):
         nodes = tree[lvl]
         rems = [rems[i >> 1] % v for i, v in enumerate(nodes)]
-    return [n // math.gcd(n, pow(r, 256, n)) for n, r in zip(norms, rems)]
+    return [n // math.gcd(n, pow(r, odd_exp, n)) for n, r in zip(norms, rems)]
 
 
 def _rho_split(n):
@@ -225,12 +225,12 @@ def _get_fb_prod(logs, memo, fb_prod_cache):
         and "prod" in fb_prod_cache
     ):
         return fb_prod_cache["prod"]
-    primes = {2}
-    for p, _r in logs:
-        primes.add(p)
-    for p, _r in memo:
-        primes.add(p)
-    prod = _product_tree(sorted(primes))[-1][0]
+    # Omit 2 (stripped via >>= 1 before the remainder tree); 3 is inert in Z[i].
+    # For coprime (a, b) with 2 stripped, min prime factor is 5 and 5^64 ~= 2^148.6 > typical ~130b norms
+    # (for skewed bases with ||v|| < 2^54, u or u+-v can reach ~2^255; rare 5^>=65 cof is handled gracefully).
+    primes = {p for p, _r in logs if p > 2}
+    primes.update(p for p, _r in memo if p > 2)
+    prod = _product_tree(sorted(primes))[-1][0] if primes else 1
     if fb_prod_cache is not None:
         fb_prod_cache["n_logs"] = n_logs
         fb_prod_cache["n_memo"] = n_memo
@@ -277,25 +277,37 @@ def lift_log_from_table(
     checked = 0
     while checked < max_trials:
         lim = min(batch_size, max_trials - checked)
-        b_cands = []
-        b_norms = []
+        b_zs = []
+        b_es = []
         for _ in range(lim):
             checked += 1
-            c = s128.t2_compress(cand)
-            if c is not None:
-                a, b = s128.gauss_lift_t2(c)
-                if a != 0 or b != 0:
-                    g_ab = math.gcd(abs(a), abs(b))
-                    if g_ab > 1:
-                        a //= g_ab
-                        b //= g_ab
-                    nrm = s128.norm_qi(a, b)
-                    if nrm > 0:
-                        b_cands.append((e_cur, a, b, nrm))
-                        b_norms.append(nrm)
+            b_zs.append(cand)
+            b_es.append(e_cur)
             cand = s128.fp2_mul(cand, g_t)
             e_cur = (e_cur + 1) % N
-        cofs = _batch_strip_product(b_norms, fb_prod)
+        cs = s128.t2_compress_batch(b_zs)
+        b_cands = []
+        b_norms = []
+        for e_val, c in zip(b_es, cs):
+            if c is None:
+                continue
+            v, u = s128.gauss_lift_t2_basis(c)
+            # Test all 4 short basis combos {v, u, u+v, u-v} per lift (4x norms per half-EEA!)
+            for a0, b0 in (v, u, (u[0] + v[0], u[1] + v[1]), (u[0] - v[0], u[1] - v[1])):
+                if a0 == 0 and b0 == 0:
+                    continue
+                g_ab = math.gcd(abs(a0), abs(b0))
+                if g_ab > 1:
+                    a0 //= g_ab
+                    b0 //= g_ab
+                nrm = s128.norm_qi(a0, b0)
+                if nrm <= 0:
+                    continue
+                n_odd = nrm >> ((nrm & -nrm).bit_length() - 1) if (nrm & 1) == 0 else nrm
+                b_cands.append((e_val, a0, b0, nrm))
+                b_norms.append(n_odd)
+        # For coprime (a, b) in Z[i] with 2 stripped, min odd prime is 5 (5^64 ~= 2^148.6).
+        cofs = _batch_strip_product(b_norms, fb_prod, odd_exp=64)
         for (e_hit, a, b, nrm), cof in zip(b_cands, cofs):
             if cof == 1:
                 facs = factor_if_smooth(nrm, max_prime_bits=max_prime_bits)
@@ -365,6 +377,31 @@ def lift_log_from_table(
     raise RuntimeError(f"lift_log_from_table exhausted {max_trials} trials")
 
 
+_G_T_CACHE = {}
+_INV_LOG_G_CACHE = {}
+
+
+def _get_gt_consts():
+    key = (s128.GX, s128.GY)
+    val = _G_T_CACHE.get(key)
+    if val is None:
+        phi_g = s128.distort(key)
+        val = (phi_g, s128.tate_pairing(key, phi_g))
+        _G_T_CACHE[key] = val
+    return val
+
+
+def _inv_log_g(log_g):
+    lg = log_g % N
+    inv = _INV_LOG_G_CACHE.get(lg)
+    if inv is None:
+        inv = pow(lg, -1, N)
+        if len(_INV_LOG_G_CACHE) >= 64:
+            _INV_LOG_G_CACHE.clear()
+        _INV_LOG_G_CACHE[lg] = inv
+    return inv
+
+
 def solve_ss128(qx, qy, tbl, max_prime_bits=24, max_trials=50000, fb_prod_cache=None):
     """Solve ECDLP on ss-128 for Q = (qx, qy) using precomputed SS128FB1 table."""
     q_pt = (qx % P, qy % P)
@@ -372,8 +409,7 @@ def solve_ss128(qx, qy, tbl, max_prime_bits=24, max_trials=50000, fb_prod_cache=
         raise ValueError("target Q is not on ss-128")
     if not s128.ec_in_subgroup(q_pt):
         raise ValueError("target Q is not in the prime-order subgroup")
-    phi_g = s128.distort((s128.GX, s128.GY))
-    g_t = s128.tate_pairing((s128.GX, s128.GY), phi_g)
+    phi_g, g_t = _get_gt_consts()
     q_t = s128.tate_pairing(q_pt, phi_g)
     log_g = tbl.get("log_g")
     if not log_g or (log_g % N) == 0:
@@ -382,10 +418,11 @@ def solve_ss128(qx, qy, tbl, max_prime_bits=24, max_trials=50000, fb_prod_cache=
         )
         log_g = (log_ge * pow((e_g + 1) % N, -1, N)) % N
         tbl["log_g"] = log_g
+    inv_log_g = _inv_log_g(log_g)
     log_q = lift_log_from_table(
         q_t, g_t, tbl, max_prime_bits=max_prime_bits, max_trials=max_trials, log_g=log_g, fb_prod_cache=fb_prod_cache
     )
-    d = (log_q * pow(log_g, -1, N)) % N
+    d = (log_q * inv_log_g) % N
     if s128.ec_mul(d, (s128.GX, s128.GY)) == q_pt:
         return d
     if s128.ec_mul(N - d, (s128.GX, s128.GY)) == q_pt:

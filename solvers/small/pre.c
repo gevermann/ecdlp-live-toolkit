@@ -7,13 +7,25 @@
 //                                             print "ready", then read "Qx Qy" lines (hex), print d (decimal)
 // Walk: r-adding with M_k = c_k G (independent of Q), DP when low DPBITS bits of x are zero.
 // Table entry: (key32 << 32) | (thread << 28 | j), key32 = (x >> DPBITS) & 0xffffffff; start scalar of trail (t,j) = base_t + j*delta.
+#ifdef __linux__
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#endif
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <time.h>
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 typedef uint64_t u64; typedef unsigned __int128 u128;
 #ifndef BITS
 #ifdef SS
@@ -137,8 +149,9 @@ static pt G;
 #endif
 #endif
 #define MAXLEN (DPBITS>=1 ? (20u<<DPBITS) : 0)
-static fe Mx[R], My[R];
-static u64 Mc[R], DELTA;
+typedef struct { fe x, y; u64 c; } step_t;
+static _Alignas(64) step_t Mtab[R];
+static u64 DELTA;
 static inline unsigned hidx(fe x){ return (unsigned)(x>>HSHIFT) & (R-1); }
 static inline u64 key32(fe x){ return (u64)((x>>DPBITS) & 0xffffffffULL); }
 static u64 base_of(unsigned t){ return mix(0xB45E0000ULL + t) % N; }
@@ -149,12 +162,12 @@ static void setup(void){
 #else
   G=(pt){GX,GY,0};
 #endif
-  for(int k=0;k<R;k++){ Mc[k]=mix(0x5EED640000ULL+k+(BITS==64? 0 : ((u64)BITS<<32)) + SSOFF)%N; pt M=mul(Mc[k],G); Mx[k]=M.x; My[k]=M.y; }
+  for(int k=0;k<R;k++){ u64 mc=mix(0x5EED640000ULL+k+(BITS==64? 0 : ((u64)BITS<<32)) + SSOFF)%N; pt P0=mul(mc,G); Mtab[k]=(step_t){P0.x,P0.y,mc}; }
   DELTA = mix(0xDE17A64ULL) % N;
 }
 // single step with log tracking (reference; used to replay trails)
-static int step1(fe*x,fe*y,u64*a){ unsigned k=hidx(*x); if(Mx[k]==*x) return 0; pt W=add((pt){*x,*y,0},(pt){Mx[k],My[k],0}); if(W.inf) return 0; *x=W.x; *y=W.y; *a=addn(*a,Mc[k]); return 1; }
-static atomic_int done;
+static int step1(fe*x,fe*y,u64*a){ unsigned k=hidx(*x); const step_t *m=&Mtab[k]; if(m->x==*x) return 0; pt W=add((pt){*x,*y,0},(pt){m->x,m->y,0}); if(W.inf) return 0; *x=W.x; *y=W.y; *a=addn(*a,m->c); return 1; }
+static _Alignas(64) atomic_int done;
 // replay trail (t,j): returns its DP x and log (early-exits if another thread solved)
 static int replay(u64 id, fe*xdp, u64*log){
   unsigned t=id>>28; u64 j=id&0xFFFFFFF; u64 a=addn(base_of(t), mulnn(j,DELTA)); pt S=mul(a,G); fe x=S.x,y=S.y;
@@ -178,15 +191,23 @@ static void *build_worker(void *vp){
   for(int i=0;i<BB;i++){ x[i]=cur.x; y[i]=cur.y; id[i]=((u64)t<<28)|j; j++; cur=add(cur,D); }
   u64 local=0, bn=0;
   while(bn < target_per_thread){
+    unsigned ks[BB]; fe dds[BB];
     fe acc=FE_ONE;
-    for(int i=0;i<BB;i++){ pre[i]=acc; fe dd=subm(Mx[hidx(x[i])],x[i]); if(!dd) dd=FE_ONE; acc=mulm(acc,dd); }
+    for(int i=0;i<BB;i++){
+      unsigned k=hidx(x[i]); ks[i]=k;
+      pre[i]=acc;
+      fe dd=subm(Mtab[k].x,x[i]); dds[i]=dd;
+      if(!dd) dd=FE_ONE;
+      acc=mulm(acc,dd);
+    }
     fe inv=invm(acc);
     for(int i=BB-1;i>=0;i--){
-      unsigned k=hidx(x[i]); fe dd=subm(Mx[k],x[i]); int restart=0;
+      unsigned k=ks[i]; fe dd=dds[i]; int restart=0;
       if(!dd){ restart=1; }
       else {
+        const step_t *m=&Mtab[k];
         fe di=mulm(inv,pre[i]); inv=mulm(inv,dd);
-        fe l=mulm(subm(My[k],y[i]),di); fe x3=subm(subm(mulm(l,l),x[i]),Mx[k]);
+        fe l=mulm(subm(m->y,y[i]),di); fe x3=subm(subm(mulm(l,l),x[i]),m->x);
         y[i]=subm(mulm(l,subm(x[i],x3)),y[i]); x[i]=x3; len[i]++;
         if((x3 & ((1u<<DPBITS)-1))==0){ if(bn < target_per_thread){ ba->ent[bn++] = (key32(x3)<<32) | id[i]; atomic_store_explicit(&ba->n, bn, memory_order_relaxed); } restart=1; }
         else if(len[i] >= MAXLEN) restart=1;
@@ -203,29 +224,39 @@ static void radix_sort(u64 *a, u64 n){ u64 *b=malloc(n*8); for(int sh=0; sh<64; 
   for(u64 i=0;i<n;i++) b[cnt[(a[i]>>sh)&0xFFFF]++]=a[i]; u64*tmp=a; a=b; b=tmp; free(cnt);} free(b); }
 
 // ---------------- serve ----------------
-static u64 *tab; static u64 ntab; static pt Q; static u64 answer; static atomic_ullong ssteps, slookups, sfalse;
+static u64 *tab; static u64 ntab; static int tab_is_mmap; static size_t tab_mmap_sz;
+static _Alignas(64) pt Q;
+static _Alignas(64) u64 answer;
+static _Alignas(64) atomic_ullong ssteps, slookups, sfalse;
 static pthread_mutex_t mu=PTHREAD_MUTEX_INITIALIZER;
-#define PBITS 20
-#define PSHIFT (32 - PBITS)
+static unsigned pbits = 20, pshift = 12;
 static uint32_t *pref;
 static void build_pref(void){
-  pref = malloc(((1u<<PBITS)+1) * sizeof(uint32_t));
+  if(ntab >= (1ULL<<32)){ fprintf(stderr,"table too large (%llu >= 2^32)\n", (unsigned long long)ntab); exit(1); }
+  /* Adaptive bucket count: target ~16 entries/bucket (2 cache lines), capped at 2^24 (64 MB). */
+  unsigned pb = 12;
+  while(pb < 24 && (1ULL << (pb + 4)) < ntab) pb++;
+  pbits = pb;
+  pshift = 32u - pbits;
+  uint64_t nb = 1ULL << pbits;
+  pref = malloc((nb + 1) * sizeof(uint32_t));
+  if(!pref){ fprintf(stderr,"OOM allocating pref (%u bits)\n", pbits); exit(1); }
   u64 i = 0;
-  for(u64 b=0; b<(1ULL<<PBITS); b++){
-    while(i<ntab && (tab[i]>>(32+PSHIFT)) < b) i++;
+  for(u64 b=0; b<nb; b++){
+    while(i<ntab && (tab[i]>>(32+pshift)) < b) i++;
     pref[b] = (uint32_t)i;
   }
-  pref[1u<<PBITS] = (uint32_t)ntab;
+  pref[nb] = (uint32_t)ntab;
 }
-static void check_hit(fe xdp, u64 a){   // Q-walk point Q + aG reached DP xdp
+static void check_hit(fe xdp, u64 a, u64 *llookups, u64 *lfalse){   // Q-walk point Q + aG reached DP xdp
   u64 k=key32(xdp);
-  u64 lo = pref ? pref[k>>PSHIFT] : 0, hi = pref ? pref[(k>>PSHIFT)+1] : ntab;
+  u64 lo = pref ? pref[k>>pshift] : 0, hi = pref ? pref[(k>>pshift)+1] : ntab;
   while(lo<hi){ u64 m=(lo+hi)/2; if((tab[m]>>32) < k) lo=m+1; else hi=m; }
-  atomic_fetch_add(&slookups,1);
-  for(u64 i=lo; i<ntab && (tab[i]>>32)==k && !done; i++){
-    fe x2; u64 L; if(!replay(tab[i]&0xFFFFFFFFULL, &x2, &L) || x2!=xdp){ atomic_fetch_add(&sfalse,1); continue; }
+  (*llookups)++;
+  for(u64 i=lo; i<ntab && (tab[i]>>32)==k && !atomic_load_explicit(&done, memory_order_relaxed); i++){
+    fe x2; u64 L; if(!replay(tab[i]&0xFFFFFFFFULL, &x2, &L) || x2!=xdp){ (*lfalse)++; continue; }
     for(int s=0;s<2;s++){ u64 d = s? subn(subn(0,L),a) : subn(L,a);   // Q + aG = ±LG
-      pt T=mul(d,G); if(!T.inf && T.x==Q.x && T.y==Q.y){ pthread_mutex_lock(&mu); if(!done){ answer=d; done=1; } pthread_mutex_unlock(&mu); return; } }
+      pt T=mul(d,G); if(!T.inf && T.x==Q.x && T.y==Q.y){ pthread_mutex_lock(&mu); if(!atomic_load_explicit(&done, memory_order_relaxed)){ answer=d; atomic_store_explicit(&done, 1, memory_order_release); } pthread_mutex_unlock(&mu); return; } }
   }
 }
 #ifndef SB                 /* batch width for the solve-side prefix-product inversion; overridable
@@ -270,10 +301,10 @@ static pt sample_non_inf_q_shift(u64 *rng, u64 *a_out){
   } while (S.inf);
   return S;
 }
-static void *solve_worker(void *vp){
-  int tid = (int)(intptr_t)vp;
+static void solve_run_tid(int tid){
   u64 rng = mix(0xA5A5A5A55A5A5A5AULL ^ ((u64)tid * 0x9E3779B97F4A7C15ULL) ^ (u64)time(NULL));
-  fe x[SB],y[SB],pre[SB];
+  fe x[SB],y[SB],pre[SB],dds[SB];
+  unsigned ks[SB];
   u64 a[SB];
   // Batched Q + P_init[tid][i]: 1 single invm() instead of SB calls to mul(a,G)!
   {
@@ -282,12 +313,13 @@ static void *solve_worker(void *vp){
       a[i]=init_a[tid][i];
       pre[i]=acc;
       fe dd=subm(init_x[tid][i], Q.x);
+      dds[i]=dd;
       if(!dd) dd=FE_ONE;
       acc=mulm(acc,dd);
     }
     fe inv=invm(acc);
     for(int i=SB-1;i>=0;i--){
-      fe dd=subm(init_x[tid][i], Q.x);
+      fe dd=dds[i];
       if(!dd){
         pt S = sample_non_inf_q_shift(&rng, &a[i]);
         x[i]=S.x; y[i]=S.y;
@@ -300,25 +332,84 @@ static void *solve_worker(void *vp){
       }
     }
   }
-  u64 local=0;
-  while(!done){
+  u64 local=0, llookups=0, lfalse=0;
+  while(!atomic_load_explicit(&done, memory_order_relaxed)){
     fe acc=FE_ONE;
-    for(int i=0;i<SB;i++){ pre[i]=acc; fe dd=subm(Mx[hidx(x[i])],x[i]); if(!dd) dd=FE_ONE; acc=mulm(acc,dd); }
+    for(int i=0;i<SB;i++){
+      unsigned k=hidx(x[i]); ks[i]=k;
+      pre[i]=acc;
+      fe dd=subm(Mtab[k].x,x[i]); dds[i]=dd;
+      if(!dd) dd=FE_ONE;
+      acc=mulm(acc,dd);
+    }
     fe inv=invm(acc);
     for(int i=SB-1;i>=0;i--){
-      unsigned k=hidx(x[i]); fe dd=subm(Mx[k],x[i]);
+      unsigned k=ks[i]; fe dd=dds[i];
       if(!dd){
         pt S = sample_non_inf_q_shift(&rng, &a[i]);
         x[i]=S.x; y[i]=S.y; continue;
       }
+      const step_t *m=&Mtab[k];
       fe di=mulm(inv,pre[i]); inv=mulm(inv,dd);
-      fe l=mulm(subm(My[k],y[i]),di); fe x3=subm(subm(mulm(l,l),x[i]),Mx[k]);
-      y[i]=subm(mulm(l,subm(x[i],x3)),y[i]); x[i]=x3; a[i]=addn(a[i],Mc[k]);
-      if((x3 & ((1u<<DPBITS)-1))==0) check_hit(x3,a[i]);
+      fe l=mulm(subm(m->y,y[i]),di); fe x3=subm(subm(mulm(l,l),x[i]),m->x);
+      y[i]=subm(mulm(l,subm(x[i],x3)),y[i]); x[i]=x3; a[i]=addn(a[i],m->c);
+      if(__builtin_expect(i > 0, 1)) __builtin_prefetch(&Mtab[hidx(x[i-1])], 0, 1);
+      if(__builtin_expect((x3 & ((1u<<DPBITS)-1))==0, 0)) check_hit(x3,a[i],&llookups,&lfalse);
     }
-    local+=SB; if(local>=(1u<<16)){ atomic_fetch_add(&ssteps,local); local=0; }
+    local+=SB;
   }
-  return 0;
+  atomic_fetch_add_explicit(&ssteps, local, memory_order_relaxed);
+  if(llookups) atomic_fetch_add_explicit(&slookups, llookups, memory_order_relaxed);
+  if(lfalse) atomic_fetch_add_explicit(&sfalse, lfalse, memory_order_relaxed);
+}
+/* Persistent thread pool for `serve`: eliminates per-query pthread_create/join overhead. */
+static pthread_mutex_t pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pool_cv_go = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t pool_cv_done = PTHREAD_COND_INITIALIZER;
+static uint64_t pool_gen = 0;
+static int pool_rem = 0, pool_stop = 0, pool_T = 0;
+static pthread_t pool_th[64];
+static void *pool_worker(void *vp){
+  int tid = (int)(intptr_t)vp;
+  uint64_t seen = 0;
+  for(;;){
+    pthread_mutex_lock(&pool_mu);
+    while(!pool_stop && pool_gen == seen) pthread_cond_wait(&pool_cv_go, &pool_mu);
+    if(pool_stop){ pthread_mutex_unlock(&pool_mu); return 0; }
+    seen = pool_gen;
+    pthread_mutex_unlock(&pool_mu);
+    solve_run_tid(tid);
+    pthread_mutex_lock(&pool_mu);
+    if(--pool_rem == 0) pthread_cond_signal(&pool_cv_done);
+    pthread_mutex_unlock(&pool_mu);
+  }
+}
+static void pool_init(int T){
+  pool_T = T; pool_stop = 0; pool_gen = 0; pool_rem = 0;
+  if(T <= 1) return;
+  for(int i=0;i<T;i++){
+    if(pthread_create(&pool_th[i], 0, pool_worker, (void*)(intptr_t)i)!=0){
+      fprintf(stderr,"worker start failed\n"); exit(1);
+    }
+  }
+}
+static void pool_run(void){
+  if(pool_T <= 1){ solve_run_tid(0); return; }
+  pthread_mutex_lock(&pool_mu);
+  pool_rem = pool_T;
+  pool_gen++;
+  pthread_cond_broadcast(&pool_cv_go);
+  while(pool_rem > 0) pthread_cond_wait(&pool_cv_done, &pool_mu);
+  pthread_mutex_unlock(&pool_mu);
+}
+static void pool_destroy(void){
+  if(pool_T <= 1) return;
+  pthread_mutex_lock(&pool_mu);
+  pool_stop = 1;
+  pthread_cond_broadcast(&pool_cv_go);
+  pthread_mutex_unlock(&pool_mu);
+  for(int i=0;i<pool_T;i++) pthread_join(pool_th[i], 0);
+  pool_T = 0;
 }
 /* parse a hex coordinate into a field element (and into Montgomery form where the field uses it).
  * Returns 0 on success, -1 on syntax/length/range (>= P) error. */
@@ -407,7 +498,7 @@ static int run_selftest(void){
   }
 
   /* 3. Verify S.inf guard directly when Q = -a_hit * G */
-  precompute_init(1);
+  precompute_init(2);
   {
     u64 st_rng = 0x1122334455667788ULL;
     u64 next_rng = mix(st_rng + 0x9E3779B97F4A7C15ULL);
@@ -448,9 +539,9 @@ static int run_selftest(void){
     Q = mul(d_planted, G);
     build_pref();
     done = 0; ssteps = 0; slookups = 0; sfalse = 0;
-    pthread_t th;
-    if(pthread_create(&th, 0, solve_worker, (void*)(intptr_t)0)!=0) return 1;
-    pthread_join(th, 0);
+    pool_init(2);
+    pool_run();
+    pool_destroy();
     pt chk = mul(answer, G);
     if(chk.inf || chk.x != Q.x || chk.y != Q.y || answer != d_planted){
       fprintf(stderr,"selftest FAIL: planted solve mismatch\n");
@@ -506,17 +597,49 @@ int main(int argc,char**argv){
   int T = argc>3? atoi(argv[3]) : 12;
   if(T < 1) T = 1;
   if(T > 64) T = 64;
+  tab_is_mmap = 0; tab_mmap_sz = 0;
+#ifdef __linux__
+  {
+    int fd = open(argv[2], O_RDONLY);
+    if(fd < 0){ perror("table"); return 1; }
+    struct stat st;
+    if(fstat(fd, &st) != 0){
+      perror("fstat table"); close(fd); return 1;
+    }
+    if(st.st_size <= 0 || (st.st_size % 8) != 0 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX){
+      fprintf(stderr,"empty, misaligned, or oversized table %s (%lld bytes)\n", argv[2], (long long)st.st_size);
+      close(fd); return 1;
+    }
+    tab_mmap_sz = (size_t)st.st_size;
+    ntab = (u64)st.st_size / 8;
+    void *p = mmap(NULL, tab_mmap_sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if(p != MAP_FAILED){
+      close(fd);
+      #ifdef MADV_HUGEPAGE
+      (void)madvise(p, tab_mmap_sz, MADV_HUGEPAGE);
+      #endif
+      (void)madvise(p, tab_mmap_sz, MADV_WILLNEED);
+      tab = (u64*)p;
+      tab_is_mmap = 1;
+    } else {
+      FILE*f=fdopen(fd,"rb"); if(!f){ perror("fdopen table"); close(fd); return 1; }
+      tab=malloc(ntab*8); if(!tab || fread(tab,8,ntab,f)!=ntab){ fprintf(stderr,"short read or OOM\n"); fclose(f); return 1; } fclose(f);
+    }
+  }
+#else
   FILE*f=fopen(argv[2],"rb"); if(!f){ perror("table"); return 1; }
   if(fseek(f,0,SEEK_END)!=0){ perror("table"); fclose(f); return 1; }
   long sz=ftell(f);
   if(sz<=0 || (sz%8)!=0){ fprintf(stderr,"empty or misaligned table %s (%ld bytes)\n", argv[2], sz); fclose(f); return 1; }
   ntab=(u64)sz/8; fseek(f,0,SEEK_SET);
   tab=malloc(ntab*8); if(!tab || fread(tab,8,ntab,f)!=ntab){ fprintf(stderr,"short read or OOM\n"); fclose(f); return 1; } fclose(f);
+#endif
   for(u64 i=1;i<ntab;i++) if(tab[i]<tab[i-1]){ fprintf(stderr,"table not sorted\n"); return 1; }
   build_pref();
   precompute_init(T);
-  fprintf(stderr,"loaded %llu entries, DPBITS=%d SB=%d\n",
-          (unsigned long long)ntab,(int)DPBITS,(int)SB);
+  pool_init(T);
+  fprintf(stderr,"loaded %llu entries, DPBITS=%d SB=%d PBITS=%u T=%d\n",
+          (unsigned long long)ntab,(int)DPBITS,(int)SB,pbits,T);
 #if SELFCHECK > 0
   /* Refuse to serve a table this binary's walk did not produce.
      A mismatched binary/table pair does not error on its own: serve loads the table, prints
@@ -544,6 +667,13 @@ int main(int argc,char**argv){
         "  the table was built at (docs/TABLES.md pins it per published table).\n"
         "  Refusing to start: serving this pair would hang forever instead of failing.\n",
         argv[2], (unsigned long long)(i*stride), (unsigned long long)ntab, (int)DPBITS);
+      pool_destroy();
+      free(pref);
+#ifdef __linux__
+      if(tab_is_mmap && tab) munmap(tab, tab_mmap_sz); else free(tab);
+#else
+      free(tab);
+#endif
       return 1;
     }
     fprintf(stderr,"table self-check %llu/%llu entries replayed\n",
@@ -553,10 +683,26 @@ int main(int argc,char**argv){
   printf("ready\n"); fflush(stdout);
   char qx[64], qy[64];
   while(scanf("%63s %63s",qx,qy)==2){
-    Q=(pt){fe_hex(qx),fe_hex(qy),0}; done=0; ssteps=0; slookups=0; sfalse=0;
-    double t0=now(); pthread_t th[64]; for(int i=0;i<T;i++) pthread_create(&th[i],0,solve_worker,(void*)(intptr_t)i); for(int i=0;i<T;i++) pthread_join(th[i],0);
-    fprintf(stderr,"solved in %.3fs, ~%.1fM steps, %llu DP lookups, %llu false key matches\n",now()-t0,ssteps/1e6,(unsigned long long)slookups,(unsigned long long)sfalse);
+    Q=(pt){fe_hex(qx),fe_hex(qy),0};
+    atomic_store_explicit(&done, 0, memory_order_release);
+    atomic_store_explicit(&ssteps, 0, memory_order_relaxed);
+    atomic_store_explicit(&slookups, 0, memory_order_relaxed);
+    atomic_store_explicit(&sfalse, 0, memory_order_relaxed);
+    double t0=now(); pool_run();
+    fprintf(stderr,"solved in %.3fs, ~%.1fM steps, %llu DP lookups, %llu false key matches\n",
+            now()-t0,
+            atomic_load_explicit(&ssteps, memory_order_relaxed)/1e6,
+            (unsigned long long)atomic_load_explicit(&slookups, memory_order_relaxed),
+            (unsigned long long)atomic_load_explicit(&sfalse, memory_order_relaxed));
     printf("%llu\n",(unsigned long long)answer); fflush(stdout);
   }
+  pool_destroy();
+#ifdef __linux__
+  if(tab_is_mmap && tab) munmap(tab, tab_mmap_sz);
+  else free(tab);
+#else
+  free(tab);
+#endif
+  free(pref);
   return 0;
 }

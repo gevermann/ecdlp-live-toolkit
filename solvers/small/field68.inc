@@ -10,49 +10,90 @@ static const u64  MN0  = 0xd8e370312dea75a9ULL;                      /* -P^-1 mo
 static const u128 MR2  = ((u128)0x3ULL<<64)|0x4d5fdb248f4f1a7bULL;   /* 2^256 mod P */
 static const u128 MONE = (u128)0xe9f0e31f44ac7be0ULL;                 /* 2^128 mod P = 1 in Montgomery form */
 
-/* REDC: T (4 limbs, T < P*R) -> T*R^-1 mod P */
-static inline u128 redc4(u64 t0,u64 t1,u64 t2,u64 t3){
-  u64 t[4]={t0,t1,t2,t3};
-  const u64 pl[2]={P_LO,(u64)P_HI};
-  for(int i=0;i<2;i++){
-    u64 m = t[i]*MN0;                                   /* mod 2^64 */
-    u128 carry=0;
-    for(int j=0;j<2;j++){ u128 s=(u128)m*pl[j]+t[i+j]+carry; t[i+j]=(u64)s; carry=s>>64; }
-    for(int j=i+2;j<4&&carry;j++){ u128 s=(u128)t[j]+carry; t[j]=(u64)s; carry=s>>64; }
+/* REDC: T (3 limbs, t3 == 0 since a,b < P < 2^68 => T < P^2 < 2^136) -> T*R^-1 mod P */
+static inline u128 redc4(u64 t0, u64 t1, u64 t2, u64 t3){
+  /* Round 0: eliminate t0 with P = (12 << 64) | P_LO */
+  {
+    u64 m = t0 * MN0;
+    u128 m12 = (u128)m * 12ULL;
+    u128 s0 = (u128)m * P_LO + t0;
+    u128 s1 = m12 + t1 + (s0 >> 64);
+    t1 = (u64)s1;
+    u128 s2 = (u128)t2 + (s1 >> 64);
+    t2 = (u64)s2;
+    t3 += (u64)(s2 >> 64);
   }
-  u128 r=((u128)t[3]<<64)|t[2];
-  return r>=P? r-P : r;
+  /* Round 1: eliminate t1 */
+  {
+    u64 m = t1 * MN0;
+    u128 m12 = (u128)m * 12ULL;
+    u128 s1 = (u128)m * P_LO + t1;
+    u128 s2 = m12 + t2 + (s1 >> 64);
+    t2 = (u64)s2;
+    t3 += (u64)(s2 >> 64);
+  }
+  u128 r = ((u128)t3 << 64) | t2;
+  return r >= P ? r - P : r;
 }
 static inline u128 mulm(u128 a, u128 b){
-  u64 a0=(u64)a, a1=(u64)(a>>64), b0=(u64)b, b1=(u64)(b>>64);
-  u128 lo=(u128)a0*b0;
-  u128 mid=(lo>>64)+(u128)a1*b0+(u128)a0*b1;            /* < 2^70 */
-  u128 hi=(mid>>64)+(u128)a1*b1;                        /* < 2^9  */
-  return redc4((u64)lo,(u64)mid,(u64)hi,(u64)(hi>>64));
+  u64 a0 = (u64)a, a1 = (u64)(a >> 64), b0 = (u64)b, b1 = (u64)(b >> 64);
+  u128 lo = (u128)a0 * b0;
+  u128 mid = (lo >> 64) + (u128)a1 * b0 + (u128)a0 * b1; /* < 25 * 2^64 */
+  u64 hi = (u64)(mid >> 64) + a1 * b1;                    /* <= 24 + 144 = 168 */
+  return redc4((u64)lo, (u64)mid, hi, 0);
 }
 static inline u128 addm(u128 a, u128 b){ u128 s=a+b; return s>=P? s-P : s; }
 static inline u128 subm(u128 a, u128 b){ return a>=b? a-b : a+P-b; }
 static inline u128 to_mont(u128 a){ return mulm(a, MR2); }
 static inline u128 of_mont(u128 a){ return mulm(a, 1); }
 static const u128 MR3 = ((u128)0x2ULL<<64)|0x50b392374c219c85ULL;   /* 2^384 mod P */
+/* Exact x * 2^-k mod P for 0 <= x < P < 2^68 and 1 <= k <= 60 (x + (2^60-1)*P < 0.79 * 2^128). */
+static inline u128 div2k_68(u128 x, int k){
+  u64 m = ((u64)x * MN0) & ((1ULL << k) - 1ULL);
+  return (x + (u128)m * P_LO + (((u128)m * 12ULL) << 64)) >> k;
+}
+static inline u128 div2k_any(u128 x, int k){
+  if(__builtin_expect(k > 60, 0)){ x = div2k_68(x, 60); k -= 60; }
+  return k ? div2k_68(x, k) : x;
+}
+static inline int ctz_u128(u128 x){
+  return (u64)x ? __builtin_ctzll((u64)x) : (64 + __builtin_ctzll((u64)(x >> 64)));
+}
 
-/* Binary extended Euclid on the Montgomery representative, then one correction multiply.
-   eea(a*R) = (a*R)^-1 = a^-1 * R^-1, and mulm(that, R3) = a^-1 * R^-1 * R^3 * R^-1 = a^-1 * R,
-   which is a^-1 in Montgomery form. This replaces a ~100-multiply Fermat chain with ~140 cheap
-   shift/subtract steps plus one mulm, which is what lets SB drop and the DP-arrival transient
-   (SB*2^DPBITS/2r, a floor no thread count can touch) shrink with it. */
+/* Binary extended Euclid with odd-invariant single-ctz + multi-bit div2k Montgomery halving
+   and a u64 (u, v) inner loop once (u | v) fits in 64 bits (~94% of iterations). */
 static u128 invm(u128 a){
-  if(a>=P) a%=P;
-  /* 0 has no inverse. Without this the first `while(!(u&1))` spins forever on u=0;
-     returning 0 turns a hang into a wrong answer, which is far easier to notice.
-     No hot-path cost: it is hoisted out of the loop. Every current call site already
-     passes a nonzero value, so this is defensive only. */
-  if(a==0) return 0;
-  u128 u=a, v=P, x1=1, x2=0;
-  while(u!=1 && v!=1){
-    while(!(u&1)){ u>>=1; x1 = (x1&1)? (x1+P)>>1 : x1>>1; }
-    while(!(v&1)){ v>>=1; x2 = (x2&1)? (x2+P)>>1 : x2>>1; }
-    if(u>=v){ u-=v; x1 = subm(x1,x2); } else { v-=u; x2 = subm(x2,x1); }
+  if(__builtin_expect(a >= P, 0)) a %= P;
+  if(__builtin_expect(a == 0, 0)) return 0;
+  u128 u = a, v = P, x1 = 1, x2 = 0;
+  {
+    int kz = ctz_u128(u);
+    if(kz){ u >>= kz; x1 = div2k_any(x1, kz); }
   }
-  return mulm(u==1? x1 : x2, MR3);
+  while(((u | v) >> 64) != 0){
+    if(u >= v){
+      u -= v; x1 = subm(x1, x2);
+      if(u == 0) return mulm(x2, MR3);
+      int kz = ctz_u128(u);
+      u >>= kz; x1 = div2k_any(x1, kz);
+    } else {
+      v -= u; x2 = subm(x2, x1);
+      if(v == 0) return mulm(x1, MR3);
+      int kz = ctz_u128(v);
+      v >>= kz; x2 = div2k_any(x2, kz);
+    }
+  }
+  u64 u64v = (u64)u, v64 = (u64)v;
+  while(u64v != v64){
+    if(u64v > v64){
+      u64v -= v64; x1 = subm(x1, x2);
+      int kz = __builtin_ctzll(u64v);
+      u64v >>= kz; x1 = div2k_any(x1, kz);
+    } else {
+      v64 -= u64v; x2 = subm(x2, x1);
+      int kz = __builtin_ctzll(v64);
+      v64 >>= kz; x2 = div2k_any(x2, kz);
+    }
+  }
+  return mulm(x1, MR3);
 }

@@ -159,16 +159,70 @@ class SsK2Curve:
         x3 = (lam * lam - x1 - x2) % p
         return (x3, (lam * (x1 - x3) - y1) % p)
 
+    def _ec_jdouble(self, pt):
+        if pt is None:
+            return None
+        p = self.p
+        x, y, z = pt
+        if y == 0 or z == 0:
+            return None
+        yy = (y * y) % p
+        zz = (z * z) % p
+        s = (4 * x * yy) % p
+        m = (3 * x * x + self.a * zz * zz) % p
+        x3 = (m * m - 2 * s) % p
+        y3 = (m * (s - x3) - 8 * yy * yy) % p
+        z3 = (2 * y * z) % p
+        return (x3, y3, z3)
+
+    def _ec_jadd(self, p1, p2):
+        if p1 is None:
+            return p2
+        if p2 is None:
+            return p1
+        p = self.p
+        x1, y1, z1 = p1
+        x2, y2, z2 = p2
+        z1z1 = (z1 * z1) % p
+        z2z2 = (z2 * z2) % p
+        u1 = (x1 * z2z2) % p
+        u2 = (x2 * z1z1) % p
+        s1 = (y1 * z2 * z2z2) % p
+        s2 = (y2 * z1 * z1z1) % p
+        if u1 == u2:
+            if s1 != s2:
+                return None
+            return self._ec_jdouble(p1)
+        h = (u2 - u1) % p
+        r = (s2 - s1) % p
+        hh = (h * h) % p
+        hhh = (h * hh) % p
+        v = (u1 * hh) % p
+        x3 = (r * r - hhh - 2 * v) % p
+        y3 = (r * (v - x3) - s1 * hhh) % p
+        z3 = (h * z1 * z2) % p
+        return (x3, y3, z3)
+
     def ec_mul(self, k: int, pt: Point) -> Point:
-        acc: Point = None
-        cur = pt
+        if pt is None:
+            return None
         k %= self.n
+        if k == 0:
+            return None
+        p = self.p
+        acc = None
+        cur = (pt[0] % p, pt[1] % p, 1)
         while k > 0:
             if k & 1:
-                acc = self.ec_add(acc, cur)
-            cur = self.ec_add(cur, cur)
+                acc = self._ec_jadd(acc, cur)
             k >>= 1
-        return acc
+            if k:
+                cur = self._ec_jdouble(cur)
+        if acc is None:
+            return None
+        zi = pow(acc[2], -1, p)
+        zi2 = (zi * zi) % p
+        return ((acc[0] * zi2) % p, (acc[1] * zi2 * zi) % p)
 
     def in_subgroup(self, pt: Point) -> bool:
         """Return True iff pt is an affine point on E(F_p) of exact prime order n."""
@@ -187,6 +241,21 @@ class SsK2Curve:
         dx1 = qx2[1]
         return ((qy2[0] - y1 - lam * dx0) % p, (qy2[1] - lam * dx1) % p)
 
+    def _final_exp_frobenius(self, f: Fp2) -> Fp2:
+        p = self.p
+        f0, f1 = f
+        f0_2 = (f0 * f0) % p
+        f1_2 = (f1 * f1) % p
+        norm = (f0_2 + f1_2) % p
+        if norm == 0:
+            return (1, 0)
+        inv_n = pow(norm, -1, p)
+        u: Fp2 = (((f0_2 - f1_2) * inv_n) % p, ((-2 * f0 * f1) * inv_n) % p)
+        if self.h == 4:
+            u = self.fp2_sqr(u)
+            return self.fp2_sqr(u)
+        return self.fp2_pow(u, self.h)
+
     def tate_pairing(self, p_pt: Point, q_pt2: Optional[Tuple[Fp2, Fp2]] = None) -> Fp2:
         if p_pt is None:
             return (1, 0)
@@ -194,6 +263,73 @@ class SsK2Curve:
             q_pt2 = self._phi_G
         p = self.p
         qx2, qy2 = q_pt2
+        if qx2[1] == 0:
+            px, py = p_pt[0] % p, p_pt[1] % p
+            qx0 = qx2[0] % p
+            qy0, qy1 = qy2[0] % p, qy2[1] % p
+            tx, ty, tz = px, py, 1
+            t_inf = False
+            f: Fp2 = (1, 0)
+            for bit in bin(self.n)[3:]:
+                f = self.fp2_sqr(f)
+                if not t_inf:
+                    if ty == 0:
+                        t_inf = True
+                    else:
+                        yy = (ty * ty) % p
+                        zz = (tz * tz) % p
+                        s = (4 * tx * yy) % p
+                        m = (3 * tx * tx + self.a * zz * zz) % p
+                        x3 = (m * m - 2 * s) % p
+                        y3 = (m * (s - x3) - 8 * yy * yy) % p
+                        z3 = (2 * ty * tz) % p
+                        z3_zz = (z3 * zz) % p
+                        lr = (z3_zz * qy0 - 2 * yy - m * (zz * qx0 - tx)) % p
+                        li = (z3_zz * qy1) % p
+                        f = self.fp2_mul(f, (lr, li))
+                        tx, ty, tz = x3, y3, z3
+                if bit == "1":
+                    if t_inf:
+                        tx, ty, tz = px, py, 1
+                        t_inf = False
+                        continue
+                    zz = (tz * tz) % p
+                    zzz = (zz * tz) % p
+                    u2 = (px * zz) % p
+                    s2 = (py * zzz) % p
+                    h = (u2 - tx) % p
+                    r = (s2 - ty) % p
+                    if h == 0:
+                        if r == 0:
+                            if ty == 0:
+                                t_inf = True
+                            else:
+                                yy = (ty * ty) % p
+                                s = (4 * tx * yy) % p
+                                m = (3 * tx * tx + self.a * zz * zz) % p
+                                x3 = (m * m - 2 * s) % p
+                                y3 = (m * (s - x3) - 8 * yy * yy) % p
+                                z3 = (2 * ty * tz) % p
+                                z3_zz = (z3 * zz) % p
+                                lr = (z3_zz * qy0 - 2 * yy - m * (zz * qx0 - tx)) % p
+                                li = (z3_zz * qy1) % p
+                                f = self.fp2_mul(f, (lr, li))
+                                tx, ty, tz = x3, y3, z3
+                        else:
+                            t_inf = True
+                    else:
+                        hh = (h * h) % p
+                        hhh = (h * hh) % p
+                        v = (tx * hh) % p
+                        x3 = (r * r - hhh - 2 * v) % p
+                        y3 = (r * (v - x3) - ty * hhh) % p
+                        z3 = (tz * h) % p
+                        lr = (z3 * (qy0 - py) - r * (qx0 - px)) % p
+                        li = (z3 * qy1) % p
+                        f = self.fp2_mul(f, (lr, li))
+                        tx, ty, tz = x3, y3, z3
+            return self._final_exp_frobenius(f)
+
         t_pt = p_pt
         f_num: Fp2 = (1, 0)
         f_den: Fp2 = (1, 0)
@@ -233,7 +369,7 @@ class SsK2Curve:
                 f_den = self.fp2_mul(f_den, ((qx2[0] - x3) % p, qx2[1]))
                 t_pt = (x3, y3)
         raw = self.fp2_mul(f_num, self.fp2_inv(f_den))
-        return self.fp2_pow(raw, self.final_exp)
+        return self._final_exp_frobenius(raw)
 
     # ---- T_2(F_p) compression & 2D Lagrange-Gauss lift ----
     def t2_compress(self, z: Fp2) -> Optional[int]:

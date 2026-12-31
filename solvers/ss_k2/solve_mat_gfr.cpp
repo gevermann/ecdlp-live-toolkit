@@ -11,70 +11,65 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <limits>
-#include <mutex>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace {
 
+// Spin-sense barrier pool (zero mutex/CV/std::function overhead inside tight SpMV loops).
 struct PersistentPool {
     uint32_t nworkers = 0;
     std::vector<std::thread> workers;
-    std::mutex mu;
-    std::condition_variable cv_work, cv_done;
-    std::function<void(uint32_t, uint32_t)> fn;
+    alignas(64) std::atomic<uint64_t> gen{0};
+    alignas(64) std::atomic<uint32_t> done{0};
+    alignas(64) std::atomic<bool> stop{false};
+    void (*fn_ptr)(void*, uint32_t, uint32_t) = nullptr;
+    void* fn_ctx = nullptr;
     uint32_t total = 0;
-    uint64_t gen = 0;
-    uint32_t done = 0;
-    bool stop = false;
 
     explicit PersistentPool(uint32_t t) : nworkers(t > 1 ? t : 0) {
         for (uint32_t w = 0; w < nworkers; ++w) {
             workers.emplace_back([this, w]() {
                 uint64_t seen = 0;
                 for (;;) {
-                    std::function<void(uint32_t, uint32_t)> local_fn;
-                    uint32_t local_total = 0;
-                    {
-                        std::unique_lock<std::mutex> lk(mu);
-                        cv_work.wait(lk, [&]() { return stop || gen != seen; });
-                        if (stop) return;
-                        seen = gen;
-                        local_fn = fn;
-                        local_total = total;
+                    uint64_t cur_gen = 0;
+                    while ((cur_gen = gen.load(std::memory_order_acquire)) == seen) {
+                        if (stop.load(std::memory_order_relaxed)) return;
+#if defined(__x86_64__) || defined(_M_X64)
+                        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+                        __asm__ volatile("yield");
+#endif
                     }
+                    seen = cur_gen;
+                    if (stop.load(std::memory_order_relaxed)) return;
+                    const uint32_t local_total = total;
                     uint32_t lo = static_cast<uint32_t>((static_cast<uint64_t>(local_total) * w) / nworkers);
                     uint32_t hi = static_cast<uint32_t>((static_cast<uint64_t>(local_total) * (w + 1)) / nworkers);
-                    if (lo < hi) local_fn(lo, hi);
-                    {
-                        std::lock_guard<std::mutex> lk(mu);
-                        if (++done == nworkers) cv_done.notify_one();
-                    }
+                    if (lo < hi) fn_ptr(fn_ctx, lo, hi);
+                    done.fetch_add(1u, std::memory_order_release);
                 }
             });
         }
     }
     ~PersistentPool() {
         if (!workers.empty()) {
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                stop = true;
-            }
-            cv_work.notify_all();
+            stop.store(true, std::memory_order_release);
+            gen.fetch_add(1u, std::memory_order_release);
             for (auto& th : workers) th.join();
         }
     }
@@ -84,16 +79,21 @@ struct PersistentPool {
             f(0, n);
             return;
         }
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            fn = std::forward<Fn>(f);
-            total = n;
-            done = 0;
-            ++gen;
+        using FnT = typename std::remove_reference<Fn>::type;
+        fn_ctx = static_cast<void*>(&f);
+        fn_ptr = [](void* ctx, uint32_t lo, uint32_t hi) {
+            (*static_cast<FnT*>(ctx))(lo, hi);
+        };
+        total = n;
+        done.store(0u, std::memory_order_relaxed);
+        gen.fetch_add(1u, std::memory_order_release);
+        while (done.load(std::memory_order_acquire) < nworkers) {
+#if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            __asm__ volatile("yield");
+#endif
         }
-        cv_work.notify_all();
-        std::unique_lock<std::mutex> lk(mu);
-        cv_done.wait(lk, [&]() { return done == nworkers; });
     }
 };
 
@@ -230,15 +230,92 @@ static int solve_for_limbs(
     // into the last row (leaving 1 zero-sum row or simply keeping d-1 rows + 1 zero row!).
     // Keeping `n_eq = d - 1` rows guarantees dim(ker(M_sq)) >= 1 EVEN when the full matrix is overdetermined!
     const uint32_t n_eq = d - 1;
+    if (n_eq == 0) throw std::runtime_error("system must have dim >= 2 (n_eq >= 1)");
     std::fprintf(stderr,
                  "[solve_mat_gfr] limbs=%zu nrows=%u ncols=%u nsm=%u dim=%u nnz=%zu threads=%u\n",
                  NLIMBS, mat.nrows, mat.ncols, nsm, d, mat.col.size(), nthreads);
 
     auto sm_m = sm.to_mont_copy(ctx);
-    std::vector<std::vector<uint32_t>> fold_rows(n_eq);
-    for (uint32_t r = 0; r < mat.nrows; ++r) {
-        fold_rows[r % n_eq].push_back(r);
-    }
+    // Flatten folded rows into a single contiguous CSR (cancelling duplicate columns)
+    // and pre-sum folded SM rows, pre-converting |val| > 2 into Montgomery form once.
+    struct FoldedRow {
+        std::vector<uint32_t> rp, col;
+        std::vector<int32_t> val;
+        std::vector<Uint> val_mont;   // valid when |val| > 2 (avoids to_mont inside SpMV)
+        std::vector<Uint> sm_sum;     // n_eq * nsm
+        std::vector<uint8_t> sm_nz;   // 1 if sm_sum != 0
+    };
+    FoldedRow fcsr;
+    auto rebuild_folded = [&](uint32_t shift) {
+        fcsr.rp.assign(static_cast<size_t>(n_eq) + 1u, 0u);
+        fcsr.col.clear();
+        fcsr.val.clear();
+        fcsr.val_mont.clear();
+        fcsr.sm_sum.assign(static_cast<size_t>(n_eq) * nsm, Uint::zero());
+        fcsr.sm_nz.assign(static_cast<size_t>(n_eq) * nsm, 0u);
+        std::vector<std::vector<uint32_t>> fold_rows(n_eq);
+        for (uint32_t r = 0; r < mat.nrows; ++r) {
+            const uint64_t rr = static_cast<uint64_t>(r) + (r >= n_eq ? static_cast<uint64_t>(shift) : 0ULL);
+            fold_rows[static_cast<uint32_t>(rr % n_eq)].push_back(r);
+        }
+        std::unordered_map<uint32_t, Uint> col_acc;
+        std::unordered_map<uint32_t, int64_t> col_i64;
+        std::unordered_map<uint32_t, bool> col_exact_i64;
+        std::vector<uint32_t> cols_ord;
+        for (uint32_t i = 0; i < n_eq; ++i) {
+            col_acc.clear(); col_i64.clear(); col_exact_i64.clear(); cols_ord.clear();
+            const size_t sbase = static_cast<size_t>(i) * nsm;
+            for (uint32_t r : fold_rows[i]) {
+                const uint32_t p0 = mat.row_ptr[r];
+                const uint32_t p1 = mat.row_ptr[r + 1];
+                for (uint32_t p = p0; p < p1; ++p) {
+                    uint32_t c = mat.col[p];
+                    int32_t v = mat.val[p];
+                    auto it = col_i64.find(c);
+                    if (it == col_i64.end()) {
+                        col_i64.emplace(c, static_cast<int64_t>(v));
+                        col_exact_i64.emplace(c, true);
+                        col_acc.emplace(c, ctx.from_i64_mont(static_cast<int64_t>(v)));
+                        cols_ord.push_back(c);
+                    } else {
+                        // Overflow-safe exact Montgomery accumulation alongside i64 fast path.
+                        col_acc[c] = ctx.add(col_acc[c], ctx.from_i64_mont(static_cast<int64_t>(v)));
+                        if (col_exact_i64[c]) {
+                            int64_t cur = it->second;
+                            int64_t addv = static_cast<int64_t>(v);
+                            if ((addv > 0 && cur > INT32_MAX - addv) || (addv < 0 && cur < INT32_MIN - addv)) {
+                                col_exact_i64[c] = false;
+                            } else {
+                                it->second = cur + addv;
+                            }
+                        }
+                    }
+                }
+                const size_t rbase = static_cast<size_t>(r) * nsm;
+                for (uint32_t s = 0; s < nsm; ++s) {
+                    fcsr.sm_sum[sbase + s] = ctx.add(fcsr.sm_sum[sbase + s], sm_m.data[rbase + s]);
+                }
+            }
+            std::sort(cols_ord.begin(), cols_ord.end());
+            for (uint32_t c : cols_ord) {
+                const Uint& vm = col_acc[c];
+                if (vm.is_zero()) continue;
+                int32_t sv = 0;
+                if (col_exact_i64[c]) {
+                    int64_t v64 = col_i64[c];
+                    if (v64 >= -2 && v64 <= 2) sv = static_cast<int32_t>(v64);
+                }
+                fcsr.col.push_back(c);
+                fcsr.val.push_back(sv);   // 0 denotes general Montgomery constant in val_mont
+                fcsr.val_mont.push_back(vm);
+            }
+            for (uint32_t s = 0; s < nsm; ++s) {
+                fcsr.sm_nz[sbase + s] = fcsr.sm_sum[sbase + s].is_zero() ? 0u : 1u;
+            }
+            fcsr.rp[i + 1u] = static_cast<uint32_t>(fcsr.col.size());
+        }
+    };
+    rebuild_folded(0u);
 
     PersistentPool pool(nthreads);
     uint64_t spmv_calls = 0;
@@ -246,15 +323,21 @@ static int solve_for_limbs(
         auto worker = [&](uint32_t lo, uint32_t hi) {
             for (uint32_t i = lo; i < hi; ++i) {
                 Uint acc = Uint::zero();
-                for (uint32_t r : fold_rows[i]) {
-                    const uint32_t p0 = mat.row_ptr[r];
-                    const uint32_t p1 = mat.row_ptr[r + 1];
-                    for (uint32_t p = p0; p < p1; ++p) {
-                        acc = ctx.mac_i32(acc, mat.val[p], x[mat.col[p]]);
-                    }
-                    const size_t base = static_cast<size_t>(r) * nsm;
-                    for (uint32_t s = 0; s < nsm; ++s) {
-                        acc = ctx.add(acc, ctx.mul(sm_m.data[base + s], x[mat.ncols + s]));
+                const uint32_t p0 = fcsr.rp[i];
+                const uint32_t p1 = fcsr.rp[i + 1u];
+                for (uint32_t p = p0; p < p1; ++p) {
+                    const Uint& xv = x[fcsr.col[p]];
+                    const int32_t v = fcsr.val[p];
+                    if (v == 1) acc = ctx.add(acc, xv);
+                    else if (v == -1) acc = ctx.sub(acc, xv);
+                    else if (v == 2) acc = ctx.add(acc, ctx.add(xv, xv));
+                    else if (v == -2) acc = ctx.sub(acc, ctx.add(xv, xv));
+                    else acc = ctx.add(acc, ctx.mul(xv, fcsr.val_mont[p]));
+                }
+                const size_t sbase = static_cast<size_t>(i) * nsm;
+                for (uint32_t s = 0; s < nsm; ++s) {
+                    if (fcsr.sm_nz[sbase + s]) {
+                        acc = ctx.add(acc, ctx.mul(fcsr.sm_sum[sbase + s], x[mat.ncols + s]));
                     }
                 }
                 y[i] = acc;
@@ -277,10 +360,7 @@ static int solve_for_limbs(
         if (attempt > 0) {
             std::fprintf(stderr, "[solve_mat_gfr] retry attempt %d...\n", attempt);
             uint32_t shift = static_cast<uint32_t>(rng() % n_eq);
-            for (uint32_t i = 0; i < n_eq; ++i) fold_rows[i].clear();
-            for (uint32_t r = 0; r < mat.nrows; ++r) {
-                fold_rows[(r + (r >= n_eq ? shift : 0u)) % n_eq].push_back(r);
-            }
+            rebuild_folded(shift);
         }
         std::vector<Uint> cand;
         if (!bwc_gfr::wiedemann_solve_gfr_n<NLIMBS>(ctx, d, spmv, cand, seed + static_cast<uint64_t>(attempt))) {

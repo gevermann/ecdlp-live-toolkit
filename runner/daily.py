@@ -7,7 +7,7 @@ Usage: ECDLP_HANDLE=<handle> daily.py [--now] [--date YYYY-MM-DD] [--curves ecdl
   default: if the next UTC midnight is < 80 min away, wait for it and solve the new day;
            otherwise catch up on today's unsolved curves (e.g. after the machine slept through midnight).
 """
-import argparse, fcntl, gc, json, math, os, random, re, signal, subprocess, sys, threading, time, urllib.request, urllib.error
+import argparse, fcntl, gc, json, math, os, queue, random, re, signal, subprocess, sys, threading, time, urllib.request, urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -201,6 +201,11 @@ class Run:
         self.state = json.loads(self.statef.read_text()) if self.statef.exists() else {}
         LOGS.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock(); self.logf = open(LOGS / f'{day.isoformat()}.log', 'a')
+        self._log_q = queue.SimpleQueue()
+        self._log_q_lock = threading.Lock()
+        self._log_stop = object()
+        self._log_thread = threading.Thread(target=self._log_writer, args=(self._log_q,), daemon=True)
+        self._log_thread.start()
         self.servers = {}
         self.beacon = None; self.prep = {}; self._setup_done = False; self.failed = False
         self.savelock = threading.Lock()
@@ -214,12 +219,62 @@ class Run:
         self._ping_lock = threading.Lock()
         self._ping_states = {}
 
+    def _emit_log_line(self, item):
+        with self.lock:
+            try:
+                print(item, flush=True)
+            except OSError:
+                pass
+            if not self.logf.closed:
+                try:
+                    self.logf.write(item + '\n'); self.logf.flush()
+                except OSError:
+                    pass
+
+    def _log_writer(self, lq):
+        while True:
+            item = lq.get()
+            if item is self._log_stop:
+                return
+            self._emit_log_line(item)
+
+    def close_logs(self):
+        qlk = getattr(self, '_log_q_lock', None)
+        if qlk is not None:
+            with qlk:
+                lq = getattr(self, '_log_q', None)
+                self._log_q = None
+        else:
+            lq = getattr(self, '_log_q', None)
+            self._log_q = None
+        if lq is not None:
+            th = getattr(self, '_log_thread', None)
+            if th is not None and th.is_alive():
+                lq.put(self._log_stop)
+                th.join(timeout=2.0)
+            while not lq.empty():
+                try:
+                    rem = lq.get_nowait()
+                except Exception:
+                    break
+                if rem is not self._log_stop:
+                    self._emit_log_line(rem)
+        with self.lock:
+            if not self.logf.closed:
+                try: self.logf.close()
+                except Exception: pass
+
     def log(self, msg):
         line = f'{utcnow().strftime("%H:%M:%S.%f")[:-3]}Z  {msg}'
-        with self.lock:
-            print(line, flush=True)
-            if not self.logf.closed:
-                self.logf.write(line + '\n'); self.logf.flush()
+        qlk = getattr(self, '_log_q_lock', None)
+        if qlk is not None:
+            with qlk:
+                lq = getattr(self, '_log_q', None)
+                th = getattr(self, '_log_thread', None)
+                if lq is not None and th is not None and th.is_alive():
+                    lq.put(line)
+                    return
+        self._emit_log_line(line)
 
     def save(self, cid, **kw):
         # own lock (not the log lock) + atomic temp->rename so a crash mid-write can't corrupt state
@@ -338,8 +393,9 @@ class Run:
         except Exception as e:
             self.log(f'{cid}: timing log failed {e!r}')
 
-    def submit(self, cid, C, Q, comp, d, compute_ms, prep=None):
-        assert C.mul(d, C.G) == Q, 'recovered d does not match Q'
+    def submit(self, cid, C, Q, comp, d, compute_ms, prep=None, verified=False):
+        if not verified:
+            assert C.mul(d, C.G) == Q, 'recovered d does not match Q'
         msg = f'ecdlp.live|v1|{cid}|{self.round}|{HANDLE}'.encode()
         sig = prep.sign(d) if prep is not None else C.sign(d, msg)
         if self.dry:
@@ -425,18 +481,18 @@ class Run:
         prep = self.prep.get(cid); C = prep.C if prep else Curve(cid)
         x, y, comp = self.wait_q(cid, deadline); Q = (x, y)
         t = time.time()
-        srv = self.servers.get(cid); d = None
+        srv = self.servers.get(cid); d = None; verified = False
         if srv and srv.p:
             try: d = srv.solve(x, y); how = 'precomputed table'
             except Exception as e: self.log(f'{cid}: table solver failed ({e!r}), falling back')
-        if d is not None and C.mul(d, C.G) == Q: pass
+        if d is not None and C.mul(d, C.G) == Q: verified = True
         elif cid in ('ecdlp-36', 'ss-36'):
             d = C.bsgs(Q); how = 'BSGS'
         else:
             raise RuntimeError(f'{cid}: no working table solver (build bin/ and tables/ per docs/TABLES.md)')
         ms = (time.time() - t) * 1000
         self.log(f'{cid}: solved in {ms / 1000:.3f}s ({how}, +{time.time()-self.t0:.3f}s)')
-        self.submit(cid, C, Q, comp, d, ms, prep=prep)
+        self.submit(cid, C, Q, comp, d, ms, prep=prep, verified=verified)
 
     def solve_gpu(self, cid, deadline):
         prep = self.prep.get(cid); C = prep.C if prep else Curve(cid)
@@ -449,7 +505,7 @@ class Run:
                 if C.mul(d, C.G) == Q:
                     ms = (time.time() - t) * 1000
                     self.log(f'{cid}: solved in {ms / 1000:.2f}s (precomputed table)')
-                    self.submit(cid, C, Q, comp, d, ms, prep=prep); return
+                    self.submit(cid, C, Q, comp, d, ms, prep=prep, verified=True); return
             except Exception as e:
                 self.log(f'{cid}: table solver failed ({e!r})')
             srv.close()
@@ -658,9 +714,7 @@ def main():
     finally:
         cleanup()
         if 'run' in locals() and getattr(run, 'logf', None):
-            with run.lock:
-                try: run.logf.close()
-                except Exception: pass
+            run.close_logs()
         try: lockf.close()
         except Exception: pass
     if run.failed:
