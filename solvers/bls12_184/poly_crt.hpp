@@ -319,8 +319,12 @@ inline void poly_mul_schoolbook_cyclic_add(
 struct PolyMulScratch {
     std::vector<uint64_t> buf0;
     std::vector<uint64_t> buf1;
+    std::vector<uint64_t> buf2;
+    std::vector<uint64_t> buf3;
     std::vector<uint32_t> acc_k;
     std::vector<uint64_t> acc4;
+    std::vector<uint32_t> acc_k2;
+    std::vector<uint64_t> acc4_2;
 
     void ensure(size_t ntt_len, size_t acc_len) {
         if (buf0.size() < ntt_len) buf0.resize(ntt_len);
@@ -329,11 +333,23 @@ struct PolyMulScratch {
         if (acc4.size() < acc_len * 4u) acc4.resize(acc_len * 4u);
     }
 
+    void ensure_merge(size_t ntt_len, size_t acc_len) {
+        ensure(ntt_len, acc_len);
+        if (buf2.size() < ntt_len) buf2.resize(ntt_len);
+        if (buf3.size() < ntt_len) buf3.resize(ntt_len);
+        if (acc_k2.size() < acc_len) acc_k2.resize(acc_len);
+        if (acc4_2.size() < acc_len * 4u) acc4_2.resize(acc_len * 4u);
+    }
+
     void release() {
         std::vector<uint64_t>().swap(buf0);
         std::vector<uint64_t>().swap(buf1);
+        std::vector<uint64_t>().swap(buf2);
+        std::vector<uint64_t>().swap(buf3);
         std::vector<uint32_t>().swap(acc_k);
         std::vector<uint64_t>().swap(acc4);
+        std::vector<uint32_t>().swap(acc_k2);
+        std::vector<uint64_t>().swap(acc4_2);
     }
 };
 
@@ -590,15 +606,93 @@ inline OrbitTreeNode merge_orbit_nodes(
         }
     });
 
-    poly_mul_crt_accum(
-        crt, left.N.data(), m1, right.D_tilde.data(), m2,
-        N_out.data() + 1, prod_len, scratch, threads);
-    std::vector<Fp>().swap(left.N);
+    if (std::min(m1, m2) <= 48) {
+        poly_mul_crt_accum(
+            crt, left.N.data(), m1, right.D_tilde.data(), m2,
+            N_out.data() + 1, prod_len, scratch, threads);
+        std::vector<Fp>().swap(left.N);
 
-    poly_mul_crt_accum(
-        crt, right.N.data(), m2, left.D_tilde.data(), m1,
-        N_out.data() + 1, prod_len, scratch, threads);
-    std::vector<Fp>().swap(right.N);
+        poly_mul_crt_accum(
+            crt, right.N.data(), m2, left.D_tilde.data(), m1,
+            N_out.data() + 1, prod_len, scratch, threads);
+        std::vector<Fp>().swap(right.N);
+    } else {
+        // Reuse forward NTTs of N1, N2, D_tilde1, D_tilde2 across all 3 products:
+        // 9 NTTs/prime -> 6 NTTs/prime (4 fwd + 2 inv = 1.5x faster per merge level!).
+        const size_t K = next_pow2(prod_len);
+        scratch.ensure_merge(K, prod_len);
+        uint64_t* n1h = scratch.buf0.data();
+        uint64_t* n2h = scratch.buf1.data();
+        uint64_t* d1h = scratch.buf2.data();
+        uint64_t* d2h = scratch.buf3.data();
+        uint32_t* ak_n = scratch.acc_k.data();
+        uint64_t* a4_n = scratch.acc4.data();
+        uint32_t* ak_d = scratch.acc_k2.data();
+        uint64_t* a4_d = scratch.acc4_2.data();
+
+        std::vector<Fp> D_tilde_out(m, fp_zero());
+        parallel_for(max_m12, threads, [&](size_t begin, size_t end, size_t) {
+            for (size_t i = begin; i < end; ++i) {
+                const Fp d1 = (i < m1) ? left.D_tilde[i] : fp_zero();
+                const Fp d2 = (i < m2) ? right.D_tilde[i] : fp_zero();
+                D_tilde_out[i] = fp_add_mod(crt.p, d1, d2);
+            }
+        });
+
+        for (size_t pi = 0; pi < NUM_NTT_PRIMES; ++pi) {
+            const PrimeContext& pctx = crt.prime_ctxs[pi];
+            const NTTPrime& q = pctx.prime;
+            const uint64_t r3 = crt.prime_r3[pi];
+            const uint64_t inv_qi_mont = crt.inv_Qi_mod_qi_mont[pi];
+            const Fp qi_p_mont = crt.Qi_mod_p_mont[pi];
+            const bool is_first = (pi == 0);
+            const bool is_last = (pi + 1 == NUM_NTT_PRIMES);
+
+            parallel_for(K, threads, [&](size_t begin, size_t end, size_t) {
+                for (size_t j = begin; j < end; ++j) {
+                    n1h[j] = (j < m1) ? fp_mod_qi(left.N[j], q, r3) : 0ULL;
+                    d1h[j] = (j < m1) ? fp_mod_qi(left.D_tilde[j], q, r3) : 0ULL;
+                    n2h[j] = (j < m2) ? fp_mod_qi(right.N[j], q, r3) : 0ULL;
+                    d2h[j] = (j < m2) ? fp_mod_qi(right.D_tilde[j], q, r3) : 0ULL;
+                }
+            });
+
+            ntt_fwd(n1h, K, pctx, threads, /*mont_io=*/false);
+            ntt_fwd(d2h, K, pctx, threads, /*mont_io=*/false);
+            ntt_fwd(n2h, K, pctx, threads, /*mont_io=*/false);
+            ntt_fwd(d1h, K, pctx, threads, /*mont_io=*/false);
+
+            parallel_for(K, threads, [&](size_t begin, size_t end, size_t) {
+                for (size_t j = begin; j < end; ++j) {
+                    const uint64_t p_n1d2 = mont_mul(n1h[j], d2h[j], q);
+                    const uint64_t p_n2d1 = mont_mul(n2h[j], d1h[j], q);
+                    n1h[j] = mont_add(p_n1d2, p_n2d1, q);
+                    n2h[j] = mont_mul(d1h[j], d2h[j], q);
+                }
+            });
+
+            ntt_inv_scaled(n1h, K, pctx, q.r2, threads);
+            ntt_inv_scaled(n2h, K, pctx, q.r2, threads);
+
+            parallel_for(prod_len, threads, [&](size_t begin, size_t end, size_t) {
+                for (size_t idx = begin; idx < end; ++idx) {
+                    const uint64_t yn = mont_mul(n1h[idx], inv_qi_mont, q);
+                    explicit_crt_accum_step(
+                        crt, yn, qi_p_mont, a4_n + idx * 4u, ak_n[idx],
+                        crt.q28_quot(pi, yn), is_first, is_last, N_out[idx + 1], /*add_to_out=*/true);
+                    const uint64_t yd = mont_mul(n2h[idx], inv_qi_mont, q);
+                    explicit_crt_accum_step(
+                        crt, yd, qi_p_mont, a4_d + idx * 4u, ak_d[idx],
+                        crt.q28_quot(pi, yd), is_first, is_last, D_tilde_out[idx + 1], /*add_to_out=*/true);
+                }
+            });
+        }
+        std::vector<Fp>().swap(left.N);
+        std::vector<Fp>().swap(right.N);
+        std::vector<Fp>().swap(left.D_tilde);
+        std::vector<Fp>().swap(right.D_tilde);
+        return OrbitTreeNode{std::move(N_out), std::move(D_tilde_out)};
+    }
 
     // 2. Compute D_tilde_out = (D_tilde_1 + D_tilde_2) + X * (D_tilde_1 * D_tilde_2)
     std::vector<Fp> D_tilde_out(m, fp_zero());
@@ -811,8 +905,7 @@ inline std::vector<Fp> poly_inv_impl(
         const size_t two_m = 2 * m;
 
         // 1. E = (D_{2m} * I_m) mod (X^{2m} - 1) via size-2m NTTs (one prime at a time).
-        //    Since deg(D_{2m} * I_m) <= 3m - 2, wrap-around hits only [0 .. m - 2];
-        //    E[m .. 2m - 1] is 100% unaliased!
+        //    Cache I_hat across step 1 & step 2 when two_m <= 2^22 (saves 1 fwd NTT/prime!).
         E_hi.resize(m);
         scratch.ensure(two_m, m);
 
@@ -821,6 +914,8 @@ inline std::vector<Fp> poly_inv_impl(
         uint32_t* ak = scratch.acc_k.data();
         uint64_t* acc4 = scratch.acc4.data();
         const size_t d_avail = std::min<size_t>(two_m, is_one_plus_x_tilde ? (d_len + 1) : d_len);
+        const bool cache_i_hat = (two_m <= (size_t(1) << 22));
+        std::array<std::vector<uint64_t>, NUM_NTT_PRIMES> i_hat_cache;
 
         for (size_t pi = 0; pi < NUM_NTT_PRIMES; ++pi) {
             const PrimeContext& pctx = crt.prime_ctxs[pi];
@@ -838,7 +933,13 @@ inline std::vector<Fp> poly_inv_impl(
                 }
             });
 
-            ntt_convolve_inplace(b0, b1, two_m, pctx, threads, /*mont_io=*/false);
+            ntt_fwd(b0, two_m, pctx, threads, /*mont_io=*/false);
+            ntt_fwd(b1, two_m, pctx, threads, /*mont_io=*/false);
+            if (cache_i_hat) {
+                i_hat_cache[pi].assign(b1, b1 + two_m);
+            }
+            ntt_pointwise_mul_mont(b0, b0, b1, two_m, q, threads);
+            ntt_inv_scaled(b0, two_m, pctx, q.r2, threads);
 
             // Only need indices [m .. two_m - 1]
             parallel_for(m, threads, [&](size_t begin, size_t end, size_t) {
@@ -851,12 +952,42 @@ inline std::vector<Fp> poly_inv_impl(
             });
         }
 
-        // 2. I_{2m}[m .. 2m - 1] = -(E_hi * I_m) mod X^m via size-2m NTT
+        // 2. I_{2m}[m .. 2m - 1] = -(E_hi * I_m) mod X^m via size-2m NTT (reusing cached I_hat!)
         const size_t hi_need = (two_m <= B_need) ? m : (B_need - m);
         neg_E_hi_I.assign(hi_need, fp_zero());
-        poly_mul_crt_accum(
-            crt, E_hi.data(), m, I.data(), m,
-            neg_E_hi_I.data(), hi_need, scratch, threads);
+        if (cache_i_hat) {
+            for (size_t pi = 0; pi < NUM_NTT_PRIMES; ++pi) {
+                const PrimeContext& pctx = crt.prime_ctxs[pi];
+                const NTTPrime& q = pctx.prime;
+                const uint64_t r3 = crt.prime_r3[pi];
+                const uint64_t inv_qi_mont = crt.inv_Qi_mod_qi_mont[pi];
+                const Fp qi_p_mont = crt.Qi_mod_p_mont[pi];
+                const bool is_first = (pi == 0);
+                const bool is_last = (pi + 1 == NUM_NTT_PRIMES);
+
+                parallel_for(two_m, threads, [&](size_t begin, size_t end, size_t) {
+                    for (size_t j = begin; j < end; ++j) {
+                        b0[j] = (j < m) ? fp_mod_qi(E_hi[j], q, r3) : 0ULL;
+                    }
+                });
+                ntt_fwd(b0, two_m, pctx, threads, /*mont_io=*/false);
+                ntt_pointwise_mul_mont(b0, b0, i_hat_cache[pi].data(), two_m, q, threads);
+                ntt_inv_scaled(b0, two_m, pctx, q.r2, threads);
+
+                parallel_for(hi_need, threads, [&](size_t begin, size_t end, size_t) {
+                    for (size_t j = begin; j < end; ++j) {
+                        const uint64_t y_i = mont_mul(b0[j], inv_qi_mont, q);
+                        explicit_crt_accum_step(
+                            crt, y_i, qi_p_mont, acc4 + j * 4u, ak[j],
+                            crt.q28_quot(pi, y_i), is_first, is_last, neg_E_hi_I[j], /*add_to_out=*/true);
+                    }
+                });
+            }
+        } else {
+            poly_mul_crt_accum(
+                crt, E_hi.data(), m, I.data(), m,
+                neg_E_hi_I.data(), hi_need, scratch, threads);
+        }
 
         parallel_for(hi_need, threads, [&](size_t begin, size_t end, size_t) {
             for (size_t j = begin; j < end; ++j) {
@@ -950,6 +1081,33 @@ inline std::vector<Fp> stream_series_forward(
     std::vector<Fp> F_t(B);
     std::vector<Fp> P(B);
 
+    // Pre-transform I (size 2B) and D_mod (size B) once across >=2 full blocks when B <= 2^21 (6 -> 4 NTTs/blk!).
+    const bool cache_stream_dft = (B > 48 && B <= (size_t(1) << 21) && M_out > 2 * B);
+    std::array<std::vector<uint64_t>, NUM_NTT_PRIMES> i_hat_2b, dmod_hat_b;
+    if (cache_stream_dft) {
+        const size_t two_b = 2 * B;
+        for (size_t pi = 0; pi < NUM_NTT_PRIMES; ++pi) {
+            const PrimeContext& pctx = crt.prime_ctxs[pi];
+            const NTTPrime& q = pctx.prime;
+            const uint64_t r3 = crt.prime_r3[pi];
+            i_hat_2b[pi].resize(two_b);
+            dmod_hat_b[pi].resize(B);
+            detail::parallel_for(two_b, threads, [&](size_t begin, size_t end, size_t) {
+                for (size_t j = begin; j < end; ++j) {
+                    i_hat_2b[pi][j] = (j < B) ? fp_mod_qi(I[j], q, r3) : 0ULL;
+                }
+            });
+            detail::parallel_for(B, threads, [&](size_t begin, size_t end, size_t) {
+                for (size_t j = begin; j < end; ++j) {
+                    dmod_hat_b[pi][j] = fp_mod_qi(D_mod[j], q, r3);
+                }
+            });
+            ntt_fwd(i_hat_2b[pi].data(), two_b, pctx, threads, /*mont_io=*/false);
+            ntt_fwd(dmod_hat_b[pi].data(), B, pctx, threads, /*mont_io=*/false);
+        }
+        scratch.ensure(two_b, B);
+    }
+
     size_t emitted = 0;
     while (emitted < M_out) {
         const size_t rem = M_out - emitted;
@@ -965,18 +1123,81 @@ inline std::vector<Fp> stream_series_forward(
 
         // Full block F_t = (R_t * I) mod X^B via size-2B NTT
         std::fill(F_t.begin(), F_t.end(), fp_zero());
-        poly_mul_crt_accum(
-            crt, R.data(), D_total, I.data(), B,
-            F_t.data(), B, scratch, threads);
+        if (cache_stream_dft) {
+            const size_t two_b = 2 * B;
+            uint64_t* b0 = scratch.buf0.data();
+            uint32_t* ak = scratch.acc_k.data();
+            uint64_t* acc4 = scratch.acc4.data();
+            for (size_t pi = 0; pi < NUM_NTT_PRIMES; ++pi) {
+                const PrimeContext& pctx = crt.prime_ctxs[pi];
+                const NTTPrime& q = pctx.prime;
+                const uint64_t r3 = crt.prime_r3[pi];
+                const uint64_t inv_qi_mont = crt.inv_Qi_mod_qi_mont[pi];
+                const Fp qi_p_mont = crt.Qi_mod_p_mont[pi];
+                const bool is_first = (pi == 0);
+                const bool is_last = (pi + 1 == NUM_NTT_PRIMES);
+                detail::parallel_for(two_b, threads, [&](size_t begin, size_t end, size_t) {
+                    for (size_t j = begin; j < end; ++j) {
+                        b0[j] = (j < D_total) ? fp_mod_qi(R[j], q, r3) : 0ULL;
+                    }
+                });
+                ntt_fwd(b0, two_b, pctx, threads, /*mont_io=*/false);
+                ntt_pointwise_mul_mont(b0, b0, i_hat_2b[pi].data(), two_b, q, threads);
+                ntt_inv_scaled(b0, two_b, pctx, q.r2, threads);
+                detail::parallel_for(B, threads, [&](size_t begin, size_t end, size_t) {
+                    for (size_t j = begin; j < end; ++j) {
+                        const uint64_t y_i = mont_mul(b0[j], inv_qi_mont, q);
+                        detail::explicit_crt_accum_step(
+                            crt, y_i, qi_p_mont, acc4 + j * 4u, ak[j],
+                            crt.q28_quot(pi, y_i), is_first, is_last, F_t[j], /*add_to_out=*/true);
+                    }
+                });
+            }
+        } else {
+            poly_mul_crt_accum(
+                crt, R.data(), D_total, I.data(), B,
+                F_t.data(), B, scratch, threads);
+        }
 
         std::memcpy(out.data() + emitted, F_t.data(), B * sizeof(Fp));
         emitted += B;
 
         // Cyclic update: P = (F_t * D_mod) mod (X^B - 1) via size-B NTT
         std::fill(P.begin(), P.end(), fp_zero());
-        poly_mul_cyclic_accum(
-            crt, F_t.data(), B, D_mod.data(), B,
-            B, P.data(), B, scratch, threads);
+        if (cache_stream_dft) {
+            uint64_t* b0 = scratch.buf0.data();
+            uint32_t* ak = scratch.acc_k.data();
+            uint64_t* acc4 = scratch.acc4.data();
+            for (size_t pi = 0; pi < NUM_NTT_PRIMES; ++pi) {
+                const PrimeContext& pctx = crt.prime_ctxs[pi];
+                const NTTPrime& q = pctx.prime;
+                const uint64_t r3 = crt.prime_r3[pi];
+                const uint64_t inv_qi_mont = crt.inv_Qi_mod_qi_mont[pi];
+                const Fp qi_p_mont = crt.Qi_mod_p_mont[pi];
+                const bool is_first = (pi == 0);
+                const bool is_last = (pi + 1 == NUM_NTT_PRIMES);
+                detail::parallel_for(B, threads, [&](size_t begin, size_t end, size_t) {
+                    for (size_t j = begin; j < end; ++j) {
+                        b0[j] = fp_mod_qi(F_t[j], q, r3);
+                    }
+                });
+                ntt_fwd(b0, B, pctx, threads, /*mont_io=*/false);
+                ntt_pointwise_mul_mont(b0, b0, dmod_hat_b[pi].data(), B, q, threads);
+                ntt_inv_scaled(b0, B, pctx, q.r2, threads);
+                detail::parallel_for(B, threads, [&](size_t begin, size_t end, size_t) {
+                    for (size_t j = begin; j < end; ++j) {
+                        const uint64_t y_i = mont_mul(b0[j], inv_qi_mont, q);
+                        detail::explicit_crt_accum_step(
+                            crt, y_i, qi_p_mont, acc4 + j * 4u, ak[j],
+                            crt.q28_quot(pi, y_i), is_first, is_last, P[j], /*add_to_out=*/true);
+                    }
+                });
+            }
+        } else {
+            poly_mul_cyclic_accum(
+                crt, F_t.data(), B, D_mod.data(), B,
+                B, P.data(), B, scratch, threads);
+        }
 
         // R_{t+1} = R_t - P (nonzero only in [0 .. D_total - 1])
         detail::parallel_for(D_total, threads, [&](size_t begin, size_t end, size_t) {

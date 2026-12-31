@@ -109,27 +109,30 @@ inline uint64_t hash_fp184_64(const Fp& val, uint64_t key = 0xB184CC2026ULL) noe
 }
 
 // ---------------- 184-bit 9x<2^50 Explicit-CRT with R_M^{-2} cancel ----------------
+// Uses unreduced (N+1)=4-limb integer MAC + integer Barrett q28 quotient
+// (matching poly_crt.hpp; zero std::llround, 1 fp_mont_mul_raw instead of t!).
 struct ExplicitCRT184 {
     const CurveParams* ctx = nullptr;
     Fp half_p{};
     std::vector<uint64_t> q;
-    std::vector<uint64_t> half_q;
     std::vector<uint64_t> inv_Ms;
+    std::vector<uint64_t> inv_Ms_ws;
     std::vector<uint64_t> two64_mod_q;
-    std::vector<double> inv_q_dbl;
+    std::vector<uint64_t> q28_barrett_M;
     std::vector<Fp> Ms_mod_p_m; // in Mont192 (with R_M^{-2} absorbed!)
-    Fp Q_mod_p_m{};
+    std::vector<Fp> k_Q_mod_p;  // (k * Q * scale) mod p for k = 0..t (canonical form!)
 
     void init(const CurveParams& c, const std::vector<uint64_t>& primes, bool absorb_r_m_sq = true) {
         ctx = &c;
         half_p = fp_half_p(c);
         const size_t t = primes.size();
         q = primes;
-        half_q.resize(t);
         inv_Ms.resize(t);
+        inv_Ms_ws.resize(t);
         two64_mod_q.resize(t);
-        inv_q_dbl.resize(t);
+        q28_barrett_M.resize(t);
         Ms_mod_p_m.resize(t);
+        k_Q_mod_p.resize(t + 1u);
 
         // When keep_mont=true, each inner product contributes R_M^2 (R_M = 2^192 mod p).
         // Multiply CRT basis weights by R_M^{-2} in Mont192 = inv(to_mont(R_M))^2!
@@ -142,9 +145,11 @@ struct ExplicitCRT184 {
         Fp q_prod_m = c.one_mont;
         for (size_t s = 0; s < t; ++s) {
             const uint64_t qs = q[s];
-            half_q[s] = (qs - 1ULL) >> 1;
-            inv_q_dbl[s] = 1.0 / static_cast<double>(qs);
+            if (qs <= (1ULL << 28) || qs >= (1ULL << 51)) {
+                throw std::invalid_argument("ExplicitCRT184 4-limb MAC requires 2^28 < q_s < 2^51");
+            }
             two64_mod_q[s] = static_cast<uint64_t>((static_cast<unsigned __int128>(1) << 64) % qs);
+            q28_barrett_M[s] = static_cast<uint64_t>((static_cast<unsigned __int128>(1) << 92) / qs);
 
             uint64_t Ms_mod_qs = 1ULL;
             Fp Ms_p_m = c.one_mont;
@@ -154,42 +159,58 @@ struct ExplicitCRT184 {
                 Ms_p_m = bls12_184::fp_mul(c, Ms_p_m, bls12_184::fp_from_u64(c, q[j]));
             }
             inv_Ms[s] = bn128_cc::invmod64(Ms_mod_qs, qs);
+            inv_Ms_ws[s] = bn128_cc::shoup_precomp_fast64(inv_Ms[s], qs);
             Ms_mod_p_m[s] = bls12_184::fp_mul(c, Ms_p_m, scale_m);
             q_prod_m = bls12_184::fp_mul(c, q_prod_m, bls12_184::fp_from_u64(c, qs));
         }
-        Q_mod_p_m = bls12_184::fp_mul(c, q_prod_m, scale_m);
+        const Fp Q_std = bls12_184::fp_from_mont(c, bls12_184::fp_mul(c, q_prod_m, scale_m));
+        k_Q_mod_p[0] = bls12_184::fp_zero();
+        for (size_t k = 1; k <= t; ++k) {
+            k_Q_mod_p[k] = bls12_184::fp_add_mod(c.p, k_Q_mod_p[k - 1], Q_std);
+        }
     }
 
-    // Reconstruct canonical F_p value from t residues in [0, q_s).
+    inline uint32_t q28_quot(size_t s, uint64_t y_s) const noexcept {
+        uint64_t t = static_cast<uint64_t>(
+            (static_cast<unsigned __int128>(y_s) * q28_barrett_M[s]) >> 64);
+        if (static_cast<unsigned __int128>(t + 1ULL) * q[s] <=
+            (static_cast<unsigned __int128>(y_s) << 28)) {
+            ++t;
+        }
+        return static_cast<uint32_t>(t);
+    }
+
+    // Reconstruct canonical F_p value from t residues in [0, q_s) via unreduced 4-limb integer MAC.
     inline Fp reconstruct(const uint64_t* res) const noexcept {
-        Fp acc = bls12_184::fp_zero();
-        double frac_sum = 0.0;
+        uint64_t acc[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+        uint64_t acc_k = 0ULL;
         const size_t t = q.size();
         for (size_t s = 0; s < t; ++s) {
             const uint64_t qs = q[s];
             uint64_t r = res[s];
             if (r >= qs) r %= qs;
-            const uint64_t y = bn128_cc::mulmod64(r, inv_Ms[s], qs);
-            if (y <= half_q[s]) {
-                const Fp ym = bls12_184::fp_from_u64(*ctx, y);
-                acc = bls12_184::fp_add(*ctx, acc, bls12_184::fp_mul(*ctx, ym, Ms_mod_p_m[s]));
-                frac_sum += static_cast<double>(y) * inv_q_dbl[s];
-            } else {
-                const uint64_t mag = qs - y;
-                const Fp mm = bls12_184::fp_from_u64(*ctx, mag);
-                acc = bls12_184::fp_sub(*ctx, acc, bls12_184::fp_mul(*ctx, mm, Ms_mod_p_m[s]));
-                frac_sum -= static_cast<double>(mag) * inv_q_dbl[s];
+            uint64_t y = bn128_cc::shoup_mul_lazy_fast64(r, inv_Ms[s], inv_Ms_ws[s], qs);
+            if (y >= qs) y -= qs;
+            acc_k += static_cast<uint64_t>(q28_quot(s, y));
+            if (y != 0ULL) {
+                const Fp& w = Ms_mod_p_m[s];
+                unsigned __int128 c = static_cast<unsigned __int128>(y) * w.v[0] + acc[0];
+                acc[0] = static_cast<uint64_t>(c);
+                c = static_cast<unsigned __int128>(y) * w.v[1] + acc[1] + (c >> 64);
+                acc[1] = static_cast<uint64_t>(c);
+                c = static_cast<unsigned __int128>(y) * w.v[2] + acc[2] + (c >> 64);
+                acc[2] = static_cast<uint64_t>(c);
+                acc[3] += static_cast<uint64_t>(c >> 64);
             }
         }
-        const int64_t k_quot = static_cast<int64_t>(std::llround(frac_sum));
-        if (k_quot > 0) {
-            const Fp km = bls12_184::fp_from_u64(*ctx, static_cast<uint64_t>(k_quot));
-            acc = bls12_184::fp_sub(*ctx, acc, bls12_184::fp_mul(*ctx, km, Q_mod_p_m));
-        } else if (k_quot < 0) {
-            const Fp km = bls12_184::fp_from_u64(*ctx, static_cast<uint64_t>(-k_quot));
-            acc = bls12_184::fp_add(*ctx, acc, bls12_184::fp_mul(*ctx, km, Q_mod_p_m));
+        Fp acc_fp = bls12_184::fp_mont_mul_raw(
+            ctx->p, ctx->p_inv64, Fp{{acc[0], acc[1], acc[2]}}, bls12_184::fp_one_canon());
+        if (acc[3] != 0ULL) {
+            acc_fp = bls12_184::fp_add_mod(ctx->p, acc_fp, Fp{{acc[3], 0ULL, 0ULL}});
         }
-        return bls12_184::fp_from_mont(*ctx, acc); // canonical [0, p) with R_M^{-2} cancelled!
+        uint64_t K = (acc_k + (1ULL << 27)) >> 28;
+        if (K > t) K = t;
+        return bls12_184::fp_sub_mod(ctx->p, acc_fp, k_Q_mod_p[static_cast<size_t>(K)]);
     }
 };
 
@@ -515,10 +536,11 @@ inline SolveResult184 solve_bls12_184_cc_zigzag(
     std::unordered_map<uint64_t, std::vector<EntryRef>> table;
     table.reserve(static_cast<size_t>(d_ord) * 4);
 
-    // Precompute omega^j powers for O(1) exponent recovery
-    std::vector<Fr> omega_pows(static_cast<size_t>(d_ord));
-    omega_pows[0] = bls12_184::fr_one_canon();
-    for (uint64_t j = 1; j < d_ord; ++j) omega_pows[static_cast<size_t>(j)] = fr_mul_std(c, omega_pows[j - 1], omega);
+    // Precompute only the 12 Frobenius orbit powers p^s = omega^{s*n_orb} (O(1) memory vs O(d_ord)!).
+    std::array<Fr, 12> frob_pows{};
+    frob_pows[0] = bls12_184::fr_one_canon();
+    const Fr p_step = fr_pow_u64(c, omega, n_orb);
+    for (size_t s = 1; s < 12; ++s) frob_pows[s] = fr_mul_std(c, frob_pows[s - 1], p_step);
 
     const size_t n_tiles_max = std::min(alphas.size(), betas.size());
     for (size_t diag = 0; diag < alphas.size() + betas.size() - 1 && diag < 2 * n_tiles_max; ++diag) {
@@ -530,11 +552,12 @@ inline SolveResult184 solve_bls12_184_cc_zigzag(
             const auto& vb = get_col(v);
             const auto vals = evaluate_tile_fp184(plans, crt, va, vb);
             res.tiles_evaluated++;
+            Fr omega_j = bls12_184::fr_one_canon();
             for (uint64_t j = 0; j < d_ord; ++j) {
                 const Fp val = vals[static_cast<size_t>(j)];
                 if (check_zero_sentinel && bls12_184::fp_eq(val, zero_fp)) {
                     // alpha[u] + beta[v] * omega^j * a == 0 mod r  =>  a = -alpha / (beta * omega^j)
-                    const Fr denom = fr_mul_std(c, vb.coeff, omega_pows[static_cast<size_t>(j)]);
+                    const Fr denom = fr_mul_std(c, vb.coeff, omega_j);
                     if (!bls12_184::fr_is_zero(denom)) {
                         const Fr neg_a = fr_neg_std(c, va.coeff);
                         const Fr cand = fr_mul_std(c, neg_a, fr_inv_std(c, denom));
@@ -551,14 +574,14 @@ inline SolveResult184 solve_bls12_184_cc_zigzag(
                 const uint64_t h = hash_fp184_64(val);
                 auto it = table.find(h);
                 if (it != table.end()) {
+                    const Fr t1 = fr_mul_std(c, vb.coeff, omega_j);
                     for (const auto& ref : it->second) {
                         // Candidate collision: alpha[u] + beta[v]*omega^j*a vs alpha[ref.u] + beta[ref.v]*omega^{ref.j}*a
                         // Check all Frobenius orbit shifts s = 0..11:
                         //   alphas[ref.u] + t2*a == omega^{s*n_orb} * (va.coeff + t1*a) (mod r).
-                        const Fr t1 = fr_mul_std(c, vb.coeff, omega_pows[static_cast<size_t>(j)]);
-                        const Fr t2 = fr_mul_std(c, betas[ref.v], omega_pows[static_cast<size_t>(ref.j)]);
+                        const Fr t2 = fr_mul_std(c, betas[ref.v], fr_pow_u64(c, omega, ref.j));
                         for (uint64_t s = 0; s < 12ULL; ++s) {
-                            const Fr ps = omega_pows[static_cast<size_t>(s * n_orb)];
+                            const Fr ps = frob_pows[static_cast<size_t>(s)];
                             const Fr d_alpha = fr_sub_std(c, alphas[ref.u], fr_mul_std(c, ps, va.coeff));
                             const Fr denom = fr_sub_std(c, fr_mul_std(c, ps, t1), t2);
                             if (bls12_184::fr_is_zero(denom)) continue;
@@ -574,6 +597,7 @@ inline SolveResult184 solve_bls12_184_cc_zigzag(
                     }
                 }
                 table[h].push_back(EntryRef{static_cast<uint32_t>(u), static_cast<uint32_t>(v), j});
+                omega_j = fr_mul_std(c, omega_j, omega);
             }
         }
     }

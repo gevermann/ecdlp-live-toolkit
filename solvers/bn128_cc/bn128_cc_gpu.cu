@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -303,6 +304,624 @@ __global__ void k_strided_shoup(uint64_t* __restrict__ a, Prime62CC p,
     }
 }
 
+// Specialized L=256 Register-Only 16-elems/thread Kernels (ported from solvers/bn128/ntt62_gpu.cu).
+__device__ __forceinline__ uint32_t bitrev4(uint32_t h) {
+    return ((h & 1u) << 3) | ((h & 2u) << 1) | ((h & 4u) >> 1) | ((h & 8u) >> 3);
+}
+
+__device__ __forceinline__ void dif_radix16_reg(
+    uint64_t x[16], const uint64_t* __restrict__ w_s, const uint64_t* __restrict__ ws_s, Prime62CC p)
+{
+    #pragma unroll
+    for (int st = 0; st < 4; ++st) {
+        const uint32_t m = 16u >> st;
+        const uint32_t mh = m >> 1;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t blk = (i >> (3 - st)) * m;
+            const uint32_t j = i & (mh - 1u);
+            const uint32_t i0 = blk + j, i1 = i0 + mh;
+            const uint64_t u = x[i0], v = x[i1];
+            x[i0] = add_lazy(u, v, p);
+            const uint64_t d = sub_lazy(u, v, p);
+            if (m == 2u || j == 0u) {
+                x[i1] = d;
+            } else {
+                const uint32_t idx = mh + j;
+                x[i1] = shoup_mul_lazy(d, __ldg(&w_s[idx]), __ldg(&ws_s[idx]), p);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void dit_radix16_reg(
+    uint64_t x[16], const uint64_t* __restrict__ w_s, const uint64_t* __restrict__ ws_s, Prime62CC p)
+{
+    #pragma unroll
+    for (int st = 0; st < 4; ++st) {
+        const uint32_t m = 2u << st;
+        const uint32_t mh = m >> 1;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t blk = (i >> st) * m;
+            const uint32_t j = i & (mh - 1u);
+            const uint32_t i0 = blk + j, i1 = i0 + mh;
+            const uint64_t u = x[i0];
+            uint64_t v = x[i1];
+            if (m != 2u && j != 0u) {
+                const uint32_t idx = mh + j;
+                v = shoup_mul_lazy(v, __ldg(&w_s[idx]), __ldg(&ws_s[idx]), p);
+            }
+            x[i0] = add_lazy(u, v, p);
+            x[i1] = sub_lazy(u, v, p);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_ntt256_reg_row(
+    uint64_t* __restrict__ a, Prime62CC p,
+    const uint64_t* __restrict__ roots_std,
+    const uint64_t* __restrict__ roots_shoup,
+    uint64_t num_rows, bool forward, uint64_t scale_mont)
+{
+    __shared__ uint64_t smem[16][256];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t row_in_blk = tid >> 4;
+    const uint32_t lane = tid & 15u;
+    const uint64_t row = static_cast<uint64_t>(blockIdx.x) * 16ULL + row_in_blk;
+    const bool valid = (row < num_rows);
+    uint64_t* rp = a + row * 256ULL;
+    uint64_t x[16];
+
+    if (forward) {
+        if (valid) {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) x[k] = rp[lane + (k << 4)];
+        } else {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) x[k] = 0ULL;
+        }
+        #pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const uint32_t m_half_idx = 128u >> st;
+            const uint32_t km = 16u >> st;
+            const uint32_t kh = km >> 1;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t blk = (i >> (3 - st)) * km;
+                const uint32_t j = i & (kh - 1u);
+                const uint32_t i0 = blk + j, i1 = i0 + kh;
+                const uint64_t u = x[i0], v = x[i1];
+                x[i0] = add_lazy(u, v, p);
+                const uint64_t d = sub_lazy(u, v, p);
+                const uint32_t ridx = m_half_idx + lane + (j << 4);
+                x[i1] = shoup_mul_lazy(d, __ldg(&roots_std[ridx]), __ldg(&roots_shoup[ridx]), p);
+            }
+        }
+        #pragma unroll
+        for (uint32_t k = 0; k < 16u; ++k) smem[row_in_blk][(k << 4) + lane] = x[k];
+        __syncwarp();
+        #pragma unroll
+        for (uint32_t j = 0; j < 16u; ++j) x[j] = smem[row_in_blk][(lane << 4) + j];
+        dif_radix16_reg(x, roots_std, roots_shoup, p);
+        __syncwarp();
+        #pragma unroll
+        for (uint32_t j = 0; j < 16u; ++j) smem[row_in_blk][(lane << 4) + j] = x[j];
+        __syncwarp();
+        if (valid) {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) rp[lane + (k << 4)] = smem[row_in_blk][lane + (k << 4)];
+        }
+    } else {
+        if (valid) {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) smem[row_in_blk][lane + (k << 4)] = rp[lane + (k << 4)];
+        } else {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) smem[row_in_blk][lane + (k << 4)] = 0ULL;
+        }
+        __syncwarp();
+        #pragma unroll
+        for (uint32_t j = 0; j < 16u; ++j) x[j] = smem[row_in_blk][(lane << 4) + j];
+        dit_radix16_reg(x, roots_std, roots_shoup, p);
+        __syncwarp();
+        #pragma unroll
+        for (uint32_t j = 0; j < 16u; ++j) smem[row_in_blk][(lane << 4) + j] = x[j];
+        __syncwarp();
+        #pragma unroll
+        for (uint32_t k = 0; k < 16u; ++k) x[k] = smem[row_in_blk][(k << 4) + lane];
+        #pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const uint32_t mh = 16u << st;
+            const uint32_t kh = 1u << st;
+            const uint32_t km = kh << 1;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t blk = (i >> st) * km;
+                const uint32_t j = i & (kh - 1u);
+                const uint32_t i0 = blk + j, i1 = i0 + kh;
+                const uint64_t u = x[i0];
+                const uint32_t ridx = mh + lane + (j << 4);
+                const uint64_t v = shoup_mul_lazy(x[i1], __ldg(&roots_std[ridx]), __ldg(&roots_shoup[ridx]), p);
+                x[i0] = add_lazy(u, v, p);
+                x[i1] = sub_lazy(u, v, p);
+            }
+        }
+        if (valid) {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) {
+                uint64_t v = x[k];
+                if (scale_mont != 0ULL) v = reduce1q(mont_mul_lazy(v, scale_mont, p), p);
+                rp[lane + (k << 4)] = v;
+            }
+        }
+    }
+}
+
+__global__ __launch_bounds__(256, 2)
+void k_ntt256_reg_strided(
+    uint64_t* __restrict__ a, Prime62CC p,
+    const uint64_t* __restrict__ roots_std,
+    const uint64_t* __restrict__ roots_shoup,
+    const uint64_t* __restrict__ tw_tab, int tw_limbs,
+    const uint64_t* __restrict__ tw_full_std,
+    const uint64_t* __restrict__ tw_full_shoup,
+    const uint64_t* __restrict__ bK_std_tab,
+    const uint64_t* __restrict__ bK_shoup_tab,
+    uint64_t suffix, uint64_t num_hi, bool forward, uint64_t scale_mont)
+{
+    __shared__ uint64_t smem[256u * TILE];
+    __shared__ uint64_t s_b1[TILE];
+    __shared__ uint64_t s_bK[TILE];
+
+    const uint64_t lo_tile = static_cast<uint64_t>(blockIdx.x) * TILE;
+    const uint64_t hi = static_cast<uint64_t>(blockIdx.y) +
+                        static_cast<uint64_t>(blockIdx.z) * static_cast<uint64_t>(gridDim.y);
+    if (hi >= num_hi) return;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t r0 = tid >> 4;
+    const uint32_t t = tid & 15u;
+    const uint64_t base = hi * (256ULL * suffix);
+    const uint64_t lo = lo_tile + t;
+
+    auto compute_b1_bK = [&]() {
+        if (tw_full_std == nullptr && tid < TILE) {
+            uint64_t b1 = p.one_mont;
+            if (lo < suffix && tw_limbs > 0) {
+                b1 = __ldg(&tw_tab[lo & 0xffu]);
+                uint64_t rem = lo >> 8;
+                for (int l = 1; l < tw_limbs; ++l) {
+                    b1 = mont_mul_lazy(b1, __ldg(&tw_tab[(l << 8) + (rem & 0xffu)]), p);
+                    rem >>= 8;
+                }
+            }
+            s_b1[tid] = b1;
+            uint64_t bK = mont_mul_lazy(b1, b1, p);
+            bK = mont_mul_lazy(bK, bK, p);
+            bK = mont_mul_lazy(bK, bK, p);
+            bK = mont_mul_lazy(bK, bK, p);
+            s_bK[tid] = bK;
+        }
+    };
+
+    uint64_t x[16];
+    if (forward) {
+        if (lo < suffix) {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) {
+                x[k] = a[base + static_cast<uint64_t>(r0 + (k << 4)) * suffix + lo];
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) x[k] = 0ULL;
+        }
+        compute_b1_bK();
+        #pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const uint32_t m_half_idx = 128u >> st;
+            const uint32_t km = 16u >> st;
+            const uint32_t kh = km >> 1;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t blk = (i >> (3 - st)) * km;
+                const uint32_t j = i & (kh - 1u);
+                const uint32_t i0 = blk + j, i1 = i0 + kh;
+                const uint64_t u = x[i0], v = x[i1];
+                x[i0] = add_lazy(u, v, p);
+                const uint64_t d = sub_lazy(u, v, p);
+                const uint32_t ridx = m_half_idx + r0 + (j << 4);
+                x[i1] = shoup_mul_lazy(d, __ldg(&roots_std[ridx]), __ldg(&roots_shoup[ridx]), p);
+            }
+        }
+        #pragma unroll
+        for (uint32_t k = 0; k < 16u; ++k) smem[((r0 + (k << 4)) << 4) + t] = x[k];
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t j = 0; j < 16u; ++j) x[j] = smem[(((r0 << 4) + j) << 4) + t];
+        dif_radix16_reg(x, roots_std, roots_shoup, p);
+
+        if (lo < suffix) {
+            const uint32_t lo_nib = bitrev4(r0);
+            if (tw_full_std != nullptr) {
+                #pragma unroll
+                for (uint32_t h = 0; h < 16u; ++h) {
+                    const uint32_t j = bitrev4(h);
+                    const uint32_t tidx = (((h << 4) + lo_nib) << 8) + static_cast<uint32_t>(lo);
+                    a[base + static_cast<uint64_t>((r0 << 4) + j) * suffix + lo] =
+                        shoup_mul_lazy(x[j], __ldg(&tw_full_std[tidx]), __ldg(&tw_full_shoup[tidx]), p);
+                }
+            } else {
+                const uint64_t b1 = s_b1[t];
+                uint64_t cur = p.one_mont;
+                uint64_t bp = b1;
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    if (lo_nib & (1u << b)) cur = mont_mul_lazy(cur, bp, p);
+                    if (b < 3) bp = mont_mul_lazy(bp, bp, p);
+                }
+                if (bK_std_tab != nullptr) {
+                    const uint64_t bKs = __ldg(&bK_std_tab[lo]);
+                    const uint64_t bKsh = __ldg(&bK_shoup_tab[lo]);
+                    #pragma unroll
+                    for (uint32_t h = 0; h < 16u; ++h) {
+                        const uint32_t j = bitrev4(h);
+                        a[base + static_cast<uint64_t>((r0 << 4) + j) * suffix + lo] = mont_mul_lazy(x[j], cur, p);
+                        if (h < 15u) cur = shoup_mul_lazy(cur, bKs, bKsh, p);
+                    }
+                } else {
+                    const uint64_t bK = s_bK[t];
+                    #pragma unroll
+                    for (uint32_t h = 0; h < 16u; ++h) {
+                        const uint32_t j = bitrev4(h);
+                        a[base + static_cast<uint64_t>((r0 << 4) + j) * suffix + lo] = mont_mul_lazy(x[j], cur, p);
+                        if (h < 15u) cur = mont_mul_lazy(cur, bK, p);
+                    }
+                }
+            }
+        }
+    } else {
+        compute_b1_bK();
+        if (tw_full_std == nullptr) __syncthreads();
+        if (lo < suffix) {
+            const uint32_t lo_nib = bitrev4(r0);
+            if (tw_full_std != nullptr) {
+                #pragma unroll
+                for (uint32_t h = 0; h < 16u; ++h) {
+                    const uint32_t j = bitrev4(h);
+                    const uint32_t tidx = (((h << 4) + lo_nib) << 8) + static_cast<uint32_t>(lo);
+                    const uint64_t v = a[base + static_cast<uint64_t>((r0 << 4) + j) * suffix + lo];
+                    x[j] = shoup_mul_lazy(v, __ldg(&tw_full_std[tidx]), __ldg(&tw_full_shoup[tidx]), p);
+                }
+            } else {
+                const uint64_t b1 = s_b1[t];
+                uint64_t cur = p.one_mont;
+                uint64_t bp = b1;
+                #pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    if (lo_nib & (1u << b)) cur = mont_mul_lazy(cur, bp, p);
+                    if (b < 3) bp = mont_mul_lazy(bp, bp, p);
+                }
+                if (bK_std_tab != nullptr) {
+                    const uint64_t bKs = __ldg(&bK_std_tab[lo]);
+                    const uint64_t bKsh = __ldg(&bK_shoup_tab[lo]);
+                    #pragma unroll
+                    for (uint32_t h = 0; h < 16u; ++h) {
+                        const uint32_t j = bitrev4(h);
+                        const uint64_t v = a[base + static_cast<uint64_t>((r0 << 4) + j) * suffix + lo];
+                        x[j] = mont_mul_lazy(v, cur, p);
+                        if (h < 15u) cur = shoup_mul_lazy(cur, bKs, bKsh, p);
+                    }
+                } else {
+                    const uint64_t bK = s_bK[t];
+                    #pragma unroll
+                    for (uint32_t h = 0; h < 16u; ++h) {
+                        const uint32_t j = bitrev4(h);
+                        const uint64_t v = a[base + static_cast<uint64_t>((r0 << 4) + j) * suffix + lo];
+                        x[j] = mont_mul_lazy(v, cur, p);
+                        if (h < 15u) cur = mont_mul_lazy(cur, bK, p);
+                    }
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t j = 0; j < 16u; ++j) x[j] = 0ULL;
+        }
+        dit_radix16_reg(x, roots_std, roots_shoup, p);
+        #pragma unroll
+        for (uint32_t j = 0; j < 16u; ++j) smem[(((r0 << 4) + j) << 4) + t] = x[j];
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t k = 0; k < 16u; ++k) x[k] = smem[((r0 + (k << 4)) << 4) + t];
+        #pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const uint32_t mh = 16u << st;
+            const uint32_t kh = 1u << st;
+            const uint32_t km = kh << 1;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t blk = (i >> st) * km;
+                const uint32_t j = i & (kh - 1u);
+                const uint32_t i0 = blk + j, i1 = i0 + kh;
+                const uint64_t u = x[i0];
+                const uint32_t ridx = mh + r0 + (j << 4);
+                const uint64_t v = shoup_mul_lazy(x[i1], __ldg(&roots_std[ridx]), __ldg(&roots_shoup[ridx]), p);
+                x[i0] = add_lazy(u, v, p);
+                x[i1] = sub_lazy(u, v, p);
+            }
+        }
+        if (lo < suffix) {
+            #pragma unroll
+            for (uint32_t k = 0; k < 16u; ++k) {
+                uint64_t v = x[k];
+                if (scale_mont != 0ULL) v = reduce1q(mont_mul_lazy(v, scale_mont, p), p);
+                a[base + static_cast<uint64_t>(r0 + (k << 4)) * suffix + lo] = v;
+            }
+        }
+    }
+}
+
+// Fused L=256 row convolution kernel: a_r = IDIT256(DIF256(a_r) .* DIF256(b_r)) in-place!
+// Cuts 3-axis full conv (fwd(a), fwd(b), pw, inv(a)) from 21 -> 15 full-buffer DRAM passes (-28.6%)!
+__global__ __launch_bounds__(256, 2)
+void k_ntt256_fused_conv_row(
+    uint64_t* __restrict__ a, const uint64_t* __restrict__ b, Prime62CC p,
+    const uint64_t* __restrict__ rf_std, const uint64_t* __restrict__ rf_shoup,
+    const uint64_t* __restrict__ ri_std, const uint64_t* __restrict__ ri_shoup,
+    uint64_t num_rows)
+{
+    __shared__ uint64_t smem[16][256];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t row_in_blk = tid >> 4;
+    const uint32_t lane = tid & 15u;
+    const uint64_t row = static_cast<uint64_t>(blockIdx.x) * 16ULL + row_in_blk;
+    const bool valid = (row < num_rows);
+    uint64_t* ap = a + row * 256ULL;
+    const uint64_t* bp = b + row * 256ULL;
+
+    uint64_t x[16], y[16];
+    #pragma unroll
+    for (uint32_t k = 0; k < 16u; ++k) x[k] = valid ? ap[lane + (k << 4)] : 0ULL;
+    #pragma unroll
+    for (int st = 0; st < 4; ++st) {
+        const uint32_t m_half_idx = 128u >> st;
+        const uint32_t km = 16u >> st;
+        const uint32_t kh = km >> 1;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t blk = (i >> (3 - st)) * km;
+            const uint32_t j = i & (kh - 1u);
+            const uint32_t i0 = blk + j, i1 = i0 + kh;
+            const uint64_t u = x[i0], v = x[i1];
+            x[i0] = add_lazy(u, v, p);
+            const uint64_t d = sub_lazy(u, v, p);
+            const uint32_t ridx = m_half_idx + lane + (j << 4);
+            x[i1] = shoup_mul_lazy(d, __ldg(&rf_std[ridx]), __ldg(&rf_shoup[ridx]), p);
+        }
+    }
+    #pragma unroll
+    for (uint32_t k = 0; k < 16u; ++k) smem[row_in_blk][(k << 4) + lane] = x[k];
+    __syncwarp();
+    #pragma unroll
+    for (uint32_t j = 0; j < 16u; ++j) x[j] = smem[row_in_blk][(lane << 4) + j];
+    dif_radix16_reg(x, rf_std, rf_shoup, p);
+    // Keep x (DIF(a) in bit-reversed order) in registers while transforming b through smem!
+    #pragma unroll
+    for (uint32_t k = 0; k < 16u; ++k) y[k] = valid ? bp[lane + (k << 4)] : 0ULL;
+    #pragma unroll
+    for (int st = 0; st < 4; ++st) {
+        const uint32_t m_half_idx = 128u >> st;
+        const uint32_t km = 16u >> st;
+        const uint32_t kh = km >> 1;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t blk = (i >> (3 - st)) * km;
+            const uint32_t j = i & (kh - 1u);
+            const uint32_t i0 = blk + j, i1 = i0 + kh;
+            const uint64_t u = y[i0], v = y[i1];
+            y[i0] = add_lazy(u, v, p);
+            const uint64_t d = sub_lazy(u, v, p);
+            const uint32_t ridx = m_half_idx + lane + (j << 4);
+            y[i1] = shoup_mul_lazy(d, __ldg(&rf_std[ridx]), __ldg(&rf_shoup[ridx]), p);
+        }
+    }
+    __syncwarp();
+    #pragma unroll
+    for (uint32_t k = 0; k < 16u; ++k) smem[row_in_blk][(k << 4) + lane] = y[k];
+    __syncwarp();
+    #pragma unroll
+    for (uint32_t j = 0; j < 16u; ++j) y[j] = smem[row_in_blk][(lane << 4) + j];
+    dif_radix16_reg(y, rf_std, rf_shoup, p);
+    // Pointwise Montgomery multiply in registers (zero DRAM round-trip!)
+    #pragma unroll
+    for (uint32_t j = 0; j < 16u; ++j) x[j] = mont_mul_lazy(x[j], y[j], p);
+    // Inverse DIT256 back to natural order in registers + single coalesced write!
+    dit_radix16_reg(x, ri_std, ri_shoup, p);
+    __syncwarp();
+    #pragma unroll
+    for (uint32_t j = 0; j < 16u; ++j) smem[row_in_blk][(lane << 4) + j] = x[j];
+    __syncwarp();
+    #pragma unroll
+    for (uint32_t k = 0; k < 16u; ++k) x[k] = smem[row_in_blk][(k << 4) + lane];
+    #pragma unroll
+    for (int st = 0; st < 4; ++st) {
+        const uint32_t mh = 16u << st;
+        const uint32_t kh = 1u << st;
+        const uint32_t km = kh << 1;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t blk = (i >> st) * km;
+            const uint32_t j = i & (kh - 1u);
+            const uint32_t i0 = blk + j, i1 = i0 + kh;
+            const uint64_t u = x[i0];
+            const uint32_t ridx = mh + lane + (j << 4);
+            const uint64_t v = shoup_mul_lazy(x[i1], __ldg(&ri_std[ridx]), __ldg(&ri_shoup[ridx]), p);
+            x[i0] = add_lazy(u, v, p);
+            x[i1] = sub_lazy(u, v, p);
+        }
+    }
+    #pragma unroll
+    for (uint32_t k = 0; k < 16u; ++k) if (valid) ap[lane + (k << 4)] = x[k];
+}
+
+// Fused L=512 warp-register row convolution kernel (used by P=2^25 {8,8,9} split!):
+// 1 warp (32 threads) x 16 elems/thread per row, 8 rows/CTA (256 threads, 32 KiB SMEM).
+// Uses __shfl_xor_sync for the m=32 stage and zero __syncthreads() (only __syncwarp())!
+__global__ __launch_bounds__(256, 2)
+void k_ntt512_fused_conv_row(
+    uint64_t* __restrict__ a, const uint64_t* __restrict__ b, Prime62CC p,
+    const uint64_t* __restrict__ rf_std, const uint64_t* __restrict__ rf_shoup,
+    const uint64_t* __restrict__ ri_std, const uint64_t* __restrict__ ri_shoup,
+    uint64_t num_rows)
+{
+    __shared__ uint64_t smem[8][512];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t row_in_blk = tid >> 5;
+    const uint32_t lane = tid & 31u;
+    const uint64_t row = static_cast<uint64_t>(blockIdx.x) * 8ULL + row_in_blk;
+    if (row >= num_rows) return;
+    uint64_t* ap = a + row * 512ULL;
+    const uint64_t* bp = b + row * 512ULL;
+    const uint32_t lo4 = lane & 15u;
+    const uint64_t w32f = __ldg(&rf_std[16u + lo4]);
+    const uint64_t ws32f = __ldg(&rf_shoup[16u + lo4]);
+    const uint64_t w32i = __ldg(&ri_std[16u + lo4]);
+    const uint64_t ws32i = __ldg(&ri_shoup[16u + lo4]);
+
+    auto fwd512 = [&](const uint64_t* src, uint64_t x[16]) {
+        #pragma unroll
+        for (uint32_t k = 0; k < 16u; ++k) x[k] = src[lane + (k << 5)];
+        // Stages m = 512, 256, 128, 64 (mh = 256, 128, 64, 32)
+        #pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const uint32_t m_half_idx = 256u >> st;
+            const uint32_t km = 16u >> st;
+            const uint32_t kh = km >> 1;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t blk = (i >> (3 - st)) * km;
+                const uint32_t j = i & (kh - 1u);
+                const uint32_t i0 = blk + j, i1 = i0 + kh;
+                const uint64_t u = x[i0], v = x[i1];
+                x[i0] = add_lazy(u, v, p);
+                const uint64_t d = sub_lazy(u, v, p);
+                const uint32_t ridx = m_half_idx + lane + (j << 5);
+                x[i1] = shoup_mul_lazy(d, __ldg(&rf_std[ridx]), __ldg(&rf_shoup[ridx]), p);
+            }
+        }
+        // Stage m = 32, mh = 16 via warp shuffle (no SMEM round-trip!)
+        #pragma unroll
+        for (uint32_t k = 0; k < 16u; ++k) {
+            const uint64_t u = x[k];
+            const uint64_t v = __shfl_xor_sync(0xffffffffu, u, 16);
+            x[k] = (lane < 16u) ? add_lazy(u, v, p) : shoup_mul_lazy(sub_lazy(v, u, p), w32f, ws32f, p);
+        }
+        // Transpose [k][lane] -> [lane][j] (32 blocks of radix-16)
+        #pragma unroll
+        for (uint32_t k = 0; k < 16u; ++k) smem[row_in_blk][(k << 5) + lane] = x[k];
+        __syncwarp();
+        #pragma unroll
+        for (uint32_t j = 0; j < 16u; ++j) x[j] = smem[row_in_blk][(lane << 4) + j];
+        dif_radix16_reg(x, rf_std, rf_shoup, p);
+    };
+
+    uint64_t x[16], y[16];
+    fwd512(ap, x);
+    __syncwarp();
+    fwd512(bp, y);
+    #pragma unroll
+    for (uint32_t j = 0; j < 16u; ++j) x[j] = mont_mul_lazy(x[j], y[j], p);
+
+    // Inverse DIT512 back to natural order in registers + single coalesced write!
+    dit_radix16_reg(x, ri_std, ri_shoup, p);
+    __syncwarp();
+    #pragma unroll
+    for (uint32_t j = 0; j < 16u; ++j) smem[row_in_blk][(lane << 4) + j] = x[j];
+    __syncwarp();
+    #pragma unroll
+    for (uint32_t k = 0; k < 16u; ++k) x[k] = smem[row_in_blk][(k << 5) + lane];
+    // Inverse stage m = 32, mh = 16 via warp shuffle
+    #pragma unroll
+    for (uint32_t k = 0; k < 16u; ++k) {
+        const uint64_t u = (lane < 16u) ? x[k] : shoup_mul_lazy(x[k], w32i, ws32i, p);
+        const uint64_t v = __shfl_xor_sync(0xffffffffu, u, 16);
+        x[k] = (lane < 16u) ? add_lazy(u, v, p) : sub_lazy(v, u, p);
+    }
+    // Inverse stages m = 64, 128, 256, 512 (mh = 32, 64, 128, 256)
+    #pragma unroll
+    for (int st = 0; st < 4; ++st) {
+        const uint32_t mh = 32u << st;
+        const uint32_t kh = 1u << st;
+        const uint32_t km = kh << 1;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t blk = (i >> st) * km;
+            const uint32_t j = i & (kh - 1u);
+            const uint32_t i0 = blk + j, i1 = i0 + kh;
+            const uint64_t u = x[i0];
+            const uint32_t ridx = mh + lane + (j << 5);
+            const uint64_t v = shoup_mul_lazy(x[i1], __ldg(&ri_std[ridx]), __ldg(&ri_shoup[ridx]), p);
+            x[i0] = add_lazy(u, v, p);
+            x[i1] = sub_lazy(u, v, p);
+        }
+    }
+    #pragma unroll
+    for (uint32_t k = 0; k < 16u; ++k) ap[lane + (k << 5)] = x[k];
+}
+
+// Fused L=1024 row convolution kernel (available for {10,10} / L=1024 splits):
+// 1 block per row (512 threads), sa+sb = 16 KiB SMEM, cuts L2 passes 15 -> 9 (-40%)!
+__global__ void k_ntt1024_fused_conv_row(
+    uint64_t* __restrict__ a, const uint64_t* __restrict__ b, Prime62CC p,
+    const uint64_t* __restrict__ rf_std, const uint64_t* __restrict__ rf_shoup,
+    const uint64_t* __restrict__ ri_std, const uint64_t* __restrict__ ri_shoup,
+    uint64_t num_rows)
+{
+    __shared__ uint64_t sa[1024];
+    __shared__ uint64_t sb[1024];
+    const uint64_t row = static_cast<uint64_t>(blockIdx.x) + static_cast<uint64_t>(blockIdx.y) * gridDim.x;
+    if (row >= num_rows) return;
+    const uint32_t tid = threadIdx.x;
+    uint64_t* ap = a + row * 1024ULL;
+    const uint64_t* bp = b + row * 1024ULL;
+    sa[tid] = ap[tid]; sa[tid + 512u] = ap[tid + 512u];
+    sb[tid] = bp[tid]; sb[tid + 512u] = bp[tid + 512u];
+    __syncthreads();
+    for (uint32_t m = 1024u; m >= 2u; m >>= 1) {
+        const uint32_t mh = m >> 1;
+        const int sh = __ffs(mh) - 1;
+        const uint32_t j = tid & (mh - 1u);
+        const uint32_t i0 = (tid >> sh) * m + j;
+        const uint32_t i1 = i0 + mh;
+        const uint64_t r = __ldg(&rf_std[mh + j]);
+        const uint64_t rs = __ldg(&rf_shoup[mh + j]);
+        const uint64_t ua = sa[i0], va = sa[i1];
+        sa[i0] = add_lazy(ua, va, p);
+        sa[i1] = shoup_mul_lazy(sub_lazy(ua, va, p), r, rs, p);
+        const uint64_t ub = sb[i0], vb = sb[i1];
+        sb[i0] = add_lazy(ub, vb, p);
+        sb[i1] = shoup_mul_lazy(sub_lazy(ub, vb, p), r, rs, p);
+        __syncthreads();
+    }
+    sa[tid] = mont_mul_lazy(sa[tid], sb[tid], p);
+    sa[tid + 512u] = mont_mul_lazy(sa[tid + 512u], sb[tid + 512u], p);
+    __syncthreads();
+    for (uint32_t m = 2u; m <= 1024u; m <<= 1) {
+        const uint32_t mh = m >> 1;
+        const int sh = __ffs(mh) - 1;
+        const uint32_t j = tid & (mh - 1u);
+        const uint32_t i0 = (tid >> sh) * m + j;
+        const uint32_t i1 = i0 + mh;
+        const uint64_t u = sa[i0];
+        const uint64_t v = shoup_mul_lazy(sa[i1], __ldg(&ri_std[mh + j]), __ldg(&ri_shoup[mh + j]), p);
+        sa[i0] = add_lazy(u, v, p);
+        sa[i1] = sub_lazy(u, v, p);
+        __syncthreads();
+    }
+    ap[tid] = sa[tid]; ap[tid + 512u] = sa[tid + 512u];
+}
+
 __global__ void k_pointwise_mul(uint64_t* __restrict__ a, const uint64_t* __restrict__ b, uint64_t n, Prime62CC p) {
     const uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) a[i] = mont_mul_lazy(a[i], b[i], p);
@@ -314,13 +933,18 @@ struct PlanCC {
     Prime62CC p{};
     std::vector<int> axes;
     std::vector<uint64_t*> d_rf, d_rf_s, d_ri, d_ri_s, d_twf, d_twi;
+    std::vector<uint64_t*> d_twff, d_twff_s, d_twif, d_twif_s;
+    std::vector<uint64_t*> d_bKf, d_bKf_s, d_bKi, d_bKi_s;
     std::vector<int> tw_limbs;
     uint64_t inv_n_mont = 0;
 
     static std::vector<int> split(int k) {
         if (k <= 8) return {k};
         if (k <= 16) return {(k + 1) / 2, k - (k + 1) / 2};
-        int a = (k + 2) / 3, b = (k - a + 1) / 2;
+        // Keep L=256 on strided axes and L=256/512 on the row axis (triggers fused conv kernel!).
+        if (k == 20) return {4, 8, 8};
+        int a = k / 3;
+        int b = (k - a) / 2;
         return {a, b, k - a - b};
     }
 
@@ -393,6 +1017,52 @@ struct PlanCC {
                 CUDA_CHECK(cudaMemcpy(dti, ti.data(), ti.size() * 8, cudaMemcpyHostToDevice));
             }
             d_twf.push_back(dtf); d_twi.push_back(dti); tw_limbs.push_back(limbs);
+            uint64_t *tff = nullptr, *tffs = nullptr, *tif = nullptr, *tifs = nullptr;
+            uint64_t *bkf = nullptr, *bkfs = nullptr, *bki = nullptr, *bkis = nullptr;
+            if (axes[i] == 8 && suf == 256ULL) {
+                auto mk_full = [&](uint64_t w_std) {
+                    std::vector<uint64_t> fs(256u * 256u, 1ULL), fsh(256u * 256u, shoup_precomp(1ULL, p.q));
+                    uint64_t step = 1ULL;
+                    for (uint32_t row = 0; row < 256u; ++row) {
+                        uint64_t cur = 1ULL;
+                        for (uint32_t lo = 0; lo < 256u; ++lo) {
+                            fs[row * 256u + lo] = cur;
+                            fsh[row * 256u + lo] = shoup_precomp(cur, p.q);
+                            cur = mulmod_host(cur, step, p.q);
+                        }
+                        step = mulmod_host(step, w_std, p.q);
+                    }
+                    return std::pair<std::vector<uint64_t>, std::vector<uint64_t>>(fs, fsh);
+                };
+                auto ff = mk_full(wf_s), fi = mk_full(wi_s);
+                CUDA_CHECK(cudaMalloc(&tff, ff.first.size() * 8)); CUDA_CHECK(cudaMalloc(&tffs, ff.second.size() * 8));
+                CUDA_CHECK(cudaMalloc(&tif, fi.first.size() * 8)); CUDA_CHECK(cudaMalloc(&tifs, fi.second.size() * 8));
+                CUDA_CHECK(cudaMemcpy(tff, ff.first.data(), ff.first.size() * 8, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(tffs, ff.second.data(), ff.second.size() * 8, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(tif, fi.first.data(), fi.first.size() * 8, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(tifs, fi.second.data(), fi.second.size() * 8, cudaMemcpyHostToDevice));
+            } else if (axes[i] == 8 && suf > 1ULL && suf <= 131072ULL) {
+                auto mk_bk = [&](uint64_t w_std) {
+                    const uint64_t wK = powmod_host(w_std, 16ULL, p.q);
+                    std::vector<uint64_t> bs(suf, 1ULL), bsh(suf, shoup_precomp(1ULL, p.q));
+                    uint64_t cur = 1ULL;
+                    for (uint64_t lo = 0; lo < suf; ++lo) {
+                        bs[lo] = cur;
+                        bsh[lo] = shoup_precomp(cur, p.q);
+                        cur = mulmod_host(cur, wK, p.q);
+                    }
+                    return std::pair<std::vector<uint64_t>, std::vector<uint64_t>>(bs, bsh);
+                };
+                auto bf = mk_bk(wf_s), bi = mk_bk(wi_s);
+                CUDA_CHECK(cudaMalloc(&bkf, bf.first.size() * 8)); CUDA_CHECK(cudaMalloc(&bkfs, bf.second.size() * 8));
+                CUDA_CHECK(cudaMalloc(&bki, bi.first.size() * 8)); CUDA_CHECK(cudaMalloc(&bkis, bi.second.size() * 8));
+                CUDA_CHECK(cudaMemcpy(bkf, bf.first.data(), bf.first.size() * 8, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(bkfs, bf.second.data(), bf.second.size() * 8, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(bki, bi.first.data(), bi.first.size() * 8, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(bkis, bi.second.data(), bi.second.size() * 8, cudaMemcpyHostToDevice));
+            }
+            d_twff.push_back(tff); d_twff_s.push_back(tffs); d_twif.push_back(tif); d_twif_s.push_back(tifs);
+            d_bKf.push_back(bkf);  d_bKf_s.push_back(bkfs);  d_bKi.push_back(bki);  d_bKi_s.push_back(bkis);
             auto mk_r = [&](bool fwd) {
                 uint64_t wb = powmod_host(p.w_root, 1ULL << (CC_ROOT_EXP - axes[i]), p.q);
                 if (!fwd) wb = powmod_host(wb, p.q - 2ULL, p.q);
@@ -429,9 +1099,24 @@ struct PlanCC {
         const uint64_t* rs = fwd ? d_rf[idx] : d_ri[idx];
         const uint64_t* rsh = fwd ? d_rf_s[idx] : d_ri_s[idx];
         if (suf == 1ULL) {
-            const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(hi, 65535ULL));
-            const uint32_t gy = static_cast<uint32_t>((hi + gx - 1ULL) / gx);
-            k_row_shoup<<<dim3(gx, gy), 128u, L * 8u>>>(d_a, p, rs, rsh, L, hi, fwd, sc);
+            if (logL == 8) {
+                const uint32_t gx = static_cast<uint32_t>((hi + 15ULL) / 16ULL);
+                k_ntt256_reg_row<<<gx, 256u>>>(d_a, p, rs, rsh, hi, fwd, sc);
+            } else {
+                const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(hi, 65535ULL));
+                const uint32_t gy = static_cast<uint32_t>((hi + gx - 1ULL) / gx);
+                k_row_shoup<<<dim3(gx, gy), 128u, L * 8u>>>(d_a, p, rs, rsh, L, hi, fwd, sc);
+            }
+        } else if (logL == 8) {
+            const uint32_t gx = static_cast<uint32_t>((suf + TILE - 1ULL) / TILE);
+            const uint32_t gy = static_cast<uint32_t>(std::min<uint64_t>(hi, 65535ULL));
+            const uint32_t gz = static_cast<uint32_t>((hi + gy - 1ULL) / gy);
+            k_ntt256_reg_strided<<<dim3(gx, gy, gz), 256u>>>(
+                d_a, p, rs, rsh,
+                fwd ? d_twf[idx] : d_twi[idx], tw_limbs[idx],
+                fwd ? d_twff[idx] : d_twif[idx], fwd ? d_twff_s[idx] : d_twif_s[idx],
+                fwd ? d_bKf[idx] : d_bKi[idx], fwd ? d_bKf_s[idx] : d_bKi_s[idx],
+                suf, hi, fwd, sc);
         } else {
             const uint32_t smem = (L * (TILE + 1u) + 5u * TILE) * 8u;
             const uint32_t gx = static_cast<uint32_t>((suf + TILE - 1ULL) / TILE);
@@ -455,6 +1140,52 @@ struct PlanCC {
             suf <<= axes[i];
         }
     }
+    // Fused cyclic convolution d_a = conv(d_a, d_b) (requires d_a != d_b, modifies d_b):
+    // runs strided axes on d_a and d_b, then fuses fwd_row(a)+fwd_row(b)+pw+inv_row(a)
+    // in ONE kernel (eliminates 6/21 full-buffer DRAM transfers = -28.6% bandwidth!).
+    void convolve_inplace(uint64_t* d_a, uint64_t* d_b) const {
+        if (d_a == d_b) {
+            throw std::invalid_argument("PlanCC::convolve_inplace requires non-aliasing d_a != d_b");
+        }
+        const size_t last = axes.size() - 1u;
+        const int last_logL = axes[last];
+        if (axes.size() >= 2 && (last_logL == 8 || last_logL == 9 || last_logL == 10)) {
+            uint64_t suf = N, hi = 1ULL;
+            for (size_t i = 0; i < last; ++i) {
+                suf >>= axes[i];
+                run_axis(d_a, i, suf, hi, true, 0ULL);
+                run_axis(d_b, i, suf, hi, true, 0ULL);
+                hi <<= axes[i];
+            }
+            if (last_logL == 8) {
+                const uint32_t gx = static_cast<uint32_t>((hi + 15ULL) / 16ULL);
+                k_ntt256_fused_conv_row<<<gx, 256u>>>(
+                    d_a, d_b, p, d_rf[last], d_rf_s[last], d_ri[last], d_ri_s[last], hi);
+            } else if (last_logL == 9) {
+                const uint32_t gx = static_cast<uint32_t>((hi + 7ULL) / 8ULL);
+                k_ntt512_fused_conv_row<<<gx, 256u>>>(
+                    d_a, d_b, p, d_rf[last], d_rf_s[last], d_ri[last], d_ri_s[last], hi);
+            } else {
+                const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(hi, 65535ULL));
+                const uint32_t gy = static_cast<uint32_t>((hi + gx - 1ULL) / gx);
+                k_ntt1024_fused_conv_row<<<dim3(gx, gy), 512u>>>(
+                    d_a, d_b, p, d_rf[last], d_rf_s[last], d_ri[last], d_ri_s[last], hi);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            suf = 1ULL << last_logL;
+            for (int i = static_cast<int>(last) - 1; i >= 0; --i) {
+                hi >>= axes[i];
+                run_axis(d_a, static_cast<size_t>(i), suf, hi, false, i == 0 ? inv_n_mont : 0ULL);
+                suf <<= axes[i];
+            }
+            return;
+        }
+        forward(d_a);
+        forward(d_b);
+        k_pointwise_mul<<<static_cast<uint32_t>((N + 255) / 256), 256>>>(d_a, d_b, N, p);
+        CUDA_CHECK(cudaGetLastError());
+        inverse(d_a);
+    }
     ~PlanCC() { destroy(); }
     void destroy() noexcept {
         for (size_t i = 0; i < axes.size(); ++i) {
@@ -462,10 +1193,20 @@ struct PlanCC {
             (void)cudaFree(d_ri[i]); (void)cudaFree(d_ri_s[i]);
             if (d_twf[i]) (void)cudaFree(d_twf[i]);
             if (d_twi[i]) (void)cudaFree(d_twi[i]);
+            if (d_twff[i]) (void)cudaFree(d_twff[i]);
+            if (d_twff_s[i]) (void)cudaFree(d_twff_s[i]);
+            if (d_twif[i]) (void)cudaFree(d_twif[i]);
+            if (d_twif_s[i]) (void)cudaFree(d_twif_s[i]);
+            if (d_bKf[i]) (void)cudaFree(d_bKf[i]);
+            if (d_bKf_s[i]) (void)cudaFree(d_bKf_s[i]);
+            if (d_bKi[i]) (void)cudaFree(d_bKi[i]);
+            if (d_bKi_s[i]) (void)cudaFree(d_bKi_s[i]);
         }
         axes.clear();
         d_rf.clear(); d_rf_s.clear(); d_ri.clear(); d_ri_s.clear();
         d_twf.clear(); d_twi.clear(); tw_limbs.clear();
+        d_twff.clear(); d_twff_s.clear(); d_twif.clear(); d_twif_s.clear();
+        d_bKf.clear(); d_bKf_s.clear(); d_bKi.clear(); d_bKi_s.clear();
     }
 };
 
@@ -495,10 +1236,7 @@ int main() {
         CUDA_CHECK(cudaMalloc(&da, N * 8)); CUDA_CHECK(cudaMalloc(&db, N * 8));
         CUDA_CHECK(cudaMemcpy(da, hma.data(), N * 8, cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(db, hmb.data(), N * 8, cudaMemcpyHostToDevice));
-        plan.forward(da); plan.forward(db);
-        k_pointwise_mul<<<static_cast<uint32_t>((N + 255) / 256), 256>>>(da, db, N, p);
-        CUDA_CHECK(cudaGetLastError());
-        plan.inverse(da);
+        plan.convolve_inplace(da, db);
         CUDA_CHECK(cudaMemcpy(ho.data(), da, N * 8, cudaMemcpyDeviceToHost));
         for (int t = 0; t < 16; ++t) {
             const uint64_t idx = rng() % N;
@@ -530,10 +1268,7 @@ int main() {
         }
         CUDA_CHECK(cudaMemcpy(da, ha_sparse.data(), N * 8, cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(db, hb_sparse.data(), N * 8, cudaMemcpyHostToDevice));
-        plan.forward(da); plan.forward(db);
-        k_pointwise_mul<<<static_cast<uint32_t>((N + 255) / 256), 256>>>(da, db, N, p);
-        CUDA_CHECK(cudaGetLastError());
-        plan.inverse(da);
+        plan.convolve_inplace(da, db);
         CUDA_CHECK(cudaMemcpy(ho.data(), da, N * 8, cudaMemcpyDeviceToHost));
         for (int i = 0; i < 8; ++i) {
             const uint64_t base_i = (static_cast<uint64_t>(i) * 131071ULL) & (N - 1ULL);
@@ -553,16 +1288,13 @@ int main() {
         const int ITERS = 5;
         CUDA_CHECK(cudaEventRecord(e0));
         for (int it = 0; it < ITERS; ++it) {
-            plan.forward(da); plan.forward(db);
-            k_pointwise_mul<<<static_cast<uint32_t>((N + 255) / 256), 256>>>(da, db, N, p);
-            CUDA_CHECK(cudaGetLastError());
-            plan.inverse(da);
+            plan.convolve_inplace(da, db);
         }
         CUDA_CHECK(cudaEventRecord(e1));
         CUDA_CHECK(cudaEventSynchronize(e1));
         float ms = 0; CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
         ms /= ITERS;
-        printf("  BENCH P=2^%d (%.1f MiB/buf, full conv fwd+fwd+pw+inv, verified): %.2f ms (%.2e conv/s, %.1f G elem/s)\n",
+        printf("  BENCH P=2^%d (%.1f MiB/buf, full conv fwd+fwd+pw+inv, verified): %.3f ms (%.2e conv/s, %.1f G elem/s)\n",
                k, N * 8.0 / (1024.0 * 1024.0), ms, 1e3 / ms, (3.0 * N / (ms * 1e-3)) / 1e9);
         CUDA_CHECK(cudaEventDestroy(e1)); CUDA_CHECK(cudaEventDestroy(e0));
         CUDA_CHECK(cudaFree(db)); CUDA_CHECK(cudaFree(da)); plan.destroy();

@@ -11,13 +11,21 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <limits>
 #include <memory>
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+#if defined(__unix__) || defined(__APPLE__) || __has_include(<unistd.h>)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace bls12_184 {
 
@@ -189,6 +197,73 @@ public:
         std::filesystem::create_directories(dir_);
     }
 
+    ~BucketShardWriter() {
+        flush_fd_cache();
+    }
+
+    BucketShardWriter(const BucketShardWriter&) = delete;
+    BucketShardWriter& operator=(const BucketShardWriter&) = delete;
+    BucketShardWriter(BucketShardWriter&& other) noexcept
+        : dir_(std::move(other.dir_)),
+          bucket_bits_(other.bucket_bits_),
+          shard_begin_(other.shard_begin_),
+          shard_end_(other.shard_end_),
+          hash_seed_(other.hash_seed_),
+          fd_cache_(std::move(other.fd_cache_)),
+          fd_order_(std::move(other.fd_order_)) {
+        other.fd_cache_.clear();
+        other.fd_order_.clear();
+    }
+    BucketShardWriter& operator=(BucketShardWriter&& other) noexcept {
+        if (this != &other) {
+            flush_fd_cache();
+            dir_ = std::move(other.dir_);
+            bucket_bits_ = other.bucket_bits_;
+            shard_begin_ = other.shard_begin_;
+            shard_end_ = other.shard_end_;
+            hash_seed_ = other.hash_seed_;
+            fd_cache_ = std::move(other.fd_cache_);
+            fd_order_ = std::move(other.fd_order_);
+            other.fd_cache_.clear();
+            other.fd_order_.clear();
+        }
+        return *this;
+    }
+
+    void flush_fd_cache() noexcept {
+#if defined(_POSIX_VERSION)
+        for (auto& kv : fd_cache_) {
+            if (kv.second >= 0) (void)::close(kv.second);
+        }
+#endif
+        fd_cache_.clear();
+        fd_order_.clear();
+    }
+
+    // Checked close for callers that want delayed writeback errors (ENOSPC/EIO/EDQUOT).
+    void close() {
+#if defined(_POSIX_VERSION)
+        int first_err = 0;
+        uint32_t first_bid = 0;
+        for (auto& kv : fd_cache_) {
+            if (kv.second >= 0 && ::close(kv.second) != 0 && first_err == 0) {
+                first_err = errno;
+                first_bid = kv.first;
+            }
+        }
+        fd_cache_.clear();
+        fd_order_.clear();
+        if (first_err != 0) {
+            throw std::runtime_error("failed closing bucket file: " +
+                                     detail::bucket_filename(dir_, first_bid) +
+                                     " (" + std::strerror(first_err) + ")");
+        }
+#else
+        fd_cache_.clear();
+        fd_order_.clear();
+#endif
+    }
+
     uint32_t bucket_bits() const noexcept { return bucket_bits_; }
     uint32_t shard_begin() const noexcept { return shard_begin_; }
     uint32_t shard_end() const noexcept { return shard_end_; }
@@ -281,12 +356,71 @@ public:
 
 private:
     void append_run(uint32_t bucket_id, uint32_t block_id, const std::vector<Hash9>& sorted) {
+        const RunHeader hdr{block_id, static_cast<uint32_t>(sorted.size())};
+#if defined(_POSIX_VERSION)
+        constexpr size_t kMaxOpenFds = 64;
+        const std::string path = detail::bucket_filename(dir_, bucket_id);
+        int fd = -1;
+        auto it = fd_cache_.find(bucket_id);
+        if (it != fd_cache_.end()) {
+            fd = it->second;
+        } else {
+            if (fd_cache_.size() >= kMaxOpenFds) {
+                const uint32_t evict_id = fd_order_.front();
+                fd_order_.pop_front();
+                auto eit = fd_cache_.find(evict_id);
+                if (eit != fd_cache_.end()) {
+                    const int efd = eit->second;
+                    fd_cache_.erase(eit);
+                    if (::close(efd) != 0) {
+                        throw std::runtime_error("failed closing evicted bucket file: " +
+                                                 detail::bucket_filename(dir_, evict_id) +
+                                                 " (" + std::strerror(errno) + ")");
+                    }
+                }
+            }
+            fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+            if (fd < 0) {
+                throw std::runtime_error("failed to open bucket file for append: " + path +
+                                         " (" + std::strerror(errno) + ")");
+            }
+            fd_cache_.emplace(bucket_id, fd);
+            fd_order_.push_back(bucket_id);
+        }
+        auto write_all = [&](const void* ptr, size_t len) {
+            const uint8_t* p = static_cast<const uint8_t*>(ptr);
+            size_t done = 0;
+            while (done < len) {
+                const ssize_t w = ::write(fd, p + done, len - done);
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    throw std::runtime_error("failed writing run to bucket file: " + path +
+                                             " (" + std::strerror(errno) + ")");
+                }
+                if (w == 0) {
+                    throw std::runtime_error("short write to bucket file: " + path);
+                }
+                done += static_cast<size_t>(w);
+            }
+        };
+        // Combine header + payload in one write when small to avoid extra syscall overhead.
+        const size_t data_bytes = sorted.size() * sizeof(Hash9);
+        if (data_bytes <= 65536u) {
+            thread_local std::vector<uint8_t> staging;
+            staging.resize(sizeof(hdr) + data_bytes);
+            std::memcpy(staging.data(), &hdr, sizeof(hdr));
+            std::memcpy(staging.data() + sizeof(hdr), sorted.data(), data_bytes);
+            write_all(staging.data(), staging.size());
+        } else {
+            write_all(&hdr, sizeof(hdr));
+            write_all(sorted.data(), data_bytes);
+        }
+#else
         const std::string path = detail::bucket_filename(dir_, bucket_id);
         std::FILE* f = std::fopen(path.c_str(), "ab");
         if (!f) {
             throw std::runtime_error("failed to open bucket file for append: " + path);
         }
-        const RunHeader hdr{block_id, static_cast<uint32_t>(sorted.size())};
         const bool ok_hdr = (std::fwrite(&hdr, sizeof(hdr), 1, f) == 1);
         const bool ok_data = ok_hdr &&
                              (std::fwrite(sorted.data(), sizeof(Hash9), sorted.size(), f) == sorted.size());
@@ -294,6 +428,7 @@ private:
         if (!ok_hdr || !ok_data || !ok_close) {
             throw std::runtime_error("failed writing run to bucket file: " + path);
         }
+#endif
     }
 
     std::filesystem::path dir_;
@@ -301,6 +436,8 @@ private:
     uint32_t shard_begin_;
     uint32_t shard_end_;
     uint64_t hash_seed_;
+    std::unordered_map<uint32_t, int> fd_cache_;
+    std::deque<uint32_t> fd_order_;
 };
 
 // -----------------------------------------------------------------------------
@@ -319,7 +456,11 @@ struct ScanStats {
 namespace detail {
 
 struct RunCursor {
+#if defined(_POSIX_VERSION)
+    int fd = -1;
+#else
     std::FILE* fp = nullptr;
+#endif
     uint32_t block_id = 0;
     uint64_t offset = 0;
     uint32_t remaining = 0;
@@ -334,21 +475,40 @@ struct RunCursor {
         }
         if (remaining == 0) return false;
         const size_t want = std::min<size_t>(remaining, buf.size());
+        const size_t want_bytes = want * sizeof(Hash9);
 #if defined(_POSIX_VERSION)
-        if (::fseeko(fp, static_cast<off_t>(offset), SEEK_SET) != 0) {
+        uint8_t* dst = reinterpret_cast<uint8_t*>(buf.data());
+        size_t done = 0;
+        while (done < want_bytes) {
+            const ssize_t r = ::pread(fd, dst + done, want_bytes - done,
+                                      static_cast<off_t>(offset + done));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error("pread failed while streaming bucket run (" +
+                                         std::string(std::strerror(errno)) + ")");
+            }
+            if (r == 0) {
+                throw std::runtime_error("short pread while streaming bucket run");
+            }
+            done += static_cast<size_t>(r);
+        }
 #else
-        if (std::fseek(fp, static_cast<long>(offset), SEEK_SET) != 0) {
+#if defined(_WIN32)
+        if (_fseeki64(fp, static_cast<long long>(offset), SEEK_SET) != 0) {
+#else
+        if (fseeko(fp, static_cast<off_t>(offset), SEEK_SET) != 0) {
 #endif
-            throw std::runtime_error("fseek failed while streaming bucket run");
+            throw std::runtime_error("fseeko failed while streaming bucket run");
         }
         const size_t got = std::fread(buf.data(), sizeof(Hash9), want, fp);
         if (got != want) {
             throw std::runtime_error("short fread while streaming bucket run");
         }
-        offset += static_cast<uint64_t>(got) * sizeof(Hash9);
-        remaining -= static_cast<uint32_t>(got);
+#endif
+        offset += static_cast<uint64_t>(want_bytes);
+        remaining -= static_cast<uint32_t>(want);
         buf_pos = 1;
-        buf_len = got;
+        buf_len = want;
         out = buf[0];
         return true;
     }
@@ -372,12 +532,48 @@ inline std::vector<CollisionHit> scan_bucket_collisions(
     uint32_t bucket_id,
     ScanStats* stats = nullptr,
     size_t run_buffer_elems = 8192) {
+    const std::string path = detail::bucket_filename(dir, bucket_id);
+#if defined(_POSIX_VERSION)
+    struct FdGuard {
+        int fd = -1;
+        ~FdGuard() { if (fd >= 0) ::close(fd); }
+    } f_guard{::open(path.c_str(), O_RDONLY)};
+    if (f_guard.fd < 0) {
+        if (errno == ENOENT) {
+            return {};
+        }
+        throw std::runtime_error("failed to open bucket file for read: " + path +
+                                 " (" + std::strerror(errno) + ")");
+    }
+    struct stat st{};
+    if (::fstat(f_guard.fd, &st) != 0) {
+        throw std::runtime_error("fstat failed on bucket file: " + path +
+                                 " (" + std::strerror(errno) + ")");
+    }
+    if (st.st_size < 0) {
+        throw std::runtime_error("invalid bucket file size: " + path);
+    }
+    const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+    auto pread_exact = [&](uint64_t off, void* dst, size_t len) -> bool {
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < len) {
+            const ssize_t r = ::pread(f_guard.fd, p + done, len - done, static_cast<off_t>(off + done));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) return false;
+            done += static_cast<size_t>(r);
+        }
+        return true;
+    };
+#else
     struct FileCloser {
         void operator()(std::FILE* fp) const noexcept {
             if (fp) std::fclose(fp);
         }
     };
-    const std::string path = detail::bucket_filename(dir, bucket_id);
     std::unique_ptr<std::FILE, FileCloser> f_guard(std::fopen(path.c_str(), "rb"));
     if (!f_guard) {
         if (errno == ENOENT) {
@@ -387,24 +583,22 @@ inline std::vector<CollisionHit> scan_bucket_collisions(
                                  " (" + std::strerror(errno) + ")");
     }
     std::FILE* f = f_guard.get();
-
-    // Determine exact file size using 64-bit offsets so truncated trailing runs are ignored safely.
-#if defined(_POSIX_VERSION)
-    if (::fseeko(f, 0, SEEK_END) != 0) {
-#else
-    if (std::fseek(f, 0, SEEK_END) != 0) {
-#endif
-        throw std::runtime_error("fseek(SEEK_END) failed on bucket file: " + path);
+#if defined(_WIN32)
+    if (_fseeki64(f, 0, SEEK_END) != 0) {
+        throw std::runtime_error("_fseeki64(SEEK_END) failed on bucket file: " + path);
     }
-#if defined(_POSIX_VERSION)
-    const off_t fsize_signed = ::ftello(f);
+    const long long fsize_signed = _ftelli64(f);
 #else
-    const long fsize_signed = std::ftell(f);
+    if (fseeko(f, 0, SEEK_END) != 0) {
+        throw std::runtime_error("fseeko(SEEK_END) failed on bucket file: " + path);
+    }
+    const long long fsize_signed = static_cast<long long>(ftello(f));
 #endif
     if (fsize_signed < 0) {
-        throw std::runtime_error("ftell failed on bucket file: " + path);
+        throw std::runtime_error("ftello failed on bucket file: " + path);
     }
     const uint64_t file_size = static_cast<uint64_t>(fsize_signed);
+#endif
 
     // Index all complete runs in the bucket file.
     std::vector<detail::RunCursor> runs;
@@ -417,18 +611,25 @@ inline std::vector<CollisionHit> scan_bucket_collisions(
             ++truncated;
             break;
         }
-#if defined(_POSIX_VERSION)
-        if (::fseeko(f, static_cast<off_t>(pos), SEEK_SET) != 0) {
-#else
-        if (std::fseek(f, static_cast<long>(pos), SEEK_SET) != 0) {
-#endif
-            throw std::runtime_error("fseek failed reading RunHeader: " + path);
-        }
         RunHeader hdr{};
+#if defined(_POSIX_VERSION)
+        if (!pread_exact(pos, &hdr, sizeof(hdr))) {
+            ++truncated;
+            break;
+        }
+#else
+#if defined(_WIN32)
+        if (_fseeki64(f, static_cast<long long>(pos), SEEK_SET) != 0) {
+#else
+        if (fseeko(f, static_cast<off_t>(pos), SEEK_SET) != 0) {
+#endif
+            throw std::runtime_error("fseeko failed reading RunHeader: " + path);
+        }
         if (std::fread(&hdr, sizeof(hdr), 1, f) != 1) {
             ++truncated;
             break;
         }
+#endif
         const uint64_t data_bytes = static_cast<uint64_t>(hdr.count) * sizeof(Hash9);
         const uint64_t data_off = pos + sizeof(RunHeader);
         if (data_bytes > file_size - data_off) {
@@ -437,7 +638,11 @@ inline std::vector<CollisionHit> scan_bucket_collisions(
         }
         if (hdr.count > 0) {
             detail::RunCursor cur;
+#if defined(_POSIX_VERSION)
+            cur.fd = f_guard.fd;
+#else
             cur.fp = f;
+#endif
             cur.block_id = hdr.block_id;
             cur.offset = data_off;
             cur.remaining = hdr.count;

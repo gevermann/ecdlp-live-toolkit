@@ -204,33 +204,46 @@ def freeze_and_stream_model(disk_tb_tiers=(120.0, 138.2, 1000.0, 1_000_000.0)):
     return rows
 
 
-def dp_folded_cost_model(dp_bits_list=(0, 8, 12, 16, 20, 24), hash_bits=None):
+def dp_folded_cost_model(dp_bits_list=(0, 8, 12, 16, 20, 24), hash_bits=None, d_mult=1):
     """Compute DP-folded Zig-Zag storage, bandwidth, and compute trade-off for BLS12-256.
 
-    Note: hash_bits must cover the birthday collision bound log2(2*R/D) (115b for BLS12-256),
-    NOT bn-128's 87b (which causes ~2^27 false positives at DP=20!).
+    `d_mult=1` uses D = 2^57.623 (12 primes, 16.65 EB/tile); `d_mult=18` uses the full
+    18*D = 2^61.793 smooth divisor of R-1 (11 primes + tighter 5-smooth Bluestein factors,
+    cutting DP=20 peak GCS 4.93x and combined ops 9.59x [4.24x from sqrt(18) * 2.26x from
+    12p->11p + tighter Bluestein], while scaling per-tile working scratch 16.5x from
+    16.65 EB -> 274.7 EB, i.e., 18x at 11 primes!). Note: as in the baseline model,
+    fft_crt_factor omits the 9001-point Bluestein overhead (~2.05-2.13x).
+
+    Note: hash_bits must cover the birthday collision bound log2(2*R/D_eff) (115b for D,
+    111b for 18*D), NOT bn-128's 87b (which causes ~2^27 false positives at DP=20!).
     """
-    d_bits = math.log2(D)
+    d_eff = D * d_mult
+    d_bits = math.log2(d_eff)
     if hash_bits is None:
-        hash_bits = int(math.ceil(math.log2(2.0 * R / float(D))))
-    pairs_need_base = R / (float(D) ** 3)  # ~0.415 tile pairs before DP filtering
+        hash_bits = int(math.ceil(math.log2(2.0 * R / float(d_eff))))
+    pairs_need_base = R / (float(d_eff) ** 3)
     # Per stored entry in GCS under DP rate theta = 2^-k:
-    # remaining (hash_bits - k) bits over D*theta entries => entropy (hash_bits - log2(D) + 1.55) bits/stored-entry.
+    # remaining (hash_bits - k) bits over d_eff*theta entries => entropy (hash_bits - log2(d_eff) + 1.55) b/e.
     gcs_bits_per_stored = (hash_bits - d_bits) + 1.44 + 0.11
-    # Per-tile FFT/CRT overhead factor: 12 CPU CRT primes * Bluestein/zero-pad (~2.2x * 4.2x) * log2(D).
-    fft_crt_factor = 12.0 * (460800.0 / 208111.0) * (20736000.0 / 4937791.0) * math.log2(D)
+    # Tighter 5-smooth Bluestein factors: 432000/208111 (2.076x) and 9953280/4937791 (2.016x),
+    # with 11 Hoeffding-bounded <2^50 primes (M = 2^13 * 3^5 * 5^3 = 248,832,000).
+    if d_mult > 1:
+        fft_crt_factor = 11.0 * (432000.0 / 208111.0) * (9953280.0 / 4937791.0) * d_bits
+    else:
+        fft_crt_factor = 12.0 * (460800.0 / 208111.0) * (20736000.0 / 4937791.0) * d_bits
+    n_primes = 11.0 if d_mult > 1 else 12.0
     rows = []
     for k in dp_bits_list:
         theta = 2.0 ** (-k)
-        stored_elems_per_tile = float(D) * theta
-        tile_raw_eb = (stored_elems_per_tile * 12.0 * 6.25) / 1e18
+        stored_elems_per_tile = float(d_eff) * theta
+        tile_raw_eb = (stored_elems_per_tile * n_primes * 6.25) / 1e18
         tile_gcs_bytes = stored_elems_per_tile * (gcs_bits_per_stored / 8.0)
         # Expected tiles E[M] under online Zig-Zag / Freeze-and-Stream with DP survival theta:
         # Need M*(M-1)/2 * theta >= pairs_need_base (approx M ~ sqrt(2 * pairs_need_base / theta)).
         e_tiles = max(2.0, math.sqrt(max(1.0, 2.0 * pairs_need_base / theta)))
-        tile_elems_log2 = math.log2(e_tiles * float(D))
-        fft_ops_log2 = math.log2(e_tiles * float(D) * fft_crt_factor)
-        # Expected false positives among N = E[M] * D * theta stored entries across (hash_bits - k) random bits:
+        tile_elems_log2 = math.log2(e_tiles * float(d_eff))
+        fft_ops_log2 = math.log2(e_tiles * float(d_eff) * fft_crt_factor)
+        # Expected false positives among N = E[M] * d_eff * theta stored entries across (hash_bits - k) bits:
         n_stored = e_tiles * stored_elems_per_tile
         fp_exp = 0.5 * n_stored * (n_stored - 1.0) * (2.0 ** (-(hash_bits - k)))
         rows.append({
@@ -244,6 +257,7 @@ def dp_folded_cost_model(dp_bits_list=(0, 8, 12, 16, 20, 24), hash_bits=None):
             "ops_log2": fft_ops_log2,
             "fp_exp": fp_exp,
             "peak_gcs_tb": e_tiles * (tile_gcs_bytes / 1e12),
+            "work_scratch_eb": (float(d_eff) * n_primes * 6.25) / 1e18,
         })
     return rows
 
@@ -317,6 +331,21 @@ def selftest():
     dp20_87 = [r for r in dp_folded_cost_model(hash_bits=87) if r["dp_bits"] == 20][0]
     assert dp20_87["fp_exp"] > 1e8
 
+    # 5b. Full 18*D = 2^61.793 smooth divisor + tighter 5-smooth Bluestein factors (M = 2^13 * 3^5 * 5^3).
+    #     Caveat: 18*D reduces DP20 peak GCS 4.93x & combined ops 9.59x, while scaling per-tile scratch 16.5x (18x at 11p)!
+    d18 = 18 * D
+    assert d18 % 12 == 0 and (R - 1) % d18 == 0
+    assert pow(P, (R - 1) // (d18 // 12), R) == 1
+    p50_18, m18 = find_mixed_radix_crt_primes(50, 12, a=13, b=5, c=3, extra_odd=1)
+    assert len(p50_18) == 12 and m18 == 248_832_000
+    rms18_bits = 0.5 * math.log2(d18) + 2.0 * math.log2(P) - math.log2(12.0)
+    sigma11_18 = 2.0 ** ((sum(math.log2(q) for q in p50_18[:11]) - 1.0) - rms18_bits)
+    assert sigma11_18 > 1000.0, f"18*D 11-prime Hoeffding margin low: {sigma11_18}"
+    dp18_20 = [r for r in dp_folded_cost_model(d_mult=18) if r["dp_bits"] == 20][0]
+    dp18_24 = [r for r in dp_folded_cost_model(d_mult=18) if r["dp_bits"] == 24][0]
+    assert dp18_20["peak_gcs_tb"] < 300.0 and dp18_20["ops_log2"] < 77.0 and dp18_20["fp_exp"] < 1.0
+    assert dp18_24["peak_gcs_tb"] < 75.0 and dp18_24["fp_exp"] < 1.0
+
     # 6. Also verify GLV-6 parameters for G_1 fallback
     beta = pow(2, (P - 1) // 3, P)
     g = 3
@@ -338,7 +367,9 @@ def selftest():
         f"Bluestein 5-smooth 12x50b={log50_mr:.2f}b / 10x62b={log62_mr:.2f}b, "
         f"Hoeffding 11x50b={hf_cpu['log2_q']:.2f}b ({hf_cpu['sigma_ratio']:.0f}s) / 9x62b={hf_gpu['log2_q']:.2f}b ({hf_gpu['sigma_ratio']:.0f}s), "
         f"DP20 GCS-{dp20['hash_bits']}b tile={dp20['tile_gcs_tb']:.2f}TB (E[FP]={dp20['fp_exp']:.2f}) "
-        f"@ 2^{dp20['elems_log2']:.2f} tile-elems (2^{dp20['ops_log2']:.2f} FFT/CRT ops), G1 GLV-6 verified!"
+        f"@ 2^{dp20['elems_log2']:.2f} tile-elems (2^{dp20['ops_log2']:.2f} FFT/CRT ops), "
+        f"18*D=2^{math.log2(d18):.3f} (11x50b {sigma11_18:.0f}s, DP20 peak={dp18_20['peak_gcs_tb']:.1f}TB @ 2^{dp18_20['ops_log2']:.2f} ops, "
+        f"DP24 peak={dp18_24['peak_gcs_tb']:.1f}TB, scratch={dp18_20['work_scratch_eb']:.1f}EB/tile), G1 GLV-6 verified!"
     )
 
 
@@ -385,6 +416,17 @@ def print_plan():
             f"    {row['dp_bits']:4d} |   2^-{row['dp_bits']:<2d}    | {row['tile_gcs_tb']:12.3f} TB | "
             f"{row['e_tiles']:6.1f} | {row['peak_gcs_tb']:10.3f} TB | 2^{row['elems_log2']:5.2f}    | "
             f"2^{row['ops_log2']:5.2f} ({row['ops_log2'] - rho_bits:+.2f}b)        | {row['fp_exp']:.2f}"
+        )
+    dp18_rows = dp_folded_cost_model(dp_bits_list=(20, 24), d_mult=18)
+    print(
+        f"  18*D = 2^{math.log2(18 * D):.3f} Tighter 5-Smooth (M=2^13*3^5*5^3, 11x<2^50 HF, "
+        f"scratch={dp18_rows[0]['work_scratch_eb']:.1f} EB/tile [18x!]):"
+    )
+    for row in dp18_rows:
+        print(
+            f"    DP={row['dp_bits']:2d} | GCS-{row['hash_bits']}b tile={row['tile_gcs_tb']:6.2f} TB | "
+            f"E[M]={row['e_tiles']:5.2f} | Peak={row['peak_gcs_tb']:6.2f} TB | "
+            f"2^{row['ops_log2']:5.2f} ({row['ops_log2'] - rho_bits:+.2f}b) | E[FP]={row['fp_exp']:.2f}"
         )
 
 

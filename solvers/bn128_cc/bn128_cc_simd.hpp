@@ -179,22 +179,54 @@ inline void dit_block_50(
     }
 }
 
-// Vectorized 50-bit pointwise multiply: a[i] = (a[i] * b[i]) mod q, outputs in [0, q).
-// Precondition: a[i] < 4q, b[i] < q.
-inline void pointwise_mul_50(
-    uint64_t* a, const uint64_t* b, size_t n, uint64_t q) noexcept
+// Compute -q^{-1} mod 2^52 (for odd q < 2^50).
+inline uint64_t mont_qinv52(uint64_t q) noexcept {
+    static constexpr uint64_t M52 = (1ULL << 52) - 1ULL;
+    uint64_t inv = 1ULL;
+    for (int i = 0; i < 6; ++i) inv = (inv * (2ULL - q * inv)) & M52;
+    return (0ULL - inv) & M52;
+}
+
+// Scalar 50-bit Montgomery multiply (R = 2^52): returns a * b * 2^{-52} mod q in [0, q).
+// Precondition: q < 2^50, a < 4q, b < q. Zero integer division!
+inline uint64_t mont_mul_50_scalar(uint64_t a, uint64_t b, uint64_t q, uint64_t q_inv52) noexcept {
+    static constexpr uint64_t M52 = (1ULL << 52) - 1ULL;
+    const unsigned __int128 prod = static_cast<unsigned __int128>(a) * b;
+    const uint64_t t_lo = static_cast<uint64_t>(prod) & M52;
+    const uint64_t t_hi = static_cast<uint64_t>(prod >> 52);
+    const uint64_t m = (t_lo * q_inv52) & M52;
+    const unsigned __int128 mq = static_cast<unsigned __int128>(m) * q;
+    const uint64_t r = t_hi + static_cast<uint64_t>(mq >> 52) + (t_lo != 0ULL ? 1ULL : 0ULL);
+    return r >= q ? (r - q) : r;
+}
+
+// Vectorized 50-bit pointwise Montgomery multiply (R = 2^52):
+// a[i] = (a[i] * b[i] * 2^{-52}) mod q, outputs in [0, q).
+// Caller absorbs 2^52 mod q into invN or twiddles for zero extra pass!
+inline void pointwise_mul_mont_50(
+    uint64_t* a, const uint64_t* b, size_t n, uint64_t q, uint64_t q_inv52) noexcept
 {
     size_t i = 0;
 #if BN128_CC_HAS_AVX512_IFMA
     const __m512i vq = _mm512_set1_epi64(static_cast<long long>(q));
-    const __m512i vq2 = _mm512_set1_epi64(static_cast<long long>(2ULL * q));
-    const __m512i vm52 = _mm512_set1_epi64(static_cast<long long>((1ULL << 52) - 1ULL));
-    // Note: without precomputed b_shoup, use scalar 128-bit mulmod or fallback if b varies.
-    // For constant scaling (e.g., invN), use scale_mod_50() below!
-    (void)vq; (void)vq2; (void)vm52;
+    const __m512i vqinv = _mm512_set1_epi64(static_cast<long long>(q_inv52));
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i one = _mm512_set1_epi64(1);
+    for (; i + 8 <= n; i += 8) {
+        const __m512i va = _mm512_loadu_si512(a + i);
+        const __m512i vb = _mm512_loadu_si512(b + i);
+        const __m512i t_lo = _mm512_madd52lo_epu64(zero, va, vb);
+        const __m512i t_hi = _mm512_madd52hi_epu64(zero, va, vb);
+        const __m512i m = _mm512_madd52lo_epu64(zero, t_lo, vqinv);
+        const __m512i c_hi = _mm512_madd52hi_epu64(t_hi, m, vq);
+        const __mmask8 nz = _mm512_cmpneq_epu64_mask(t_lo, zero);
+        __m512i r = _mm512_mask_add_epi64(c_hi, nz, c_hi, one);
+        r = cond_sub_x8(r, vq);
+        _mm512_storeu_si512(a + i, r);
+    }
 #endif
     for (; i < n; ++i) {
-        a[i] = static_cast<uint64_t>((static_cast<unsigned __int128>(a[i]) * b[i]) % q);
+        a[i] = mont_mul_50_scalar(a[i], b[i], q, q_inv52);
     }
 }
 
@@ -225,6 +257,23 @@ inline void scale_mod_50(
         if (r >= q) r -= q;
         a[i] = r;
     }
+}
+
+// Vectorized 50-bit pointwise multiply: a[i] = (a[i] * b[i]) mod q, outputs in [0, q).
+// Precondition: odd q < 2^50, a[i] < 4q, b[i] < q. Eliminates 128-bit % q divisions via R=2^52 Montgomery.
+inline void pointwise_mul_50(
+    uint64_t* a, const uint64_t* b, size_t n, uint64_t q) noexcept
+{
+    if (n == 0) return;
+    // For single element, avoid computing r1; for n >= 2, cancel 2^{-52} by scaling with R = 2^52 mod q.
+    if (n == 1) {
+        a[0] = static_cast<uint64_t>((static_cast<unsigned __int128>(a[0]) * b[0]) % q);
+        return;
+    }
+    const uint64_t q_inv52 = mont_qinv52(q);
+    const uint64_t r1 = static_cast<uint64_t>((static_cast<unsigned __int128>(1) << 52) % q);
+    pointwise_mul_mont_50(a, b, n, q, q_inv52);
+    scale_mod_50(a, n, r1, shoup_precomp_backend(r1, q), q);
 }
 
 // Vectorized reduction from [0, 4q) -> [0, q).
