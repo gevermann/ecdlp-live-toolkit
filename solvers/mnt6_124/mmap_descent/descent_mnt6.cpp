@@ -1211,7 +1211,7 @@ int mnt6_stage5b_search(u32 q_side, u64 q_lo, u64 q_hi,
                     &raw_total, &gpu_nf_pass, &gpu_ng_pass);
                 auto t_gpu1 = std::chrono::steady_clock::now();
                 const long long gpu_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_gpu1 - t_start).count();
-                const long long verify_budget_ms = (max_ms > 0) ? std::max<long long>(0, long long(max_ms) - gpu_elapsed_ms) : 0;
+                const long long verify_budget_ms = (max_ms > 0) ? std::max<long long>(0, static_cast<long long>(max_ms) - gpu_elapsed_ms) : 0;
                 if (max_ms > 0 && verify_budget_ms == 0) stop_flag.store(true);
                 if (n_final >= 0) {
                     std::atomic<int> next_f{0};
