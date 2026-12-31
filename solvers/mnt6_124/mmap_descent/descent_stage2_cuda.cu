@@ -893,7 +893,10 @@ __device__ __noinline__ int gpu_check_smooth(const ULimb<6>& n_in, int max_p_bit
             if constexpr (TRY_PM1) if (!ok && max_p_bits >= 34 && nb <= 210) {
                 ok = M.ecm_stage1(c_n_primes_2048, 1500U, 1, d4);
             }
-            if (!ok) return (allow_cpu_fallback && max_p_bits >= 40 && nb <= 4 * max_p_bits) ? 2 : 0;
+            // Intentionally keep NL=4 unsplit composites on GPU-reject rather than forwarding to CPU:
+            // forwarding 193..208b unsplit cofactors on f_60b_root (max_p_g=52) added +756 CPU GMP
+            // checks (+3.14s) for 0 extra smooth hits on RTX 5090 benchmarks.
+            if (!ok) return 0;
             ULimb<4> q4, rem4;
             ul_divmod(cur, d4, q4, rem4);
             if (sp + 2 > 12) return 2;
