@@ -1,6 +1,7 @@
 #include "descent_sieve_cuda.h"
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -502,7 +503,7 @@ __device__ __forceinline__ uint64_t rho_step_u64(uint64_t y, uint64_t c_mod, uin
 }
 
 __device__ __noinline__ uint64_t brent_rho_u64(uint64_t n, int max_steps) {
-    if (n <= 1) return 0;
+    if (n <= 2) return 0;
     if ((n & 1ULL) == 0) return 2;
     for (uint64_t c = 1; c <= 5; ++c) {
         uint64_t cm = c % n;
@@ -821,6 +822,7 @@ template <bool TRY_PM1>
 __device__ __noinline__ int gpu_check_smooth(const ULimb<6>& n_in, int max_p_bits, int rho_steps, bool allow_cpu_fallback) {
     int nb0 = ul_bits(n_in);
     if (nb0 == 0) return 0;
+    if (nb0 == 1) return 1;
     if (nb0 <= max_p_bits) return 1;
     if (nb0 > 256) return allow_cpu_fallback ? 2 : 0;
 
@@ -891,7 +893,7 @@ __device__ __noinline__ int gpu_check_smooth(const ULimb<6>& n_in, int max_p_bit
             if constexpr (TRY_PM1) if (!ok && max_p_bits >= 34 && nb <= 210) {
                 ok = M.ecm_stage1(c_n_primes_2048, 1500U, 1, d4);
             }
-            if (!ok) return 0;
+            if (!ok) return (allow_cpu_fallback && max_p_bits >= 40 && nb <= 4 * max_p_bits) ? 2 : 0;
             ULimb<4> q4, rem4;
             ul_divmod(cur, d4, q4, rem4);
             if (sp + 2 > 12) return 2;
@@ -907,12 +909,17 @@ __device__ __forceinline__ bool compute_ab_checked(const Surv6DGPU& sv, int64_t 
     uint64_t g = 0;
     #pragma unroll
     for (int j = 0; j < 6; ++j) {
-        int64_t v = (int64_t)sv.c0 * c_basis[j]
-                  + (int64_t)sv.c1 * c_basis[6 + j]
-                  + (int64_t)sv.c2 * c_basis[12 + j]
-                  + (int64_t)sv.c3 * c_basis[18 + j]
-                  + (int64_t)sv.c4 * c_basis[24 + j]
-                  + (int64_t)sv.c5 * c_basis[30 + j];
+        __int128 v128 = (__int128)sv.c0 * (__int128)c_basis[j]
+                      + (__int128)sv.c1 * (__int128)c_basis[6 + j]
+                      + (__int128)sv.c2 * (__int128)c_basis[12 + j]
+                      + (__int128)sv.c3 * (__int128)c_basis[18 + j]
+                      + (__int128)sv.c4 * (__int128)c_basis[24 + j]
+                      + (__int128)sv.c5 * (__int128)c_basis[30 + j];
+        if (v128 < (__int128)INT64_MIN || v128 > (__int128)INT64_MAX) {
+            overflow_risk = true;
+            return true;
+        }
+        int64_t v = (int64_t)v128;
         ab[j] = v;
         uint64_t av = (v < 0) ? (0ULL - (uint64_t)v) : (uint64_t)v;
         if (av >= (1ULL << 26)) overflow_risk = true;
@@ -969,7 +976,9 @@ __global__ void stage2_nf_filter_kernel(
     u384_trial_div(nf, c_n_primes_2048);
     if (ul_bits(nf) > 185) return;
 
-    int res = gpu_check_smooth<false>(nf, max_p_f_bits, 1000, false);
+    // 2000 total steps (walk + check) matches prior cycle depth (~1000 check steps) now that
+    // Mont::brent_rho counts initial-walk iterations against max_steps.
+    int res = gpu_check_smooth<false>(nf, max_p_f_bits, 2000, false);
     if (res > 0) {
         uint32_t pos = atomicAdd(d_nf_cnt, 1U);
         if (pos < max_nf_out) out_nf_pass[pos] = sv;
@@ -1018,7 +1027,8 @@ __global__ void stage2_ng_filter_kernel(
     u384_trial_div(ng, c_n_primes_8192);
     if (ul_bits(ng) > 280) return;
 
-    int rho_steps = (max_p_g_bits <= 36) ? 4000 : 6000;
+    // 8000/12000 total steps (walk + check) matches prior cycle depth (~4000/6000 check steps).
+    int rho_steps = (max_p_g_bits <= 36) ? 8000 : 12000;
     int res = gpu_check_smooth<true>(ng, max_p_g_bits, rho_steps, true);
     if (res > 0) {
         uint32_t pos = atomicAdd(d_final_cnt, 1U);
@@ -1045,6 +1055,7 @@ struct Stage2Bufs {
                 if (d_nf_pass) cudaFree(d_nf_pass);
                 if (d_final) cudaFree(d_final);
                 if (d_cnts) cudaFree(d_cnts);
+                (void)cudaGetLastError();
             } else {
                 (void)cudaGetLastError();
             }
@@ -1070,10 +1081,11 @@ static Stage2Bufs g_s2;
 template <typename T>
 static bool ensure_dev_s2(T*& ptr, size_t& cap, size_t need) {
     if (need <= cap && ptr != nullptr) return true;
+    const size_t max_elems = std::numeric_limits<size_t>::max() / sizeof(T);
+    if (need > max_elems) return false;
     const size_t old_cap = cap;
-    if (ptr) { cudaFree(ptr); ptr = nullptr; cap = 0; }
-    const size_t max_sz = std::numeric_limits<size_t>::max();
-    const size_t grown = (old_cap <= max_sz / 2) ? (old_cap * 2) : need;
+    if (ptr) { cudaFree(ptr); (void)cudaGetLastError(); ptr = nullptr; cap = 0; }
+    const size_t grown = (old_cap <= max_elems / 2) ? (old_cap * 2) : need;
     const size_t alloc_n = std::max(need, grown);
     if (cudaMalloc(&ptr, alloc_n * sizeof(T)) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -1095,7 +1107,8 @@ extern "C" int mnt6_cuda_stage2_filter_device(
 {
     if (out_n_nf_pass) *out_n_nf_pass = 0;
     if (out_n_ng_pass) *out_n_ng_pass = 0;
-    if (n_survs == 0 || max_out <= 0) return 0;
+    if (max_out < 0) return -3;
+    if (n_survs == 0 || max_out == 0) return 0;
     if (q_side != 0 && q_side != 1) return -3;
     if (max_p_g_bits < 0 || max_p_f_bits < 0 || max_p_g_bits > 1000 || max_p_f_bits > 1000) return -3;
     if (!d_survs || !basis || !h_out) return -3;

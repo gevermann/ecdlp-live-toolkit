@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 
@@ -45,16 +46,24 @@ __global__ void stage5b_sieve_kernel(
     if (tg4 > 0u) {
         const uint4* pg4 = reinterpret_cast<const uint4*>(d_pg);
         for (int idx = (int)threadIdx.x; idx < n_pg; idx += (int)blockDim.x) {
-            uint4 v0 = pg4[2 * idx];
-            uint4 v1 = pg4[2 * idx + 1];
+            uint4 v0 = pg4[(size_t)2 * (size_t)idx];
+            uint4 v1 = pg4[(size_t)2 * (size_t)idx + 1];
             uint32_t ell = v0.x;
+            if (ell < 2u) continue;
             uint32_t magic = v0.y;
             uint32_t lw = v0.z;
             uint32_t st1 = v0.w;
-            int32_t num = H0 + c2 * (int32_t)v1.x + c3 * (int32_t)v1.y
-                             + c4 * (int32_t)v1.z + c5 * (int32_t)v1.w
-                             - H1 * (int32_t)st1 + pad * (int32_t)ell;
-            uint32_t r0 = barrett_mod((uint32_t)num, ell, magic);
+            int64_t num = (int64_t)H0 + (int64_t)c2 * (int64_t)v1.x + (int64_t)c3 * (int64_t)v1.y
+                        + (int64_t)c4 * (int64_t)v1.z + (int64_t)c5 * (int64_t)v1.w
+                        - (int64_t)H1 * (int64_t)st1 + (int64_t)pad * (int64_t)ell;
+            uint32_t r0;
+            if (num >= 0 && num < (1LL << 32)) {
+                r0 = barrett_mod((uint32_t)num, ell, magic);
+            } else {
+                int64_t rem = num % (int64_t)ell;
+                if (rem < 0) rem += (int64_t)ell;
+                r0 = (uint32_t)rem;
+            }
             if (ell >= (uint32_t)L0) {
                 for (int i1 = 0, off = 0; i1 < L1; ++i1, off += L0) {
                     if (r0 < (uint32_t)L0) atomicAdd(&s[off + r0], lw);
@@ -76,16 +85,24 @@ __global__ void stage5b_sieve_kernel(
     if (tf4 > 0u) {
         const uint4* pf4 = reinterpret_cast<const uint4*>(d_pf);
         for (int idx = (int)threadIdx.x; idx < n_pf; idx += (int)blockDim.x) {
-            uint4 v0 = pf4[2 * idx];
-            uint4 v1 = pf4[2 * idx + 1];
+            uint4 v0 = pf4[(size_t)2 * (size_t)idx];
+            uint4 v1 = pf4[(size_t)2 * (size_t)idx + 1];
             uint32_t ell = v0.x;
+            if (ell < 2u) continue;
             uint32_t magic = v0.y;
             uint32_t lw = v0.z; // pre-shifted << 16
             uint32_t st1 = v0.w;
-            int32_t num = H0 + c2 * (int32_t)v1.x + c3 * (int32_t)v1.y
-                             + c4 * (int32_t)v1.z + c5 * (int32_t)v1.w
-                             - H1 * (int32_t)st1 + pad * (int32_t)ell;
-            uint32_t r0 = barrett_mod((uint32_t)num, ell, magic);
+            int64_t num = (int64_t)H0 + (int64_t)c2 * (int64_t)v1.x + (int64_t)c3 * (int64_t)v1.y
+                        + (int64_t)c4 * (int64_t)v1.z + (int64_t)c5 * (int64_t)v1.w
+                        - (int64_t)H1 * (int64_t)st1 + (int64_t)pad * (int64_t)ell;
+            uint32_t r0;
+            if (num >= 0 && num < (1LL << 32)) {
+                r0 = barrett_mod((uint32_t)num, ell, magic);
+            } else {
+                int64_t rem = num % (int64_t)ell;
+                if (rem < 0) rem += (int64_t)ell;
+                r0 = (uint32_t)rem;
+            }
             if (ell >= (uint32_t)L0) {
                 for (int i1 = 0, off = 0; i1 < L1; ++i1, off += L0) {
                     if (r0 < (uint32_t)L0) atomicAdd(&s[off + r0], lw);
@@ -162,6 +179,7 @@ struct CudaBufs {
                 if (d_outers) cudaFree(d_outers);
                 if (d_out) cudaFree(d_out);
                 if (d_cnt) cudaFree(d_cnt);
+                (void)cudaGetLastError();
             } else {
                 (void)cudaGetLastError();
             }
@@ -191,10 +209,11 @@ static CudaBufs g_bufs;
 template <typename T>
 static bool ensure_dev(T*& ptr, size_t& cap, size_t need) {
     if (need <= cap && ptr != nullptr) return true;
+    const size_t max_elems = std::numeric_limits<size_t>::max() / sizeof(T);
+    if (need > max_elems) return false;
     const size_t old_cap = cap;
-    if (ptr) { cudaFree(ptr); ptr = nullptr; cap = 0; }
-    const size_t max_sz = std::numeric_limits<size_t>::max();
-    const size_t grown = (old_cap <= (max_sz - 1024) / 2) ? (old_cap * 2 + 1024) : need;
+    if (ptr) { cudaFree(ptr); (void)cudaGetLastError(); ptr = nullptr; cap = 0; }
+    const size_t grown = (old_cap <= (max_elems - std::min<size_t>(1024, max_elems)) / 2) ? (old_cap * 2 + 1024) : need;
     const size_t alloc_n = std::max(need, grown);
     if (cudaMalloc(&ptr, alloc_n * sizeof(T)) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -235,7 +254,8 @@ extern "C" int mnt6_cuda_stage5b_sieve(
     uint32_t* out_total_raw)
 {
     if (out_total_raw) *out_total_raw = 0;
-    if (n_outers <= 0 || max_out <= 0) return 0;
+    if (n_outers < 0 || max_out < 0) return -3;
+    if (n_outers == 0 || max_out == 0) return 0;
     size_t shmem = 0;
     if (!validate_sieve_dims(n_pg, n_pf, n_outers, H0, H1, pad, max_out, shmem)) return -3;
     if (!outers || !out_survs || (n_pg > 0 && !pg) || (n_pf > 0 && !pf)) return -3;
@@ -322,7 +342,8 @@ extern "C" int mnt6_cuda_stage5b_sieve_and_filter(
     if (out_total_raw) *out_total_raw = 0;
     if (out_n_nf_pass) *out_n_nf_pass = 0;
     if (out_n_ng_pass) *out_n_ng_pass = 0;
-    if (n_outers <= 0 || max_out <= 0) return 0;
+    if (n_outers < 0 || max_out < 0) return -3;
+    if (n_outers == 0 || max_out == 0) return 0;
     size_t shmem = 0;
     if (!validate_sieve_dims(n_pg, n_pf, n_outers, H0, H1, pad, max_out, shmem)) return -3;
     if (q_side != 0 && q_side != 1) return -3;
@@ -383,6 +404,9 @@ extern "C" int mnt6_cuda_stage5b_sieve_and_filter(
         return -1;
     }
     if (out_total_raw) *out_total_raw = raw_n;
+    if (raw_n > MAX_RAW_GPU && std::getenv("MNT6_DEBUG")) {
+        std::fprintf(stderr, "[5b GPU-S1] raw_surv=%u exceeded MAX_RAW_GPU=%u (truncated)\n", raw_n, MAX_RAW_GPU);
+    }
     uint32_t n_run = std::min<uint32_t>(raw_n, MAX_RAW_GPU);
     if (n_run == 0) return 0;
 

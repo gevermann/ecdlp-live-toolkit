@@ -111,14 +111,24 @@ class TestCudaHardening(unittest.TestCase):
         self.assertEqual(raw.value, 0)
 
         # Negative / oversized dimensions and null pointers rejected with -3
+        self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve(None, 0, None, 0, outers, -1, 2, 2, 1, 0, 0, out, 4, ctypes.byref(raw)), -3)
+        self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve(None, 0, None, 0, outers, 1, 2, 2, 1, 0, 0, out, -1, ctypes.byref(raw)), -3)
         self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve(None, -1, None, 0, outers, 1, 2, 2, 1, 0, 0, out, 4, ctypes.byref(raw)), -3)
+        self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve(None, 0, None, -1, outers, 1, 2, 2, 1, 0, 0, out, 4, ctypes.byref(raw)), -3)
+        self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve(None, 1, None, 0, outers, 1, 2, 2, 1, 0, 0, out, 4, ctypes.byref(raw)), -3)
+        self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve(None, 0, None, 1, outers, 1, 2, 2, 1, 0, 0, out, 4, ctypes.byref(raw)), -3)
         self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve(None, 0, None, 0, outers, 1, -1, 2, 1, 0, 0, out, 4, ctypes.byref(raw)), -3)
         self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve(None, 0, None, 0, outers, 1, 7000, 2, 1, 0, 0, out, 4, ctypes.byref(raw)), -3)
+        self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve(None, 0, None, 0, outers, 1, 6144, 0, 1, 0, 0, out, 4, ctypes.byref(raw)), -3)
+        self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve(None, 0, None, 0, outers, 1, 200, 200, 1, 0, 0, out, 4, ctypes.byref(raw)), -3)
         self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve(None, 0, None, 0, outers, 1, 2, 2, -1, 0, 0, out, 4, ctypes.byref(raw)), -3)
         self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve(None, 0, None, 0, None, 1, 2, 2, 1, 0, 0, out, 4, ctypes.byref(raw)), -3)
         self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve(None, 0, None, 0, outers, 1, 2, 2, 1, 0, 0, None, 4, ctypes.byref(raw)), -3)
 
-        # Fused sieve+filter validates q_side, max_p_*_bits, and null pointers
+        # Fused sieve+filter validates negative counts, q_side, max_p_*_bits, and null pointers while zeroing counters
+        raw.value = 99; nf.value = 88; ng.value = 77
+        self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve_and_filter(None, 0, None, 0, outers, -1, 2, 2, 1, 0, 0, basis, 29, 0, 0, 32, 32, out, 4, ctypes.byref(raw), ctypes.byref(nf), ctypes.byref(ng)), -3)
+        self.assertEqual((raw.value, nf.value, ng.value), (0, 0, 0))
         self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve_and_filter(None, 0, None, 0, outers, 1, 2, 2, 1, 0, 0, basis, 29, 0, 2, 32, 32, out, 4, ctypes.byref(raw), ctypes.byref(nf), ctypes.byref(ng)), -3)
         self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve_and_filter(None, 0, None, 0, outers, 1, 2, 2, 1, 0, 0, basis, 29, 0, 0, -1, 32, out, 4, ctypes.byref(raw), ctypes.byref(nf), ctypes.byref(ng)), -3)
         self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve_and_filter(None, 0, None, 0, outers, 1, 2, 2, 1, 0, 0, None, 29, 0, 0, 32, 32, out, 4, ctypes.byref(raw), ctypes.byref(nf), ctypes.byref(ng)), -3)
@@ -129,16 +139,43 @@ class TestCudaHardening(unittest.TestCase):
         self.assertEqual(self.lib.mnt6_cuda_stage2_filter_device(None, 0, basis, 29, 0, 0, 32, 32, out, 4, ctypes.byref(nf), ctypes.byref(ng)), 0)
         self.assertEqual(nf.value, 0)
         self.assertEqual(ng.value, 0)
+        self.assertEqual(self.lib.mnt6_cuda_stage2_filter_device(None, 1, basis, 29, 0, 0, 32, 32, out, -1, ctypes.byref(nf), ctypes.byref(ng)), -3)
         self.assertEqual(self.lib.mnt6_cuda_stage2_filter_device(None, 1, basis, 29, 0, 2, 32, 32, out, 4, ctypes.byref(nf), ctypes.byref(ng)), -3)
+        self.assertEqual(self.lib.mnt6_cuda_stage2_filter_device(None, 1, basis, 29, 0, 0, -1, 32, out, 4, ctypes.byref(nf), ctypes.byref(ng)), -3)
         self.assertEqual(self.lib.mnt6_cuda_stage2_filter_device(None, 1, basis, 29, 0, 0, 32, 1001, out, 4, ctypes.byref(nf), ctypes.byref(ng)), -3)
+        self.assertEqual(self.lib.mnt6_cuda_stage2_filter_device(None, 1, basis, 29, 0, 0, 32, 32, out, 4, ctypes.byref(nf), ctypes.byref(ng)), -3)
+        self.assertEqual(self.lib.mnt6_cuda_stage2_filter_device(out, 1, None, 29, 0, 0, 32, 32, out, 4, ctypes.byref(nf), ctypes.byref(ng)), -3)
+        self.assertEqual(self.lib.mnt6_cuda_stage2_filter_device(out, 1, basis, 29, 0, 0, 32, 32, None, 4, ctypes.byref(nf), ctypes.byref(ng)), -3)
 
-    def test_minimal_sieve_smoke(self):
-        # Empty ideal lists with threshold 0 must cleanly return survivors without crashing
+    def test_minimal_sieve_and_fused_smoke(self):
+        # Empty ideal lists with threshold 0 must cleanly return survivors; max_out=4 tests truncation.
         outers = (Outer4GPU * 1)(Outer4GPU(0, 0, 0, 1))
         out = (Surv6DGPU * 16)()
         raw = ctypes.c_uint32(0)
         rc = self.lib.mnt6_cuda_stage5b_sieve(None, 0, None, 0, outers, 1, 1, 1, 1, 0, 0, out, 16, ctypes.byref(raw))
         self.assertEqual(rc, 9)  # (2*1+1)*(2*1+1) == 9
+        self.assertEqual(raw.value, 9)
+        rc_trunc = self.lib.mnt6_cuda_stage5b_sieve(None, 0, None, 0, outers, 1, 1, 1, 1, 0, 0, out, 4, ctypes.byref(raw))
+        self.assertEqual(rc_trunc, 4)
+        self.assertEqual(raw.value, 9)
+
+        # Include an ell=0 / ell=1 ideal (must be skipped safely, never infinite-loop) and a valid ideal
+        ideals = (ProjIdealGPU * 3)(
+            ProjIdealGPU(0, 0, 10, 0, 0, 0, 0, 0),
+            ProjIdealGPU(1, 0, 10, 0, 0, 0, 0, 0),
+            ProjIdealGPU(13, (1 << 32) // 13, 10, 1, 1, 1, 1, 1),
+        )
+        basis = (ctypes.c_int64 * 36)()
+        for j in range(6):
+            basis[j * 6 + j] = 1
+        nf = ctypes.c_uint32(0)
+        ng = ctypes.c_uint32(0)
+        rc_f = self.lib.mnt6_cuda_stage5b_sieve_and_filter(
+            ideals, 3, ideals, 3, outers, 1, 1, 1, 0, 0, 0,
+            basis, 13, 0, 0, 40, 40, out, 16,
+            ctypes.byref(raw), ctypes.byref(nf), ctypes.byref(ng),
+        )
+        self.assertGreaterEqual(rc_f, 0)
         self.assertEqual(raw.value, 9)
 
 
