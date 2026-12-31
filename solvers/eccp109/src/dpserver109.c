@@ -340,6 +340,50 @@ static void load_file_seed(dpfile *f, u64 fallback) {
   }
 }
 
+/* Bounded 64-FD LRU cache for append-only DP files in single-threaded cmd_serve. */
+#define DP_FD_CACHE_N 64
+typedef struct dp_fd_ent { size_t fi; int fd; u64 stamp; } dp_fd_ent;
+static dp_fd_ent g_dp_fd_cache[DP_FD_CACHE_N];
+static int g_dp_fd_init = 0;
+static u64 g_dp_fd_clock = 0;
+static void dp_fd_cache_init(void) {
+  int i;
+  if (g_dp_fd_init) return;
+  for (i = 0; i < DP_FD_CACHE_N; i++) { g_dp_fd_cache[i].fi = ~(size_t)0; g_dp_fd_cache[i].fd = -1; g_dp_fd_cache[i].stamp = 0; }
+  g_dp_fd_init = 1;
+}
+static int dp_fd_get(const server *s, size_t fi) {
+  int i, victim = 0;
+  u64 best = ~(u64)0;
+  dp_fd_cache_init();
+  for (i = 0; i < DP_FD_CACHE_N; i++) {
+    if (g_dp_fd_cache[i].fd >= 0 && g_dp_fd_cache[i].fi == fi) {
+      g_dp_fd_cache[i].stamp = ++g_dp_fd_clock;
+      return g_dp_fd_cache[i].fd;
+    }
+    if (g_dp_fd_cache[i].fd < 0) { victim = i; best = 0; }
+    else if (g_dp_fd_cache[i].stamp < best) { victim = i; best = g_dp_fd_cache[i].stamp; }
+  }
+  if (g_dp_fd_cache[victim].fd >= 0) { close(g_dp_fd_cache[victim].fd); g_dp_fd_cache[victim].fd = -1; g_dp_fd_cache[victim].fi = ~(size_t)0; }
+  {
+    int fd = open(s->files[fi].path, O_RDONLY);
+    if (fd < 0) return -1;
+    g_dp_fd_cache[victim].fi = fi;
+    g_dp_fd_cache[victim].fd = fd;
+    g_dp_fd_cache[victim].stamp = ++g_dp_fd_clock;
+    return fd;
+  }
+}
+static void dp_fd_cache_close_all(void) {
+  int i;
+  if (!g_dp_fd_init) return;
+  for (i = 0; i < DP_FD_CACHE_N; i++) {
+    if (g_dp_fd_cache[i].fd >= 0) { close(g_dp_fd_cache[i].fd); g_dp_fd_cache[i].fd = -1; }
+    g_dp_fd_cache[i].fi = ~(size_t)0;
+    g_dp_fd_cache[i].stamp = 0;
+  }
+}
+
 /* Fast 16-byte peek of (key, id) from disk without triggering replay */
 static int peek_dprec_id(const server *s, u64 loc, u64 *key_out, u64 *id_out) {
   uint8_t buf[16];
@@ -350,10 +394,9 @@ static int peek_dprec_id(const server *s, u64 loc, u64 *key_out, u64 *id_out) {
   ssize_t got;
   if (fi >= s->nfiles) return 0;
   rsz = s->files[fi].is16 ? W109_DPREC16_SIZE : W109_DPREC_SIZE;
-  fd = open(s->files[fi].path, O_RDONLY);
+  fd = dp_fd_get(s, fi);
   if (fd < 0) return 0;
   got = pread_full(fd, buf, 16, idx * rsz);
-  close(fd);
   if (got != 16) return 0;
   *key_out = w109_get64(buf);
   *id_out = w109_get64(buf + 8);
@@ -367,19 +410,17 @@ static int fetch_dprec(const server *s, u64 loc, struct dprec *r) {
   int fd;
   ssize_t got;
   if (fi >= s->nfiles) return 0;
-  fd = open(s->files[fi].path, O_RDONLY);
+  fd = dp_fd_get(s, fi);
   if (fd < 0) { perror(s->files[fi].path); return 0; }
   if (s->files[fi].is16) {
     struct dprec16 r16;
     got = pread_full(fd, buf, W109_DPREC16_SIZE, idx * W109_DPREC16_SIZE);
-    close(fd);
     if (got != (ssize_t)W109_DPREC16_SIZE) return 0;
     w109_dprec16_decode(buf, &r16);
     const w109_pt *Qp = (W109_ID_FLAGS(r16.id) & W109_FLAG_TABLE) ? NULL : &s->Q;
     return w109_replay_id(s->c, Qp, s->files[fi].file_seed, r16.id, s->dpb, r16.key, r);
   }
   got = pread_full(fd, buf, sizeof(buf), idx * W109_DPREC_SIZE);
-  close(fd);
   if (got != (ssize_t)sizeof(buf)) return 0;
   w109_dprec_decode(buf, r);
   return 1;
@@ -593,6 +634,29 @@ static int ingest(server *s, const struct dprec *r_in, u64 loc, int is16, u64 r_
   return 0;
 }
 
+typedef struct mset_thr { pthread_t th; uint8_t *p; size_t n; int started; } mset_thr;
+static void *mset_worker(void *vp) {
+  mset_thr *m = (mset_thr *)vp;
+  memset(m->p, 0xFF, m->n);
+  return NULL;
+}
+static void parallel_memset_ff(void *mem, size_t bytes, unsigned nthreads) {
+  mset_thr th[MAX_THREADS];
+  size_t nt = nthreads ? nthreads : 1, t;
+  if (nt > MAX_THREADS) nt = MAX_THREADS;
+  if (bytes < ((size_t)1 << 22) || nt <= 1) { memset(mem, 0xFF, bytes); return; }
+  for (t = 0; t < nt; t++) {
+    size_t lo = (bytes / nt) * t;
+    size_t hi = (t + 1 == nt) ? bytes : (bytes / nt) * (t + 1);
+    th[t].p = (uint8_t *)mem + lo;
+    th[t].n = hi - lo;
+    th[t].started = 0;
+    if (t + 1 < nt && pthread_create(&th[t].th, NULL, mset_worker, &th[t]) == 0) th[t].started = 1;
+    else mset_worker(&th[t]);
+  }
+  for (t = 0; t < nt; t++) if (th[t].started) pthread_join(th[t].th, NULL);
+}
+
 static int load_table(server *s, const char *path) {
   enum { CHUNK = 1 << 15 };
   uint8_t *buf;
@@ -675,6 +739,10 @@ static int load_table(server *s, const char *path) {
     if (nent == 0) break;
     for (k = 0; k < nent; k++) {
       struct tblent t;
+      if (k + 24 < nent) {
+        u64 pkey = w109_get64(buf + (k + 24) * W109_TBLENT_SIZE);
+        __builtin_prefetch(&s->tab[hslot(s, pkey)], 1, 0);
+      }
       w109_tblent_decode(buf + k * W109_TBLENT_SIZE, &t);
       insert_table(s, t.key, LOC_TABLE | ((u64)ti << LOC_FILE_SHIFT) | (idx + k));
     }
@@ -989,7 +1057,7 @@ static int cmd_serve(const opts *o) {
     fprintf(stderr, "dpserver109: note: madvise(MADV_HUGEPAGE) failed: %s (continuing)\n", strerror(errno));
 #endif
   s.tab = (hent *)mem;
-  memset(s.tab, 0xFF, bytes);    /* every loc = LOC_EMPTY */
+  parallel_memset_ff(s.tab, bytes, o->threads);    /* every loc = LOC_EMPTY */
 
 #ifdef W109_R116
   fprintf(stderr, "dpserver109: serve build R=2^116 (W109_R116), r=%u\n", W109_NSTEPS);
@@ -1026,6 +1094,7 @@ static int cmd_serve(const opts *o) {
     for (fi = 0; fi < s.nfiles && !s.solved; fi++) got += poll_file(&s, fi, buf, BUFRECS);
     if (s.solved) {
       print_stats(&s, t0, now_s() - tlast, s.n_records - rec_last);
+      dp_fd_cache_close_all();
       return s.pub_failed ? 5 : 0;
     }
     t = now_s();

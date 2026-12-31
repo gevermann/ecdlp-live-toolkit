@@ -34,7 +34,7 @@ static constexpr u64 GY_HOST = 0xc8ff979844ad4580ULL;
 static constexpr int DPBITS = 14;
 static constexpr int HSHIFT = 42;
 static constexpr int R_STEPS = 2048;
-static constexpr int PBITS = 20;
+static constexpr int PBITS = 24;
 static constexpr int PSHIFT = 32 - PBITS;
 static constexpr u64 MAXLEN = 20ULL << DPBITS;
 static u64 DELTA = 0;
@@ -145,7 +145,7 @@ __device__ __forceinline__ u64 d_addn(u64 a, u64 b) {
   u64 s = a + b;
   return (s < a || s >= N_HOST) ? s - N_HOST : s;
 }
-// Binary extended GCD mod P_HOST (called ONLY by lane 31 per 256 walkers — 0 warp divergence!)
+// Binary extended GCD mod P_HOST (called ONLY by lane 31 per warp batch — 0 warp divergence!)
 __device__ __noinline__ u64 d_invm(u64 a) {
   if (a <= 1ULL) return a;
   u64 u = a, v = P_HOST, x1 = 1ULL, x2 = 0ULL;
@@ -159,33 +159,25 @@ __device__ __noinline__ u64 d_invm(u64 a) {
   return (u == 1ULL) ? x1 : x2;
 }
 
-// 2-level warp-cooperative inversion: 32 lanes share ONE d_invm on lane 31!
+// Branchless 10-mul XOR-butterfly warp-cooperative inversion:
+// 5 shfl_xor up-sweep + 1 d_invm + 5 local down-sweep muls (vs 12 muls + 12 shfl + 10 predicates).
 __device__ __forceinline__ u64 warp_inv64(u64 acc) {
   const u32 lane = threadIdx.x & 31u;
   const u32 mask = 0xFFFFFFFFu;
-  // Inclusive prefix product across 32 lanes via Kogge-Stone shuffle
   u64 p = acc;
-  #pragma unroll
-  for (int off = 1; off < 32; off <<= 1) {
-    u64 up = __shfl_up_sync(mask, p, off);
-    if (lane >= (u32)off) p = d_mulm(p, up);
-  }
-  // Suffix product across 32 lanes
-  u64 s = acc;
-  #pragma unroll
-  for (int off = 1; off < 32; off <<= 1) {
-    u64 dn = __shfl_down_sync(mask, s, off);
-    if (lane + (u32)off < 32u) s = d_mulm(s, dn);
-  }
-  // Lane 31 holds total product of all 32 lanes -> invert once!
-  u64 tot_inv = 0ULL;
-  if (lane == 31u) tot_inv = d_invm(p);
-  tot_inv = __shfl_sync(mask, tot_inv, 31);
-  u64 pref_excl = __shfl_up_sync(mask, p, 1);
-  if (lane == 0u) pref_excl = 1ULL;
-  u64 suff_excl = __shfl_down_sync(mask, s, 1);
-  if (lane == 31u) suff_excl = 1ULL;
-  return d_mulm(tot_inv, d_mulm(pref_excl, suff_excl));
+  u64 s0 = __shfl_xor_sync(mask, p, 1);  p = d_mulm(p, s0);
+  u64 s1 = __shfl_xor_sync(mask, p, 2);  p = d_mulm(p, s1);
+  u64 s2 = __shfl_xor_sync(mask, p, 4);  p = d_mulm(p, s2);
+  u64 s3 = __shfl_xor_sync(mask, p, 8);  p = d_mulm(p, s3);
+  u64 s4 = __shfl_xor_sync(mask, p, 16); p = d_mulm(p, s4);
+  u64 inv = 0ULL;
+  if (lane == 31u) inv = d_invm(p);
+  inv = __shfl_sync(mask, inv, 31);
+  inv = d_mulm(inv, s4);
+  inv = d_mulm(inv, s3);
+  inv = d_mulm(inv, s2);
+  inv = d_mulm(inv, s1);
+  return d_mulm(inv, s0);
 }
 
 struct Hit { u64 xdp, a, tab_ent; };
@@ -248,11 +240,13 @@ k_walk64(u64 *__restrict__ wx, u64 *__restrict__ wy, u64 *__restrict__ wa,
   const u32 gid = blockIdx.x * blockDim.x + threadIdx.x;
   const bool active = (gid < T);
   u64 lx[W], ly[W], la[W], pre[W];
+  u32 lk[W];
   if (active) {
     #pragma unroll
     for (int i = 0; i < W; i++) {
       const u32 w = (u32)i * T + gid;
       lx[i] = wx[w]; ly[i] = wy[w]; la[i] = wa[w];
+      lk[i] = (u32)((lx[i] >> HSHIFT) & (R_STEPS - 1));
     }
   }
   for (u32 it = 0; it < iters; it++) {
@@ -261,8 +255,7 @@ k_walk64(u64 *__restrict__ wx, u64 *__restrict__ wy, u64 *__restrict__ wa,
       #pragma unroll
       for (int i = 0; i < W; i++) {
         pre[i] = acc;
-        u32 k = (u32)((lx[i] >> HSHIFT) & (R_STEPS - 1));
-        u64 dd = d_subm(__ldg(&dMx[k]), lx[i]);
+        u64 dd = d_subm(__ldg(&dMx[lk[i]]), lx[i]);
         if (!dd) dd = 1ULL;
         acc = d_mulm(acc, dd);
       }
@@ -271,7 +264,7 @@ k_walk64(u64 *__restrict__ wx, u64 *__restrict__ wy, u64 *__restrict__ wa,
     if (!active) continue;
     #pragma unroll
     for (int i = W - 1; i >= 0; i--) {
-      u32 k = (u32)((lx[i] >> HSHIFT) & (R_STEPS - 1));
+      u32 k = lk[i];
       u64 mx = __ldg(&dMx[k]), my = __ldg(&dMy[k]);
       u64 dd = d_subm(mx, lx[i]);
       if (!dd) continue;
@@ -281,6 +274,7 @@ k_walk64(u64 *__restrict__ wx, u64 *__restrict__ wy, u64 *__restrict__ wa,
       u64 x3 = d_subm(d_subm(d_mulm(l, l), lx[i]), mx);
       ly[i] = d_subm(d_mulm(l, d_subm(lx[i], x3)), ly[i]);
       lx[i] = x3;
+      lk[i] = (u32)((x3 >> HSHIFT) & (R_STEPS - 1));
       la[i] = d_addn(la[i], __ldg(&dMc[k]));
       if ((x3 & ((1u << DPBITS) - 1u)) == 0u && tab && pref) {
         u32 key = (u32)((x3 >> DPBITS) & 0xFFFFFFFFULL);
@@ -317,7 +311,7 @@ struct Ctx {
   u32 T, W, NW, max_hits;
   u64 ntab;
   u64 *dMx, *dMy, *dMc, *dTab, *dIx, *dIy, *dIa, *dWx, *dWy, *dWa;
-  u32 *dPref, *dHitCnt, *dSink;
+  u32 *dPref, *dHitCnt, *dSink, *hHitCnt;
   Hit *dHits, *hHits;
 };
 
@@ -372,6 +366,7 @@ static void init_ctx(Ctx &ctx, const char *tbl_path, int dev) {
 
   CK(cudaMalloc(&ctx.dWx, ctx.NW * 8)); CK(cudaMalloc(&ctx.dWy, ctx.NW * 8)); CK(cudaMalloc(&ctx.dWa, ctx.NW * 8));
   CK(cudaMalloc(&ctx.dHitCnt, sizeof(u32)));
+  CK(cudaMallocHost(&ctx.hHitCnt, sizeof(u32)));
   CK(cudaMalloc(&ctx.dSink, sizeof(u32))); CK(cudaMemset(ctx.dSink, 0, sizeof(u32)));
   CK(cudaMalloc(&ctx.dHits, ctx.max_hits * sizeof(Hit)));
   CK(cudaMallocHost(&ctx.hHits, ctx.max_hits * sizeof(Hit)));
@@ -393,8 +388,8 @@ static u64 solve_one(Ctx &ctx, u64 Qx, u64 Qy, double *ms_out = nullptr) {
   for (int round = 0; round < 4000; round++) {
     CK(cudaMemset(ctx.dHitCnt, 0, sizeof(u32)));
     launch_walk64(grid, blk, ctx, iters);
-    u32 n = 0;
-    CK(cudaMemcpy(&n, ctx.dHitCnt, sizeof(u32), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(ctx.hHitCnt, ctx.dHitCnt, sizeof(u32), cudaMemcpyDeviceToHost));
+    u32 n = *ctx.hHitCnt;
     if (n > ctx.max_hits) n = ctx.max_hits;
     if (n) {
       CK(cudaMemcpy(ctx.hHits, ctx.dHits, n * sizeof(Hit), cudaMemcpyDeviceToHost));
@@ -415,7 +410,7 @@ static u64 solve_one(Ctx &ctx, u64 Qx, u64 Qy, double *ms_out = nullptr) {
           }
         }
       };
-      if (n <= 8u || nthr <= 1u) {
+      if (n < 2u || nthr <= 1u) {
         check_range(0, n);
       } else {
         unsigned use = std::min(nthr, n);

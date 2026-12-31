@@ -9,7 +9,7 @@
 //
 // SOTA optimizations:
 //   1. Exact 192-bit Binary Extended Euclidean Algorithm (d_beea_inv) — zero Fermat muls!
-//   2. Parallel warp-32 Hillis-Steele prefix product (__shfl_up_sync: 5 muls vs 32 serial!)
+//   2. Branchless 10-mul XOR-butterfly warp-32 batch inversion (__shfl_xor_sync: 5 up-sweep + 5 local muls!)
 //   3. Multi-walker-per-lane cooperative batch inversion (coop32_W1 / W2 / W4 -> 1 inv / 128 adds!)
 //   4. Native 2x64-bit fast Crandall multiply for curve125 (4 muls instead of 9).
 //
@@ -56,25 +56,25 @@ __device__ __forceinline__ bool d_is_zero(const DevFe& a) {
 }
 
 __device__ __forceinline__ uint64_t d_add_raw(const DevFe& a, const DevFe& b, DevFe& r) {
-    unsigned __int128 c = static_cast<unsigned __int128>(a.v[0]) + b.v[0];
-    r.v[0] = static_cast<uint64_t>(c);
-    c = (c >> 64) + a.v[1] + b.v[1];
-    r.v[1] = static_cast<uint64_t>(c);
-    c = (c >> 64) + a.v[2] + b.v[2];
-    r.v[2] = static_cast<uint64_t>(c);
-    return static_cast<uint64_t>(c >> 64);
+    uint64_t cy;
+    asm("add.cc.u64  %0, %4, %7;\n\t"
+        "addc.cc.u64 %1, %5, %8;\n\t"
+        "addc.cc.u64 %2, %6, %9;\n\t"
+        "addc.u64    %3, 0, 0;"
+        : "=&l"(r.v[0]), "=&l"(r.v[1]), "=&l"(r.v[2]), "=&l"(cy)
+        : "l"(a.v[0]), "l"(a.v[1]), "l"(a.v[2]), "l"(b.v[0]), "l"(b.v[1]), "l"(b.v[2]));
+    return cy;
 }
 
 __device__ __forceinline__ uint64_t d_sub_raw(const DevFe& a, const DevFe& b, DevFe& r) {
-    uint64_t br = 0ULL;
-    #pragma unroll
-    for (int i = 0; i < 3; ++i) {
-        unsigned __int128 sub = static_cast<unsigned __int128>(b.v[i]) + br;
-        unsigned __int128 ai = a.v[i];
-        r.v[i] = static_cast<uint64_t>(ai - sub);
-        br = (ai < sub) ? 1ULL : 0ULL;
-    }
-    return br;
+    uint64_t bw;
+    asm("sub.cc.u64  %0, %4, %7;\n\t"
+        "subc.cc.u64 %1, %5, %8;\n\t"
+        "subc.cc.u64 %2, %6, %9;\n\t"
+        "subc.u64    %3, 0, 0;"
+        : "=&l"(r.v[0]), "=&l"(r.v[1]), "=&l"(r.v[2]), "=&l"(bw)
+        : "l"(a.v[0]), "l"(a.v[1]), "l"(a.v[2]), "l"(b.v[0]), "l"(b.v[1]), "l"(b.v[2]));
+    return bw; // 0 or ~0ULL
 }
 
 __device__ __forceinline__ void d_rshift1(DevFe& a) {
@@ -89,15 +89,32 @@ __device__ __forceinline__ void d_rshift1_c(DevFe& a, uint64_t carry) {
     a.v[2] = (a.v[2] >> 1) | (carry << 63);
 }
 
-__device__ __forceinline__ DevFe d_add(const DevFe& a, const DevFe& b, const DevFe& p) {
+__device__ __forceinline__ DevFe d_neg(const DevFe& a, const DevFe& p) {
+    if (d_is_zero(a)) return a;
     DevFe r;
-    if (d_add_raw(a, b, r) || d_cmp(r, p) >= 0) d_sub_raw(r, p, r);
+    d_sub_raw(p, a, r);
     return r;
 }
 
+__device__ __forceinline__ DevFe d_add(const DevFe& a, const DevFe& b, const DevFe& p) {
+    DevFe r, t;
+    const uint64_t cy = d_add_raw(a, b, r);
+    const uint64_t bw = d_sub_raw(r, p, t);
+    return (cy || !bw) ? t : r;
+}
+
 __device__ __forceinline__ DevFe d_sub(const DevFe& a, const DevFe& b, const DevFe& p) {
+    DevFe r, t;
+    const uint64_t bw = d_sub_raw(a, b, r);
+    d_add_raw(r, p, t);
+    return bw ? t : r;
+}
+
+__device__ __forceinline__ DevFe d_shfl_xor_fe(unsigned mask, const DevFe& x, int lane_mask) {
     DevFe r;
-    if (d_sub_raw(a, b, r)) d_add_raw(r, p, r);
+    r.v[0] = __shfl_xor_sync(mask, x.v[0], lane_mask);
+    r.v[1] = __shfl_xor_sync(mask, x.v[1], lane_mask);
+    r.v[2] = __shfl_xor_sync(mask, x.v[2], lane_mask);
     return r;
 }
 
@@ -117,38 +134,67 @@ __device__ __forceinline__ DevFe d_shfl_up_fe(unsigned mask, const DevFe& x, uns
     return r;
 }
 
-// Native 2x64b Crandall 2^125 - 9 multiply (4 limb muls instead of 9!).
+// Native 2x64b Crandall 2^125 - 9 multiply using PTX 64-bit carry chains (4 limb muls instead of 9).
 __device__ __forceinline__ DevFe d_mul_crandall125(const DevFe& a, const DevFe& b, const DevFe& p) {
-    unsigned __int128 c = static_cast<unsigned __int128>(a.v[0]) * b.v[0];
-    uint64_t t0 = static_cast<uint64_t>(c);
-    c = (c >> 64) + static_cast<unsigned __int128>(a.v[0]) * b.v[1];
-    uint64_t t1 = static_cast<uint64_t>(c);
-    uint64_t t2 = static_cast<uint64_t>(c >> 64);
-    c = static_cast<unsigned __int128>(a.v[1]) * b.v[0] + t1;
-    t1 = static_cast<uint64_t>(c);
-    c = (c >> 64) + static_cast<unsigned __int128>(a.v[1]) * b.v[1] + t2;
-    t2 = static_cast<uint64_t>(c);
-    uint64_t t3 = static_cast<uint64_t>(c >> 64);
+    (void)p;
+    const uint64_t a0 = a.v[0], a1 = a.v[1], b0 = b.v[0], b1 = b.v[1];
+    uint64_t t0, t1, t2, t3, c0, c1, c2;
+    asm("mul.lo.u64  %0, %7, %9;\n\t"
+        "mul.hi.u64  %1, %7, %9;\n\t"
+        "mul.lo.u64  %4, %7, %10;\n\t"
+        "mul.hi.u64  %2, %7, %10;\n\t"
+        "mul.lo.u64  %5, %8, %9;\n\t"
+        "mul.hi.u64  %6, %8, %9;\n\t"
+        "add.cc.u64  %1, %1, %4;\n\t"
+        "addc.u64    %2, %2, 0;\n\t"
+        "add.cc.u64  %1, %1, %5;\n\t"
+        "addc.cc.u64 %2, %2, %6;\n\t"
+        "addc.u64    %3, 0, 0;\n\t"
+        "mul.lo.u64  %4, %8, %10;\n\t"
+        "mul.hi.u64  %5, %8, %10;\n\t"
+        "add.cc.u64  %2, %2, %4;\n\t"
+        "addc.u64    %3, %3, %5;"
+        : "=&l"(t0), "=&l"(t1), "=&l"(t2), "=&l"(t3), "=&l"(c0), "=&l"(c1), "=&l"(c2)
+        : "l"(a0), "l"(a1), "l"(b0), "l"(b1));
+    (void)c0; (void)c1; (void)c2;
 
-    // Split at bit 125
-    uint64_t lo0 = t0, lo1 = t1 & ((1ULL << 61) - 1ULL);
-    uint64_t h0 = (t1 >> 61) | (t2 << 3);
-    uint64_t h1 = (t2 >> 61) | (t3 << 3);
-    // lo + 9 * hi (9*h = (h<<3) + h)
-    c = static_cast<unsigned __int128>(lo0) + static_cast<unsigned __int128>(h0) * 9u;
-    uint64_t s0 = static_cast<uint64_t>(c);
-    c = (c >> 64) + lo1 + static_cast<unsigned __int128>(h1) * 9u;
-    uint64_t s1 = static_cast<uint64_t>(c);
-    uint64_t s2 = static_cast<uint64_t>(c >> 64);
-    uint64_t hi2 = (s1 >> 61) | (s2 << 3);
-    c = static_cast<unsigned __int128>(s0) + static_cast<unsigned __int128>(hi2) * 9u;
-    DevFe r;
-    r.v[0] = static_cast<uint64_t>(c);
-    c = (c >> 64) + (s1 & ((1ULL << 61) - 1ULL));
-    r.v[1] = static_cast<uint64_t>(c);
-    r.v[2] = static_cast<uint64_t>(c >> 64);
-    if (d_cmp(r, p) >= 0) d_sub_raw(r, p, r);
-    return r;
+    const uint64_t mask61 = (1ULL << 61) - 1ULL;
+    const uint64_t lo1 = t1 & mask61;
+    const uint64_t h0 = (t1 >> 61) | (t2 << 3);
+    const uint64_t h1 = (t2 >> 61) | (t3 << 3);
+    // lo + 9 * hi
+    const uint64_t h0_lo = h0 * 9ULL, h0_hi = __umul64hi(h0, 9ULL);
+    const uint64_t h1_lo = h1 * 9ULL, h1_hi = __umul64hi(h1, 9ULL);
+    uint64_t s0, s1, s2;
+    asm("add.cc.u64  %0, %3, %5;\n\t"
+        "addc.cc.u64 %1, %4, %6;\n\t"
+        "addc.u64    %2, %7, 0;\n\t"
+        "add.cc.u64  %1, %1, %8;\n\t"
+        "addc.u64    %2, %2, 0;"
+        : "=&l"(s0), "=&l"(s1), "=&l"(s2)
+        : "l"(t0), "l"(lo1), "l"(h0_lo), "l"(h0_hi), "l"(h1_hi), "l"(h1_lo));
+    const uint64_t hi2 = (s1 >> 61) | (s2 << 3);
+    const uint64_t f0 = hi2 * 9ULL, f1 = __umul64hi(hi2, 9ULL);
+    uint64_t r0, r1, r2;
+    asm("add.cc.u64  %0, %3, %5;\n\t"
+        "addc.cc.u64 %1, %4, %6;\n\t"
+        "addc.u64    %2, 0, 0;"
+        : "=&l"(r0), "=&l"(r1), "=&l"(r2)
+        : "l"(s0), "l"(s1 & mask61), "l"(f0), "l"(f1));
+    // Check r >= 2^125 - 9 by adding 9 and testing bit 125 (r2 or q1 >> 61).
+    uint64_t q0, q1, q2, cy;
+    asm("add.cc.u64  %0, %4, 9;\n\t"
+        "addc.cc.u64 %1, %5, 0;\n\t"
+        "addc.cc.u64 %2, %6, 0;\n\t"
+        "addc.u64    %3, 0, 0;"
+        : "=&l"(q0), "=&l"(q1), "=&l"(q2), "=&l"(cy)
+        : "l"(r0), "l"(r1), "l"(r2));
+    (void)q2; (void)cy;
+    const bool ge = (r2 != 0ULL) || ((q1 >> 61) != 0ULL);
+    if (ge) {
+        return {{q0, q1 & mask61, 0ULL}};
+    }
+    return {{r0, r1, 0ULL}};
 }
 
 __device__ __forceinline__ void d_mul3x3(const DevFe& a, const DevFe& b, uint64_t t[6]) {
@@ -295,8 +341,7 @@ __device__ __forceinline__ DevFe d_mul(const DevFe& a, const DevFe& b,
     }
 }
 
-// Exact Binary Extended Euclidean Algorithm inverse mod odd p < 2^192 (pure shifts/adds/subs!).
-// Returns a^{-1} mod p (canonical). For RED_MONT192, multiply result by R^3 mod p via mont_mul.
+// Exact Binary Extended GCD inverse mod odd p < 2^192 using PTX carry chains (zero Fermat muls).
 __device__ __forceinline__ DevFe d_beea_inv_canon(const DevFe& a, const DevFe& p) {
     if (d_is_zero(a)) return {{0ULL, 0ULL, 0ULL}};
     DevFe u = a, v = p;
@@ -322,12 +367,19 @@ __device__ __forceinline__ DevFe d_beea_inv_canon(const DevFe& a, const DevFe& p
                 d_rshift1_c(x2, c);
             }
         }
-        if (d_cmp(u, v) >= 0) {
-            d_sub_raw(u, v, u);
-            x1 = d_sub(x1, x2, p);
+        DevFe du, dv, s12, s21;
+        const uint64_t bw = d_sub_raw(u, v, du);
+        if (!bw) {
+            u = du;
+            const uint64_t sb = d_sub_raw(x1, x2, s12);
+            if (sb) d_add_raw(s12, p, s12);
+            x1 = s12;
         } else {
-            d_sub_raw(v, u, v);
-            x2 = d_sub(x2, x1, p);
+            d_sub_raw(v, u, dv);
+            v = dv;
+            const uint64_t sb = d_sub_raw(x2, x1, s21);
+            if (sb) d_add_raw(s21, p, s21);
+            x2 = s21;
         }
     }
     return d_eq(u, one) ? x1 : x2;
@@ -350,13 +402,13 @@ __global__ void k_fieldtest(const DevFe* a, const DevFe* b, DevFe* out,
     if (i < n) out[i] = d_mul<MODE>(a[i], b[i], p, p_inv);
 }
 
-// Register-slim parallel warp-32 Hillis-Steele cooperative batch inversion:
+// Register-slim branchless 10-mul XOR-butterfly warp-32 cooperative batch inversion:
 // saves idx[W] (1 reg) instead of sx[W],sy[W] (48 regs) and parks pref_l[W] in SMEM (24 regs),
 // cutting W=4 register footprint from 202-226 -> ~100-128 regs for 2x occupancy!
 // Throughput-only microbenchmark kernel (NO orbit canonicalization/merging, NO a/b scalar tracking,
 // NO DP export, and NO cycle escape — use curve125_ws.cu for curve125 production walks).
-template <int MODE, bool HAS_GLV6, int W = 4>
-__global__ __launch_bounds__(CTA_T) void k_rho_coop32(
+template <int MODE, bool HAS_GLV6, int W = 4, int MIN_BLK = (W >= 4 ? 4 : 1)>
+__global__ __launch_bounds__(CTA_T, MIN_BLK) void k_rho_coop32(
     DevFe* __restrict__ wx,
     DevFe* __restrict__ wy,
     const DevFe* __restrict__ rx,
@@ -367,10 +419,18 @@ __global__ __launch_bounds__(CTA_T) void k_rho_coop32(
     unsigned long long* __restrict__ dp_hits,
     int iters
 ) {
-    __shared__ DevFe s_pref[W][CTA_T];
-    __shared__ DevFe s_dx[W][CTA_T];
+    (void)beta2;
+    __shared__ DevFe s_pref[W > 1 ? (W - 1) : 1][CTA_T];
+    __shared__ DevFe s_dx[W > 1 ? (W - 1) : 1][CTA_T];
+    __shared__ DevFe s_rx[R_TAB];
+    __shared__ DevFe s_ry[R_TAB];
     const unsigned FULL = 0xffffffffu;
     const int tid = threadIdx.x;
+    if (tid < R_TAB) {
+        s_rx[tid] = rx[tid];
+        s_ry[tid] = ry[tid];
+    }
+    __syncthreads();
     const int lane = tid & 31;
     const int base = (blockIdx.x * blockDim.x + tid) * W;
 
@@ -389,60 +449,45 @@ __global__ __launch_bounds__(CTA_T) void k_rho_coop32(
         for (int w = 0; w < W; ++w) {
             DevFe cx = x[w];
             if constexpr (HAS_GLV6) {
+                // 1 + beta + beta^2 == 0 mod p -> x2 = -(x + x1), saving 1 field mul/step!
                 DevFe x1 = d_mul<MODE>(x[w], beta, p, p_inv);
-                DevFe x2 = d_mul<MODE>(x[w], beta2, p, p_inv);
+                DevFe x2 = d_neg(d_add(x[w], x1, p), p);
                 if (d_cmp(x1, cx) < 0) cx = x1;
                 if (d_cmp(x2, cx) < 0) cx = x2;
             }
             const int idx = static_cast<int>(cx.v[0] & (R_TAB - 1));
             idx_w[w] = static_cast<uint8_t>(idx);
-            DevFe dx = d_sub(rx[idx], x[w], p);
+            DevFe dx = d_sub(s_rx[idx], x[w], p);
             if (d_is_zero(dx)) dx = one_rep;
-            s_pref[w][tid] = prod_l;
-            s_dx[w][tid] = dx;
-            prod_l = d_mul<MODE>(prod_l, dx, p, p_inv);
+            if (w > 0) { s_pref[w - 1][tid] = prod_l; s_dx[w - 1][tid] = dx; }
+            prod_l = (w == 0) ? dx : d_mul<MODE>(prod_l, dx, p, p_inv);
             if ((cx.v[0] & dp_mask) == 0ULL) ++local_dps;
         }
 
-        // Warp-32 inclusive Hillis-Steele prefix product (5 shfl + 5 muls across ALL 32 lanes!).
-        DevFe inc = prod_l;
-        #pragma unroll
-        for (unsigned off = 1u; off < 32u; off <<= 1) {
-            DevFe left = d_shfl_up_fe(FULL, inc, off);
-            if (lane >= static_cast<int>(off)) inc = d_mul<MODE>(inc, left, p, p_inv);
-        }
-        DevFe total = d_shfl_fe(FULL, inc, 31);
-        DevFe excl = d_shfl_up_fe(FULL, inc, 1);
-        if (lane == 0) excl = one_rep;
+        // Branchless 10-mul XOR-butterfly warp-32 batch inversion (5 up-sweep shfls + 1 inv + 5 local muls).
+        DevFe bp = prod_l;
+        DevFe s0 = d_shfl_xor_fe(FULL, bp, 1);  bp = d_mul<MODE>(bp, s0, p, p_inv);
+        DevFe s1 = d_shfl_xor_fe(FULL, bp, 2);  bp = d_mul<MODE>(bp, s1, p, p_inv);
+        DevFe s2 = d_shfl_xor_fe(FULL, bp, 4);  bp = d_mul<MODE>(bp, s2, p, p_inv);
+        DevFe s3 = d_shfl_xor_fe(FULL, bp, 8);  bp = d_mul<MODE>(bp, s3, p, p_inv);
+        DevFe s4 = d_shfl_xor_fe(FULL, bp, 16); bp = d_mul<MODE>(bp, s4, p, p_inv);
 
-        // Only lane 31 runs the single BEEA inverse for all 32*W walkers!
-        DevFe inv_tot = total;
-        if (lane == 31) inv_tot = d_inv<MODE>(total, p, p_inv, r3_mod_p);
-        inv_tot = d_shfl_fe(FULL, inv_tot, 31);
-
-        // Exclusive suffix product via shuffle-down in 5 muls:
-        DevFe suf = prod_l;
-        #pragma unroll
-        for (unsigned off = 1u; off < 32u; off <<= 1) {
-            DevFe right = {{ __shfl_down_sync(FULL, suf.v[0], off),
-                             __shfl_down_sync(FULL, suf.v[1], off),
-                             __shfl_down_sync(FULL, suf.v[2], off) }};
-            if (lane + static_cast<int>(off) < 32) suf = d_mul<MODE>(suf, right, p, p_inv);
-        }
-        DevFe excl_suf = {{ __shfl_down_sync(FULL, suf.v[0], 1),
-                            __shfl_down_sync(FULL, suf.v[1], 1),
-                            __shfl_down_sync(FULL, suf.v[2], 1) }};
-        if (lane == 31) excl_suf = one_rep;
-
-        DevFe inv_lane = d_mul<MODE>(d_mul<MODE>(inv_tot, excl, p, p_inv), excl_suf, p, p_inv);
+        DevFe inv_lane = bp;
+        if (lane == 31) inv_lane = d_inv<MODE>(bp, p, p_inv, r3_mod_p);
+        inv_lane = d_shfl_fe(FULL, inv_lane, 31);
+        inv_lane = d_mul<MODE>(inv_lane, s4, p, p_inv);
+        inv_lane = d_mul<MODE>(inv_lane, s3, p, p_inv);
+        inv_lane = d_mul<MODE>(inv_lane, s2, p, p_inv);
+        inv_lane = d_mul<MODE>(inv_lane, s1, p, p_inv);
+        inv_lane = d_mul<MODE>(inv_lane, s0, p, p_inv);
 
         #pragma unroll
         for (int w = W - 1; w >= 0; --w) {
             const int idx = idx_w[w];
-            const DevFe sx = rx[idx];
-            const DevFe sy = ry[idx];
-            DevFe inv_dx = d_mul<MODE>(inv_lane, s_pref[w][tid], p, p_inv);
-            inv_lane = d_mul<MODE>(inv_lane, s_dx[w][tid], p, p_inv);
+            const DevFe sx = s_rx[idx];
+            const DevFe sy = s_ry[idx];
+            DevFe inv_dx = (w > 0) ? d_mul<MODE>(inv_lane, s_pref[w - 1][tid], p, p_inv) : inv_lane;
+            if (w > 0) inv_lane = d_mul<MODE>(inv_lane, s_dx[w - 1][tid], p, p_inv);
             DevFe dy = d_sub(sy, y[w], p);
             DevFe lam = d_mul<MODE>(dy, inv_dx, p, p_inv);
             DevFe x3 = d_sub(d_sub(d_mul<MODE>(lam, lam, p, p_inv), x[w], p), sx, p);
@@ -762,7 +807,7 @@ int main(int argc, char** argv) {
     if (cmd == "bench" || cmd == "all") {
         cudaDeviceProp prop{};
         CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
-        std::printf("=== prime_mid_rho (BEEA + Hillis-Steele warp32) on %s (sm_%d%d, %d SMs, blocks=%d, iters=%d) ===\n",
+        std::printf("=== prime_mid_rho (BEEA + XOR-butterfly warp32) on %s (sm_%d%d, %d SMs, blocks=%d, iters=%d) ===\n",
                     prop.name, prop.major, prop.minor, prop.multiProcessorCount, blocks, iters);
         run_bench_one<prime_mid::RED_CRANDALL125, false>(cs[0], blocks, iters);
         run_bench_one<prime_mid::RED_MONT192, false>(cs[1], blocks, iters);

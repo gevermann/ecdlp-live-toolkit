@@ -126,8 +126,8 @@ __device__ __forceinline__ fe32 red1_32(u32 a, u32 b, u32 c) {
   return cy ? fe32{t0, t1, t2} : fe32{a, b, c};
 }
 
-__device__ __forceinline__ fe32 crandall_fold96(u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5) {
-  // Fold 1: (r0,r1,r2) += 17 * (r3,r4,r5); carry ov in [0, 17]
+// Fold 6-limb product mod 2^96 - 17 -> lazy < 2^96 (no final red1_32).
+__device__ __forceinline__ fe32 crandall_fold96_lz(u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5) {
   u32 ov;
   const u32 c17 = 17u;
   asm("mad.lo.cc.u32  %0, %4, %7, %0;\n\t"
@@ -139,7 +139,6 @@ __device__ __forceinline__ fe32 crandall_fold96(u32 r0, u32 r1, u32 r2, u32 r3, 
       "addc.u32       %3, %3, 0;"
       : "+&r"(r0), "+&r"(r1), "+&r"(r2), "=&r"(ov)
       : "r"(r3), "r"(r4), "r"(r5), "r"(c17));
-  // Fold 2: (r0,r1,r2) += 17 * ov (<= 289); carry ov2 in {0, 1}
   u32 ov2 = 0u;
   asm("mad.lo.cc.u32 %0, %4, %5, %0;\n\t"
       "addc.cc.u32   %1, %1, 0;\n\t"
@@ -147,14 +146,44 @@ __device__ __forceinline__ fe32 crandall_fold96(u32 r0, u32 r1, u32 r2, u32 r3, 
       "addc.u32      %3, 0, 0;"
       : "+r"(r0), "+r"(r1), "+r"(r2), "=r"(ov2)
       : "r"(ov), "r"(c17));
-  // Fold 3 (rare, only when pre-fold >= 2^96 - 289): branchless add 17 with no further carry
   const u32 add17 = ov2 ? 17u : 0u;
   asm("add.cc.u32  %0, %0, %3;\n\t"
       "addc.cc.u32 %1, %1, 0;\n\t"
       "addc.u32    %2, %2, 0;"
       : "+r"(r0), "+r"(r1), "+r"(r2)
       : "r"(add17));
-  return red1_32(r0, r1, r2);
+  return fe32{r0, r1, r2};
+}
+
+// Fused Fold-3 + red1_32: returns canonical [0, 2^96 - 17) with one carry chain instead of two!
+__device__ __forceinline__ fe32 crandall_fold96(u32 r0, u32 r1, u32 r2, u32 r3, u32 r4, u32 r5) {
+  u32 ov;
+  const u32 c17 = 17u;
+  asm("mad.lo.cc.u32  %0, %4, %7, %0;\n\t"
+      "madc.hi.cc.u32 %1, %4, %7, %1;\n\t"
+      "madc.hi.cc.u32 %2, %5, %7, %2;\n\t"
+      "madc.hi.u32    %3, %6, %7, 0;\n\t"
+      "mad.lo.cc.u32  %1, %5, %7, %1;\n\t"
+      "madc.lo.cc.u32 %2, %6, %7, %2;\n\t"
+      "addc.u32       %3, %3, 0;"
+      : "+&r"(r0), "+&r"(r1), "+&r"(r2), "=&r"(ov)
+      : "r"(r3), "r"(r4), "r"(r5), "r"(c17));
+  u32 ov2 = 0u;
+  asm("mad.lo.cc.u32 %0, %4, %5, %0;\n\t"
+      "addc.cc.u32   %1, %1, 0;\n\t"
+      "addc.cc.u32   %2, %2, 0;\n\t"
+      "addc.u32      %3, 0, 0;"
+      : "+r"(r0), "+r"(r1), "+r"(r2), "=r"(ov2)
+      : "r"(ov), "r"(c17));
+  // If ov2==1 (pre-fold was 2^96 + r, r < 289) OR r+17 carries (r >= 2^96 - 17), result is r + 17.
+  u32 t0, t1, t2, cy;
+  asm("add.cc.u32  %0, %4, 17;\n\t"
+      "addc.cc.u32 %1, %5, 0;\n\t"
+      "addc.cc.u32 %2, %6, 0;\n\t"
+      "addc.u32    %3, 0, 0;"
+      : "=&r"(t0), "=&r"(t1), "=&r"(t2), "=&r"(cy)
+      : "r"(r0), "r"(r1), "r"(r2));
+  return (ov2 | cy) ? fe32{t0, t1, t2} : fe32{r0, r1, r2};
 }
 
 __device__ __forceinline__ fe32 fadd32(fe32 x, fe32 y) {
@@ -190,6 +219,33 @@ __device__ __forceinline__ fe32 fsub32(fe32 x, fe32 y) {
       : "+r"(a), "+r"(b), "+r"(c)
       : "r"(sub17));
   return {a, b, c};
+}
+
+__device__ __forceinline__ fe32 fmul32_lz(fe32 x, fe32 y) {
+  u32 r0, r1, r2, r3, r4, r5;
+  asm("mul.lo.u32     %0, %6, %9;\n\t"
+      "mul.hi.u32     %1, %6, %9;\n\t"
+      "mad.lo.cc.u32  %1, %6, %10, %1;\n\t"
+      "madc.hi.u32    %2, %6, %10, 0;\n\t"
+      "mad.lo.cc.u32  %2, %6, %11, %2;\n\t"
+      "madc.hi.u32    %3, %6, %11, 0;\n\t"
+      "mad.lo.cc.u32  %1, %7, %9, %1;\n\t"
+      "madc.lo.cc.u32 %2, %7, %10, %2;\n\t"
+      "madc.lo.cc.u32 %3, %7, %11, %3;\n\t"
+      "addc.u32       %4, 0, 0;\n\t"
+      "mad.hi.cc.u32  %2, %7, %9, %2;\n\t"
+      "madc.hi.cc.u32 %3, %7, %10, %3;\n\t"
+      "madc.hi.u32    %4, %7, %11, %4;\n\t"
+      "mad.lo.cc.u32  %2, %8, %9, %2;\n\t"
+      "madc.lo.cc.u32 %3, %8, %10, %3;\n\t"
+      "madc.lo.cc.u32 %4, %8, %11, %4;\n\t"
+      "addc.u32       %5, 0, 0;\n\t"
+      "mad.hi.cc.u32  %3, %8, %9, %3;\n\t"
+      "madc.hi.cc.u32 %4, %8, %10, %4;\n\t"
+      "madc.hi.u32    %5, %8, %11, %5;"
+      : "=&r"(r0), "=&r"(r1), "=&r"(r2), "=&r"(r3), "=&r"(r4), "=&r"(r5)
+      : "r"(x.a), "r"(x.b), "r"(x.c), "r"(y.a), "r"(y.b), "r"(y.c));
+  return crandall_fold96_lz(r0, r1, r2, r3, r4, r5);
 }
 
 __device__ __forceinline__ fe32 fmul32(fe32 x, fe32 y) {
@@ -274,26 +330,50 @@ __device__ __noinline__ fe32 kinv96_t(fe32 x, const u32 *ktab) {
   shr3v96(v0, v1, v2, k);
   for (;;) {
     u32 lw = u0 - v0;
-    while (lw != 0u) {
-      const int tz = __clz(__brev(lw));
-      u32 a0, a1, a2, bw, b0, b1, b2;
-      asm("sub.cc.u32 %0, %4, %7;\n\tsubc.cc.u32 %1, %5, %8;\n\tsubc.cc.u32 %2, %6, %9;\n\tsubc.u32 %3, 0, 0;"
-          : "=&r"(a0), "=&r"(a1), "=&r"(a2), "=&r"(bw) : "r"(u0), "r"(u1), "r"(u2), "r"(v0), "r"(v1), "r"(v2));
-      asm("sub.cc.u32 %0, %3, %6;\n\tsubc.cc.u32 %1, %4, %7;\n\tsubc.u32 %2, %5, %8;"
-          : "=&r"(b0), "=&r"(b1), "=&r"(b2) : "r"(v0), "r"(v1), "r"(v2), "r"(u0), "r"(u1), "r"(u2));
-      const bool lt = bw != 0u;
-      const u32 d0 = lt ? b0 : a0, d1 = lt ? b1 : a1, d2 = lt ? b2 : a2;
-      u32 m0, m1, m2;
-      asm("add.cc.u32 %0, %3, %6;\n\taddc.cc.u32 %1, %4, %7;\n\taddc.u32 %2, %5, %8;"
-          : "=&r"(m0), "=&r"(m1), "=&r"(m2) : "r"(r0), "r"(r1), "r"(r2), "r"(s0), "r"(s1), "r"(s2));
-      const u32 h0 = lt ? r0 : s0, h1 = lt ? r1 : s1, h2 = lt ? r2 : s2;
-      v0 = lt ? u0 : v0; v1 = lt ? u1 : v1; v2 = lt ? u2 : v2;
-      flip ^= bw;
-      u0 = __funnelshift_r(d0, d1, tz); u1 = __funnelshift_r(d1, d2, tz); u2 = d2 >> tz;
-      s2 = __funnelshift_l(h1, h2, tz); s1 = __funnelshift_l(h0, h1, tz); s0 = h0 << tz;
-      r0 = m0; r1 = m1; r2 = m2;
-      k += tz;
-      lw = u0 - v0;
+    while (lw != 0u) { // unrolled 2x (matches pre80 kinv_t register renaming)
+      {
+        const int tz = __clz(__brev(lw));
+        u32 a0, a1, a2, bw, b0, b1, b2;
+        asm("sub.cc.u32 %0, %4, %7;\n\tsubc.cc.u32 %1, %5, %8;\n\tsubc.cc.u32 %2, %6, %9;\n\tsubc.u32 %3, 0, 0;"
+            : "=&r"(a0), "=&r"(a1), "=&r"(a2), "=r"(bw) : "r"(u0), "r"(u1), "r"(u2), "r"(v0), "r"(v1), "r"(v2));
+        asm("sub.cc.u32 %0, %3, %6;\n\tsubc.cc.u32 %1, %4, %7;\n\tsubc.u32 %2, %5, %8;"
+            : "=&r"(b0), "=&r"(b1), "=&r"(b2) : "r"(v0), "r"(v1), "r"(v2), "r"(u0), "r"(u1), "r"(u2));
+        const bool lt = bw != 0u;
+        const u32 d0 = lt ? b0 : a0, d1 = lt ? b1 : a1, d2 = lt ? b2 : a2;
+        u32 m0, m1, m2;
+        asm("add.cc.u32 %0, %3, %6;\n\taddc.cc.u32 %1, %4, %7;\n\taddc.u32 %2, %5, %8;"
+            : "=&r"(m0), "=&r"(m1), "=&r"(m2) : "r"(r0), "r"(r1), "r"(r2), "r"(s0), "r"(s1), "r"(s2));
+        const u32 h0 = lt ? r0 : s0, h1 = lt ? r1 : s1, h2 = lt ? r2 : s2;
+        v0 = lt ? u0 : v0; v1 = lt ? u1 : v1; v2 = lt ? u2 : v2;
+        flip ^= bw;
+        u0 = __funnelshift_r(d0, d1, tz); u1 = __funnelshift_r(d1, d2, tz); u2 = d2 >> tz;
+        s2 = __funnelshift_l(h1, h2, tz); s1 = __funnelshift_l(h0, h1, tz); s0 = h0 << tz;
+        r0 = m0; r1 = m1; r2 = m2;
+        k += tz;
+        lw = u0 - v0;
+      }
+      if (lw == 0u) break;
+      {
+        const int tz = __clz(__brev(lw));
+        u32 a0, a1, a2, bw, b0, b1, b2;
+        asm("sub.cc.u32 %0, %4, %7;\n\tsubc.cc.u32 %1, %5, %8;\n\tsubc.cc.u32 %2, %6, %9;\n\tsubc.u32 %3, 0, 0;"
+            : "=&r"(a0), "=&r"(a1), "=&r"(a2), "=r"(bw) : "r"(u0), "r"(u1), "r"(u2), "r"(v0), "r"(v1), "r"(v2));
+        asm("sub.cc.u32 %0, %3, %6;\n\tsubc.cc.u32 %1, %4, %7;\n\tsubc.u32 %2, %5, %8;"
+            : "=&r"(b0), "=&r"(b1), "=&r"(b2) : "r"(v0), "r"(v1), "r"(v2), "r"(u0), "r"(u1), "r"(u2));
+        const bool lt = bw != 0u;
+        const u32 d0 = lt ? b0 : a0, d1 = lt ? b1 : a1, d2 = lt ? b2 : a2;
+        u32 m0, m1, m2;
+        asm("add.cc.u32 %0, %3, %6;\n\taddc.cc.u32 %1, %4, %7;\n\taddc.u32 %2, %5, %8;"
+            : "=&r"(m0), "=&r"(m1), "=&r"(m2) : "r"(r0), "r"(r1), "r"(r2), "r"(s0), "r"(s1), "r"(s2));
+        const u32 h0 = lt ? r0 : s0, h1 = lt ? r1 : s1, h2 = lt ? r2 : s2;
+        v0 = lt ? u0 : v0; v1 = lt ? u1 : v1; v2 = lt ? u2 : v2;
+        flip ^= bw;
+        u0 = __funnelshift_r(d0, d1, tz); u1 = __funnelshift_r(d1, d2, tz); u2 = d2 >> tz;
+        s2 = __funnelshift_l(h1, h2, tz); s1 = __funnelshift_l(h0, h1, tz); s0 = h0 << tz;
+        r0 = m0; r1 = m1; r2 = m2;
+        k += tz;
+        lw = u0 - v0;
+      }
     }
     if (u1 == v1 && u2 == v2) break;
     u32 a0, a1, a2, bw, b0, b1, b2;
@@ -340,10 +420,10 @@ __device__ __forceinline__ fe32 block_inv96(fe32 acc, const u32 *s_kt) {
   __syncthreads();
   if (tid < 32u) {
     const fe32 v0 = s_val[tid], v1 = s_val[tid + 32u], v2 = s_val[tid + 64u], v3 = s_val[tid + 96u];
-    const fe32 p01 = fmul32(v0, v1), p23 = fmul32(v2, v3);
+    const fe32 p01 = fmul32_lz(v0, v1), p23 = fmul32_lz(v2, v3);
     const fe32 p0123 = fmul32(p01, p23);
     const fe32 inv_all = kinv96_t(p0123, s_kt);
-    const fe32 i01 = fmul32(inv_all, p23), i23 = fmul32(inv_all, p01);
+    const fe32 i01 = fmul32_lz(inv_all, p23), i23 = fmul32_lz(inv_all, p01);
     s_val[tid]       = fmul32(i01, v1);
     s_val[tid + 32u] = fmul32(i01, v0);
     s_val[tid + 64u] = fmul32(i23, v3);

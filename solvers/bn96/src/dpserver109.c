@@ -325,6 +325,50 @@ static void warn_80(server *s) {
           (unsigned long long)s->count, (unsigned long long)s->limit, s->cap);
 }
 
+/* Bounded 64-FD LRU cache for append-only DP files in single-threaded cmd_serve. */
+#define DP_FD_CACHE_N 64
+typedef struct dp_fd_ent { size_t fi; int fd; u64 stamp; } dp_fd_ent;
+static dp_fd_ent g_dp_fd_cache[DP_FD_CACHE_N];
+static int g_dp_fd_init = 0;
+static u64 g_dp_fd_clock = 0;
+static void dp_fd_cache_init(void) {
+  int i;
+  if (g_dp_fd_init) return;
+  for (i = 0; i < DP_FD_CACHE_N; i++) { g_dp_fd_cache[i].fi = ~(size_t)0; g_dp_fd_cache[i].fd = -1; g_dp_fd_cache[i].stamp = 0; }
+  g_dp_fd_init = 1;
+}
+static int dp_fd_get(const server *s, size_t fi) {
+  int i, victim = 0;
+  u64 best = ~(u64)0;
+  dp_fd_cache_init();
+  for (i = 0; i < DP_FD_CACHE_N; i++) {
+    if (g_dp_fd_cache[i].fd >= 0 && g_dp_fd_cache[i].fi == fi) {
+      g_dp_fd_cache[i].stamp = ++g_dp_fd_clock;
+      return g_dp_fd_cache[i].fd;
+    }
+    if (g_dp_fd_cache[i].fd < 0) { victim = i; best = 0; }
+    else if (g_dp_fd_cache[i].stamp < best) { victim = i; best = g_dp_fd_cache[i].stamp; }
+  }
+  if (g_dp_fd_cache[victim].fd >= 0) { close(g_dp_fd_cache[victim].fd); g_dp_fd_cache[victim].fd = -1; g_dp_fd_cache[victim].fi = ~(size_t)0; }
+  {
+    int fd = open(s->files[fi].path, O_RDONLY);
+    if (fd < 0) return -1;
+    g_dp_fd_cache[victim].fi = fi;
+    g_dp_fd_cache[victim].fd = fd;
+    g_dp_fd_cache[victim].stamp = ++g_dp_fd_clock;
+    return fd;
+  }
+}
+static void dp_fd_cache_close_all(void) {
+  int i;
+  if (!g_dp_fd_init) return;
+  for (i = 0; i < DP_FD_CACHE_N; i++) {
+    if (g_dp_fd_cache[i].fd >= 0) { close(g_dp_fd_cache[i].fd); g_dp_fd_cache[i].fd = -1; }
+    g_dp_fd_cache[i].fi = ~(size_t)0;
+    g_dp_fd_cache[i].stamp = 0;
+  }
+}
+
 static int fetch_dprec(const server *s, u64 loc, struct dprec *r) {
   uint8_t buf[W109_DPREC_SIZE];
   size_t fi = (size_t)((loc >> LOC_FILE_SHIFT) & LOC_FILE_MASK);
@@ -332,10 +376,9 @@ static int fetch_dprec(const server *s, u64 loc, struct dprec *r) {
   int fd;
   ssize_t got;
   if (fi >= s->nfiles) return 0;
-  fd = open(s->files[fi].path, O_RDONLY);
+  fd = dp_fd_get(s, fi);
   if (fd < 0) { perror(s->files[fi].path); return 0; }
   got = pread_full(fd, buf, sizeof(buf), idx * W109_DPREC_SIZE);
-  close(fd);
   if (got != (ssize_t)sizeof(buf)) return 0;
   w109_dprec_decode(buf, r);
   return 1;
@@ -1063,6 +1106,7 @@ static int cmd_serve(const opts *o) {
     for (fi = 0; fi < s.nfiles && !s.solved; fi++) got += poll_file(&s, fi, buf, BUFRECS);
     if (s.solved) {
       print_stats(&s, t0, now_s() - tlast, s.n_records - rec_last);
+      dp_fd_cache_close_all();
       return s.pub_failed ? 5 : 0;
     }
     t = now_s();

@@ -137,37 +137,38 @@ __device__ __host__ __forceinline__ fe125 sub_p(fe125 a) {
 
 __device__ __host__ __forceinline__ fe125 canon125(fe125 a) {
 #if defined(__CUDA_ARCH__)
-    // Branchless subtract-if-ge-p (single PTX carry chain + 4 selp!)
-    uint32_t d0, d1, d2, d3, br;
-    asm("sub.cc.u32  %0, %5, %9;\n\t"
-        "subc.cc.u32 %1, %6, %10;\n\t"
-        "subc.cc.u32 %2, %7, %11;\n\t"
-        "subc.cc.u32 %3, %8, %12;\n\t"
-        "subc.u32    %4, 0, 0;"
-        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3), "=r"(br)
-        : "r"(a.v[0]), "r"(a.v[1]), "r"(a.v[2]), "r"(a.v[3]),
-          "r"(P0), "r"(P1), "r"(P2), "r"(P3));
-    return br ? a : fe125{{d0, d1, d2, d3}};
+    // Branchless +9 trick: for 0 <= a < 2^125, a >= 2^125 - 9 <=> ((a + 9) >> 125) != 0!
+    uint32_t s0, s1, s2, s3;
+    asm("add.cc.u32  %0, %4, 9;\n\t"
+        "addc.cc.u32 %1, %5, 0;\n\t"
+        "addc.cc.u32 %2, %6, 0;\n\t"
+        "addc.u32    %3, %7, 0;"
+        : "=&r"(s0), "=&r"(s1), "=&r"(s2), "=&r"(s3)
+        : "r"(a.v[0]), "r"(a.v[1]), "r"(a.v[2]), "r"(a.v[3]));
+    return (s3 >> 29) ? fe125{{s0, s1, s2, s3 & 0x1fffffffu}} : a;
 #else
     return fe_ge_p(a) ? sub_p(a) : a;
 #endif
 }
 
-// Fast modular add (inputs in [0, p), output in [0, p))
+// Fast branchless modular add (inputs in [0, p), output in [0, p))
 __device__ __host__ __forceinline__ fe125 fadd125(fe125 a, fe125 b) {
 #if defined(__CUDA_ARCH__)
-    fe125 s;
-    uint32_t c;
-    asm("add.cc.u32  %0, %5, %9;\n\t"
-        "addc.cc.u32 %1, %6, %10;\n\t"
-        "addc.cc.u32 %2, %7, %11;\n\t"
-        "addc.cc.u32 %3, %8, %12;\n\t"
-        "addc.u32    %4, 0, 0;"
-        : "=r"(s.v[0]), "=r"(s.v[1]), "=r"(s.v[2]), "=r"(s.v[3]), "=r"(c)
+    uint32_t s0, s1, s2, s3, t0, t1, t2, t3;
+    asm("add.cc.u32  %0, %4, %8;\n\t"
+        "addc.cc.u32 %1, %5, %9;\n\t"
+        "addc.cc.u32 %2, %6, %10;\n\t"
+        "addc.u32    %3, %7, %11;"
+        : "=&r"(s0), "=&r"(s1), "=&r"(s2), "=&r"(s3)
         : "r"(a.v[0]), "r"(a.v[1]), "r"(a.v[2]), "r"(a.v[3]),
           "r"(b.v[0]), "r"(b.v[1]), "r"(b.v[2]), "r"(b.v[3]));
-    if (c || fe_ge_p(s)) s = sub_p(s);
-    return s;
+    asm("add.cc.u32  %0, %4, 9;\n\t"
+        "addc.cc.u32 %1, %5, 0;\n\t"
+        "addc.cc.u32 %2, %6, 0;\n\t"
+        "addc.u32    %3, %7, 0;"
+        : "=&r"(t0), "=&r"(t1), "=&r"(t2), "=&r"(t3)
+        : "r"(s0), "r"(s1), "r"(s2), "r"(s3));
+    return (t3 >> 29) ? fe125{{t0, t1, t2, t3 & 0x1fffffffu}} : fe125{{s0, s1, s2, s3}};
 #else
     unsigned __int128 av = (static_cast<unsigned __int128>(a.v[3]) << 96) |
                            (static_cast<unsigned __int128>(a.v[2]) << 64) |
@@ -183,6 +184,7 @@ __device__ __host__ __forceinline__ fe125 fadd125(fe125 a, fe125 b) {
 }
 
 // Branchless fast modular sub (inputs in [0, p), output in [0, p))
+// Since p = 2^125 - 9, if a < b then (a - b + p) == ((a - b - 9) & (2^125 - 1))!
 __device__ __host__ __forceinline__ fe125 fsub125(fe125 a, fe125 b) {
 #if defined(__CUDA_ARCH__)
     uint32_t d0, d1, d2, d3, br;
@@ -191,17 +193,17 @@ __device__ __host__ __forceinline__ fe125 fsub125(fe125 a, fe125 b) {
         "subc.cc.u32 %2, %7, %11;\n\t"
         "subc.cc.u32 %3, %8, %12;\n\t"
         "subc.u32    %4, 0, 0;"
-        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3), "=r"(br)
+        : "=&r"(d0), "=&r"(d1), "=&r"(d2), "=&r"(d3), "=r"(br)
         : "r"(a.v[0]), "r"(a.v[1]), "r"(a.v[2]), "r"(a.v[3]),
           "r"(b.v[0]), "r"(b.v[1]), "r"(b.v[2]), "r"(b.v[3]));
-    uint32_t a0 = br & P0, a1 = br & P1, a2 = br & P2, a3 = br & P3;
-    asm("add.cc.u32  %0, %0, %4;\n\t"
-        "addc.cc.u32 %1, %1, %5;\n\t"
-        "addc.cc.u32 %2, %2, %6;\n\t"
-        "addc.u32    %3, %3, %7;"
+    uint32_t sub9 = br & 9u;
+    asm("sub.cc.u32  %0, %0, %4;\n\t"
+        "subc.cc.u32 %1, %1, 0;\n\t"
+        "subc.cc.u32 %2, %2, 0;\n\t"
+        "subc.u32    %3, %3, 0;"
         : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3));
-    return {{d0, d1, d2, d3}};
+        : "r"(sub9));
+    return {{d0, d1, d2, d3 & 0x1fffffffu}};
 #else
     unsigned __int128 av = (static_cast<unsigned __int128>(a.v[3]) << 96) |
                            (static_cast<unsigned __int128>(a.v[2]) << 64) |
@@ -216,19 +218,75 @@ __device__ __host__ __forceinline__ fe125 fsub125(fe125 a, fe125 b) {
 }
 
 __device__ __host__ __forceinline__ fe125 fneg125(fe125 a) {
+#if defined(__CUDA_ARCH__)
+    if (fe_is_zero(a)) return a;
+    uint32_t d0, d1, d2, d3;
+    asm("sub.cc.u32  %0, %4, %8;\n\t"
+        "subc.cc.u32 %1, %5, %9;\n\t"
+        "subc.cc.u32 %2, %6, %10;\n\t"
+        "subc.u32    %3, %7, %11;"
+        : "=&r"(d0), "=&r"(d1), "=&r"(d2), "=&r"(d3)
+        : "r"(P0), "r"(P1), "r"(P2), "r"(P3),
+          "r"(a.v[0]), "r"(a.v[1]), "r"(a.v[2]), "r"(a.v[3]));
+    return {{d0, d1, d2, d3}};
+#else
     return fe_is_zero(a) ? a : fsub125({{0u, 0u, 0u, 0u}}, a);
+#endif
 }
 
-// Pure 32-bit PTX mad.lo/hi.cc Crandall 2^125 - 9 multiply (2^128 == 72 mod p, ZERO branches!).
-// Inputs in [0, p), output in [0, p).
-__device__ __host__ __forceinline__ fe125 fmul125(fe125 a, fe125 b) {
+// Direct 2^125 - 9 fold via __funnelshift_r at bit 125 (inputs < 2^125 => hi < 2^125, t7 < 2^26).
+// Output strictly < 2^125 (lazy: caller calls canon125 when < p is required).
+#if defined(__CUDA_ARCH__)
+__device__ __forceinline__ fe125 crandall_fold125_lz(uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3,
+                                                     uint32_t t4, uint32_t t5, uint32_t t6, uint32_t t7) {
+    uint32_t h0 = __funnelshift_r(t3, t4, 29);
+    uint32_t h1 = __funnelshift_r(t4, t5, 29);
+    uint32_t h2 = __funnelshift_r(t5, t6, 29);
+    uint32_t h3 = __funnelshift_r(t6, t7, 29);
+    t3 &= 0x1fffffffu;
+    uint32_t cy;
+    asm("{\n\t"
+        "mad.lo.cc.u32  %0, %5, 9, %0;\n\t"
+        "madc.lo.cc.u32 %1, %6, 9, %1;\n\t"
+        "madc.lo.cc.u32 %2, %7, 9, %2;\n\t"
+        "madc.lo.cc.u32 %3, %8, 9, %3;\n\t"
+        "addc.u32       %4, 0, 0;\n\t"
+        "mad.hi.cc.u32  %1, %5, 9, %1;\n\t"
+        "madc.hi.cc.u32 %2, %6, 9, %2;\n\t"
+        "madc.hi.cc.u32 %3, %7, 9, %3;\n\t"
+        "madc.hi.u32    %4, %8, 9, %4;\n\t"
+        "}"
+        : "+&r"(t0), "+&r"(t1), "+&r"(t2), "+&r"(t3), "=&r"(cy)
+        : "r"(h0), "r"(h1), "r"(h2), "r"(h3));
+    uint32_t ov = (cy << 3) | (t3 >> 29); // ov in [0, 9]
+    t3 &= 0x1fffffffu;
+    asm("mad.lo.cc.u32 %0, %4, 9, %0;\n\t"
+        "addc.cc.u32   %1, %1, 0;\n\t"
+        "addc.cc.u32   %2, %2, 0;\n\t"
+        "addc.u32      %3, %3, 0;"
+        : "+r"(t0), "+r"(t1), "+r"(t2), "+r"(t3)
+        : "r"(ov));
+    uint32_t ov2 = t3 >> 29; // in {0, 1}
+    t3 &= 0x1fffffffu;
+    uint32_t add9 = ov2 ? 9u : 0u;
+    asm("add.cc.u32  %0, %0, %4;\n\t"
+        "addc.cc.u32 %1, %1, 0;\n\t"
+        "addc.cc.u32 %2, %2, 0;\n\t"
+        "addc.u32    %3, %3, 0;"
+        : "+r"(t0), "+r"(t1), "+r"(t2), "+r"(t3)
+        : "r"(add9));
+    return {{t0, t1, t2, t3}};
+}
+#endif
+
+// Lazy 4x32-bit PTX Crandall 2^125 - 9 multiply (inputs < 2^125, output < 2^125, ZERO branches!).
+__device__ __host__ __forceinline__ fe125 fmul125(fe125 a, fe125 b);
+__device__ __host__ __forceinline__ fe125 fmul125_lz(fe125 a, fe125 b) {
 #if defined(__CUDA_ARCH__)
     uint32_t t0, t1, t2, t3, t4, t5, t6, t7;
     uint32_t a0 = a.v[0], a1 = a.v[1], a2 = a.v[2], a3 = a.v[3];
     uint32_t b0 = b.v[0], b1 = b.v[1], b2 = b.v[2], b3 = b.v[3];
     asm("{\n\t"
-        ".reg .u32 c;\n\t"
-        // Row 0: a0 * b[0..3] (strict two-pass lo/hi, zero carry ambiguity)
         "mul.lo.u32     %0, %8, %12;\n\t"
         "mul.lo.u32     %1, %8, %13;\n\t"
         "mul.lo.u32     %2, %8, %14;\n\t"
@@ -237,7 +295,6 @@ __device__ __host__ __forceinline__ fe125 fmul125(fe125 a, fe125 b) {
         "madc.hi.cc.u32 %2, %8, %13, %2;\n\t"
         "madc.hi.cc.u32 %3, %8, %14, %3;\n\t"
         "madc.hi.u32    %4, %8, %15, 0;\n\t"
-        // Row 1: a1 * b[0..3]
         "mad.lo.cc.u32  %1, %9, %12, %1;\n\t"
         "madc.lo.cc.u32 %2, %9, %13, %2;\n\t"
         "madc.lo.cc.u32 %3, %9, %14, %3;\n\t"
@@ -247,7 +304,6 @@ __device__ __host__ __forceinline__ fe125 fmul125(fe125 a, fe125 b) {
         "madc.hi.cc.u32 %3, %9, %13, %3;\n\t"
         "madc.hi.cc.u32 %4, %9, %14, %4;\n\t"
         "madc.hi.u32    %5, %9, %15, %5;\n\t"
-        // Row 2: a2 * b[0..3]
         "mad.lo.cc.u32  %2, %10, %12, %2;\n\t"
         "madc.lo.cc.u32 %3, %10, %13, %3;\n\t"
         "madc.lo.cc.u32 %4, %10, %14, %4;\n\t"
@@ -257,7 +313,6 @@ __device__ __host__ __forceinline__ fe125 fmul125(fe125 a, fe125 b) {
         "madc.hi.cc.u32 %4, %10, %13, %4;\n\t"
         "madc.hi.cc.u32 %5, %10, %14, %5;\n\t"
         "madc.hi.u32    %6, %10, %15, %6;\n\t"
-        // Row 3: a3 * b[0..3]
         "mad.lo.cc.u32  %3, %11, %12, %3;\n\t"
         "madc.lo.cc.u32 %4, %11, %13, %4;\n\t"
         "madc.lo.cc.u32 %5, %11, %14, %5;\n\t"
@@ -267,39 +322,19 @@ __device__ __host__ __forceinline__ fe125 fmul125(fe125 a, fe125 b) {
         "madc.hi.cc.u32 %5, %11, %13, %5;\n\t"
         "madc.hi.cc.u32 %6, %11, %14, %6;\n\t"
         "madc.hi.u32    %7, %11, %15, %7;\n\t"
-        // Fold t[4..7] * 72 into t[0..3]
-        "mad.lo.cc.u32  %0, %4, 72, %0;\n\t"
-        "madc.lo.cc.u32 %1, %5, 72, %1;\n\t"
-        "madc.lo.cc.u32 %2, %6, 72, %2;\n\t"
-        "madc.lo.cc.u32 %3, %7, 72, %3;\n\t"
-        "addc.u32       c, 0, 0;\n\t"
-        "mad.hi.cc.u32  %1, %4, 72, %1;\n\t"
-        "madc.hi.cc.u32 %2, %5, 72, %2;\n\t"
-        "madc.hi.cc.u32 %3, %6, 72, %3;\n\t"
-        "madc.hi.u32    c, %7, 72, c;\n\t"
-        // Second fold c * 72 (c <= 9, so c * 72 <= 648 < 2^10; zero overflow possible on t3!)
-        "mad.lo.cc.u32  %0, c, 72, %0;\n\t"
-        "addc.cc.u32    %1, %1, 0;\n\t"
-        "addc.cc.u32    %2, %2, 0;\n\t"
-        "addc.cc.u32    %3, %3, 0;\n\t"
-        "addc.u32       c, 0, 0;\n\t"
-        "mad.lo.cc.u32  %0, c, 72, %0;\n\t"
-        "addc.cc.u32    %1, %1, 0;\n\t"
-        "addc.cc.u32    %2, %2, 0;\n\t"
-        "addc.u32       %3, %3, 0;\n\t"
         "}"
-        : "=r"(t0), "=r"(t1), "=r"(t2), "=r"(t3), "=r"(t4), "=r"(t5), "=r"(t6), "=r"(t7)
+        : "=&r"(t0), "=&r"(t1), "=&r"(t2), "=&r"(t3), "=&r"(t4), "=&r"(t5), "=&r"(t6), "=&r"(t7)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(b2), "r"(b3));
-    // Fold top 3 bits (bits 125..127) by 9, branchlessly!
-    uint32_t top = t3 >> 29;
-    t3 &= 0x1fffffffu;
-    asm("mad.lo.cc.u32  %0, %4, 9, %0;\n\t"
-        "addc.cc.u32    %1, %1, 0;\n\t"
-        "addc.cc.u32    %2, %2, 0;\n\t"
-        "addc.u32       %3, %3, 0;"
-        : "+r"(t0), "+r"(t1), "+r"(t2), "+r"(t3)
-        : "r"(top));
-    return canon125({{t0, t1, t2, t3}});
+    return crandall_fold125_lz(t0, t1, t2, t3, t4, t5, t6, t7);
+#else
+    return fmul125(a, b);
+#endif
+}
+
+// Pure 32-bit PTX mad.lo/hi.cc Crandall 2^125 - 9 multiply (output in [0, p), ZERO branches!).
+__device__ __host__ __forceinline__ fe125 fmul125(fe125 a, fe125 b) {
+#if defined(__CUDA_ARCH__)
+    return canon125(fmul125_lz(a, b));
 #else
     unsigned __int128 av = (static_cast<unsigned __int128>(a.v[3]) << 96) |
                            (static_cast<unsigned __int128>(a.v[2]) << 64) |
@@ -384,38 +419,10 @@ __device__ __host__ __forceinline__ fe125 fsqr125(fe125 a) {
         "addc.cc.u32    %5, %5, d5;\n\t"
         "addc.cc.u32    %6, %6, d6;\n\t"
         "addc.u32       %7, %7, d7;\n\t"
-        // Fold t[4..7] * 72 into t[0..3]
-        "mad.lo.cc.u32  %0, %4, 72, %0;\n\t"
-        "madc.lo.cc.u32 %1, %5, 72, %1;\n\t"
-        "madc.lo.cc.u32 %2, %6, 72, %2;\n\t"
-        "madc.lo.cc.u32 %3, %7, 72, %3;\n\t"
-        "addc.u32       c, 0, 0;\n\t"
-        "mad.hi.cc.u32  %1, %4, 72, %1;\n\t"
-        "madc.hi.cc.u32 %2, %5, 72, %2;\n\t"
-        "madc.hi.cc.u32 %3, %6, 72, %3;\n\t"
-        "madc.hi.u32    c, %7, 72, c;\n\t"
-        // Second fold c * 72
-        "mad.lo.cc.u32  %0, c, 72, %0;\n\t"
-        "addc.cc.u32    %1, %1, 0;\n\t"
-        "addc.cc.u32    %2, %2, 0;\n\t"
-        "addc.cc.u32    %3, %3, 0;\n\t"
-        "addc.u32       c, 0, 0;\n\t"
-        "mad.lo.cc.u32  %0, c, 72, %0;\n\t"
-        "addc.cc.u32    %1, %1, 0;\n\t"
-        "addc.cc.u32    %2, %2, 0;\n\t"
-        "addc.u32       %3, %3, 0;\n\t"
         "}"
-        : "=r"(t0), "=r"(t1), "=r"(t2), "=r"(t3), "=r"(t4), "=r"(t5), "=r"(t6), "=r"(t7)
+        : "=&r"(t0), "=&r"(t1), "=&r"(t2), "=&r"(t3), "=&r"(t4), "=&r"(t5), "=&r"(t6), "=&r"(t7)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3));
-    uint32_t top = t3 >> 29;
-    t3 &= 0x1fffffffu;
-    asm("mad.lo.cc.u32  %0, %4, 9, %0;\n\t"
-        "addc.cc.u32    %1, %1, 0;\n\t"
-        "addc.cc.u32    %2, %2, 0;\n\t"
-        "addc.u32       %3, %3, 0;"
-        : "+r"(t0), "+r"(t1), "+r"(t2), "+r"(t3)
-        : "r"(top));
-    return canon125({{t0, t1, t2, t3}});
+    return canon125(crandall_fold125_lz(t0, t1, t2, t3, t4, t5, t6, t7));
 #else
     return fmul125(a, a);
 #endif
@@ -705,16 +712,16 @@ void k_curve125_ws(
         bar_sync_named(grp + 1u, 96u);
         fe125 o1 = u4_to_fe((gr == 0u) ? comm_at(c0) : grp_at(bank, grp));
         fe125 o2 = u4_to_fe((gr == 2u) ? comm_at(c0) : comm_at(c0 + 1u));
-        fe125 pp = fmul125(o1, o2);
+        fe125 pp = fmul125_lz(o1, o2);
         bar_sync_named(grp + 1u, 96u);
-        if (gr == 0u) grp_at(bank, grp) = fe_to_u4(fmul125(acc, pp));
+        if (gr == 0u) grp_at(bank, grp) = fe_to_u4(fmul125_lz(acc, pp));
         if (bank) pp1 = pp; else pp0 = pp;
     };
 
     auto acquire_inv = [&](uint32_t bank) -> fe125 {
         fe125 ginv = u4_to_fe(grp_at(bank, grp));
         bar_sync_named(grp + 1u, 96u);
-        return fmul125(ginv, bank ? pp1 : pp0);
+        return fmul125_lz(ginv, bank ? pp1 : pp0);
     };
 
     auto invert_bank = [&](uint32_t bank) {
@@ -723,14 +730,14 @@ void k_curve125_ws(
         fe125 a2 = u4_to_fe(grp_at(bank, 2u));
         fe125 a3 = u4_to_fe(grp_at(bank, 3u));
         fe125 a4 = u4_to_fe(grp_at(bank, 4u));
-        fe125 p1 = fmul125(a0, a1);
-        fe125 p2 = fmul125(p1, a2);
-        fe125 p3 = fmul125(p2, a3);
-        fe125 rinv = finv125(fmul125(p3, a4));
-        grp_at(bank, 4u) = fe_to_u4(fmul125(rinv, p3)); rinv = fmul125(rinv, a4);
-        grp_at(bank, 3u) = fe_to_u4(fmul125(rinv, p2)); rinv = fmul125(rinv, a3);
-        grp_at(bank, 2u) = fe_to_u4(fmul125(rinv, p1)); rinv = fmul125(rinv, a2);
-        grp_at(bank, 1u) = fe_to_u4(fmul125(rinv, a0)); rinv = fmul125(rinv, a1);
+        fe125 p1 = fmul125_lz(a0, a1);
+        fe125 p2 = fmul125_lz(p1, a2);
+        fe125 p3 = fmul125_lz(p2, a3);
+        fe125 rinv = finv125(canon125(fmul125_lz(p3, a4)));
+        grp_at(bank, 4u) = fe_to_u4(fmul125_lz(rinv, p3)); rinv = fmul125_lz(rinv, a4);
+        grp_at(bank, 3u) = fe_to_u4(fmul125_lz(rinv, p2)); rinv = fmul125_lz(rinv, a3);
+        grp_at(bank, 2u) = fe_to_u4(fmul125_lz(rinv, p1)); rinv = fmul125_lz(rinv, a2);
+        grp_at(bank, 1u) = fe_to_u4(fmul125_lz(rinv, a0)); rinv = fmul125_lz(rinv, a1);
         grp_at(bank, 0u) = fe_to_u4(rinv);
     };
 
@@ -746,7 +753,7 @@ void k_curve125_ws(
                 fe125 dx = fsub125(u4_to_fe(sh_rx[j]), x);
                 if (fe_is_zero(dx)) dx = one;
                 if (i > 0u) pref_at(bank, i - 1u) = fe_to_u4(acc);
-                acc = fmul125(acc, dx);
+                acc = (i == 0u) ? dx : fmul125_lz(acc, dx);
             }
             publish_acc(bank, acc);
         }
@@ -779,8 +786,8 @@ void k_curve125_ws(
                 const bool dx_zero = fe_is_zero(dx_raw);
                 fe125 dx = dx_zero ? one : dx_raw;
                 fe125 pref_i = (i == 0) ? one : u4_to_fe(pref_at(cur, uint32_t(i - 1)));
-                fe125 inv_dx = fmul125(inv, pref_i);
-                inv = fmul125(inv, dx);
+                fe125 inv_dx = (i == 0) ? inv : fmul125_lz(inv, pref_i);
+                if (i > 0) inv = fmul125_lz(inv, dx);
 
                 fe125 x3, y3;
 #if C125_GUARD
@@ -799,12 +806,24 @@ void k_curve125_ws(
                 }
 #endif
                 fe125 dy = fsub125(sy, y);
-                fe125 lam = fmul125(dy, inv_dx);
-                x3 = fsub125(fsub125(fsqr125(lam), x), sx);
-                y3 = fsub125(fmul125(lam, fsub125(x, x3)), y);
+                fe125 lam = fmul125_lz(dy, inv_dx);
+                const fe125 lamc = canon125(lam);
+                x3 = fsub125(fsub125(fsqr125(lamc), x), sx);
+                y3 = fsub125(fmul125(lamc, fsub125(x, x3)), y);
                 // Wiener-Zuccherato / BLS 2011/003 App. A: only negate-induced nj==j forms a 2-cycle!
                 const bool neg = (y3.v[0] & 1u) != 0u;
-                if (neg) y3 = fneg125(y3);
+                if (neg) {
+                    // Direct p - y3 (y3 is odd => y3 != 0)
+                    uint32_t d0, d1, d2, d3;
+                    asm("sub.cc.u32  %0, %4, %8;\n\t"
+                        "subc.cc.u32 %1, %5, %9;\n\t"
+                        "subc.cc.u32 %2, %6, %10;\n\t"
+                        "subc.u32    %3, %7, %11;"
+                        : "=&r"(d0), "=&r"(d1), "=&r"(d2), "=&r"(d3)
+                        : "r"(P0), "r"(P1), "r"(P2), "r"(P3),
+                          "r"(y3.v[0]), "r"(y3.v[1]), "r"(y3.v[2]), "r"(y3.v[3]));
+                    y3 = {{d0, d1, d2, d3}};
+                }
                 uint32_t nj = x3.v[0] & (TAB_SZ - 1u);
                 if (__builtin_expect(neg && nj == j, 0)) {
                     uint32_t alt_j = (j + 1u) & (TAB_SZ - 1u);
@@ -857,7 +876,7 @@ void k_curve125_ws(
                 for (uint32_t i = 1u; i < B_BANK; ++i) {
                     fe125 ndx = u4_to_fe(pref_at(cur, i - 1u));
                     pref_at(cur, i - 1u) = fe_to_u4(acc);
-                    acc = fmul125(acc, ndx);
+                    acc = fmul125_lz(acc, ndx);
                 }
                 publish_acc(cur, acc);
             }
