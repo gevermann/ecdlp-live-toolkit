@@ -12,6 +12,7 @@ import json
 import os
 import random
 import queue
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -20,6 +21,29 @@ from typing import Optional
 
 import mnt6_algebra as m6
 import solve_mnt6 as s6
+
+
+def _default_lib_path() -> str:
+    ext = ".dylib" if sys.platform == "darwin" else ".so"
+    return str(Path(__file__).resolve().parent / f"libdescent_mnt6{ext}")
+
+
+def _atomic_write_json(path: str, payload) -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(payload, f)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 P = m6.P
 R = m6.R
@@ -284,7 +308,7 @@ class DescentLib:
 
     def __init__(self, fb_path: str, so_path: str = ""):
         if not so_path:
-            so_path = os.environ.get("MNT6_DESCENT_LIB") or str(Path(__file__).resolve().parent / "libdescent_mnt6.so")
+            so_path = os.environ.get("MNT6_DESCENT_LIB") or _default_lib_path()
         self.lib = ctypes.CDLL(so_path)
         self.lib.mnt6_fb_open.argtypes = [ctypes.c_char_p]
         self.lib.mnt6_fb_open.restype = ctypes.c_int
@@ -525,7 +549,8 @@ class DescentSolver:
         self.extra_logs: dict[tuple[int, int, int, int], int] = {}
         if self.cache_path and os.path.exists(self.cache_path):
             try:
-                raw = json.load(open(self.cache_path))
+                with open(self.cache_path) as cf:
+                    raw = json.load(cf)
                 for k, v in raw.items():
                     s, e, w, r = map(int, k.split(","))
                     val = int(v, 0) if isinstance(v, str) else int(v)
@@ -570,13 +595,13 @@ class DescentSolver:
                 self.dlib.add_extra(side, ell, wl, rl)
             if self.cache_path:
                 try:
-                    os.makedirs(os.path.dirname(self.cache_path), exist_ok=True)
-                    tmp = self.cache_path + ".tmp"
-                    with open(tmp, "w") as f:
-                        json.dump({",".join(map(str, k)): hex(v) for k, v in self.extra_logs.items()}, f)
-                    os.replace(tmp, self.cache_path)
-                except Exception:
-                    pass
+                    _atomic_write_json(
+                        self.cache_path,
+                        {",".join(map(str, k)): hex(v) for k, v in self.extra_logs.items()},
+                    )
+                except Exception as exc:
+                    if self.verbose:
+                        print(f"  [cache] failed writing {self.cache_path}: {exc}", flush=True)
 
     @staticmethod
     def _child_allowed(parent_side: int, parent_q: int, child_side: int, child_q: int) -> bool:
@@ -818,6 +843,8 @@ class DescentSolver:
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError("cancelled")
             ng, nf = m6.eval_norms(a, b)
+            if ng == 0 or nf == 0:
+                continue
             if (ng if side == 0 else nf) % q != 0:
                 continue
             if side == 0:
@@ -923,6 +950,8 @@ class DescentSolver:
                         break
                     raise
                 except Exception as exc_child:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("cancelled") from exc_child
                     fail_reason, fail_child = "child_failed", child
                     if dbg:
                         print(f"  [5b-dbg d=0] ({side}, {q_bits}b q={q}) cand#{cand_no} child "
@@ -1120,6 +1149,8 @@ class DescentSolver:
                 empty_streak = 0
                 sched_rest = sched[sched_idx:]
                 for pos_w, (W, H, tg, tf, max_p_g, max_p_f, max_miss, max_ms) in enumerate(sched_rest):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("cancelled")
                     if budget is not None:
                         if budget[0] <= 0:
                             raise _BudgetExhausted()
@@ -1192,7 +1223,14 @@ class DescentSolver:
 
                     try:
                         for _ in range(len(jobs)):
-                            job = comp_q.get()
+                            while True:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise RuntimeError("cancelled")
+                                try:
+                                    job = comp_q.get(timeout=0.5)
+                                    break
+                                except queue.Empty:
+                                    continue
                             if cancel_event is not None and cancel_event.is_set():
                                 raise RuntimeError("cancelled")
                             W, max_p_g, max_p_f = meta[job.job_id]
@@ -1364,17 +1402,21 @@ class DescentSolver:
                         stag_str = f", stag={stagnation_timeout_s:.0f}s" if stagnation_timeout_s else ""
                         print(f"  [5b-cluster] descending {len(missing_lpt)} root ideals ({bits_str}) across {n_conc} concurrent workers ({self._pool5b.num_workers} GPUs, cap={attempt_timeout_s:.0f}s{stag_str})", flush=True)
                     with ThreadPoolExecutor(max_workers=n_conc) as ex:
-                        futs = {
-                            ex.submit(self.descend_ideal, key, 0, None, shared_failed, False, None, cancel_ev): key
-                            for key in missing_lpt
-                        }
-                        for fut in as_completed(futs):
-                            try:
-                                fut.result()
-                            except Exception as exc:
-                                if first_err is None:
-                                    first_err = exc
-                                    cancel_ev.set()
+                        try:
+                            futs = {
+                                ex.submit(self.descend_ideal, key, 0, None, shared_failed, False, None, cancel_ev): key
+                                for key in missing_lpt
+                            }
+                            for fut in as_completed(futs):
+                                try:
+                                    fut.result()
+                                except Exception as exc:
+                                    if first_err is None:
+                                        first_err = exc
+                                        cancel_ev.set()
+                        except BaseException:
+                            cancel_ev.set()
+                            raise
                 else:
                     if self.verbose and self._pool5b is not None:
                         bits_str = ",".join(f"{k[1].bit_length()}b" for k in missing)
@@ -1432,19 +1474,21 @@ class DescentSolver:
 
     def log_gt(self, target_gt, max_p_bits: int = 70, seed: int = 20261218, max_split_attempts: int = 6) -> int:
         """Compute virtual log of target_gt in G_T (up to global constant c, modulo R)."""
-        if "MNT6_MAX_SPLITS" in os.environ:
-            max_split_attempts = int(os.environ["MNT6_MAX_SPLITS"])
+        raw_max_splits = os.environ.get("MNT6_MAX_SPLITS", "").strip()
+        if raw_max_splits:
+            max_split_attempts = int(raw_max_splits)
         elif max_split_attempts == 6:
             max_split_attempts = 12  # default raised from 6 when the caller did not override
-        max_fresh_5b = int(os.environ.get("MNT6_MAX_FRESH_5B_ATTEMPTS", "3"))
-        window_s = float(os.environ.get("MNT6_WINDOW_S", os.environ.get("FAILSAFE_S", "5400")))
-        fresh_min_rem_s = float(os.environ.get("MNT6_FRESH_5A_MIN_REM_S", "400"))
-        stagnation_s = float(os.environ.get("MNT6_5B_STAGNATION_TIMEOUT_S", "300"))
+        max_fresh_5b = int(os.environ.get("MNT6_MAX_FRESH_5B_ATTEMPTS", "3").strip() or "3")
+        raw_window_s = os.environ.get("MNT6_WINDOW_S", os.environ.get("FAILSAFE_S", "")).strip()
+        window_s = float(raw_window_s) if raw_window_s else 5400.0
+        fresh_min_rem_s = float(os.environ.get("MNT6_FRESH_5A_MIN_REM_S", "400").strip() or "400")
+        stagnation_s = float(os.environ.get("MNT6_5B_STAGNATION_TIMEOUT_S", "300").strip() or "300")
         # 1500s is the intentional multi-GPU cluster default for a Stage 5b element.
         # Descent work is parallelized across GPUs, so the wall-clock budget is larger
         # than a typical single-node 180s cap. Single-node operators may lower
         # MNT6_5B_ATTEMPT_TIMEOUT_S. Do not treat 1500 as an accidental override.
-        base_5b_to = float(os.environ.get("MNT6_5B_ATTEMPT_TIMEOUT_S", "1500"))
+        base_5b_to = float(os.environ.get("MNT6_5B_ATTEMPT_TIMEOUT_S", "1500").strip() or "1500")
         t0 = time.monotonic()
 
         def _rem_s() -> float:
@@ -1630,7 +1674,8 @@ class DescentSolver:
         data_dir = os.path.dirname(self.cache_path) if self.cache_path else os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
         log_tg_path = os.path.join(data_dir, "log_tg.json")
         if os.path.exists(log_tg_path):
-            d = json.load(open(log_tg_path))
+            with open(log_tg_path) as tf:
+                d = json.load(tf)
             self.log_t_g = int(d["log_t_g"], 0) if isinstance(d["log_t_g"], str) else int(d["log_t_g"])
             if self.verbose:
                 print(f"[T_G] Loaded cached log(T_G) = {hex(self.log_t_g)}", flush=True)
@@ -1638,7 +1683,8 @@ class DescentSolver:
 
         split_path = os.path.join(data_dir, "tg_split.json")
         if os.path.exists(split_path):
-            d = json.load(open(split_path))
+            with open(split_path) as sf:
+                d = json.load(sf)
             s = int(d["s"], 0) if isinstance(d["s"], str) else int(d["s"])
             uv = [int(x) for x in d["uv"]]
             ideals = [(int(p), int(cw), int(cz), int(j), int(e)) for p, cw, cz, j, e in d["ideals"]]
@@ -1646,15 +1692,14 @@ class DescentSolver:
                 print(f"[5a T_G] Loaded saved split s={s} ({len(ideals)} ideals)", flush=True)
         else:
             s, uv, pe, ideals = self.find_initial_split(self.t_g, max_p_bits=max_p_bits, max_rounds=120, seed=1337)
-            os.makedirs(data_dir, exist_ok=True)
-            with open(split_path, "w") as f:
-                json.dump({"s": hex(s), "uv": uv, "ideals": [[str(p), str(cw), str(cz), j, e] for p, cw, cz, j, e in ideals]}, f)
+            _atomic_write_json(
+                split_path,
+                {"s": hex(s), "uv": uv, "ideals": [[str(p), str(cw), str(cz), j, e] for p, cw, cz, j, e in ideals]},
+            )
 
         log_z = self._log_kf_deg3_u(uv, ideals)
         self.log_t_g = (log_z * pow((1 + s) % R, -1, R)) % R
-        os.makedirs(data_dir, exist_ok=True)
-        with open(log_tg_path, "w") as f:
-            json.dump({"log_t_g": hex(self.log_t_g), "s": hex(s)}, f)
+        _atomic_write_json(log_tg_path, {"log_t_g": hex(self.log_t_g), "s": hex(s)})
         if self.verbose:
             print(f"[T_G] Recovered and saved log(T_G) = {hex(self.log_t_g)}", flush=True)
         return self.log_t_g
@@ -1738,7 +1783,11 @@ def factor_deg3_f_ideals(uv: list[int], pe: list[tuple[int, int]]):
             return None
         rs = find_z_roots(1, p)
         if len(rs) == 0:
-            # All factors of f(Z) = Z^4 - 8Z^2 + 17 mod p are even (deg 2 or deg 4), fixed by Z -> -Z => vlog == 0 mod R!
+            # When p % 4 == 3 and (17/p) == 1, f(Z) splits into two conjugate quadratics
+            # (Z^2 + sZ + t)(Z^2 - sZ + t) swapped by Z -> -Z, whose vlogs are NOT 0 mod R.
+            if (p & 3) == 3 and pow(17 % p, (p - 1) >> 1, p) == 1:
+                return None
+            # Otherwise all factors of f(Z) = Z^4 - 8Z^2 + 17 mod p are even (deg 2 or deg 4), fixed by Z -> -Z => vlog == 0 mod R.
             continue
         if len(rs) not in (2, 4):
             return None

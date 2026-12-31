@@ -63,19 +63,21 @@ python3 solve_mnt6.py solve --table ../../../data/tables/mnt6_124/mnt6_raullen_f
 
 `serve` speaks the `PreServer` protocol (`PING`, `INFO`, `LOOKUP`, `SM`,
 `STAGE5A`, `<Qx> <Qy>` -> `<k>`, `QUIT`). It performs no network requests and
-never submits anything itself.
+never submits anything itself. Note that this CLI is standalone (`--table <FILE>`
+and `ensure_log_tg()` before `ready`), whereas `runner/daily.py` invokes the
+sibling `solvers/mnt6_124/solve_mnt6.py serve --table-dir <DIR>`.
 
 ## Optional multi-host workers
 
 By default everything runs on the local host. Extra workers are opt-in through
 JSON files named by environment variables:
 
-- `MNT6_CLUSTER_5A=1` enables the Stage 5a coordinator; `MNT6_5A_WORKERS` lists
+- `MNT6_CLUSTER_5A=1` (or `--cluster-5a`) enables the Stage 5a coordinator; `MNT6_5A_WORKERS` lists
   extra SSH CPU workers: `[{"name": "node2", "ssh": "user@node2", "threads": 16, "dir": "/path/to/mmap_descent"}]`.
-- `STAGE5B_CLUSTER=1` (or `--cluster-5b`) enables the Stage 5b GPU pool;
+- `STAGE5B_CLUSTER=1` (or `MNT6_CLUSTER_5B=1` or `--cluster-5b`) enables the Stage 5b GPU pool;
   `MNT6_5B_WORKERS` lists extra SSH GPU workers:
   `[{"name": "gpu2", "ssh": "user@gpu2", "threads": 16, "dir": "/path/to/mmap_descent", "rank": 1}]`.
-  `MNT6_5B_HOSTS` restricts the pool to a comma-separated subset of names.
+  `MNT6_5B_HOSTS` restricts the remote workers to a comma-separated subset of names (the local GPU remains included).
   Remote Stage 5b workers use a 45 s handshake timeout, SSH `ConnectTimeout=10`,
   and up to 3 boot attempts with 2 s then 4 s backoff. Unreachable hosts are
   skipped after those retries.
@@ -83,9 +85,10 @@ JSON files named by environment variables:
 ## Stage 5b attempt control
 
 `log_gt` tries up to 12 Stage 5a splits by default (`MNT6_MAX_SPLITS` overrides
-this, including when the caller passed the historical default of 6). A Stage 5b
-attempt is capped at 180 s when any missing root is at least 64 bits, otherwise
-1500 s; `MNT6_5B_ATTEMPT_TIMEOUT_S` overrides that cap.
+this, including when the caller passed the historical default of 6). By default,
+`log_gt` uses a 1500 s per-element Stage 5b budget (`MNT6_5B_ATTEMPT_TIMEOUT_S`
+overrides this; calling `_log_kf_deg3_u` directly without an explicit timeout
+uses 180 s when any missing root is at least 64 bits and 1500 s otherwise).
 
 The 1500 s Stage 5b per-element budget is a deliberate multi-GPU tuning choice,
 not a bug. This solver is tuned for a multi-GPU cluster, where Stage 5b descent
@@ -107,19 +110,25 @@ the descent cache when that variable is unset.
 
 ## Tests
 
-Set `MNT6_RAULLEN_DIR` to the directory holding the fetched table and
-`mnt6_raullen_fb.bin` (default: `data/tables/mnt6_124/` at the repo root).
+Standalone mock/hardening tests (no downloaded table required):
+
+```sh
+python3 test_5b_fixes_mock.py      # Stage 5b descent mock tests
+python3 test_5b_adaptive.py        # adaptive timeout, resume, and worker-retry mocks
+python3 test_mmap_hardening.py     # C++ / convert_table / Python core hardening tests
+```
+
+Integration tests requiring the fetched Raullen table and compiled `libdescent_mnt6`
+(set `MNT6_RAULLEN_DIR` to override the default `data/tables/mnt6_124/`):
 
 ```sh
 python3 tests_phase1_gates.py
 python3 tests_sm_1000.py
-python3 tests_phase2.py
-python3 tests_gate3ab.py
-python3 tests_phase5_dryrun.py     # strict NO_SUBMIT contest dry-run
-python3 test_5b_fixes_mock.py      # Stage 5b descent mock tests
-python3 test_5b_adaptive.py        # adaptive timeout, resume, and worker-retry mocks
+python3 tests_phase2.py            # writes runtime caches under data/
+python3 tests_gate3ab.py           # writes runtime caches under data/
+python3 tests_phase5_dryrun.py     # strict NO_SUBMIT contest dry-run; writes under data/
 ```
 
 Runtime caches (`data/log_tg.json`, `data/tg_split.json`,
-`data/descent_cache.json`) are written next to the solver on first use and are
-git-ignored.
+`data/descent_cache.json`, and `data/suspended_splits.json`) are written next to
+the solver on first use and are git-ignored.

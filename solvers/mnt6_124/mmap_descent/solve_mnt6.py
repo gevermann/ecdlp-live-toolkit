@@ -52,7 +52,12 @@ class MmapFBTable:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self._fp = open(self.path, "rb")
-        self._mm = mmap.mmap(self._fp.fileno(), 0, access=mmap.ACCESS_READ)
+        self._mm = None
+        try:
+            self._mm = mmap.mmap(self._fp.fileno(), 0, access=mmap.ACCESS_READ)
+        except Exception:
+            self.close()
+            raise
         if len(self._mm) < 4096 or self._mm[:8] != HT_MAGIC:
             self.close()
             raise ValueError(f"invalid MNT6HT01 magic in {self.path}")
@@ -69,18 +74,24 @@ class MmapFBTable:
             r_hi,
         ) = struct.unpack_from("<IIQQIIIIQQ", self._mm, 8)
         r_file = r_lo | (r_hi << 64)
-        if self.version != 1 or r_file != R:
+        if self.version != 1 or self.n_sm != 3 or r_file != R:
             self.close()
-            raise ValueError(f"MNT6HT01 version/R mismatch in {self.path}: v={self.version} R={hex(r_file)}")
+            raise ValueError(f"MNT6HT01 version/n_sm/R mismatch in {self.path}: v={self.version} n_sm={self.n_sm} R={hex(r_file)}")
+        mm_len = len(self._mm)
         expected = 4096 + self.n_slots * 32
-        if len(self._mm) != expected or (self.n_slots & (self.n_slots - 1)) != 0:
+        if (
+            self.n_slots == 0
+            or (self.n_slots & (self.n_slots - 1)) != 0
+            or self.n_known >= self.n_slots
+            or mm_len != expected
+        ):
             self.close()
-            raise ValueError(f"MNT6HT01 size/slots mismatch in {self.path}: len={len(self._mm)} expected={expected}")
+            raise ValueError(f"MNT6HT01 size/slots mismatch in {self.path}: len={mm_len} expected={expected} n_slots={self.n_slots} n_known={self.n_known}")
         sm_raw = struct.unpack_from("<6Q", self._mm, 64)
         self.sm_vlogs = (
-            sm_raw[0] | (sm_raw[1] << 64),
-            sm_raw[2] | (sm_raw[3] << 64),
-            sm_raw[4] | (sm_raw[5] << 64),
+            (sm_raw[0] | (sm_raw[1] << 64)) % R,
+            (sm_raw[2] | (sm_raw[3] << 64)) % R,
+            (sm_raw[4] | (sm_raw[5] << 64)) % R,
         )
         self._mask = self.n_slots - 1
 
@@ -404,18 +415,21 @@ def cmd_serve(table_path: str, threads: int = 28, cluster_5a: bool = False, clus
         QUIT | EXIT | EOF             -> clean exit 0
     """
     proto_out = sys.stdout
-    if verbose:
-        sys.stdout = sys.stderr
+    sys.stdout = sys.stderr
     from descent_engine import DescentLib, DescentSolver
-    tbl = MmapFBTable(table_path)
-    so_path = os.environ.get("MNT6_DESCENT_LIB") or str(Path(__file__).resolve().parent / "libdescent_mnt6.so")
-    dlib = DescentLib(table_path, so_path)
-    solver = DescentSolver(tbl, dlib, n_threads=threads, verbose=verbose, cluster_stage5a=cluster_5a, cluster_stage5b=cluster_5b)
-    solver.ensure_log_tg()
-    p_twist = solver.p_twist
-    proto_out.write("ready\n")
-    proto_out.flush()
+    ext = ".dylib" if sys.platform == "darwin" else ".so"
+    tbl = None
+    dlib = None
+    solver = None
     try:
+        tbl = MmapFBTable(table_path)
+        so_path = os.environ.get("MNT6_DESCENT_LIB") or str(Path(__file__).resolve().parent / f"libdescent_mnt6{ext}")
+        dlib = DescentLib(table_path, so_path)
+        solver = DescentSolver(tbl, dlib, n_threads=threads, verbose=verbose, cluster_stage5a=cluster_5a, cluster_stage5b=cluster_5b)
+        solver.ensure_log_tg()
+        p_twist = solver.p_twist
+        proto_out.write("ready\n")
+        proto_out.flush()
         for raw in sys.stdin:
             line = raw.strip()
             if not line:
@@ -433,30 +447,42 @@ def cmd_serve(table_path: str, threads: int = 28, cluster_5a: bool = False, clus
                     f"max_ell_g={tbl.max_ell_g} max_ell_f={tbl.max_ell_f}"
                 )
             elif cmd == "LOOKUP" and len(parts) == 5:
-                side, ell, wl, rl = int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4])
-                v = tbl.lookup(side, ell, wl, rl)
-                out = "MISS" if v is None else f"{v:x}"
+                try:
+                    side, ell, wl, rl = int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4])
+                    if side not in (0, 1) or ell <= 0:
+                        raise ValueError("invalid side or ell")
+                    canon_key, j_pos = m6.canon_orbit_c6(side, ell, wl, rl)
+                    rep = solver.get_vlog(canon_key)
+                    out = "MISS" if rep is None else f"{(m6.W6_POW[j_pos] * rep) % R:x}"
+                except (ValueError, ZeroDivisionError) as exc:
+                    out = f"ERR {exc}"
             elif cmd == "SM" and len(parts) == 7:
-                a = (int(parts[1]), int(parts[2]), int(parts[3]))
-                b = (int(parts[4]), int(parts[5]), int(parts[6]))
-                s0, s1, s2 = m6.sm_folded_3(a, b)
-                dot = (s0 * tbl.sm_vlogs[0] + s1 * tbl.sm_vlogs[1] + s2 * tbl.sm_vlogs[2]) % R
-                out = f"{s0:x} {s1:x} {s2:x} {dot:x}"
+                try:
+                    a = (int(parts[1]), int(parts[2]), int(parts[3]))
+                    b = (int(parts[4]), int(parts[5]), int(parts[6]))
+                    s0, s1, s2 = m6.sm_folded_3(a, b)
+                    dot = (s0 * tbl.sm_vlogs[0] + s1 * tbl.sm_vlogs[1] + s2 * tbl.sm_vlogs[2]) % R
+                    out = f"{s0:x} {s1:x} {s2:x} {dot:x}"
+                except (ValueError, ZeroDivisionError) as exc:
+                    out = f"ERR {exc}"
             elif cmd == "STAGE5A" and len(parts) == 3:
-                qx, qy = int(parts[1], 16), int(parts[2], 16)
-                if (qy * qy - (qx * qx * qx + m6.A * qx + m6.B)) % P != 0:
-                    out = "ERR point_not_on_curve"
-                else:
-                    t_q = m6.tate_pairing((qx, qy), p_twist)
-                    lifts = stage5a_torus_lll(t_q)
-                    if not lifts:
-                        out = "ERR stage5a_no_lift"
+                try:
+                    qx, qy = int(parts[1], 16), int(parts[2], 16)
+                    if (qy * qy - (qx * qx * qx + m6.A * qx + m6.B)) % P != 0:
+                        out = "ERR point_not_on_curve"
                     else:
-                        a, b, ng = lifts[0]
-                        out = (
-                            f"OK bits_g={abs(ng).bit_length()} "
-                            f"a={a[0]},{a[1]},{a[2]} b={b[0]},{b[1]},{b[2]} n_g={ng}"
-                        )
+                        t_q = m6.tate_pairing((qx, qy), p_twist)
+                        lifts = stage5a_torus_lll(t_q)
+                        if not lifts:
+                            out = "ERR stage5a_no_lift"
+                        else:
+                            a, b, ng = lifts[0]
+                            out = (
+                                f"OK bits_g={abs(ng).bit_length()} "
+                                f"a={a[0]},{a[1]},{a[2]} b={b[0]},{b[1]},{b[2]} n_g={ng}"
+                            )
+                except (ValueError, ZeroDivisionError) as exc:
+                    out = f"ERR {exc}"
             elif len(parts) == 2:
                 # Standard PreServer 'Qx Qy' hex challenge format
                 try:
@@ -474,12 +500,17 @@ def cmd_serve(table_path: str, threads: int = 28, cluster_5a: bool = False, clus
                             out = f"ERR {exc}"
             else:
                 out = "ERR bad_command"
+            out = " ".join(str(out).splitlines())
             proto_out.write(out + "\n")
             proto_out.flush()
     finally:
-        solver.close()
-        dlib.close()
-        tbl.close()
+        sys.stdout = proto_out
+        if solver is not None:
+            solver.close()
+        if dlib is not None:
+            dlib.close()
+        if tbl is not None:
+            tbl.close()
 
 
 def main():
@@ -491,7 +522,13 @@ def main():
         ap.add_argument("--cluster-5b", action="store_true")
         ap.add_argument("--verbose", action="store_true")
         args = ap.parse_args(sys.argv[2:])
-        cmd_serve(args.table, threads=args.threads, cluster_5a=args.cluster_5a, cluster_5b=True if args.cluster_5b else None, verbose=args.verbose)
+        cmd_serve(
+            args.table,
+            threads=args.threads,
+            cluster_5a=True if args.cluster_5a else None,
+            cluster_5b=True if args.cluster_5b else None,
+            verbose=args.verbose,
+        )
         return
     if len(sys.argv) >= 2 and sys.argv[1] == "solve":
         from descent_engine import DescentLib, DescentSolver
@@ -504,18 +541,28 @@ def main():
         ap.add_argument("--cluster-5b", action="store_true")
         ap.add_argument("--quiet", action="store_true")
         args = ap.parse_args(sys.argv[2:])
+        ext = ".dylib" if sys.platform == "darwin" else ".so"
         tbl = MmapFBTable(args.table)
-        so_path = os.environ.get("MNT6_DESCENT_LIB") or str(Path(__file__).resolve().parent / "libdescent_mnt6.so")
-        dlib = DescentLib(args.table, so_path)
+        dlib = None
+        solver = None
         try:
-            solver = DescentSolver(tbl, dlib, n_threads=args.threads, verbose=not args.quiet, cluster_stage5a=args.cluster_5a, cluster_stage5b=True if args.cluster_5b else None)
-            try:
-                k = solver.solve_point(int(args.qx, 16), int(args.qy, 16))
-                print(f"{k:x}")
-            finally:
-                solver.close()
+            so_path = os.environ.get("MNT6_DESCENT_LIB") or str(Path(__file__).resolve().parent / f"libdescent_mnt6{ext}")
+            dlib = DescentLib(args.table, so_path)
+            solver = DescentSolver(
+                tbl,
+                dlib,
+                n_threads=args.threads,
+                verbose=not args.quiet,
+                cluster_stage5a=True if args.cluster_5a else None,
+                cluster_stage5b=True if args.cluster_5b else None,
+            )
+            k = solver.solve_point(int(args.qx, 16), int(args.qy, 16))
+            print(f"{k:x}")
         finally:
-            dlib.close()
+            if solver is not None:
+                solver.close()
+            if dlib is not None:
+                dlib.close()
             tbl.close()
         return
     ap = argparse.ArgumentParser(description="MNT6-124 SexTNFS online solver")

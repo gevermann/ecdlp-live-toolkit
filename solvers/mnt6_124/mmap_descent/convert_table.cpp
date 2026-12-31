@@ -83,9 +83,12 @@ int main(int argc, char** argv) {
     std::string col_path = in_dir + "/col_map.bin";
     std::ifstream fc(col_path, std::ios::binary);
     if (!fc) { std::cerr << "Cannot open " << col_path << "\n"; return 1; }
-    uint32_t c_hdr[4];
+    uint32_t c_hdr[4] = {};
     fc.read(reinterpret_cast<char*>(c_hdr), 16);
+    if (!fc) { std::cerr << "Short header read on " << col_path << "\n"; return 1; }
+    if (c_hdr[0] != 0x434D4150U) { std::cerr << "Invalid magic in " << col_path << "\n"; return 1; }
     uint32_t tot = c_hdr[1];
+    if (tot == 0 || tot > (1U << 29)) { std::cerr << "Invalid col count in " << col_path << ": " << tot << "\n"; return 1; }
     std::vector<ColRec> cols(tot);
     fc.read(reinterpret_cast<char*>(cols.data()), size_t(tot) * sizeof(ColRec));
     if (!fc) { std::cerr << "Short read on " << col_path << "\n"; return 1; }
@@ -94,13 +97,19 @@ int main(int argc, char** argv) {
     std::string vlog_path = in_dir + "/vlogs.bin";
     std::ifstream fv(vlog_path, std::ios::binary);
     if (!fv) { std::cerr << "Cannot open " << vlog_path << "\n"; return 1; }
-    uint32_t v_hdr[4];
+    uint32_t v_hdr[4] = {};
     fv.read(reinterpret_cast<char*>(v_hdr), 16);
+    if (!fv) { std::cerr << "Short header read on " << vlog_path << "\n"; return 1; }
+    if (v_hdr[0] != 0x564C4F47U) { std::cerr << "Invalid magic in " << vlog_path << "\n"; return 1; }
     if (v_hdr[1] != tot || v_hdr[2] != 3) {
         std::cerr << "Header mismatch: tot=" << v_hdr[1] << " vs " << tot << ", n_sm=" << v_hdr[2] << "\n";
         return 1;
     }
     uint32_t n_known_hdr = v_hdr[3];
+    if (n_known_hdr == 0 || n_known_hdr > tot) {
+        std::cerr << "Invalid n_known header value: " << n_known_hdr << " (tot=" << tot << ")\n";
+        return 1;
+    }
     uint64_t sm_vlogs[6];
     fv.read(reinterpret_cast<char*>(sm_vlogs), 48);
     std::vector<uint8_t> known(tot);
@@ -114,7 +123,11 @@ int main(int argc, char** argv) {
 
     uint64_t n_slots = 1;
     uint64_t target = (uint64_t(n_known_hdr) * 4ULL) / 3ULL + 1;
-    while (n_slots < target) n_slots <<= 1;
+    const uint64_t MAX_SLOTS = 1ULL << 31;
+    while (n_slots < target) {
+        if (n_slots >= MAX_SLOTS) { std::cerr << "Table too large for n_known=" << n_known_hdr << "\n"; return 1; }
+        n_slots <<= 1;
+    }
     uint64_t mask = n_slots - 1;
 
     std::vector<Slot> table(n_slots);
@@ -127,11 +140,16 @@ int main(int argc, char** argv) {
     for (uint32_t i = 0; i < tot; ++i) {
         if (!known[i]) continue;
         const ColRec& c = cols[i];
+        if (c.ell == 0) {
+            std::cerr << "FATAL: known entry " << i << " has ell=0 (reserved empty-slot sentinel)\n";
+            return 2;
+        }
         uint64_t vlo = vlogs[size_t(i) * 2];
         uint64_t vhi = vlogs[size_t(i) * 2 + 1];
         uint64_t idx = hash_key(c.side, c.ell, c.r_a, c.r_z) & mask;
         uint32_t probes = 1;
-        while (true) {
+        bool placed = false;
+        for (uint64_t step = 0; step < n_slots; ++step) {
             Slot& s = table[idx];
             if (s.ell == 0) {
                 s.ell = c.ell;
@@ -143,15 +161,21 @@ int main(int argc, char** argv) {
                 ++inserted;
                 if (c.side == 0) { ++n_g; if (c.ell > max_ell_g) max_ell_g = c.ell; }
                 else             { ++n_f; if (c.ell > max_ell_f) max_ell_f = c.ell; }
+                placed = true;
                 break;
             }
             if (s.ell == c.ell && s.r_a == c.r_a && s.r_z == c.r_z && s.side == c.side) {
                 if (s.vlog_lo == vlo && s.vlog_hi == vhi) ++dup_same;
                 else ++dup_conflict;
+                placed = true;
                 break;
             }
             idx = (idx + 1) & mask;
             ++probes;
+        }
+        if (!placed) {
+            std::cerr << "FATAL: hash table full (n_known header understated unique entries)\n";
+            return 2;
         }
         total_probes += probes;
         if (probes > max_probe) max_probe = probes;
@@ -160,6 +184,14 @@ int main(int argc, char** argv) {
     if (dup_conflict > 0) {
         std::cerr << "FATAL: " << dup_conflict << " conflicting duplicate keys!\n";
         return 2;
+    }
+    if (inserted == 0) {
+        std::cerr << "FATAL: zero known entries inserted!\n";
+        return 2;
+    }
+    if (inserted + dup_same != uint64_t(n_known_hdr)) {
+        std::cerr << "WARNING: inserted+dup_same=" << (inserted + dup_same)
+                  << " differs from vlogs header n_known=" << n_known_hdr << "\n";
     }
 
     auto t2 = std::chrono::steady_clock::now();
@@ -178,13 +210,24 @@ int main(int argc, char** argv) {
     hdr.r_hi = 0x0e9a93c834234c24ULL;
     std::memcpy(hdr.sm_vlogs, sm_vlogs, 48);
 
-    std::ofstream fo(out_path, std::ios::binary | std::ios::trunc);
-    if (!fo) { std::cerr << "Cannot open " << out_path << " for writing\n"; return 1; }
+    std::string tmp_path = out_path + ".tmp";
+    std::ofstream fo(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!fo) { std::cerr << "Cannot open " << tmp_path << " for writing\n"; return 1; }
     fo.write(reinterpret_cast<const char*>(&hdr), sizeof(Header));
     fo.write(reinterpret_cast<const char*>(table.data()), n_slots * sizeof(Slot));
     fo.flush();
-    if (!fo) { std::cerr << "Write error on " << out_path << "\n"; return 1; }
+    if (!fo) {
+        std::cerr << "Write error on " << tmp_path << "\n";
+        fo.close();
+        std::remove(tmp_path.c_str());
+        return 1;
+    }
     fo.close();
+    if (std::rename(tmp_path.c_str(), out_path.c_str()) != 0) {
+        std::cerr << "Failed to rename " << tmp_path << " -> " << out_path << "\n";
+        std::remove(tmp_path.c_str());
+        return 1;
+    }
 
     auto t3 = std::chrono::steady_clock::now();
     auto secs = [](auto a, auto b) {

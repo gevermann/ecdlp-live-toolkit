@@ -1,4 +1,7 @@
-import os, threading, inspect, re
+import os, sys, threading, inspect, re
+from pathlib import Path
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 import descent_engine as de
 
 ROOT = (1, 221803539219233, 5, 7)   # side-1 48b root like the replay
@@ -321,7 +324,8 @@ try:
                                cwd=os.path.dirname(os.path.abspath(__file__)), stderr=_sp.DEVNULL).decode()
 except Exception:
     src_old = None
-src_new = open("descent_engine.py").read()
+with open(HERE / "descent_engine.py") as _f:
+    src_new = _f.read()
 import re
 def sigs(src):
     return re.findall(r"^\s*def (\w+)\((.*?)\)(?:\s*->\s*[^:]+)?:", src, re.S | re.M)
@@ -337,4 +341,8 @@ else:
     check("all pre-existing function signatures unchanged", not changed, f"changed={changed}; new={[k for k in sn if k not in so]}")
 check("Stage 5a easy-win defaults still present", "0.925" in src_new and "MNT6_5A_EXTRA60_BASES" in src_new)
 
-print("SUMMARY:", sum(ok for _, ok in results), "/", len(results), "passed")
+passed = sum(ok for _, ok in results)
+total = len(results)
+print("SUMMARY:", passed, "/", total, "passed")
+if passed != total:
+    sys.exit(1)

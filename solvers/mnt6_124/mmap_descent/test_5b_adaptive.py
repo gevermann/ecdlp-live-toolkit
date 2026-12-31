@@ -2,6 +2,7 @@
 """Mock tests for Stage 5b adaptive timeouts, suspended-split resume, and worker boot retry."""
 from __future__ import annotations
 
+import atexit
 import io
 import json
 import os
@@ -21,6 +22,7 @@ import cluster_stage5b as c5b
 import descent_engine as de
 
 RUN_DIR = Path(tempfile.mkdtemp(prefix="mnt6_5b_adaptive_"))
+atexit.register(shutil.rmtree, RUN_DIR, True)
 
 
 class DummyDlib:
