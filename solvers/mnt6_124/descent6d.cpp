@@ -40,16 +40,98 @@ using i128 = __int128;
 // MNT6-124 constants: P = 0x0E9A93C834234C2431400A30C6EB34C5, R = 0x0E9A93C834234C246E64E13B4E5969B7
 static constexpr u128 P_EXACT = ((u128)0x0E9A93C834234C24ULL << 64) | 0x31400A30C6EB34C5ULL;
 static constexpr u128 R_EXACT = ((u128)0x0E9A93C834234C24ULL << 64) | 0x6E64E13B4E5969B7ULL;
+static constexpr u64  P_N0INV = 0xEAF91B1A3BD1D5F3ULL;
+static constexpr u128 P_R1    = ((u128)0x07BC2FB489A7F198ULL << 64) | 0xBABF52C2CA617EEBULL;
+static constexpr u128 P_R2    = ((u128)0x0064411D20150114ULL << 64) | 0xACF69FB31A77B50BULL;
 static constexpr u64 M_PARAM = 4405882775696979190ULL;
 static constexpr u32 MAGIC_VLOGS = 0x564C4F47U;
 static constexpr u32 MAGIC_COLMAP = 0x434D4150U;
 
 // ---------------- 124-bit modular arithmetic ----------------
-static inline u128 mod_add(u128 a, u128 b, u128 m) { u128 s = a + b; return s >= m ? s - m : s; }
+static inline u128 mod_add(u128 a, u128 b, u128 m) {
+    if (a >= m) a %= m;
+    if (b >= m) b %= m;
+    const u128 rem = m - a;
+    return b >= rem ? (b - rem) : (a + b);
+}
 static inline u128 mod_sub(u128 a, u128 b, u128 m) { return a >= b ? a - b : a + m - b; }
 static inline u128 mod_neg(u128 a, u128 m) { return a ? m - a : 0; }
 
+// Overflow-proof 2-limb CIOS Montgomery multiplication (a * b * 2^-128) mod odd m < 2^128.
+// Algorithms: Peter L. Montgomery (1985); CIOS schedule per Koc, Acar & Kaliski (1996).
+static inline u64 inv64_mod2_64_d6(u64 a) {
+    u64 x = a;
+    for (int i = 0; i < 5; i++) x *= (2ULL - a * x);
+    return x;
+}
+
+static inline u128 mmul128_cios(u128 a, u128 b, u128 m, u64 mi) {
+    const u64 a0 = (u64)a, a1 = (u64)(a >> 64);
+    const u64 b0 = (u64)b, b1 = (u64)(b >> 64);
+    const u64 m0 = (u64)m, m1 = (u64)(m >> 64);
+    u128 p = (u128)a0 * b0;
+    u64 t0 = (u64)p;
+    p = (u128)a0 * b1 + (u64)(p >> 64);
+    u64 t1 = (u64)p;
+    u64 t2 = (u64)(p >> 64);
+    u64 q = t0 * mi;
+    p = (u128)q * m0 + t0;
+    u64 c = (u64)(p >> 64);
+    p = (u128)q * m1 + t1 + c;
+    t0 = (u64)p;
+    p = (u128)t2 + (u64)(p >> 64);
+    t1 = (u64)p;
+    t2 = (u64)(p >> 64);
+    p = (u128)a1 * b0 + t0;
+    t0 = (u64)p;
+    p = (u128)a1 * b1 + t1 + (u64)(p >> 64);
+    t1 = (u64)p;
+    u128 t2p = (u128)t2 + (u64)(p >> 64);
+    t2 = (u64)t2p;
+    u64 t3 = (u64)(t2p >> 64);
+    q = t0 * mi;
+    p = (u128)q * m0 + t0;
+    c = (u64)(p >> 64);
+    p = (u128)q * m1 + t1 + c;
+    t0 = (u64)p;
+    p = (u128)t2 + (u64)(p >> 64);
+    t1 = (u64)p;
+    t3 += (u64)(p >> 64);
+    u128 r = ((u128)t1 << 64) | t0;
+    if (t3 || r >= m) r -= m;
+    return r;
+}
+
+static inline u128 mont_one128_d6(u128 m) {
+    u64 hi = (u64)(m >> 64);
+    int lz = hi ? __builtin_clzll(hi) : (64 + __builtin_clzll((u64)m));
+    if (lz == 0) return (u128)0 - m;
+    int b = 128 - lz;
+    u128 one = ((u128)1 << b) - m;
+    for (int i = 0; i < lz; i++) one = mod_add(one, one, m);
+    return one;
+}
+
 static inline u128 mod_mul(u128 a, u128 b, u128 m) {
+    if (m <= 0xFFFFFFFFFFFFFFFFULL) {
+        return (u128)(((u128)(a % m) * (b % m)) % m);
+    }
+    if (m == P_EXACT) {
+        if (a >= P_EXACT) a %= P_EXACT;
+        if (b >= P_EXACT) b %= P_EXACT;
+        u128 t = mmul128_cios(a, b, P_EXACT, P_N0INV);
+        return mmul128_cios(t, P_R2, P_EXACT, P_N0INV);
+    }
+    if (a >= m) a %= m;
+    if (b >= m) b %= m;
+    if (m & 1u) {
+        u64 mi = 0ULL - inv64_mod2_64_d6((u64)m);
+        u128 r1 = mont_one128_d6(m);
+        u128 r2 = r1;
+        for (int i = 0; i < 128; i++) r2 = mod_add(r2, r2, m);
+        u128 t = mmul128_cios(a, b, m, mi);
+        return mmul128_cios(t, r2, m, mi);
+    }
     u64 a0 = (u64)a, a1 = (u64)(a >> 64);
     u64 b0 = (u64)b, b1 = (u64)(b >> 64);
     u128 p0 = (u128)a0 * b0;
@@ -71,16 +153,21 @@ static inline u128 mod_mul(u128 a, u128 b, u128 m) {
 static inline u128 fp_add(u128 a, u128 b) { return mod_add(a, b, P_EXACT); }
 static inline u128 fp_sub(u128 a, u128 b) { return mod_sub(a, b, P_EXACT); }
 static inline u128 fp_neg(u128 a) { return mod_neg(a, P_EXACT); }
-static inline u128 fp_mul(u128 a, u128 b) { return mod_mul(a, b, P_EXACT); }
+// Precondition: canonical operands 0 <= a, b < P_EXACT.
+static inline u128 fp_mul(u128 a, u128 b) {
+    u128 t = mmul128_cios(a, b, P_EXACT, P_N0INV);
+    return mmul128_cios(t, P_R2, P_EXACT, P_N0INV);
+}
 
 static u128 fp_pow(u128 a, u128 e) {
-    u128 r = 1;
+    u128 r = P_R1;
+    u128 b = mmul128_cios(a >= P_EXACT ? (a % P_EXACT) : a, P_R2, P_EXACT, P_N0INV);
     while (e) {
-        if (e & 1u) r = fp_mul(r, a);
-        a = fp_mul(a, a);
+        if (e & 1u) r = mmul128_cios(r, b, P_EXACT, P_N0INV);
         e >>= 1;
+        if (e) b = mmul128_cios(b, b, P_EXACT, P_N0INV);
     }
-    return r;
+    return mmul128_cios(r, 1, P_EXACT, P_N0INV);
 }
 static inline u128 fp_inv(u128 a) { return fp_pow(a, P_EXACT - 2); }
 
@@ -697,12 +784,30 @@ static void u128_to_mpz(mpz_t out, u128 v) {
 }
 
 static u128 powmod128(u128 a, u128 e, u128 m) {
-    u128 r = 1 % m;
+    if (m <= 1) return 0;
     a %= m;
+    if (m & 1u) {
+        const u64 mi = (m == P_EXACT) ? P_N0INV : (0ULL - inv64_mod2_64_d6((u64)m));
+        const u128 r1 = (m == P_EXACT) ? P_R1 : mont_one128_d6(m);
+        u128 r2 = P_R2;
+        if (m != P_EXACT) {
+            r2 = r1;
+            for (int i = 0; i < 128; i++) r2 = mod_add(r2, r2, m);
+        }
+        u128 r = r1;
+        u128 b = mmul128_cios(a, r2, m, mi);
+        while (e) {
+            if (e & 1u) r = mmul128_cios(r, b, m, mi);
+            e >>= 1;
+            if (e) b = mmul128_cios(b, b, m, mi);
+        }
+        return mmul128_cios(r, 1, m, mi);
+    }
+    u128 r = 1;
     while (e) {
         if (e & 1u) r = mod_mul(r, a, m);
-        a = mod_mul(a, a, m);
         e >>= 1;
+        if (e) a = mod_mul(a, a, m);
     }
     return r;
 }

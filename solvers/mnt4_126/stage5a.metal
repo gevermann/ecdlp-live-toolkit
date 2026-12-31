@@ -10,6 +10,11 @@ struct SplitPrime {
     uint32_t p;
     float log2p;
     uint64_t barrett; // floor(2^64 / p)
+    uint32_t tau0, tau1;
+    uint32_t tau20, tau21;
+    uint32_t tau30, tau31;
+    uint32_t m7;
+    uint32_t pad;
 };
 
 struct ScoreParams {
@@ -72,7 +77,9 @@ static inline void km32b(uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1,
     r1 = barrett_mod(t1, p, mu);
 }
 
-static inline uint32_t nf_deg3_mod_p_b(const thread int64_t v[8], uint32_t p, uint64_t mu) {
+static inline uint32_t nf_deg3_mod_p_b(const thread int64_t v[8], constant SplitPrime &sp) {
+    const uint32_t p = sp.p;
+    const uint64_t mu = sp.barrett;
     uint32_t a[8];
     for (int i = 0; i < 8; i++) {
         int64_t vi = v[i];
@@ -96,29 +103,22 @@ static inline uint32_t nf_deg3_mod_p_b(const thread int64_t v[8], uint32_t p, ui
     km32b(a[6], a[7], a[6], a[7], p, mu, t0, t1);
     c30 = t0 ? (p - t0) : 0u;
     c31 = t1 ? (p - t1) : 0u;
-    uint32_t tau0 = barrett_mod(17ULL, p, mu);
-    uint32_t tau1 = barrett_mod((uint64_t)(p - barrett_mod(5ULL, p, mu)), p, mu);
-    uint32_t tau20 = barrett_mod(464ULL, p, mu);
-    uint32_t tau21 = barrett_mod((uint64_t)(p - barrett_mod(145ULL, p, mu)), p, mu);
-    uint32_t tau30 = barrett_mod(12963ULL, p, mu);
-    uint32_t tau31 = barrett_mod((uint64_t)(p - barrett_mod(4060ULL, p, mu)), p, mu);
     uint32_t u0, u1, w0, w1, z0, z1;
-    km32b(c20, c21, tau20, tau21, p, mu, u0, u1);
-    km32b(c30, c31, tau30, tau31, p, mu, w0, w1);
-    km32b(c20, c21, tau0, tau1, p, mu, z0, z1);
+    km32b(c20, c21, sp.tau20, sp.tau21, p, mu, u0, u1);
+    km32b(c30, c31, sp.tau30, sp.tau31, p, mu, w0, w1);
+    km32b(c20, c21, sp.tau0, sp.tau1, p, mu, z0, z1);
     uint32_t p00 = barrett_mod((uint64_t)(c00 + p - u0 + w0), p, mu);
     uint32_t p01 = barrett_mod((uint64_t)(c01 + p - u1 + w1), p, mu);
     uint32_t p10 = barrett_mod((uint64_t)(c10 + p - z0), p, mu);
     uint32_t p11 = barrett_mod((uint64_t)(c11 + p - z1), p, mu);
     km32b(p00, p01, p00, p01, p, mu, t0, t1);
     km32b(p00, p01, p10, p11, p, mu, u0, u1);
-    km32b(u0, u1, tau0, tau1, p, mu, w0, w1);
+    km32b(u0, u1, sp.tau0, sp.tau1, p, mu, w0, w1);
     km32b(p10, p11, p10, p11, p, mu, u0, u1);
-    km32b(u0, u1, tau20, tau21, p, mu, z0, z1);
+    km32b(u0, u1, sp.tau20, sp.tau21, p, mu, z0, z1);
     uint32_t n0 = barrett_mod((uint64_t)(t0 + p - w0 + z0), p, mu);
     uint32_t n1 = barrett_mod((uint64_t)(t1 + p - w1 + z1), p, mu);
-    uint32_t m7 = barrett_mod((uint64_t)(p - barrett_mod(7ULL, p, mu)), p, mu);
-    uint64_t val = (uint64_t)n0 * n0 + (uint64_t)n0 * n1 + (uint64_t)m7 * n1 * n1;
+    uint64_t val = (uint64_t)n0 * n0 + (uint64_t)n0 * n1 + (uint64_t)sp.m7 * n1 * n1;
     return barrett_mod(val, p, mu);
 }
 
@@ -140,7 +140,7 @@ kernel void stage5a_score_kernel(
 
     float score = 0.0f;
     for (uint32_t i = 0; i < P.n_primes; i++) {
-        if (nf_deg3_mod_p_b(v, primes[i].p, primes[i].barrett) == 0u) {
+        if (nf_deg3_mod_p_b(v, primes[i]) == 0u) {
             score += primes[i].log2p;
         }
     }
@@ -195,7 +195,7 @@ kernel void stage5a_enum_score_kernel(
 
     float score = 0.0f;
     for (uint32_t i = 0; i < P.n_primes; i++) {
-        if (nf_deg3_mod_p_b(v, primes[i].p, primes[i].barrett) == 0u) {
+        if (nf_deg3_mod_p_b(v, primes[i]) == 0u) {
             score += primes[i].log2p;
         }
     }

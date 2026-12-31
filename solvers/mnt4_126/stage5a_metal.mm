@@ -16,6 +16,11 @@ struct SplitPrimeHost {
     uint32_t p;
     float log2p;
     uint64_t barrett;
+    uint32_t tau0, tau1;
+    uint32_t tau20, tau21;
+    uint32_t tau30, tau31;
+    uint32_t m7;
+    uint32_t pad;
 };
 
 struct ScoreParamsHost {
@@ -137,7 +142,18 @@ static std::vector<SplitPrimeHost> build_f_split_primes(uint32_t max_count) {
     out.reserve(max_count);
     auto make_sp = [](uint32_t p) -> SplitPrimeHost {
         uint64_t mu = (uint64_t)(((__uint128_t)1 << 64) / p);
-        return {p, std::log2f((float)p), mu};
+        SplitPrimeHost sp{};
+        sp.p = p;
+        sp.log2p = std::log2f((float)p);
+        sp.barrett = mu;
+        sp.tau0 = 17u % p;
+        sp.tau1 = (p - (5u % p)) % p;
+        sp.tau20 = 464u % p;
+        sp.tau21 = (p - (145u % p)) % p;
+        sp.tau30 = 12963u % p;
+        sp.tau31 = (p - (4060u % p)) % p;
+        sp.m7 = (p - (7u % p)) % p;
+        return sp;
     };
     for (uint32_t p = 2; p <= LIM && out.size() < max_count; p++) {
         if (!is_p[p]) continue;
