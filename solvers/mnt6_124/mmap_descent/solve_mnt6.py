@@ -7,6 +7,8 @@ Implements:
   - Stage-5A 6D Torus-Compressed weighted LLL lift in K_g = K_{3,7}[Z]/(Z^2 - M) (Raullen)
   - Stage-5B 6D special-q ideal lattice LLL reduction and degree-1 ideal mapper
 """
+from __future__ import annotations
+
 import argparse
 from fractions import Fraction
 import math

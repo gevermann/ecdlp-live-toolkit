@@ -12,6 +12,8 @@ where "dir" is the directory holding stage5a_worker.py and libdescent_mnt6_cpu.s
 host (defaults to this directory).  An unreachable host just exits via ssh ConnectTimeout=5
 and is dropped from the budget.
 """
+from __future__ import annotations
+
 import json
 import os
 import queue
