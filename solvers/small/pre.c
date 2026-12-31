@@ -232,6 +232,7 @@ static pthread_mutex_t mu=PTHREAD_MUTEX_INITIALIZER;
 static unsigned pbits = 20, pshift = 12;
 static uint32_t *pref;
 static void build_pref(void){
+  if(ntab >= (1ULL<<32)){ fprintf(stderr,"table too large (%llu >= 2^32)\n", (unsigned long long)ntab); exit(1); }
   /* Adaptive bucket count: target ~16 entries/bucket (2 cache lines), capped at 2^24 (64 MB). */
   unsigned pb = 12;
   while(pb < 24 && (1ULL << (pb + 4)) < ntab) pb++;
@@ -245,7 +246,6 @@ static void build_pref(void){
     while(i<ntab && (tab[i]>>(32+pshift)) < b) i++;
     pref[b] = (uint32_t)i;
   }
-  if(ntab >= (1ULL<<32)){ fprintf(stderr,"table too large (%llu >= 2^32)\n", (unsigned long long)ntab); exit(1); }
   pref[nb] = (uint32_t)ntab;
 }
 static void check_hit(fe xdp, u64 a, u64 *llookups, u64 *lfalse){   // Q-walk point Q + aG reached DP xdp
@@ -498,7 +498,7 @@ static int run_selftest(void){
   }
 
   /* 3. Verify S.inf guard directly when Q = -a_hit * G */
-  precompute_init(1);
+  precompute_init(2);
   {
     u64 st_rng = 0x1122334455667788ULL;
     u64 next_rng = mix(st_rng + 0x9E3779B97F4A7C15ULL);

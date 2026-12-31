@@ -406,6 +406,17 @@ func (bp *beaconProcessor) emitJSON(b beaconOut) {
 
 // handlePacket processes one raw beacon payload. Returns true when target/count stop criteria are reached.
 func (bp *beaconProcessor) handlePacket(data []byte, source string, rx time.Time) bool {
+	return bp.handlePacketWithSlot(data, source, rx, false)
+}
+
+func (bp *beaconProcessor) handlePacketWithSlot(data []byte, source string, rx time.Time, slotHeld bool) bool {
+	releaseSlot := func() {
+		if slotHeld {
+			<-bp.verifySem
+			slotHeld = false
+		}
+	}
+	defer releaseSlot()
 	rnd, sig, err := decodeBeaconPacket(data)
 	if err != nil {
 		return false
@@ -430,14 +441,19 @@ func (bp *beaconProcessor) handlePacket(data []byte, source string, rx time.Time
 		}
 		// Bound concurrent BLS12-381 verifications BEFORE mutating optSeen so a saturated
 		// verifier never poisons dedup and suppresses a genuine beacon retry.
-		select {
-		case bp.verifySem <- struct{}{}:
-		default:
-			bp.mu.Unlock()
-			if bp.errOut != nil {
-				fmt.Fprintf(bp.errOut, "[pubsub] DROPPED unverified packet for round %d from %s (verifier busy)\n", rnd, source)
+		if !slotHeld {
+			select {
+			case bp.verifySem <- struct{}{}:
+			default:
+				bp.mu.Unlock()
+				if bp.errOut != nil {
+					fmt.Fprintf(bp.errOut, "[pubsub] DROPPED unverified packet for round %d from %s (verifier busy)\n", rnd, source)
+				}
+				return false
 			}
-			return false
+		} else {
+			// Transfer ownership of the already-acquired verifySem slot to the async goroutine.
+			slotHeld = false
 		}
 		if len(bp.optSeen) >= optSeenCap && len(bp.optRing) > 0 {
 			// Fixed-size FIFO ring eviction preserves recent dedup entries under single-round floods.
@@ -580,7 +596,8 @@ func run() int {
 
 	topicName := "/drand/pubsub/v0.0.0/" + quicknetChain
 	bp := newBeaconProcessor(&pkAff, &negG2Gen, *targetRound, *count, *optimistic, os.Stdout, os.Stderr)
-	defer bp.waitAsync()
+	var tracerClosed sync.Mutex
+	tracerStop := false
 
 	gsParams := pubsub.DefaultGossipSubParams()
 	gsParams.D = 14
@@ -597,21 +614,33 @@ func run() int {
 			if err != nil || (*targetRound > 0 && rnd != *targetRound) {
 				return
 			}
+			tracerClosed.Lock()
+			if tracerStop {
+				tracerClosed.Unlock()
+				return
+			}
 			select {
 			case bp.verifySem <- struct{}{}:
 				cp := append([]byte(nil), data...)
 				bp.verifyWG.Add(1)
+				tracerClosed.Unlock()
 				go func() {
 					defer bp.verifyWG.Done()
-					defer func() { <-bp.verifySem }()
-					if bp.handlePacket(cp, "pubsub-rpc/"+from.ShortString(), rx) {
+					if bp.handlePacketWithSlot(cp, "pubsub-rpc/"+from.ShortString(), rx, true) {
 						bp.markDone()
 					}
 				}()
 			default:
+				tracerClosed.Unlock()
 			}
 		},
 	}
+	defer func() {
+		tracerClosed.Lock()
+		tracerStop = true
+		tracerClosed.Unlock()
+		bp.waitAsync()
+	}()
 	ps, err := pubsub.NewGossipSub(ctx, h, pubsub.WithGossipSubParams(gsParams), pubsub.WithRawTracer(tracer))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[pubsub] NewGossipSub: %v\n", err)

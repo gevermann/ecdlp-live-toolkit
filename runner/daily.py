@@ -202,8 +202,9 @@ class Run:
         LOGS.mkdir(parents=True, exist_ok=True)
         self.lock = threading.Lock(); self.logf = open(LOGS / f'{day.isoformat()}.log', 'a')
         self._log_q = queue.SimpleQueue()
+        self._log_q_lock = threading.Lock()
         self._log_stop = object()
-        self._log_thread = threading.Thread(target=self._log_writer, daemon=True)
+        self._log_thread = threading.Thread(target=self._log_writer, args=(self._log_q,), daemon=True)
         self._log_thread.start()
         self.servers = {}
         self.beacon = None; self.prep = {}; self._setup_done = False; self.failed = False
@@ -230,21 +231,27 @@ class Run:
                 except OSError:
                     pass
 
-    def _log_writer(self):
+    def _log_writer(self, lq):
         while True:
-            item = self._log_q.get()
+            item = lq.get()
             if item is self._log_stop:
                 return
             self._emit_log_line(item)
 
     def close_logs(self):
-        lq = getattr(self, '_log_q', None)
-        with self.lock:
+        qlk = getattr(self, '_log_q_lock', None)
+        if qlk is not None:
+            with qlk:
+                lq = getattr(self, '_log_q', None)
+                self._log_q = None
+        else:
+            lq = getattr(self, '_log_q', None)
             self._log_q = None
-        if lq is not None and getattr(self, '_log_thread', None) is not None and self._log_thread.is_alive():
-            lq.put(self._log_stop)
-            self._log_thread.join(timeout=2.0)
-            # Drain any items still queued if writer exited early or timed out.
+        if lq is not None:
+            th = getattr(self, '_log_thread', None)
+            if th is not None and th.is_alive():
+                lq.put(self._log_stop)
+                th.join(timeout=2.0)
             while not lq.empty():
                 try:
                     rem = lq.get_nowait()
@@ -259,11 +266,14 @@ class Run:
 
     def log(self, msg):
         line = f'{utcnow().strftime("%H:%M:%S.%f")[:-3]}Z  {msg}'
-        lq = getattr(self, '_log_q', None)
-        th = getattr(self, '_log_thread', None)
-        if lq is not None and th is not None and th.is_alive():
-            lq.put(line)
-            return
+        qlk = getattr(self, '_log_q_lock', None)
+        if qlk is not None:
+            with qlk:
+                lq = getattr(self, '_log_q', None)
+                th = getattr(self, '_log_thread', None)
+                if lq is not None and th is not None and th.is_alive():
+                    lq.put(line)
+                    return
         self._emit_log_line(line)
 
     def save(self, cid, **kw):
