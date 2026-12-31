@@ -125,7 +125,14 @@ static int all_zero(const uint8_t *p, size_t n) {
 
 /* --------------------------------------------------------------- options */
 #define MAX_TABLES 64
+#define MAX_SOLVED 64
 #define MAX_THREADS 256
+typedef struct solved_q {
+  w109_pt Q;
+  u128 qx, qy, d;
+  char qxh[40], qyh[40];
+} solved_q;
+
 typedef struct opts {
   const char **pos;
   int npos;
@@ -133,6 +140,7 @@ typedef struct opts {
   unsigned dpb; int have_dpb;
   const char *dir;
   const char *tables[MAX_TABLES]; int ntables;
+  const char *solved_specs[MAX_SOLVED]; int nsolved;
   unsigned cap; int have_cap;
   const char *dhex;
   const char *out;
@@ -140,6 +148,7 @@ typedef struct opts {
   unsigned threads;
   int require_manifest;
   int allow_table_mode;
+  int allow_multi_seed;
 } opts;
 
 static int parse_opts(int argc, char **argv, int start, opts *o) {
@@ -157,6 +166,7 @@ static int parse_opts(int argc, char **argv, int start, opts *o) {
     if (strncmp(a, "--", 2) != 0) { o->pos[o->npos++] = a; continue; }
     if (!strcmp(a, "--require-manifest")) { o->require_manifest = 1; continue; }
     if (!strcmp(a, "--allow-table-mode")) { o->allow_table_mode = 1; continue; }
+    if (!strcmp(a, "--allow-multi-seed")) { o->allow_multi_seed = 1; continue; }
     if (i + 1 >= argc) { fprintf(stderr, "dpserver109: option %s needs a value\n", a); return -1; }
     val = argv[++i];
     if (!strcmp(a, "--dir")) { o->dir = val; continue; }
@@ -165,6 +175,11 @@ static int parse_opts(int argc, char **argv, int start, opts *o) {
     if (!strcmp(a, "--table")) {
       if (o->ntables >= MAX_TABLES) { fprintf(stderr, "dpserver109: too many --table\n"); return -1; }
       o->tables[o->ntables++] = val;
+      continue;
+    }
+    if (!strcmp(a, "--solved")) {
+      if (o->nsolved >= MAX_SOLVED) { fprintf(stderr, "dpserver109: too many --solved\n"); return -1; }
+      o->solved_specs[o->nsolved++] = val;
       continue;
     }
     if (!parse_u64(val, &v)) { fprintf(stderr, "dpserver109: bad value '%s' for %s\n", val, a); return -1; }
@@ -210,7 +225,8 @@ static void usage(void) {
   fprintf(stderr,
           "usage:\n"
           "  dpserver109 plant   <params> <dhex>\n"
-          "  dpserver109 serve   <params> <Qx> <Qy> --seed S --dpb B --dir DPDIR --cap LOG2SLOTS [--table F]...\n"
+          "  dpserver109 serve   <params> <Qx> <Qy> --seed S --dpb B --dir DPDIR --cap LOG2SLOTS\n"
+          "                      [--table F]... [--solved QX:QY:D]... [--allow-multi-seed]\n"
           "                      (--cap is required: RAM = 16 B * 2^cap, capacity 0.9 * 2^cap entries;\n"
           "                       ECCp-109 day 1: --cap 34 = 256 GiB)\n"
           "  dpserver109 convert <params> <Qx> <Qy> --seed S --dpb B --d DHEX --out TABLE.tbl [--threads T] <dpfiles...>\n"
@@ -267,6 +283,7 @@ typedef struct dpfile {
   u64 rel_ok, rel_bad;     /* per-file relation-check tally (for quarantine) */
   int quarantined;         /* a faulty node: relation checks failed and none passed; file skipped */
   int is16;                /* 1 if 16-byte seed-only .dp16 file (recover a via replay on collision) */
+  int solved_idx;          /* >= 0 if table_mode=0 file matching server.solved[solved_idx], else -1 */
   u64 file_seed;           /* seed from manifest if present, else server seed */
 } dpfile;
 
@@ -284,6 +301,8 @@ typedef struct server {
   const char *tblpath[MAX_TABLES];
   int tblfd[MAX_TABLES];
   int ntbl;
+  solved_q solved_q[MAX_SOLVED];
+  int nsolved;
   u64 n_records, n_tblent, n_cand, n_useless, n_badverify, n_badrec;
   u64 n_dropped, n_tbl_dropped, n_relchk, n_relbad, n_dupid, n_tblmode, n_quarantined;
   u64 relchk_node[W109_NODEMAX], relbad_node[W109_NODEMAX], dup_node[W109_NODEMAX];
@@ -295,8 +314,39 @@ typedef struct server {
   int pub_failed;          /* solved, but solution.txt could not be published durably */
   int require_manifest;    /* ingest only files with a present, matching manifest */
   int allow_table_mode;    /* ingest table-mode (b_w = 0, Q = "-") DP files too */
+  int allow_multi_seed;    /* accept table_mode=0 files with distinct manifest seed= values */
   w109_manifest mf;        /* what a DP file's manifest must say */
 } server;
+
+static int parse_and_verify_solved(const w109_ctx *c, const char *spec, solved_q *out) {
+  const char *c1 = strchr(spec, ':');
+  const char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+  size_t lx, ly;
+  char sx[64], sy[64];
+  u128 qx = 0, qy = 0, d = 0, sxv = 0, syv = 0;
+  if (!c1 || !c2 || strchr(c2 + 1, ':') != NULL) return 0;
+  lx = (size_t)(c1 - spec);
+  ly = (size_t)(c2 - (c1 + 1));
+  if (lx == 0 || lx >= sizeof(sx) || ly == 0 || ly >= sizeof(sy) || c2[1] == '\0') return 0;
+  memcpy(sx, spec, lx); sx[lx] = '\0';
+  memcpy(sy, c1 + 1, ly); sy[ly] = '\0';
+  if (!w109_parse_hex(sx, &qx) || !w109_parse_hex(sy, &qy) || !w109_parse_hex(c2 + 1, &d)) return 0;
+  if (!w109_point_from_hex(c, sx, sy, &out->Q)) {
+    fprintf(stderr, "dpserver109: ERROR --solved Q is not on curve %s\n", c->name);
+    return 0;
+  }
+  if (!w109_verify_d(c, d, out->Q)) {
+    fprintf(stderr, "dpserver109: ERROR --solved failed d*G == Q check for qx=%s\n", sx);
+    return 0;
+  }
+  out->qx = qx;
+  out->qy = qy;
+  out->d = d;
+  w109_point_std(c, out->Q, &sxv, &syv);
+  w109_hex(sxv, out->qxh);
+  w109_hex(syv, out->qyh);
+  return 1;
+}
 
 static inline u64 hslot(const server *s, u64 key) {
   return (key * W109_BRANCH_MUL) >> (64 - s->cap);
@@ -417,7 +467,8 @@ static int fetch_dprec(const server *s, u64 loc, struct dprec *r) {
     got = pread_full(fd, buf, W109_DPREC16_SIZE, idx * W109_DPREC16_SIZE);
     if (got != (ssize_t)W109_DPREC16_SIZE) return 0;
     w109_dprec16_decode(buf, &r16);
-    const w109_pt *Qp = (W109_ID_FLAGS(r16.id) & W109_FLAG_TABLE) ? NULL : &s->Q;
+    const w109_pt *Qp = (W109_ID_FLAGS(r16.id) & W109_FLAG_TABLE) ? NULL
+                        : (s->files[fi].solved_idx >= 0 ? &s->solved_q[s->files[fi].solved_idx].Q : &s->Q);
     return w109_replay_id(s->c, Qp, s->files[fi].file_seed, r16.id, s->dpb, r16.key, r);
   }
   got = pread_full(fd, buf, sizeof(buf), idx * W109_DPREC_SIZE);
@@ -547,8 +598,11 @@ static void warn_dup_id(server *s, const struct dprec *r) {
 }
 
 /* ingest one DP record located at loc; returns 1 when solved */
-static int ingest(server *s, const struct dprec *r_in, u64 loc, int is16, u64 r_seed) {
+static int ingest(server *s, const struct dprec *r_in, u64 loc, int is16, u64 r_seed, int r_solved_idx) {
   const w109_ctx *c = s->c;
+  const int r_is_tbl = (W109_ID_FLAGS(r_in->id) & W109_FLAG_TABLE) != 0;
+  const int r_known = r_is_tbl || (r_solved_idx >= 0);
+  const w109_pt *r_Qp = r_is_tbl ? NULL : (r_solved_idx >= 0 ? &s->solved_q[r_solved_idx].Q : &s->Q);
   struct dprec r_full = *r_in;
   int have_full = !is16;
   u64 i;
@@ -565,7 +619,7 @@ static int ingest(server *s, const struct dprec *r_in, u64 loc, int is16, u64 r_
     s->n_cand++;
     if (e.loc & LOC_TABLE) {
       struct tblent t;
-      if (W109_ID_FLAGS(r_in->id) & W109_FLAG_TABLE) {
+      if (r_known) {
         s->n_useless++; useless = 1; continue;
       }
       if (!have_full) {
@@ -583,21 +637,31 @@ static int ingest(server *s, const struct dprec *r_in, u64 loc, int is16, u64 r_
         s->n_badverify++;
         continue;
       }
-      res = w109_solve_record_table(c, &s->Q, s->seed, r, &t, &d);
+      {
+        u128 b = w109_id_b(c, r_seed, r->id), L = w109_tblent_log(&t), cand = 0;
+        if (L >= c->n) res = W109_SOLVE_BADVERIFY;
+        else if (!w109_solve_pair(c, L, 0, (u128)0, w109_dprec_a(r), w109_dprec_neg(r), b, &cand))
+          res = W109_SOLVE_USELESS;
+        else if (!w109_verify_d(c, cand, s->Q)) res = W109_SOLVE_BADVERIFY;
+        else { d = cand; res = W109_SOLVE_OK; }
+      }
       if (res == W109_SOLVE_OK) { write_solution(s, d, r, 1, 0, e.loc); return 1; }
     } else {
       u64 k2 = 0, id2 = 0;
+      size_t fi2 = (size_t)((e.loc >> LOC_FILE_SHIFT) & LOC_FILE_MASK);
+      u64 seed2 = (fi2 < s->nfiles) ? s->files[fi2].file_seed : s->seed;
+      int s2_idx = (fi2 < s->nfiles) ? s->files[fi2].solved_idx : -1;
       if (peek_dprec_id(s, e.loc, &k2, &id2) && k2 == r_in->key) {
-        if (id2 == r_in->id) {
+        int id2_known = ((W109_ID_FLAGS(id2) & W109_FLAG_TABLE) != 0) || (s2_idx >= 0);
+        if (id2 == r_in->id && seed2 == r_seed && s2_idx == r_solved_idx) {
           s->n_useless++; useless = 1; warn_dup_id(s, r_in); continue;
         }
-        if ((W109_ID_FLAGS(r_in->id) & W109_FLAG_TABLE) && (W109_ID_FLAGS(id2) & W109_FLAG_TABLE)) {
+        if (r_known && id2_known) {
           s->n_useless++; useless = 1; continue;
         }
       }
       if (!have_full) {
-        const w109_pt *Qp = (W109_ID_FLAGS(r_in->id) & W109_FLAG_TABLE) ? NULL : &s->Q;
-        if (!w109_replay_id(c, Qp, r_seed, r_in->id, s->dpb, r_in->key, &r_full)) {
+        if (!w109_replay_id(c, r_Qp, r_seed, r_in->id, s->dpb, r_in->key, &r_full)) {
           fprintf(stderr, "dpserver109: replay failed for incoming .dp16 record (id %016llx)\n",
                   (unsigned long long)r_in->id);
           s->n_badverify++;
@@ -612,9 +676,25 @@ static int ingest(server *s, const struct dprec *r_in, u64 loc, int is16, u64 r_
         s->n_badverify++;
         continue;
       }
-      res = w109_solve_records(c, &s->Q, s->seed, r, &r2, &d);
-      if (res == W109_SOLVE_OK) { write_solution(s, d, r, 0, r2.id, e.loc); return 1; }
-      same_id = (r2.id == r->id);
+      {
+        int s1_k = (r_solved_idx >= 0), s2_k = (s2_idx >= 0);
+        u128 a1 = s1_k ? w109_record_log(c, r_seed, r, s->solved_q[r_solved_idx].d) : w109_dprec_a(r);
+        int n1 = s1_k ? 0 : w109_dprec_neg(r);
+        u128 b1 = s1_k ? (u128)0 : w109_id_b(c, r_seed, r->id);
+        u128 a2 = s2_k ? w109_record_log(c, seed2, &r2, s->solved_q[s2_idx].d) : w109_dprec_a(&r2);
+        int n2 = s2_k ? 0 : w109_dprec_neg(&r2);
+        u128 b2 = s2_k ? (u128)0 : w109_id_b(c, seed2, r2.id);
+        u128 cand = 0;
+        if (!w109_solve_pair(c, a1, n1, b1, a2, n2, b2, &cand)) res = W109_SOLVE_USELESS;
+        else if (!w109_verify_d(c, cand, s->Q)) res = W109_SOLVE_BADVERIFY;
+        else { d = cand; res = W109_SOLVE_OK; }
+      }
+      if (res == W109_SOLVE_OK) {
+        if (r_known) write_solution(s, d, &r2, 0, r->id, e.loc);
+        else write_solution(s, d, r, 0, r2.id, e.loc);
+        return 1;
+      }
+      same_id = (r2.id == r->id && seed2 == r_seed && s2_idx == r_solved_idx);
     }
     if (res == W109_SOLVE_USELESS) {
       /* keep probing: a later same-key entry may still solve; never insert */
@@ -768,9 +848,58 @@ static int load_table(server *s, const char *path) {
  *                                 not blacklist a healthy node.
  *    0 no manifest             -> stays 0; ingested (back-compat) unless
  *                                 --require-manifest, which makes serve WAIT. */
+static void peek_manifest_meta(const char *dp_path, int *out_tbl, int *out_has_seed, u64 *out_seed,
+                               int *out_has_q, u128 *out_qx, u128 *out_qy) {
+  char mpath[4200], line[256];
+  FILE *mf;
+  int tbl = -1, has_seed = 0, has_qx = 0, has_qy = 0;
+  u64 seed = 0;
+  u128 qx = 0, qy = 0;
+  *out_tbl = -1; *out_has_seed = 0; *out_seed = 0; *out_has_q = 0; *out_qx = 0; *out_qy = 0;
+  snprintf(mpath, sizeof(mpath), "%s.manifest", dp_path);
+  mf = fopen(mpath, "r");
+  if (!mf) return;
+  while (fgets(line, (int)sizeof(line), mf)) {
+    char *eq = strchr(line, '='), *nl;
+    if (!eq) continue;
+    *eq++ = 0;
+    nl = strpbrk(eq, "\r\n");
+    if (nl) *nl = 0;
+    if (!strcmp(line, "table_mode")) tbl = atoi(eq);
+    else if (!strcmp(line, "seed")) has_seed = parse_u64(eq, &seed);
+    else if (!strcmp(line, "qx")) has_qx = w109_parse_hex(eq, &qx);
+    else if (!strcmp(line, "qy")) has_qy = w109_parse_hex(eq, &qy);
+  }
+  fclose(mf);
+  *out_tbl = tbl;
+  *out_has_seed = has_seed;
+  *out_seed = seed;
+  *out_has_q = has_qx && has_qy;
+  *out_qx = qx;
+  *out_qy = qy;
+}
+
 static void file_manifest(server *s, dpfile *f) {
-  int got_table = 0;
-  int r = w109_manifest_check(f->path, &s->mf, 0, &got_table);
+  int got_table = 0, m_tbl = -1, m_has_seed = 0, m_has_q = 0, matched_solved = -1, r;
+  u64 m_seed = 0;
+  u128 m_qx = 0, m_qy = 0;
+  w109_manifest mf_use = s->mf;
+  peek_manifest_meta(f->path, &m_tbl, &m_has_seed, &m_seed, &m_has_q, &m_qx, &m_qy);
+  if (m_tbl == 0 && s->nsolved > 0 && m_has_q) {
+    int si;
+    for (si = 0; si < s->nsolved; si++) {
+      if (s->solved_q[si].qx == m_qx && s->solved_q[si].qy == m_qy) {
+        matched_solved = si;
+        memcpy(mf_use.val[W109_MF_QX], s->solved_q[si].qxh, sizeof(mf_use.val[W109_MF_QX]));
+        memcpy(mf_use.val[W109_MF_QY], s->solved_q[si].qyh, sizeof(mf_use.val[W109_MF_QY]));
+        break;
+      }
+    }
+  }
+  if ((s->allow_multi_seed || matched_solved >= 0) && m_tbl == 0 && m_has_seed) {
+    snprintf(mf_use.val[W109_MF_SEED], W109_MF_VALLEN, "0x%llx", (unsigned long long)m_seed);
+  }
+  r = w109_manifest_check(f->path, &mf_use, 0, &got_table);
   if (r == 1) {
     if (got_table && !s->allow_table_mode) {
       f->mf_state = -1;
@@ -784,10 +913,11 @@ static void file_manifest(server *s, dpfile *f) {
       return;
     }
     f->mf_state = 1;
+    f->solved_idx = got_table ? -1 : matched_solved;
     load_file_seed(f, s->seed);
-    if (f->mf_warned || f->mf_transient_warned)
-      fprintf(stderr, "dpserver109: manifest of %s has arrived and matches this run (seed=0x%llx)\n",
-              f->path, (unsigned long long)f->file_seed);
+    if (f->mf_warned || f->mf_transient_warned || f->solved_idx >= 0)
+      fprintf(stderr, "dpserver109: manifest of %s matches (seed=0x%llx%s)\n",
+              f->path, (unsigned long long)f->file_seed, f->solved_idx >= 0 ? ", solved table_mode=0" : "");
     return;
   }
   if (r == -2) {
@@ -853,6 +983,7 @@ static void scan_dir(server *s) {
     memset(&s->files[s->nfiles], 0, sizeof(dpfile));
     s->files[s->nfiles].path = xstrdup(path);
     s->files[s->nfiles].is16 = has_suffix(de->d_name, ".dp16");
+    s->files[s->nfiles].solved_idx = -1;
     load_file_seed(&s->files[s->nfiles], s->seed);
     s->nfiles++;
     fprintf(stderr, "dpserver109: tracking %s%s\n", path, s->files[s->nfiles - 1].is16 ? " (16B seed-only)" : "");
@@ -944,7 +1075,8 @@ static u64 poll_file(server *s, size_t fi, uint8_t *buf, size_t bufrecs) {
         const uint32_t node = W109_ID_NODE(r.id);
         s->n_relchk++;
         s->relchk_node[node]++;
-        if (!w109_check_relation(s->c, &s->Q, s->seed, s->dpb, &r)) {
+        const w109_pt *relQ = (f->solved_idx >= 0) ? &s->solved_q[f->solved_idx].Q : &s->Q;
+        if (!w109_check_relation(s->c, relQ, f->file_seed, s->dpb, &r)) {
           u64 nb = ++s->relbad_node[node];
           s->n_relbad++;
           f->rel_bad++;
@@ -976,7 +1108,7 @@ static u64 poll_file(server *s, size_t fi, uint8_t *buf, size_t bufrecs) {
         }
         f->rel_ok++;
       }
-      if (ingest(s, &r, loc, f->is16, f->file_seed)) { close(fd); return consumed; }
+      if (ingest(s, &r, loc, f->is16, f->file_seed, f->solved_idx)) { close(fd); return consumed; }
     }
     if ((size_t)got < bufrecs * rsz) break;
   }
@@ -1030,6 +1162,13 @@ static int cmd_serve(const opts *o) {
   s.cap = o->cap;
   s.require_manifest = o->require_manifest;
   s.allow_table_mode = o->allow_table_mode;
+  s.allow_multi_seed = o->allow_multi_seed;
+  for (i = 0; i < o->nsolved; i++) {
+    if (!parse_and_verify_solved(s.c, o->solved_specs[i], &s.solved_q[s.nsolved])) return 1;
+    s.nsolved++;
+  }
+  if (s.nsolved > 0)
+    fprintf(stderr, "dpserver109: verified %d solved table_mode=0 target(s) via d*G == Q\n", s.nsolved);
   s.mask = ((u64)1 << s.cap) - 1;
   s.limit = (s.mask + 1) / 10 * 9;
   if (s.limit == 0) s.limit = s.mask;

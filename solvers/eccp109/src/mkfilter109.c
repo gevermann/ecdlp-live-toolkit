@@ -1,9 +1,12 @@
 /* mkfilter109.c — Build and verify a compact 256-bit Blocked Bloom Filter (.bf)
- * from ECCp-109 table-mode DP files (.dp / .dp16 with table_mode=1 manifests).
+ * from ECCp-109 table-mode DP files (.dp / .dp16 with table_mode=1 manifests),
+ * and optionally solved table_mode=0 DP files whose (Qx, Qy, d) passes d*G == Q.
  *
  * Usage:
  *   mkfilter109 build --dir <dp_dir> --out <table.bf> [--log2-mb 10]
+ *                     [--params <curve.txt> --solved <Qx>:<Qy>:<dhex> ...]
  *   mkfilter109 verify --filter <table.bf> --dir <dp_dir> [--fpr-probes 1000000]
+ *                      [--params <curve.txt> --solved <Qx>:<Qy>:<dhex> ...]
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,7 +16,14 @@
 #include <errno.h>
 #include <time.h>
 #include <sys/stat.h>
+#include "walk109.h"
 #include "dpfilter109.h"
+
+#define MAX_SOLVED 64
+typedef struct {
+  u128 qx;
+  u128 qy;
+} solved_q_t;
 
 static int has_suffix(const char *s, const char *suf) {
   size_t ls = strlen(s), lf = strlen(suf);
@@ -30,15 +40,44 @@ static int parse_u64_strict(const char *s, int base, uint64_t *out) {
   return 1;
 }
 
-static int is_table_mode_manifest(const char *dp_path, uint64_t *out_seed,
-                                  uint32_t *out_dpb, uint64_t *out_digest) {
+static int parse_and_verify_solved(const w109_ctx *c, const char *spec, solved_q_t *out) {
+  const char *c1 = strchr(spec, ':');
+  if (!c1) return 0;
+  const char *c2 = strchr(c1 + 1, ':');
+  if (!c2 || strchr(c2 + 1, ':') != NULL) return 0;
+  size_t lx = (size_t)(c1 - spec), ly = (size_t)(c2 - (c1 + 1));
+  if (lx == 0 || lx >= 64 || ly == 0 || ly >= 64 || c2[1] == '\0') return 0;
+  char sx[64], sy[64];
+  memcpy(sx, spec, lx); sx[lx] = '\0';
+  memcpy(sy, c1 + 1, ly); sy[ly] = '\0';
+  w109_pt Q;
+  u128 qx = 0, qy = 0, d = 0;
+  if (!w109_parse_hex(sx, &qx) || !w109_parse_hex(sy, &qy) || !w109_parse_hex(c2 + 1, &d))
+    return 0;
+  if (!w109_point_from_hex(c, sx, sy, &Q)) {
+    fprintf(stderr, "mkfilter109: ERROR --solved Q is not on curve %s\n", c->name);
+    return 0;
+  }
+  if (!w109_verify_d(c, d, Q)) {
+    fprintf(stderr, "mkfilter109: ERROR --solved failed d*G == Q check for qx=%s\n", sx);
+    return 0;
+  }
+  out->qx = qx;
+  out->qy = qy;
+  return 1;
+}
+
+static int is_eligible_manifest(const char *dp_path, const solved_q_t *solved, int n_solved,
+                                uint64_t *out_seed, uint32_t *out_dpb, uint64_t *out_digest,
+                                int *out_is_solved_t0) {
   char mf[4120];
   snprintf(mf, sizeof(mf), "%s.manifest", dp_path);
   FILE *f = fopen(mf, "r");
   if (!f) return 0;
   char line[256];
-  int tbl = -1, has_seed = 0, has_dpb = 0, has_dig = 0;
+  int tbl = -1, has_seed = 0, has_dpb = 0, has_dig = 0, has_qx = 0, has_qy = 0;
   uint64_t seed = 0, dpb = 0, dig = 0;
+  u128 qx = 0, qy = 0;
   while (fgets(line, sizeof(line), f)) {
     char *eq = strchr(line, '=');
     if (!eq) continue;
@@ -49,17 +88,32 @@ static int is_table_mode_manifest(const char *dp_path, uint64_t *out_seed,
     else if (!strcmp(line, "seed")) has_seed = parse_u64_strict(eq, 0, &seed);
     else if (!strcmp(line, "dpb")) has_dpb = parse_u64_strict(eq, 0, &dpb);
     else if (!strcmp(line, "step_digest")) has_dig = parse_u64_strict(eq, 16, &dig);
+    else if (!strcmp(line, "qx")) has_qx = w109_parse_hex(eq, &qx);
+    else if (!strcmp(line, "qy")) has_qy = w109_parse_hex(eq, &qy);
   }
   fclose(f);
-  if (tbl != 1 || !has_seed || !has_dpb || !has_dig || dpb == 0 || dpb > 64 || dig == 0)
+  if (!has_seed || !has_dpb || !has_dig || dpb == 0 || dpb > 64 || dig == 0)
     return 0;
+  int matched_t0 = 0;
+  if (tbl == 1) {
+    matched_t0 = 0;
+  } else if (tbl == 0 && n_solved > 0 && has_qx && has_qy) {
+    for (int i = 0; i < n_solved; i++) {
+      if (solved[i].qx == qx && solved[i].qy == qy) { matched_t0 = 1; break; }
+    }
+    if (!matched_t0) return 0;
+  } else {
+    return 0;
+  }
   if (out_seed) *out_seed = seed;
   if (out_dpb) *out_dpb = (uint32_t)dpb;
   if (out_digest) *out_digest = dig;
+  if (out_is_solved_t0) *out_is_solved_t0 = matched_t0;
   return 1;
 }
 
-static int cmd_build(const char *dir, const char *out_path, int log2_mb) {
+static int cmd_build(const char *dir, const char *out_path, int log2_mb,
+                     const solved_q_t *solved, int n_solved) {
   if (log2_mb < 0 || log2_mb > 14) {
     fprintf(stderr, "mkfilter109: --log2-mb must be in [0..14] (1 MB .. 16 GB)\n");
     return 1;
@@ -81,7 +135,7 @@ static int cmd_build(const char *dir, const char *out_path, int log2_mb) {
   uint8_t *buf = (uint8_t *)malloc(1 << 22); /* 4 MB read buffer */
   if (!buf) { closedir(d); free(blocks); return 1; }
 
-  uint64_t n_keys = 0, n_files = 0;
+  uint64_t n_keys = 0, n_files = 0, n_solved_files = 0;
   uint64_t seed = 0, digest = 0;
   uint32_t dpb = 0;
   struct dirent *de;
@@ -93,10 +147,12 @@ static int cmd_build(const char *dir, const char *out_path, int log2_mb) {
     snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
     uint64_t fseed = 0, fdig = 0;
     uint32_t fdpb = 0;
-    if (!is_table_mode_manifest(path, &fseed, &fdpb, &fdig)) {
+    int is_t0 = 0;
+    if (!is_eligible_manifest(path, solved, n_solved, &fseed, &fdpb, &fdig, &is_t0)) {
       fprintf(stderr, "mkfilter109: skipping non-table or missing-manifest file %s\n", path);
       continue;
     }
+    if (is_t0) n_solved_files++;
     if (n_files == 0) { seed = fseed; dpb = fdpb; digest = fdig; }
     else if (fdpb != dpb || fdig != digest) {
       fprintf(stderr, "mkfilter109: ERROR mismatched dpb/digest in table file %s (got dpb=%u digest=%016llx, expected dpb=%u digest=%016llx)\n",
@@ -168,14 +224,15 @@ static int cmd_build(const char *dir, const char *out_path, int log2_mb) {
   }
 
   double bpk = n_keys ? ((double)n_bytes * 8.0 / (double)n_keys) : 0.0;
-  fprintf(stderr, "mkfilter109: wrote %s (%.1f MB) from %llu table files, %llu keys (%.2f bits/key, seed=0x%llx dpb=%u digest=%016llx)\n",
+  fprintf(stderr, "mkfilter109: wrote %s (%.1f MB) from %llu files (%llu solved table_mode=0), %llu keys (%.2f bits/key, seed=0x%llx dpb=%u digest=%016llx)\n",
           out_path, (double)(n_bytes + DPBF_HDR_SIZE) / (1024.0 * 1024.0),
-          (unsigned long long)n_files, (unsigned long long)n_keys, bpk,
+          (unsigned long long)n_files, (unsigned long long)n_solved_files, (unsigned long long)n_keys, bpk,
           (unsigned long long)seed, dpb, (unsigned long long)digest);
   return 0;
 }
 
-static int cmd_verify(const char *filter_path, const char *dir, uint64_t fpr_probes) {
+static int cmd_verify(const char *filter_path, const char *dir, uint64_t fpr_probes,
+                      const solved_q_t *solved, int n_solved) {
   dpbf_t bf;
   int rc = dpbf_open(&bf, filter_path);
   if (rc != 0) { fprintf(stderr, "mkfilter109: dpbf_open(%s) failed: %d\n", filter_path, rc); return 1; }
@@ -197,7 +254,8 @@ static int cmd_verify(const char *filter_path, const char *dir, uint64_t fpr_pro
     snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
     uint64_t fseed = 0, fdig = 0;
     uint32_t fdpb = 0;
-    if (!is_table_mode_manifest(path, &fseed, &fdpb, &fdig)) continue;
+    int is_t0 = 0;
+    if (!is_eligible_manifest(path, solved, n_solved, &fseed, &fdpb, &fdig, &is_t0)) continue;
     if (fdpb != bf.hdr.dpb || fdig != bf.hdr.step_digest) {
       fprintf(stderr, "mkfilter109: ERROR mismatched table file %s during verify\n", path);
       closedir(d); dpbf_close(&bf); return 1;
@@ -233,22 +291,47 @@ static int cmd_verify(const char *filter_path, const char *dir, uint64_t fpr_pro
 
 int main(int argc, char **argv) {
   if (argc < 2) {
-    fprintf(stderr, "usage: mkfilter109 build --dir DIR --out FILE [--log2-mb 10]\n"
-                    "       mkfilter109 verify --filter FILE --dir DIR [--fpr-probes 1000000]\n");
+    fprintf(stderr, "usage: mkfilter109 build --dir DIR --out FILE [--log2-mb 10] [--params FILE --solved QX:QY:D ...]\n"
+                    "       mkfilter109 verify --filter FILE --dir DIR [--fpr-probes 1000000] [--params FILE --solved QX:QY:D ...]\n");
     return 1;
   }
-  const char *cmd = argv[1], *dir = NULL, *out = NULL, *flt = NULL;
+  const char *cmd = argv[1], *dir = NULL, *out = NULL, *flt = NULL, *params = NULL;
+  const char *solved_specs[MAX_SOLVED];
+  int n_specs = 0;
   int log2_mb = 10; /* 1024 MB = 1 GB */
   uint64_t fpr_probes = 1000000;
   for (int i = 2; i < argc; i++) {
     if (!strcmp(argv[i], "--dir") && i + 1 < argc) dir = argv[++i];
     else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
     else if (!strcmp(argv[i], "--filter") && i + 1 < argc) flt = argv[++i];
+    else if (!strcmp(argv[i], "--params") && i + 1 < argc) params = argv[++i];
+    else if (!strcmp(argv[i], "--solved") && i + 1 < argc) {
+      if (n_specs >= MAX_SOLVED) {
+        fprintf(stderr, "mkfilter109: too many --solved entries (max %d)\n", MAX_SOLVED);
+        return 1;
+      }
+      solved_specs[n_specs++] = argv[++i];
+    }
     else if (!strcmp(argv[i], "--log2-mb") && i + 1 < argc) log2_mb = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--fpr-probes") && i + 1 < argc) fpr_probes = strtoull(argv[++i], NULL, 0);
   }
-  if (!strcmp(cmd, "build") && dir && out) return cmd_build(dir, out, log2_mb);
-  if (!strcmp(cmd, "verify") && flt && dir) return cmd_verify(flt, dir, fpr_probes);
+  solved_q_t solved[MAX_SOLVED];
+  int n_solved = 0;
+  if (n_specs > 0) {
+    if (!params) {
+      fprintf(stderr, "mkfilter109: --params <curve.txt> is required with --solved\n");
+      return 1;
+    }
+    static w109_ctx ctx;
+    if (w109_load_params(params, &ctx) != 0) return 1;
+    for (int i = 0; i < n_specs; i++) {
+      if (!parse_and_verify_solved(&ctx, solved_specs[i], &solved[n_solved])) return 1;
+      n_solved++;
+    }
+    fprintf(stderr, "mkfilter109: verified %d solved table_mode=0 target(s) via d*G == Q\n", n_solved);
+  }
+  if (!strcmp(cmd, "build") && dir && out) return cmd_build(dir, out, log2_mb, solved, n_solved);
+  if (!strcmp(cmd, "verify") && flt && dir) return cmd_verify(flt, dir, fpr_probes, solved, n_solved);
   fprintf(stderr, "mkfilter109: missing required arguments\n");
   return 1;
 }

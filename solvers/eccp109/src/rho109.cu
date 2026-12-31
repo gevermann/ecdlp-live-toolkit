@@ -1843,10 +1843,12 @@ __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_noa_109(u32 *__restri
  *     bank (s^1).
  *   - Preserves BIT-EXACT -DW109_R116 walk rules with walk109.h and pre_eccp109_21p.bf
  *     (step_digest = d5fededd6918362f, r = 8192 in global/L1 __ldg, cyc_period = 2048, lag = 12).
- *   - Uses 97.5 KiB dynamic SMEM (<= 99 KiB on both sm_89 and sm_120) via 2-phase sh_comm[5]:
- *       sh_pref[2][6][15][32] = 90.0 KiB
+ *   - Uses 55.0 KiB dynamic SMEM (<= 64 KiB carveout on sm_89 and sm_120, leaving ~73 KiB L1
+ *     for interleaved MXY) by keeping WS109_K_REG=3 thread-private prefix slots per bank in
+ *     registers and using 2-barrier sh_comm[10]:
+ *       sh_pref[2][3][15][32] = 45.0 KiB
  *       sh_grp[2][5][32]      =  5.0 KiB
- *       sh_comm[5][32]        =  2.5 KiB
+ *       sh_comm[10][32]       =  5.0 KiB
  *   - S[C_X]/S[C_Y] stream via epoch-stamped L1::no_allocate + L2::evict_last (sm_80+) and
  *     interleaved MXY uses L1::evict_last + L2::evict_last; META (u16, 2 B/walk) reuses g->dP.
  *   - Fused excess-borrow 4x29b d_msqr_sub2_p2_29 / d_mm_sub_p_29 + PTX mul/mad.wide + sub.cc.
@@ -1858,11 +1860,20 @@ static constexpr u32 WS109_THREADS = 512u;
 #ifndef WS109_B_BANK
 #define WS109_B_BANK 7u
 #endif
+#ifndef WS109_K_REG
+#if WS109_B_BANK == 7u
+#define WS109_K_REG 3u
+#else
+#define WS109_K_REG 0u
+#endif
+#endif
 #ifndef WS109_REG_META
 #define WS109_REG_META 1
 #endif
-static constexpr u32 WS109_SH_PREF = WS109_B_BANK - 1u;
-static constexpr u32 WS109_COMM_SLOTS = (WS109_B_BANK <= 6u) ? (2u * WS109_N_GRP) : WS109_N_GRP;
+static_assert(WS109_B_BANK >= 2u && WS109_K_REG <= WS109_B_BANK - 1u && WS109_K_REG <= 6u,
+              "WS109_K_REG out of valid range");
+static constexpr u32 WS109_SH_PREF = WS109_B_BANK - 1u - WS109_K_REG;
+static constexpr u32 WS109_COMM_SLOTS = (WS109_SH_PREF <= 5u) ? (2u * WS109_N_GRP) : WS109_N_GRP;
 static constexpr u32 WS109_WALK_T  = WS109_W_WALK * 32u; /* 480 walker threads/CTA */
 static constexpr size_t WS109_SMEM_BYTES =
     (size_t)(2u * WS109_SH_PREF * WS109_W_WALK * 32u + 2u * WS109_N_GRP * 32u + WS109_COMM_SLOTS * 32u) * sizeof(uint4);
@@ -1996,8 +2007,65 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
 
   fe pp0 = ONE, pp1 = ONE;
 
-  auto pref_at = [&](u32 bank, u32 slot) -> uint4& {
-    return sh_pref[((bank * WS109_SH_PREF + slot) * WS109_W_WALK + wid) * 32u + lane];
+#if WS109_K_REG > 0
+  uint4 rp0_0 = make_uint4(0u, 0u, 0u, 0u), rp1_0 = make_uint4(0u, 0u, 0u, 0u);
+#endif
+#if WS109_K_REG > 1
+  uint4 rp0_1 = make_uint4(0u, 0u, 0u, 0u), rp1_1 = make_uint4(0u, 0u, 0u, 0u);
+#endif
+#if WS109_K_REG > 2
+  uint4 rp0_2 = make_uint4(0u, 0u, 0u, 0u), rp1_2 = make_uint4(0u, 0u, 0u, 0u);
+#endif
+#if WS109_K_REG > 3
+  uint4 rp0_3 = make_uint4(0u, 0u, 0u, 0u), rp1_3 = make_uint4(0u, 0u, 0u, 0u);
+#endif
+#if WS109_K_REG > 4
+  uint4 rp0_4 = make_uint4(0u, 0u, 0u, 0u), rp1_4 = make_uint4(0u, 0u, 0u, 0u);
+#endif
+#if WS109_K_REG > 5
+  uint4 rp0_5 = make_uint4(0u, 0u, 0u, 0u), rp1_5 = make_uint4(0u, 0u, 0u, 0u);
+#endif
+  auto pref_get = [&](u32 bank, u32 slot) -> uint4 {
+#if WS109_K_REG > 0
+    if (slot == 0u) return bank ? rp1_0 : rp0_0;
+#endif
+#if WS109_K_REG > 1
+    if (slot == 1u) return bank ? rp1_1 : rp0_1;
+#endif
+#if WS109_K_REG > 2
+    if (slot == 2u) return bank ? rp1_2 : rp0_2;
+#endif
+#if WS109_K_REG > 3
+    if (slot == 3u) return bank ? rp1_3 : rp0_3;
+#endif
+#if WS109_K_REG > 4
+    if (slot == 4u) return bank ? rp1_4 : rp0_4;
+#endif
+#if WS109_K_REG > 5
+    if (slot == 5u) return bank ? rp1_5 : rp0_5;
+#endif
+    return sh_pref[((bank * WS109_SH_PREF + (slot - WS109_K_REG)) * WS109_W_WALK + wid) * 32u + lane];
+  };
+  auto pref_set = [&](u32 bank, u32 slot, uint4 v) {
+#if WS109_K_REG > 0
+    if (slot == 0u) { if (bank) rp1_0 = v; else rp0_0 = v; return; }
+#endif
+#if WS109_K_REG > 1
+    if (slot == 1u) { if (bank) rp1_1 = v; else rp0_1 = v; return; }
+#endif
+#if WS109_K_REG > 2
+    if (slot == 2u) { if (bank) rp1_2 = v; else rp0_2 = v; return; }
+#endif
+#if WS109_K_REG > 3
+    if (slot == 3u) { if (bank) rp1_3 = v; else rp0_3 = v; return; }
+#endif
+#if WS109_K_REG > 4
+    if (slot == 4u) { if (bank) rp1_4 = v; else rp0_4 = v; return; }
+#endif
+#if WS109_K_REG > 5
+    if (slot == 5u) { if (bank) rp1_5 = v; else rp0_5 = v; return; }
+#endif
+    sh_pref[((bank * WS109_SH_PREF + (slot - WS109_K_REG)) * WS109_W_WALK + wid) * 32u + lane] = v;
   };
   auto grp_at = [&](u32 bank, u32 g) -> uint4& {
     return sh_grp[(bank * WS109_N_GRP + g) * 32u + lane];
@@ -2135,7 +2203,7 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
         x.l3 |= (len0 & LEN_MASK) << LEN_SH;
         d_st_ws(S, NW, w, C_X, x);
         meta_set(bank, i, w, meta);
-        if (i > 0u) pref_at(bank, i - 1u) = d_fe_to_u4(acc);
+        if (i > 0u) pref_set(bank, i - 1u, d_fe_to_u4(acc));
         acc = (i == 0u) ? dd : d_mm_lazy(acc, dd, P, N0);
       }
       publish_acc(bank, acc);
@@ -2162,7 +2230,7 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
       for (int i = (int)WS109_B_BANK - 1; i >= 0; --i) {
         const u32 w = (cur * WS109_B_BANK + (u32)i) * T + wtid;
         const u32 m = meta_get(cur, (u32)i, w);
-        const fe pref_i = (i == 0) ? ONE : d_u4_to_fe(pref_at(cur, (u32)(i - 1)));
+        const fe pref_i = (i == 0) ? ONE : d_u4_to_fe(pref_get(cur, (u32)(i - 1)));
         fe ndx = ONE;
 
         if (__builtin_expect((m & 0x4000u) == 0u, 1)) {
@@ -2260,7 +2328,7 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
         }
 
         if (need_fwd) {
-          if (i > 0) pref_at(cur, (u32)(i - 1)) = d_fe_to_u4(ndx);
+          if (i > 0) pref_set(cur, (u32)(i - 1), d_fe_to_u4(ndx));
           else next_acc = ndx;
         }
       }
@@ -2269,8 +2337,8 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
         fe acc = next_acc;
         #pragma unroll
         for (u32 i = 1u; i < WS109_B_BANK; ++i) {
-          const fe ndx = d_u4_to_fe(pref_at(cur, i - 1u));
-          pref_at(cur, i - 1u) = d_fe_to_u4(acc);
+          const fe ndx = d_u4_to_fe(pref_get(cur, i - 1u));
+          pref_set(cur, i - 1u, d_fe_to_u4(acc));
           acc = d_mm_lazy(acc, ndx, P, N0);
         }
         publish_acc(cur, acc);
