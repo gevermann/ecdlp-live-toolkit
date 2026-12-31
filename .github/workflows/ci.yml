@@ -176,6 +176,8 @@ jobs:
           python3 solvers/mnt6_124/mmap_descent/test_5b_fixes_mock.py
           python3 solvers/mnt6_124/mmap_descent/test_5b_adaptive.py
           python3 solvers/mnt6_124/mmap_descent/test_mmap_hardening.py
+          python3 solvers/mnt6_124/mmap_descent/test_cluster_hardening.py
+          python3 solvers/mnt6_124/mmap_descent/test_cuda_hardening.py
 
   char3:
     strategy:
