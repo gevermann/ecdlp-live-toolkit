@@ -762,6 +762,9 @@ int mnt6_fb_open(const char* path) {
     init_tables();
     if (g_fb_mm) { munmap((void*)g_fb_mm, g_fb_len); g_fb_mm = nullptr; }
     if (g_fb_fd >= 0) { close(g_fb_fd); g_fb_fd = -1; }
+    g_fb_slots = nullptr;
+    g_fb_mask = 0;
+    g_fb_len = 0;
     g_fb_fd = open(path, O_RDONLY);
     if (g_fb_fd < 0) return -1;
     struct stat st{};
