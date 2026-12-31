@@ -7,20 +7,30 @@
 //
 // Build: make -C solvers/mnt6_159 cofac_ipc_159
 // Test:  ./solvers/mnt6_159/cofac_ipc_159 selftest
+//
+// Algorithms acknowledged:
+//   - Peter L. Montgomery (1985): CIOS 128-bit Montgomery multiplication.
+//   - Richard P. Brent (1980): Brent's cycle-finding variant of Pollard's rho.
+//   - Jonathan Sorenson & Jonathan Webster (2015): deterministic 12-base Miller-Rabin (< 2^64).
 #include "mnt6_159_cand_ipc.hpp"
 
 #include <gmp.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -59,96 +69,402 @@ struct Mpz {
     }
 };
 
-// K_3 = Q[w] / (w^3 + w^2 - 2w - 1)
-static void k3_mul(const Mpz a[3], const Mpz b[3], Mpz out[3]) {
-    Mpz p[5];
-    for (int i = 0; i < 3; ++i)
-        for (int j = 0; j < 3; ++j)
-            mpz_addmul(p[i + j].v, a[i].v, b[j].v);
-    // w^4 = 1 + 2w - w^2 -> wait: w^3 = 1 + 2w - w^2
-    // reduce degree 4: w^4 = w + 2w^2 - w^3
-    mpz_add(p[1].v, p[1].v, p[4].v);
-    mpz_addmul_ui(p[2].v, p[4].v, 2u);
-    mpz_sub(p[3].v, p[3].v, p[4].v);
-    // reduce degree 3: w^3 = 1 + 2w - w^2
-    mpz_add(p[0].v, p[0].v, p[3].v);
-    mpz_addmul_ui(p[1].v, p[3].v, 2u);
-    mpz_sub(p[2].v, p[2].v, p[3].v);
-    for (int i = 0; i < 3; ++i) out[i] = p[i];
-}
+using u64 = uint64_t;
+using u128 = unsigned __int128;
 
-static void k3_norm(const Mpz a[3], Mpz& out) {
-    // Exact N_{K_3/Q}(a0 + a1*w + a2*w^2) using Sylvester / cyclic matrix determinant.
-    // w^3 = 1 + 2w - w^2
-    // Multiplication by a in basis {1, w, w^2}:
-    Mpz w1[3], w2[3], cw1[3], cw2[3];
-    mpz_set_ui(w1[1].v, 1u);
-    mpz_set_ui(w2[2].v, 1u);
-    k3_mul(a, w1, cw1);
-    k3_mul(a, w2, cw2);
-    // det [a, cw1, cw2]
-    Mpz m0, m1, m2, t;
-    mpz_mul(m0.v, cw1[1].v, cw2[2].v); mpz_submul(m0.v, cw1[2].v, cw2[1].v);
-    mpz_mul(m1.v, cw1[0].v, cw2[2].v); mpz_submul(m1.v, cw1[2].v, cw2[0].v);
-    mpz_mul(m2.v, cw1[0].v, cw2[1].v); mpz_submul(m2.v, cw1[1].v, cw2[0].v);
-    mpz_mul(out.v, a[0].v, m0.v);
-    mpz_submul(out.v, a[1].v, m1.v);
-    mpz_addmul(out.v, a[2].v, m2.v);
-    mpz_abs(out.v, out.v);
-}
+// Reusable scratch buffers for zero-allocation K_{3,7} norm evaluation.
+struct NormScratch {
+    Mpz a[3], b[3], a2[3], b2[3], a4[3], b4[3], a2b2[3], g_k3[3], f_k3[3];
+    Mpz p[5], w1[3], w2[3], cw1[3], cw2[3], m0, m1, m2, K;
+    uint32_t loaded_poly = 0xffffffffu;
+
+    NormScratch() {
+        mpz_set_ui(w1[1].v, 1u);
+        mpz_set_ui(w2[2].v, 1u);
+    }
+
+    void ensure_poly(uint32_t poly_id) {
+        if (loaded_poly != poly_id) {
+            mpz_set_str(K.v, poly_id == mnt6_ipc::MNT6_POLY_MP2D14 ? K_D14_STR : K_BASE_STR, 10);
+            loaded_poly = poly_id;
+        }
+    }
+
+    void k3_mul_into(const Mpz x[3], const Mpz y[3], Mpz out[3]) {
+        for (int i = 0; i < 5; ++i) mpz_set_ui(p[i].v, 0u);
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j)
+                mpz_addmul(p[i + j].v, x[i].v, y[j].v);
+        mpz_add(p[1].v, p[1].v, p[4].v);
+        mpz_addmul_ui(p[2].v, p[4].v, 2u);
+        mpz_sub(p[3].v, p[3].v, p[4].v);
+        mpz_add(p[0].v, p[0].v, p[3].v);
+        mpz_addmul_ui(p[1].v, p[3].v, 2u);
+        mpz_sub(p[2].v, p[2].v, p[3].v);
+        for (int i = 0; i < 3; ++i) mpz_set(out[i].v, p[i].v);
+    }
+
+    void k3_norm_into(const Mpz x[3], Mpz& out) {
+        k3_mul_into(x, w1, cw1);
+        k3_mul_into(x, w2, cw2);
+        mpz_mul(m0.v, cw1[1].v, cw2[2].v); mpz_submul(m0.v, cw1[2].v, cw2[1].v);
+        mpz_mul(m1.v, cw1[0].v, cw2[2].v); mpz_submul(m1.v, cw1[2].v, cw2[0].v);
+        mpz_mul(m2.v, cw1[0].v, cw2[1].v); mpz_submul(m2.v, cw1[1].v, cw2[0].v);
+        mpz_mul(out.v, x[0].v, m0.v);
+        mpz_submul(out.v, x[1].v, m1.v);
+        mpz_addmul(out.v, x[2].v, m2.v);
+        mpz_abs(out.v, out.v);
+    }
+
+    void eval(const int64_t ab[6], uint32_t poly_id, Mpz& ng, Mpz& nf) {
+        ensure_poly(poly_id);
+        for (int i = 0; i < 3; ++i) { a[i].set_i64(ab[i]); b[i].set_i64(ab[i + 3]); }
+        k3_mul_into(a, a, a2);
+        k3_mul_into(b, b, b2);
+        for (int i = 0; i < 3; ++i) {
+            mpz_set(g_k3[i].v, a2[i].v);
+            mpz_submul(g_k3[i].v, K.v, b2[i].v);
+        }
+        k3_norm_into(g_k3, ng);
+        k3_mul_into(a2, a2, a4);
+        k3_mul_into(b2, b2, b4);
+        if (poly_id == mnt6_ipc::MNT6_POLY_MP2D14) {
+            k3_mul_into(a2, b2, a2b2);
+            for (int i = 0; i < 3; ++i) {
+                mpz_mul_ui(f_k3[i].v, a4[i].v, 196u);
+                mpz_submul_ui(f_k3[i].v, a2b2[i].v, 56u);
+                mpz_addmul_ui(f_k3[i].v, b4[i].v, 5u);
+            }
+        } else {
+            for (int i = 0; i < 3; ++i) mpz_add(f_k3[i].v, a4[i].v, b4[i].v);
+        }
+        k3_norm_into(f_k3, nf);
+    }
+};
 
 static void eval_norms(const int64_t ab[6], uint32_t poly_id, Mpz& ng, Mpz& nf) {
-    Mpz a[3], b[3], a2[3], b2[3], a4[3], b4[3], a2b2[3], g_k3[3], f_k3[3], K;
-    for (int i = 0; i < 3; ++i) { a[i].set_i64(ab[i]); b[i].set_i64(ab[i + 3]); }
-    k3_mul(a, a, a2);
-    k3_mul(b, b, b2);
-    mpz_set_str(K.v, poly_id == mnt6_ipc::MNT6_POLY_MP2D14 ? K_D14_STR : K_BASE_STR, 10);
-    // g(Z) = Z^2 - K => N_{Kg/K3}(a + bZ) = a^2 - K*b^2
-    for (int i = 0; i < 3; ++i) {
-        mpz_set(g_k3[i].v, a2[i].v);
-        mpz_submul(g_k3[i].v, K.v, b2[i].v);
-    }
-    k3_norm(g_k3, ng);
-
-    k3_mul(a2, a2, a4);
-    k3_mul(b2, b2, b4);
-    if (poly_id == mnt6_ipc::MNT6_POLY_MP2D14) {
-        // f_d14(Z) = 196 Z^4 - 56 Z^2 + 5 => N_{Kf/K3}(a + bZ) = 196*b^4 + 56*a^2*b^2 + 5*a^4
-        // Wait: verify sign of hom(a, b) = b^4 * f(-a/b) = 196*a^4 - 56*a^2*b^2 + 5*b^4!
-        k3_mul(a2, b2, a2b2);
-        for (int i = 0; i < 3; ++i) {
-            mpz_mul_ui(f_k3[i].v, a4[i].v, 196u);
-            mpz_submul_ui(f_k3[i].v, a2b2[i].v, 56u);
-            mpz_addmul_ui(f_k3[i].v, b4[i].v, 5u);
-        }
-    } else {
-        // f_phi8(Z) = Z^4 + 1 => a^4 + b^4
-        for (int i = 0; i < 3; ++i) mpz_add(f_k3[i].v, a4[i].v, b4[i].v);
-    }
-    k3_norm(f_k3, nf);
+    NormScratch sc;
+    sc.eval(ab, poly_id, ng, nf);
 }
 
-static void rho_split(const mpz_t n, mpz_t fac_out) {
+// ---------- Fast CPU 128-bit CIOS Montgomery + Brent Pollard-Rho ----------
+static inline u64 inv64_mod2_64_cpu(u64 a) {
+    u64 x = a;
+    for (int i = 0; i < 5; ++i) x *= (2ULL - a * x);
+    return x;
+}
+
+static inline u128 add_mod128_cpu(u128 a, u128 b, u128 m) {
+    const u128 rem = m - a;
+    return (b >= rem) ? (b - rem) : (a + b);
+}
+
+static inline u128 mmul128_cpu(u128 a, u128 b, u128 m, u64 mi) {
+    const u64 a0 = static_cast<u64>(a), a1 = static_cast<u64>(a >> 64);
+    const u64 b0 = static_cast<u64>(b), b1 = static_cast<u64>(b >> 64);
+    const u64 m0 = static_cast<u64>(m), m1 = static_cast<u64>(m >> 64);
+    u128 p = static_cast<u128>(a0) * b0;
+    u64 t0 = static_cast<u64>(p);
+    p = static_cast<u128>(a0) * b1 + static_cast<u64>(p >> 64);
+    u64 t1 = static_cast<u64>(p);
+    u64 t2 = static_cast<u64>(p >> 64);
+    u64 q = t0 * mi;
+    p = static_cast<u128>(q) * m0 + t0;
+    u64 c = static_cast<u64>(p >> 64);
+    p = static_cast<u128>(q) * m1 + t1 + c;
+    t0 = static_cast<u64>(p);
+    p = static_cast<u128>(t2) + static_cast<u64>(p >> 64);
+    t1 = static_cast<u64>(p);
+    t2 = static_cast<u64>(p >> 64);
+    p = static_cast<u128>(a1) * b0 + t0;
+    t0 = static_cast<u64>(p);
+    p = static_cast<u128>(a1) * b1 + t1 + static_cast<u64>(p >> 64);
+    t1 = static_cast<u64>(p);
+    u128 t2p = static_cast<u128>(t2) + static_cast<u64>(p >> 64);
+    t2 = static_cast<u64>(t2p);
+    u64 t3 = static_cast<u64>(t2p >> 64);
+    q = t0 * mi;
+    p = static_cast<u128>(q) * m0 + t0;
+    c = static_cast<u64>(p >> 64);
+    p = static_cast<u128>(q) * m1 + t1 + c;
+    t0 = static_cast<u64>(p);
+    p = static_cast<u128>(t2) + static_cast<u64>(p >> 64);
+    t1 = static_cast<u64>(p);
+    t3 += static_cast<u64>(p >> 64);
+    u128 r = (static_cast<u128>(t1) << 64) | t0;
+    if (t3 || r >= m) r -= m;
+    return r;
+}
+
+static inline u128 msqr128_cpu(u128 a, u128 m, u64 mi) {
+    const u64 a0 = static_cast<u64>(a), a1 = static_cast<u64>(a >> 64);
+    const u64 m0 = static_cast<u64>(m), m1 = static_cast<u64>(m >> 64);
+    u128 s = static_cast<u128>(a0) * a0;
+    u64 p0 = static_cast<u64>(s), p1 = static_cast<u64>(s >> 64);
+    u128 cross = static_cast<u128>(a0) * a1;
+    s = static_cast<u128>(a1) * a1;
+    u64 p2 = static_cast<u64>(s), p3 = static_cast<u64>(s >> 64);
+    u128 t = static_cast<u128>(p1) + static_cast<u64>(cross);
+    t += static_cast<u64>(cross);
+    p1 = static_cast<u64>(t);
+    u128 t2 = static_cast<u128>(p2) + static_cast<u64>(t >> 64) + static_cast<u64>(cross >> 64);
+    t2 += static_cast<u64>(cross >> 64);
+    p2 = static_cast<u64>(t2);
+    p3 += static_cast<u64>(t2 >> 64);
+    u64 q = p0 * mi;
+    u128 r0 = static_cast<u128>(q) * m0 + p0;
+    u128 r1 = static_cast<u128>(q) * m1 + p1 + static_cast<u64>(r0 >> 64);
+    p0 = static_cast<u64>(r1);
+    u128 r2 = static_cast<u128>(p2) + static_cast<u64>(r1 >> 64);
+    p1 = static_cast<u64>(r2);
+    u128 t2p = static_cast<u128>(p3) + static_cast<u64>(r2 >> 64);
+    u64 p2n = static_cast<u64>(t2p);
+    u64 t3 = static_cast<u64>(t2p >> 64);
+    q = p0 * mi;
+    r0 = static_cast<u128>(q) * m0 + p0;
+    r1 = static_cast<u128>(q) * m1 + p1 + static_cast<u64>(r0 >> 64);
+    p0 = static_cast<u64>(r1);
+    r2 = static_cast<u128>(p2n) + static_cast<u64>(r1 >> 64);
+    p1 = static_cast<u64>(r2);
+    u64 cy = t3 + static_cast<u64>(r2 >> 64);
+    u128 r = (static_cast<u128>(p1) << 64) | p0;
+    if (cy || r >= m) r -= m;
+    return r;
+}
+
+// Precondition: m is odd and m >= 3.
+static inline u128 mont_one128_cpu(u128 m) {
+    const u64 hi = static_cast<u64>(m >> 64);
+    const int lz = hi ? __builtin_clzll(hi) : (64 + __builtin_clzll(static_cast<u64>(m)));
+    if (lz == 0) return static_cast<u128>(0) - m;
+    const int b = 128 - lz;
+    u128 one = (static_cast<u128>(1) << b) - m;
+    for (int i = 0; i < lz; ++i) one = add_mod128_cpu(one, one, m);
+    return one;
+}
+
+static inline u128 gcd128_cpu(u128 u, u128 v) {
+    if (!u) return v;
+    if (!v) return u;
+    auto ctz = [](u128 x) -> int {
+        u64 lo = static_cast<u64>(x);
+        return lo ? __builtin_ctzll(lo) : (64 + __builtin_ctzll(static_cast<u64>(x >> 64)));
+    };
+    const int sh = ctz(u | v);
+    u >>= ctz(u);
+    do {
+        v >>= ctz(v);
+        if (u > v) { u128 t = u; u = v; v = t; }
+        v -= u;
+    } while (v);
+    return u << sh;
+}
+
+static bool is_prime_u64_det(u64 n) {
+    if (n < 2) return false;
+    for (u64 p : {2ULL, 3ULL, 5ULL, 7ULL, 11ULL, 13ULL, 17ULL, 19ULL, 23ULL, 29ULL, 31ULL, 37ULL}) {
+        if (n == p) return true;
+        if (n % p == 0) return false;
+    }
+    u64 d = n - 1, s = 0;
+    while (!(d & 1ULL)) { d >>= 1; ++s; }
+    auto pm = [&](u64 b, u64 e) {
+        u64 r = 1;
+        b %= n;
+        while (e) {
+            if (e & 1ULL) r = static_cast<u64>((static_cast<u128>(r) * b) % n);
+            e >>= 1;
+            if (e) b = static_cast<u64>((static_cast<u128>(b) * b) % n);
+        }
+        return r;
+    };
+    for (u64 a : {2ULL, 3ULL, 5ULL, 7ULL, 11ULL, 13ULL, 17ULL, 19ULL, 23ULL, 29ULL, 31ULL, 37ULL}) {
+        u64 x = pm(a, d);
+        if (x == 1 || x == n - 1) continue;
+        bool ok = false;
+        for (u64 r = 1; r < s; ++r) {
+            x = static_cast<u64>((static_cast<u128>(x) * x) % n);
+            if (x == n - 1) { ok = true; break; }
+        }
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static bool is_prp128_cpu(u128 m) {
+    if (m <= 0xffffffffffffffffULL) return is_prime_u64_det(static_cast<u64>(m));
+    if ((m & 1u) == 0) return false;
+    const u64 mi = 0ULL - inv64_mod2_64_cpu(static_cast<u64>(m));
+    const u128 one = mont_one128_cpu(m);
+    const u128 m_one = m - one;
+    u128 d = m - 1;
+    int s = 0;
+    while (!(d & 1u)) { d >>= 1; ++s; }
+    // Two strong MR bases (2, 3) for negligible false-positive rate in cofactorization.
+    u128 base2 = add_mod128_cpu(one, one, m);
+    u128 base3 = add_mod128_cpu(base2, one, m);
+    for (u128 b_init : {base2, base3}) {
+        u128 r = one, b = b_init, e = d;
+        while (e) {
+            if (e & 1u) r = mmul128_cpu(r, b, m, mi);
+            e >>= 1;
+            if (e) b = msqr128_cpu(b, m, mi);
+        }
+        if (r == one || r == m_one) continue;
+        bool ok = false;
+        for (int i = 1; i < s; ++i) {
+            r = msqr128_cpu(r, m, mi);
+            if (r == m_one) { ok = true; break; }
+        }
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static u128 rho128_brent_cpu(u128 m) {
+    if (m < 4) return 0;
+    if ((m & 1u) == 0) return 2;
+    const u64 mi = 0ULL - inv64_mod2_64_cpu(static_cast<u64>(m));
+    const u128 one = mont_one128_cpu(m);
+    u128 c = one;
+    for (int trial = 0; trial < 8; ++trial) {
+        u128 y = add_mod128_cpu(one, one, m);
+        u128 x = y, ys = y, acc = one;
+        uint32_t r = 1u, steps = 0u;
+        constexpr uint32_t MAX_IT = 200000u, BATCH = 128u;
+        while (steps < MAX_IT) {
+            x = y;
+            const uint32_t pre = std::min(r, MAX_IT - steps);
+            for (uint32_t i = 0; i < pre; ++i) y = add_mod128_cpu(msqr128_cpu(y, m, mi), c, m);
+            steps += pre;
+            uint32_t k = 0u;
+            while (k < r && steps < MAX_IT) {
+                ys = y;
+                uint32_t chunk = std::min({BATCH, r - k, MAX_IT - steps});
+                for (uint32_t i = 0; i < chunk; ++i) {
+                    y = add_mod128_cpu(msqr128_cpu(y, m, mi), c, m);
+                    const u128 d = (x >= y) ? (x - y) : (y - x);
+                    acc = mmul128_cpu(acc, d, m, mi);
+                }
+                k += chunk;
+                steps += chunk;
+                const u128 g = gcd128_cpu(acc, m);
+                if (g > 1) {
+                    if (g < m) return g;
+                    u128 cy = ys;
+                    for (uint32_t i = 0; i < chunk; ++i) {
+                        cy = add_mod128_cpu(msqr128_cpu(cy, m, mi), c, m);
+                        const u128 cd = (x >= cy) ? (x - cy) : (cy - x);
+                        const u128 cg = gcd128_cpu(cd, m);
+                        if (cg > 1) {
+                            if (cg < m) return cg;
+                            break;
+                        }
+                    }
+                    goto next_c;
+                }
+                acc = one;
+            }
+            r <<= 1;
+        }
+    next_c:
+        c = add_mod128_cpu(c, one, m);
+    }
+    return 0;
+}
+
+static void rho_split_gmp(const mpz_t n, mpz_t fac_out) {
     if (mpz_even_p(n)) { mpz_set_ui(fac_out, 2u); return; }
-    mpz_t x, y, c, d, diff;
-    mpz_inits(x, y, c, d, diff, nullptr);
+    // Batched Brent's Pollard-rho in GMP (batch=64 reduces mpz_gcd calls 64x).
+    mpz_t x, y, ys, c, q, diff, d;
+    mpz_inits(x, y, ys, c, q, diff, d, nullptr);
+    constexpr unsigned long BATCH = 64u, MAX_IT = 200000u;
     for (unsigned long cv = 1; cv < 16; ++cv) {
-        mpz_set_ui(x, 2u); mpz_set_ui(y, 2u); mpz_set_ui(c, cv); mpz_set_ui(d, 1u);
-        for (unsigned long it = 0; it < 200000 && mpz_cmp_ui(d, 1u) == 0; ++it) {
-            mpz_mul(x, x, x); mpz_add(x, x, c); mpz_mod(x, x, n);
-            mpz_mul(y, y, y); mpz_add(y, y, c); mpz_mod(y, y, n);
-            mpz_mul(y, y, y); mpz_add(y, y, c); mpz_mod(y, y, n);
-            mpz_sub(diff, x, y); mpz_abs(diff, diff);
-            mpz_gcd(d, diff, n);
+        mpz_set_ui(y, 2u); mpz_set_ui(c, cv); mpz_set_ui(q, 1u);
+        unsigned long r = 1u, steps = 0u;
+        while (steps < MAX_IT) {
+            mpz_set(x, y);
+            const unsigned long pre = std::min(r, MAX_IT - steps);
+            for (unsigned long i = 0; i < pre; ++i) {
+                mpz_mul(y, y, y); mpz_add(y, y, c); mpz_mod(y, y, n);
+            }
+            steps += pre;
+            unsigned long k = 0u;
+            while (k < r && steps < MAX_IT) {
+                mpz_set(ys, y);
+                const unsigned long chunk = std::min({BATCH, r - k, MAX_IT - steps});
+                for (unsigned long i = 0; i < chunk; ++i) {
+                    mpz_mul(y, y, y); mpz_add(y, y, c); mpz_mod(y, y, n);
+                    mpz_sub(diff, x, y); mpz_abs(diff, diff);
+                    mpz_mul(q, q, diff); mpz_mod(q, q, n);
+                }
+                k += chunk;
+                steps += chunk;
+                mpz_gcd(d, q, n);
+                if (mpz_cmp_ui(d, 1u) > 0) {
+                    if (mpz_cmp(d, n) < 0) {
+                        mpz_set(fac_out, d);
+                        mpz_clears(x, y, ys, c, q, diff, d, nullptr);
+                        return;
+                    }
+                    mpz_set(y, ys);
+                    for (unsigned long i = 0; i < chunk; ++i) {
+                        mpz_mul(y, y, y); mpz_add(y, y, c); mpz_mod(y, y, n);
+                        mpz_sub(diff, x, y); mpz_abs(diff, diff);
+                        mpz_gcd(d, diff, n);
+                        if (mpz_cmp_ui(d, 1u) > 0) {
+                            if (mpz_cmp(d, n) < 0) {
+                                mpz_set(fac_out, d);
+                                mpz_clears(x, y, ys, c, q, diff, d, nullptr);
+                                return;
+                            }
+                            break;
+                        }
+                    }
+                    goto next_cv;
+                }
+            }
+            r <<= 1;
         }
-        if (mpz_cmp_ui(d, 1u) > 0 && mpz_cmp(d, n) < 0) {
-            mpz_set(fac_out, d);
-            mpz_clears(x, y, c, d, diff, nullptr);
-            return;
-        }
+    next_cv:
+        ;
     }
     mpz_set_ui(fac_out, 0u);
-    mpz_clears(x, y, c, d, diff, nullptr);
+    mpz_clears(x, y, ys, c, q, diff, d, nullptr);
+}
+
+static bool factor_u128_fast(u128 n_in, uint64_t lpb_lim, std::vector<uint64_t>& out_facs) {
+    u128 stk[128];
+    int sp = 0;
+    stk[sp++] = n_in;
+    while (sp > 0) {
+        u128 cur = stk[--sp];
+        if (cur <= 1) continue;
+        if (is_prp128_cpu(cur)) {
+            if (cur > lpb_lim) return false;
+            out_facs.push_back(static_cast<uint64_t>(cur));
+            continue;
+        }
+        u128 f = rho128_brent_cpu(cur);
+        if (f <= 1 || f >= cur || sp + 2 > 128) return false;
+        u128 q = cur / f;
+        // Push larger cofactor first so the smaller factor is popped first (bounded stack depth).
+        if (f >= q) {
+            stk[sp++] = f;
+            stk[sp++] = q;
+        } else {
+            stk[sp++] = q;
+            stk[sp++] = f;
+        }
+    }
+    return true;
+}
+
+static inline u128 mpz_to_u128(const mpz_t z) {
+    uint64_t limbs[2] = {0, 0};
+    size_t cnt = 0;
+    mpz_export(limbs, &cnt, -1, sizeof(uint64_t), 0, 0, z);
+    return (static_cast<u128>(limbs[1]) << 64) | limbs[0];
 }
 
 static bool factor_smooth(const Mpz& n_in, const std::vector<uint32_t>& small_p,
@@ -157,28 +473,54 @@ static bool factor_smooth(const Mpz& n_in, const std::vector<uint32_t>& small_p,
     if (mpz_cmp_ui(n_in.v, 0u) == 0) return false;
     Mpz rem = n_in;
     mpz_abs(rem.v, rem.v);
-    for (uint32_t p : small_p) {
+    size_t pi = 0;
+    for (; pi < small_p.size(); ++pi) {
+        uint32_t p = small_p[pi];
         while (mpz_divisible_ui_p(rem.v, p)) {
             mpz_divexact_ui(rem.v, rem.v, p);
             out_facs.push_back(p);
         }
-        if (mpz_cmp_ui(rem.v, 1u) == 0) return true;
+        if (mpz_cmp_ui(rem.v, 1u) == 0) {
+            std::sort(out_facs.begin(), out_facs.end());
+            return true;
+        }
+        if (mpz_sizeinbase(rem.v, 2) <= 128) {
+            ++pi;
+            break;
+        }
     }
-    // Recursive PRP + Brent-style rho split
+    if (mpz_sizeinbase(rem.v, 2) <= 128) {
+        u128 v = mpz_to_u128(rem.v);
+        for (; pi < small_p.size(); ++pi) {
+            uint32_t p = small_p[pi];
+            if (static_cast<u128>(p) * p > v) break;
+            while ((v % p) == 0) {
+                v /= p;
+                out_facs.push_back(p);
+            }
+            if (v == 1) {
+                std::sort(out_facs.begin(), out_facs.end());
+                return true;
+            }
+        }
+        if (!factor_u128_fast(v, lpb_lim, out_facs)) return false;
+        std::sort(out_facs.begin(), out_facs.end());
+        return true;
+    }
+    // >128-bit fallback: recursive PRP + batched Brent GMP rho.
     std::vector<Mpz> stk;
     stk.push_back(rem);
     Mpz f, q;
     while (!stk.empty()) {
         Mpz cur = stk.back(); stk.pop_back();
         if (mpz_cmp_ui(cur.v, 1u) == 0) continue;
-        if (mpz_sizeinbase(cur.v, 2) <= 63 && mpz_probab_prime_p(cur.v, 15) > 0) {
-            uint64_t pv = cur.to_u64();
-            if (pv > lpb_lim) return false;
-            out_facs.push_back(pv);
+        if (mpz_sizeinbase(cur.v, 2) <= 128) {
+            u128 v = mpz_to_u128(cur.v);
+            if (!factor_u128_fast(v, lpb_lim, out_facs)) return false;
             continue;
         }
         if (mpz_probab_prime_p(cur.v, 15) > 0) return false;
-        rho_split(cur.v, f.v);
+        rho_split_gmp(cur.v, f.v);
         if (mpz_cmp_ui(f.v, 0u) == 0) return false;
         mpz_divexact(q.v, cur.v, f.v);
         stk.push_back(f);
@@ -244,7 +586,7 @@ static uint32_t parse_u32_strict(const char* s, const char* name) {
 }
 
 static int cmd_run(const std::string& in_path, const std::string& out_path,
-                   uint32_t lpb_g, uint32_t lpb_f, uint32_t td_lim);
+                   uint32_t lpb_g, uint32_t lpb_f, uint32_t td_lim, uint32_t threads = 0u);
 
 static int cmd_selftest() {
     auto ps = build_small_primes(20000u);
@@ -333,7 +675,7 @@ static int cmd_selftest() {
 }
 
 static int cmd_run(const std::string& in_path, const std::string& out_path,
-                   uint32_t lpb_g, uint32_t lpb_f, uint32_t td_lim) {
+                   uint32_t lpb_g, uint32_t lpb_f, uint32_t td_lim, uint32_t threads) {
     if (lpb_g < 1u || lpb_g > 62u || lpb_f < 1u || lpb_f > 62u) {
         throw std::invalid_argument("--lpb-g and --lpb-f must be in [1, 62]");
     }
@@ -344,34 +686,84 @@ static int cmd_run(const std::string& in_path, const std::string& out_path,
     auto ps = build_small_primes(td_lim);
     const uint64_t lim_g = 1ULL << lpb_g;
     const uint64_t lim_f = 1ULL << lpb_f;
+    if (threads == 0u) {
+        const unsigned hc = std::thread::hardware_concurrency();
+        threads = std::min<uint32_t>(16u, std::max<uint32_t>(1u, hc));
+    } else if (threads > 256u) {
+        threads = 256u;
+    }
+    if (recs.size() < 64u) threads = 1u;
+    threads = std::min<uint32_t>(threads, static_cast<uint32_t>(std::max<size_t>(1u, recs.size())));
+
+    std::vector<std::string> rec_out(recs.size());
+    std::vector<uint64_t> chunk_qok(threads, 0), chunk_rels(threads, 0);
+    std::atomic<size_t> next_idx{0u};
+    std::mutex err_mtx;
+    std::exception_ptr worker_err = nullptr;
+    auto worker = [&](uint32_t tid) {
+        try {
+            NormScratch ns;
+            Mpz ng, nf;
+            std::vector<uint64_t> fg, ff;
+            std::ostringstream oss;
+            uint64_t q_ok = 0, rels = 0;
+            for (;;) {
+                const size_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= recs.size()) break;
+                const auto& rec = recs[idx];
+                if (ab_gcd6(rec.ab) != 1ULL) continue;
+                ns.eval(rec.ab, hdr.poly_id, ng, nf);
+                if (mpz_sgn(ng.v) == 0 || mpz_sgn(nf.v) == 0) continue;
+                if (hdr.q_ell >= 2ULL && !mpz_divisible_ui_p(ng.v, hdr.q_ell)) continue;
+                ++q_ok;
+                if (!factor_smooth(nf, ps, lim_f, ff)) continue;
+                if (!factor_g_with_q(ng, hdr.q_ell, ps, lim_g, fg)) continue;
+                oss.str("");
+                oss.clear();
+                oss << rec.ab[0] << "," << rec.ab[1] << "," << rec.ab[2] << ","
+                    << rec.ab[3] << "," << rec.ab[4] << "," << rec.ab[5] << ":";
+                for (size_t i = 0; i < fg.size(); ++i) oss << (i ? "," : "") << std::hex << fg[i];
+                oss << ":";
+                for (size_t i = 0; i < ff.size(); ++i) oss << (i ? "," : "") << std::hex << ff[i];
+                oss << std::dec << "\n";
+                rec_out[idx] = oss.str();
+                ++rels;
+            }
+            chunk_qok[tid] = q_ok;
+            chunk_rels[tid] = rels;
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(err_mtx);
+            if (!worker_err) worker_err = std::current_exception();
+        }
+    };
+
+    if (threads == 1u) {
+        worker(0u);
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(threads);
+        for (uint32_t t = 0; t < threads; ++t) pool.emplace_back(worker, t);
+        for (auto& th : pool) th.join();
+    }
+    if (worker_err) std::rethrow_exception(worker_err);
+
     std::ofstream out(out_path);
     if (!out) throw std::runtime_error("cannot write " + out_path);
     uint64_t q_ok = 0, rels = 0;
-    Mpz ng, nf;
-    std::vector<uint64_t> fg, ff;
-    for (const auto& rec : recs) {
-        if (ab_gcd6(rec.ab) != 1ULL) continue;
-        eval_norms(rec.ab, hdr.poly_id, ng, nf);
-        if (mpz_sgn(ng.v) == 0 || mpz_sgn(nf.v) == 0) continue;
-        if (hdr.q_ell >= 2ULL && !mpz_divisible_ui_p(ng.v, hdr.q_ell)) continue;
-        ++q_ok;
-        if (!factor_smooth(nf, ps, lim_f, ff)) continue;
-        if (!factor_g_with_q(ng, hdr.q_ell, ps, lim_g, fg)) continue;
-        out << rec.ab[0] << "," << rec.ab[1] << "," << rec.ab[2] << ","
-            << rec.ab[3] << "," << rec.ab[4] << "," << rec.ab[5] << ":";
-        for (size_t i = 0; i < fg.size(); ++i) out << (i ? "," : "") << std::hex << fg[i];
-        out << ":";
-        for (size_t i = 0; i < ff.size(); ++i) out << (i ? "," : "") << std::hex << ff[i];
-        out << std::dec << "\n";
-        ++rels;
+    for (uint32_t t = 0; t < threads; ++t) {
+        q_ok += chunk_qok[t];
+        rels += chunk_rels[t];
+    }
+    for (const auto& line : rec_out) {
+        if (!line.empty()) out << line;
     }
     out.flush();
     if (!out) throw std::runtime_error("I/O error writing " + out_path);
     out.close();
     if (out.fail()) throw std::runtime_error("failed closing " + out_path);
-    std::printf("[cofac_ipc_159] in=%zu q_ok=%llu rels=%llu -> %s\n",
+    std::printf("[cofac_ipc_159] in=%zu q_ok=%llu rels=%llu threads=%u -> %s\n",
                 recs.size(), static_cast<unsigned long long>(q_ok),
-                static_cast<unsigned long long>(rels), out_path.c_str());
+                static_cast<unsigned long long>(rels), threads, out_path.c_str());
     return 0;
 }
 
@@ -382,7 +774,7 @@ int main(int argc, char** argv) {
         if (argc < 2 || std::string(argv[1]) == "selftest") return cmd_selftest();
         if (std::string(argv[1]) == "run") {
             std::string in_p, out_p;
-            uint32_t lpb_g = 34, lpb_f = 33, td_lim = 10000;
+            uint32_t lpb_g = 34, lpb_f = 33, td_lim = 10000, threads = 0;
             for (int i = 2; i < argc; ++i) {
                 std::string a = argv[i];
                 if (a == "--in" && i + 1 < argc) in_p = argv[++i];
@@ -390,13 +782,14 @@ int main(int argc, char** argv) {
                 else if (a == "--lpb-g" && i + 1 < argc) lpb_g = parse_u32_strict(argv[++i], "--lpb-g");
                 else if (a == "--lpb-f" && i + 1 < argc) lpb_f = parse_u32_strict(argv[++i], "--lpb-f");
                 else if (a == "--td-lim" && i + 1 < argc) td_lim = parse_u32_strict(argv[++i], "--td-lim");
+                else if (a == "--threads" && i + 1 < argc) threads = parse_u32_strict(argv[++i], "--threads");
                 else throw std::invalid_argument("unknown arg: " + a);
             }
             if (in_p.empty() || out_p.empty()) {
-                std::fprintf(stderr, "Usage: %s run --in <cands.m6c> --out <rels.txt> [--lpb-g 34] [--lpb-f 33] [--td-lim 10000]\n", argv[0]);
+                std::fprintf(stderr, "Usage: %s run --in <cands.m6c> --out <rels.txt> [--lpb-g 34] [--lpb-f 33] [--td-lim 10000] [--threads N]\n", argv[0]);
                 return 2;
             }
-            return cmd_run(in_p, out_p, lpb_g, lpb_f, td_lim);
+            return cmd_run(in_p, out_p, lpb_g, lpb_f, td_lim, threads);
         }
         std::fprintf(stderr, "Usage: %s [selftest | run --in <m6c> --out <rels>]\n", argv[0]);
         return 2;

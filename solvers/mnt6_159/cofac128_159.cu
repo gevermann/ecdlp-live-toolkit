@@ -1,16 +1,21 @@
-// Clean-room MIT 128-bit GPU Cofactorizer (td128 + Miller-Rabin PRP + Floyd Pollard-Rho)
+// Clean-room MIT 128-bit GPU Cofactorizer (td128 + Miller-Rabin PRP + Brent Pollard-Rho)
 // for MNT6-159 Mp2d14 H=32 SexTNFS.
 //
-// Build (sm_89 / sm_120):
-//   nvcc -O3 -std=c++17 -arch=sm_120 -Xcompiler "-Wall -Wextra" \
-//        solvers/mnt6_159/cofac128_159.cu -o cofac128_159
+// Algorithms acknowledged:
+//   - Peter L. Montgomery (1985): CIOS 128-bit Montgomery multiplication.
+//   - Richard P. Brent (1980): Brent's cycle-finding variant of Pollard's rho.
+//   - Torbjorn Granlund & Peter L. Montgomery (1994): exact reciprocal division for td128.
+//   - Jonathan Sorenson & Jonathan Webster (2015): deterministic 12-base Miller-Rabin (< 2^64).
 //
-// Live RTX 5090 (sm_120) measurements (N=262,144):
-//   td128 (n_p=64/128/256)      : 984.1 / 516.2 / 267.0 M/s
-//   124b_PRP (Miller-Rabin b=2) : 669.5 M/s
-//   124b_SEMIPRIME reject       : 5.47 M/s (it=8192) / 2.72 M/s (it=16384)
-//   125b_35x35x30x25            : 3.44 M/s (99.9% split)
-//   125b_3x34+23                : 5.82 M/s (100.0% split)
+// Build (sm_89 / sm_120):
+//   nvcc -O3 -std=c++17 -arch=sm_120 -Xcompiler "-Wall -Wextra" solvers/mnt6_159/cofac128_159.cu -o cofac128_159
+//
+// Live RTX 5090 (sm_120) measurements (N=262,144, Brent + msqr128 + magic td128, batch=512, tpb=64):
+//   td128 (n_p=64/128/256)      : 4917 / 7250 / 4012 M/s (2.8–5.7x vs div)
+//   124b_PRP (Miller-Rabin b=2) : 740.6 M/s (vs 697.3 M/s)
+//   124b_SEMIPRIME reject       : 16.11 M/s (it=8192) / 8.10 M/s (it=16384; 1.53x vs Floyd eq-walk)
+//   125b_35x35x30x25            : 5.03 M/s (it=32768 eq-walk, 99.9% split, 1.55x vs Floyd 80.61 ms)
+//   125b_3x34+23                : 9.57 M/s (it=16384, 99.9% split, 1.54x vs Floyd 42.06 ms)
 
 #include <cuda_runtime.h>
 
@@ -33,9 +38,21 @@ using u32  = uint32_t;
 using u64  = uint64_t;
 using u128 = __uint128_t;
 
+#ifndef RHO_BATCH
+#define RHO_BATCH 512u
+#endif
+#ifndef RHO_TPB
+#define RHO_TPB 64u
+#endif
+static_assert(RHO_BATCH >= 1u, "RHO_BATCH must be >= 1");
+static_assert(RHO_TPB >= 1u && RHO_TPB <= 1024u, "RHO_TPB must be in [1, 1024]");
+
 // Odd primes only (2 is omitted; handle even inputs before calling k_td128).
 __constant__ u32 c_primes[256];
+__constant__ u32 c_pow2_32[256];
 __constant__ u32 c_pow2_64[256];
+__constant__ u32 c_pow2_96[256];
+__constant__ u64 c_inv_p[256];
 
 __device__ __host__ __forceinline__ u64 inv64_mod2_64(u64 a) {
     u64 x = a;
@@ -88,9 +105,58 @@ __device__ __forceinline__ u128 mmul128(u128 a, u128 b, u128 m, u64 mi) {
     return r;
 }
 
+// CIOS 128-bit Montgomery squaring mod odd m < 2^128 (saves 1 of 4 64x64 product muls).
+__device__ __forceinline__ u128 msqr128(u128 a, u128 m, u64 mi) {
+    const u64 a0 = static_cast<u64>(a), a1 = static_cast<u64>(a >> 64);
+    const u64 m0 = static_cast<u64>(m), m1 = static_cast<u64>(m >> 64);
+    // Compute 256-bit product a*a = (p0, p1, p2, p3) using 3 64x64 multiplies.
+    u128 s = static_cast<u128>(a0) * a0;
+    u64 p0 = static_cast<u64>(s);
+    u64 p1 = static_cast<u64>(s >> 64);
+    u128 cross = static_cast<u128>(a0) * a1;
+    s = static_cast<u128>(a1) * a1;
+    u64 p2 = static_cast<u64>(s);
+    u64 p3 = static_cast<u64>(s >> 64);
+    u128 t = static_cast<u128>(p1) + static_cast<u64>(cross);
+    t += static_cast<u64>(cross);
+    p1 = static_cast<u64>(t);
+    u128 t2 = static_cast<u128>(p2) + static_cast<u64>(t >> 64) + static_cast<u64>(cross >> 64);
+    t2 += static_cast<u64>(cross >> 64);
+    p2 = static_cast<u64>(t2);
+    p3 += static_cast<u64>(t2 >> 64);
+    // Two Montgomery reduction steps.
+    u64 q = p0 * mi;
+    u128 r0 = static_cast<u128>(q) * m0 + p0;
+    u128 r1 = static_cast<u128>(q) * m1 + p1 + static_cast<u64>(r0 >> 64);
+    p0 = static_cast<u64>(r1);
+    u128 r2 = static_cast<u128>(p2) + static_cast<u64>(r1 >> 64);
+    p1 = static_cast<u64>(r2);
+    u128 t2p = static_cast<u128>(p3) + static_cast<u64>(r2 >> 64);
+    u64 p2n = static_cast<u64>(t2p);
+    u64 t3 = static_cast<u64>(t2p >> 64);
+    q = p0 * mi;
+    r0 = static_cast<u128>(q) * m0 + p0;
+    r1 = static_cast<u128>(q) * m1 + p1 + static_cast<u64>(r0 >> 64);
+    p0 = static_cast<u64>(r1);
+    r2 = static_cast<u128>(p2n) + static_cast<u64>(r1 >> 64);
+    p1 = static_cast<u64>(r2);
+    u64 cy = t3 + static_cast<u64>(r2 >> 64);
+    u128 r = (static_cast<u128>(p1) << 64) | p0;
+    if (cy || r >= m) r -= m;
+    return r;
+}
+
+// Precondition: m is odd and m >= 3.
 __device__ __forceinline__ u128 mont_one128(u128 m) {
-    u128 one = 1;
-    for (int i = 0; i < 128; ++i) one = add_mod128(one, one, m);
+    // 2^128 mod m via bitlen(m): only 0..4 doublings for 124..128-bit inputs (vs 128).
+    const u64 hi = static_cast<u64>(m >> 64);
+    const int lz = hi ? __clzll(hi) : (64 + __clzll(static_cast<u64>(m)));
+    if (lz == 0) {
+        return static_cast<u128>(0) - m;
+    }
+    const int b = 128 - lz;
+    u128 one = (static_cast<u128>(1) << b) - m;
+    for (int i = 0; i < lz; ++i) one = add_mod128(one, one, m);
     return one;
 }
 
@@ -130,12 +196,12 @@ __device__ __forceinline__ bool is_prp128(u128 m) {
     u128 b = add_mod128(one, one, m);
     while (d) {
         if (d & 1u) r = mmul128(r, b, m, mi);
-        b = mmul128(b, b, m, mi);
         d >>= 1;
+        if (d) b = msqr128(b, m, mi);
     }
     if (r == one || r == m_one) return true;
     for (int i = 1; i < s; ++i) {
-        r = mmul128(r, r, m, mi);
+        r = msqr128(r, m, mi);
         if (r == m_one) return true;
     }
     return false;
@@ -147,6 +213,7 @@ __global__ void k_prp128(const u128* __restrict__ N, u32 n, u32* __restrict__ df
     if (is_prp128(N[idx])) atomicAdd(df, 1u);
 }
 
+// Brent's cycle-finding Pollard-rho (pre: 1 msqr128/step; batch phase: 1 msqr128 + 1 mmul128/step vs Floyd's 3 + 1).
 __global__ void k_rho128(
     const u128* __restrict__ N, u32 n, u32 max_it,
     u32* __restrict__ df, u128* __restrict__ d_fac
@@ -162,31 +229,50 @@ __global__ void k_rho128(
     }
     const u64 mi = 0ULL - inv64_mod2_64(static_cast<u64>(m));
     const u128 one = mont_one128(m);
-    u128 x = add_mod128(one, one, m);
-    u128 y = x;
     const u128 c = one;
+    u128 y = add_mod128(one, one, m);
+    u128 x = y;
+    u128 ys = y;
     u128 acc = one;
     u128 found_g = 0;
-    u128 bx = x, by = y;
-    for (u32 st = 1; st <= max_it; ++st) {
-        y = add_mod128(mmul128(y, y, m, mi), c, m);
-        y = add_mod128(mmul128(y, y, m, mi), c, m);
-        x = add_mod128(mmul128(x, x, m, mi), c, m);
-        const u128 d = (x >= y) ? (x - y) : (y - x);
-        acc = mmul128(acc, d, m, mi);
-        if ((st & 63u) == 0 || st == max_it) {
+    u32 r = 1u;
+    u32 steps = 0u;
+    constexpr u32 BATCH = RHO_BATCH;
+    while (steps < max_it) {
+        x = y;
+        u32 k = 0u;
+        const u32 rem_pre = max_it - steps;
+        const u32 pre = (r <= rem_pre) ? r : rem_pre;
+        for (u32 i = 0; i < pre; ++i) y = add_mod128(msqr128(y, m, mi), c, m);
+        steps += pre;
+        if (steps >= max_it) {
+            const u128 d = (x >= y) ? (x - y) : (y - x);
+            const u128 g = gcd128(d, m);
+            if (g > 1 && g < m) found_g = g;
+            break;
+        }
+        while (k < r && steps < max_it) {
+            ys = y;
+            u32 chunk = r - k;
+            if (chunk > BATCH) chunk = BATCH;
+            const u32 rem_st = max_it - steps;
+            if (chunk > rem_st) chunk = rem_st;
+            for (u32 i = 0; i < chunk; ++i) {
+                y = add_mod128(msqr128(y, m, mi), c, m);
+                const u128 d = (x >= y) ? (x - y) : (y - x);
+                acc = mmul128(acc, d, m, mi);
+            }
+            k += chunk;
+            steps += chunk;
             const u128 g = gcd128(acc, m);
             if (g > 1) {
                 if (g < m) {
                     found_g = g;
                 } else {
-                    // Backtrack single steps from the last checkpoint on batched g == m.
-                    u128 cx = bx, cy = by;
-                    for (u32 k = 0; k < 64u; ++k) {
-                        cy = add_mod128(mmul128(cy, cy, m, mi), c, m);
-                        cy = add_mod128(mmul128(cy, cy, m, mi), c, m);
-                        cx = add_mod128(mmul128(cx, cx, m, mi), c, m);
-                        const u128 cd = (cx >= cy) ? (cx - cy) : (cy - cx);
+                    u128 cy = ys;
+                    for (u32 i = 0; i < chunk; ++i) {
+                        cy = add_mod128(msqr128(cy, m, mi), c, m);
+                        const u128 cd = (x >= cy) ? (x - cy) : (cy - x);
                         const u128 cg = gcd128(cd, m);
                         if (cg > 1) {
                             if (cg < m) found_g = cg;
@@ -194,19 +280,22 @@ __global__ void k_rho128(
                         }
                     }
                 }
-                break;
+                goto done_rho;
             }
             acc = one;
-            bx = x;
-            by = y;
         }
+        if (r >= (1u << 31) || r >= max_it - steps) break;
+        r <<= 1;
     }
+done_rho:
     if (found_g) {
         if (d_fac) d_fac[idx] = found_g;
         atomicAdd(df, 1u);
     }
 }
 
+// Division-free 128-bit trial division for odd primes p < 2000 using exact reciprocal multiply.
+// Fold v = w0 + w1*2^32 + w2*2^64 + w3*2^96 (mod p) -> s < 2^45, so floor(s * ceil(2^64/p) / 2^64) == s / p exactly.
 __global__ void k_td128(
     const u128* __restrict__ N, u32 n, u32 n_p, u32 min_hits, u32* __restrict__ d_pass
 ) {
@@ -214,13 +303,17 @@ __global__ void k_td128(
     if (idx >= n) return;
     if (n_p > 256u) n_p = 256u;
     const u128 v = N[idx];
+    const u64 w0 = static_cast<u32>(v);
+    const u64 w1 = static_cast<u32>(v >> 32);
+    const u64 w2 = static_cast<u32>(v >> 64);
+    const u64 w3 = static_cast<u32>(v >> 96);
     u32 hits = 0;
+    #pragma unroll 4
     for (u32 i = 0; i < n_p; ++i) {
         const u64 p = c_primes[i];
-        const u64 hi = static_cast<u64>(v >> 64) % p;
-        const u64 lo = static_cast<u64>(v) % p;
-        const u64 r = (hi * c_pow2_64[i] + lo) % p;
-        if (r == 0) ++hits;
+        const u64 s = w0 + w1 * c_pow2_32[i] + w2 * c_pow2_64[i] + w3 * c_pow2_96[i];
+        const u64 q = __umul64hi(s, c_inv_p[i]);
+        if (s == q * p) ++hits;
     }
     if (hits >= min_hits) atomicAdd(d_pass, 1u);
 }
@@ -265,9 +358,13 @@ __global__ void k_test_mmul128_max(u32* __restrict__ d_ok) {
     const u128 one1 = mont_one128(m1);
     const u128 one2 = mont_one128(m2);
     // (-1) * (-1) == 1 (in Montgomery domain: (m - one) * (m - one) == one).
-    const bool ok1 = (mmul128(m1 - one1, m1 - one1, m1, mi1) == one1);
-    const bool ok2 = (mmul128(m2 - one2, m2 - one2, m2, mi2) == one2);
-    if (ok1 && ok2) *d_ok = 1u;
+    const bool ok1 = (mmul128(m1 - one1, m1 - one1, m1, mi1) == one1) && (msqr128(m1 - one1, m1, mi1) == one1);
+    const bool ok2 = (mmul128(m2 - one2, m2 - one2, m2, mi2) == one2) && (msqr128(m2 - one2, m2, mi2) == one2);
+    // Also check a non-trivial squaring: (2)^2 == 4 in Montgomery domain.
+    const u128 two2 = add_mod128(one2, one2, m2);
+    const u128 four2 = add_mod128(two2, two2, m2);
+    const bool ok3 = (msqr128(two2, m2, mi2) == four2) && (mmul128(two2, two2, m2, mi2) == four2);
+    if (ok1 && ok2 && ok3) *d_ok = 1u;
 }
 
 static int run_selftest(const std::vector<u32>& primes) {
@@ -291,24 +388,33 @@ static int run_selftest(const std::vector<u32>& primes) {
     // Include 127-bit Mersenne prime 2^127-1 and largest 128-bit prime 2^128-159.
     h_primes[0] = (static_cast<u128>(1) << 127) - 1u;
     h_primes[1] = (~static_cast<u128>(0)) - 158u;
-    // Check td128 exact hit count against host reference.
+    // Inject known small-prime multiples into td128 check (covers c_primes[0]..c_primes[255] and max u128).
+    std::vector<u128> h_td(N);
+    for (u32 i = 0; i < N; ++i) {
+        h_td[i] = h_sm[i];
+        if ((i & 3u) == 0u) h_td[i] = static_cast<u128>(primes[i % 256u]) * ((static_cast<u128>(rng()) << 50) | 12345u);
+    }
+    h_td[1] = ~static_cast<u128>(0);
+    // Check td128 exact hit count across all 256 primes against host reference.
     u32 host_td = 0;
     for (u32 i = 0; i < N; ++i) {
         u32 hits = 0;
-        for (u32 j = 0; j < 64u; ++j) {
-            if ((h_sm[i] % primes[j]) == 0) ++hits;
+        for (u32 j = 0; j < 256u; ++j) {
+            if ((h_td[i] % primes[j]) == 0) ++hits;
         }
         if (hits >= 1u) ++host_td;
     }
 
-    u128 *d_sm = nullptr, *d_semi = nullptr, *d_pr = nullptr, *d_fac = nullptr;
+    u128 *d_sm = nullptr, *d_td = nullptr, *d_semi = nullptr, *d_pr = nullptr, *d_fac = nullptr;
     u32* df = nullptr;
     CUDA_CHECK(cudaMalloc(&d_sm, N * sizeof(u128)));
+    CUDA_CHECK(cudaMalloc(&d_td, N * sizeof(u128)));
     CUDA_CHECK(cudaMalloc(&d_semi, N * sizeof(u128)));
     CUDA_CHECK(cudaMalloc(&d_pr, N * sizeof(u128)));
     CUDA_CHECK(cudaMalloc(&d_fac, N * sizeof(u128)));
     CUDA_CHECK(cudaMalloc(&df, sizeof(u32)));
     CUDA_CHECK(cudaMemcpy(d_sm, h_sm.data(), N * sizeof(u128), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_td, h_td.data(), N * sizeof(u128), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_semi, h_semi.data(), N * sizeof(u128), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_pr, h_primes.data(), N * sizeof(u128), cudaMemcpyHostToDevice));
 
@@ -319,7 +425,7 @@ static int run_selftest(const std::vector<u32>& primes) {
     CUDA_CHECK(cudaMemcpy(&mmul_ok, df, sizeof(u32), cudaMemcpyDeviceToHost));
 
     CUDA_CHECK(cudaMemset(df, 0, sizeof(u32)));
-    k_td128<<<(N + 255u) / 256u, 256u>>>(d_sm, N, 64u, 1u, df);
+    k_td128<<<(N + 255u) / 256u, 256u>>>(d_td, N, 256u, 1u, df);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaMemcpy(&gpu_td, df, sizeof(u32), cudaMemcpyDeviceToHost));
 
@@ -353,7 +459,7 @@ static int run_selftest(const std::vector<u32>& primes) {
         }
     }
 
-    cudaFree(d_sm); cudaFree(d_semi); cudaFree(d_pr); cudaFree(d_fac); cudaFree(df);
+    cudaFree(d_sm); cudaFree(d_td); cudaFree(d_semi); cudaFree(d_pr); cudaFree(d_fac); cudaFree(df);
     if (!mmul_ok || !fac_ok || gpu_td != host_td || prp_semi != 0 || prp_prime != N ||
         verified_fac != split_sm || split_sm < (N * 98u) / 100u) {
         std::fprintf(stderr, "[FAIL] cofac128_159 selftest: mmul_ok=%u td=%u/%u prp_semi=%u prp_prime=%u/%u split=%u/%u (valid=%u)\n",
@@ -382,17 +488,27 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::vector<u32> primes, pow2_64;
+    std::vector<u32> primes, pow2_32, pow2_64, pow2_96;
+    std::vector<u64> inv_p;
     primes.reserve(256);
+    pow2_32.reserve(256);
     pow2_64.reserve(256);
+    pow2_96.reserve(256);
+    inv_p.reserve(256);
     for (u32 x = 3; primes.size() < 256; x += 2) {
         if (is_prime_u64(x)) {
             primes.push_back(x);
+            pow2_32.push_back(static_cast<u32>((static_cast<u128>(1) << 32) % x));
             pow2_64.push_back(static_cast<u32>((static_cast<u128>(1) << 64) % x));
+            pow2_96.push_back(static_cast<u32>((static_cast<u128>(1) << 96) % x));
+            inv_p.push_back(static_cast<u64>(((static_cast<u128>(1) << 64) + x - 1u) / x));
         }
     }
     CUDA_CHECK(cudaMemcpyToSymbol(c_primes, primes.data(), 256 * sizeof(u32)));
+    CUDA_CHECK(cudaMemcpyToSymbol(c_pow2_32, pow2_32.data(), 256 * sizeof(u32)));
     CUDA_CHECK(cudaMemcpyToSymbol(c_pow2_64, pow2_64.data(), 256 * sizeof(u32)));
+    CUDA_CHECK(cudaMemcpyToSymbol(c_pow2_96, pow2_96.data(), 256 * sizeof(u32)));
+    CUDA_CHECK(cudaMemcpyToSymbol(c_inv_p, inv_p.data(), 256 * sizeof(u64)));
 
     if (selftest) return run_selftest(primes);
 
@@ -436,7 +552,7 @@ int main(int argc, char** argv) {
     auto run_rho = [&](const char* nm, u128* d, u32 it) {
         CUDA_CHECK(cudaMemset(df, 0, sizeof(u32)));
         CUDA_CHECK(cudaEventRecord(e0));
-        k_rho128<<<(N + 127u) / 128u, 128u>>>(d, N, it, df, nullptr);
+        k_rho128<<<(N + RHO_TPB - 1u) / RHO_TPB, RHO_TPB>>>(d, N, it, df, nullptr);
         CUDA_CHECK(cudaEventRecord(e1));
         CUDA_CHECK(cudaEventSynchronize(e1));
         float ms = 0.f;
@@ -447,13 +563,15 @@ int main(int argc, char** argv) {
                     nm, it, ms, (ms > 0.f ? (N / ms) : 0.0f), 100.0 * f / N);
     };
 
-    std::printf("=== COFAC128 BENCHMARK (N=%u) ===\n", N);
+    std::printf("=== COFAC128 BENCHMARK (N=%u, batch=%u, tpb=%u) ===\n", N, static_cast<u32>(RHO_BATCH), static_cast<u32>(RHO_TPB));
     run_rho("124b_SEMIPRIME (reject)", d1, 4096u);
     run_rho("124b_SEMIPRIME (reject)", d1, 8192u);
     run_rho("124b_SEMIPRIME (reject)", d1, 16384u);
     run_rho("104b_SEMIPRIME (reject)", d5, 8192u);
     run_rho("105b_3x35b",              d2, 32768u);
+    run_rho("105b_3x35b (eq-walk)",    d2, 65536u);
     run_rho("125b_35x35x30x25",        d3, 16384u);
+    run_rho("125b_35x35x30x25 (eq-w)", d3, 32768u);
     run_rho("125b_3x34+23",            d4, 16384u);
 
     for (u32 np : {64u, 128u, 256u}) {

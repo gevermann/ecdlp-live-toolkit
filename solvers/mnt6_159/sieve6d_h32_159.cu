@@ -17,16 +17,20 @@
 // special-Q lattice reduction (1.10x Dickman at q~2^29, 1.19x at q~2^24 vs Euclidean LLL).
 //
 // Build (sm_89 / sm_120):
-//   nvcc -O3 -std=c++17 -arch=sm_120 -maxrregcount=72 -Xcompiler "-Wall -Wextra" solvers/mnt6_159/sieve6d_h32_159.cu -lgmp -o sieve6d_h32_159
+//   nvcc -O3 -std=c++17 -arch=sm_120 -Xcompiler "-Wall -Wextra" solvers/mnt6_159/sieve6d_h32_159.cu -lgmp -o sieve6d_h32_159
 //
-//   The CLI main() benchmarks LLL + the (lo_p, Bg] 3-tier scatter kernels directly while bundling
-//   k_small_plane_smem, k_small_gauss_l2, and k_apply_u16_64k_smem. Verified RTX 5090 (sm_120,
-//   Mp2d14, H=32, ov=0) isolated-kernel timings:
+//   Per-kernel __launch_bounds__ replaces global -maxrregcount=72 so k_lg gets 128 regs (2 blk/SM),
+//   k_med_flat/k_big_cta get 80 regs (3 blk/SM), and k_lll_smem runs spill-free at 124 regs.
+//   Verified RTX 5090 (sm_120, Mp2d14, H=32, (65k..2^28], hits=19.22B, ov=0, bh=524k, mh=1.5M, bt=64):
+//     - FULL (slices=1, U32_32768)    : 1,349.40 -> 1,233.03 ms (25.46 -> 27.87 Bp/s, +9.4%)
+//     - HALF (slices=2, U32_HALF_16K) : 2,406.11 -> 1,824.16 ms (14.28 -> 18.84 Bp/s, +31.9%)
+//     - --dump-cands (16384x64KB 1-pass MODE=3 + bitset sieve_primes): 13.03s -> 9.92s wall
+//       (raw_hits=110,017,993 exact parity)
+//   Prior isolated-kernel RTX 5090 timings (Mp2d14, H=32, ov=0):
 //     - [LLL]      k_lll_smem (f32+d64)     : 1,188.6 -> 231.0 ms/SQ (5.15x vs d64; retried=172, fail=172)
 //     - [11..4k]   k_small_plane_smem (u16) : 2,504.3 -> 278.4 ms/SQ (8.99x vs CAS)
 //     - [4k..16k]  k_small_gauss_l2 (red)   :   715.0 -> 300.4 ms/SQ (2.38x vs CAS)
 //     - [16k..65k] k_big_cta / gauss_l2     :   609.3 -> 482.6 ms/SQ (1.26x vs CAS)
-//     - (65k..2^28] v7 (big=524k,med=4M,128): 1,444.7 -> 1,343.7 ms/SQ @ r72 (25.57 Bp/s)
 //     - [apply64k] k_apply_u16_64k_smem     :   261.3 ms/SQ (73.83 Bh/s)
 //     - Combined [11..2^28] sum             : 2,897.4 ms/SQ (11.86 Bpts/s, 1.98x vs CAS 5,733.8 ms/SQ)
 
@@ -63,6 +67,7 @@ using u128 = __uint128_t;
 static constexpr u64 TOT_H32 = 34359738368ULL; // 64^5 * 32 = 2^35
 static constexpr const char* K_D14_STR = "56507756523875473199382";
 static constexpr const char* K_BASE_STR = "791108591334256624791346";
+__constant__ i64 c_V[36];
 
 struct alignas(16) RawIdeal { u32 ell, w, r, lg; };
 struct alignas(16) ProjIdeal { u32 ell, s[5], lg, pad; };
@@ -76,11 +81,20 @@ struct alignas(16) GaussIdeal {
 };
 struct alignas(16) BasisH {
     float lf5, hf5, lf4, hf4, lf3, hf3, lf2, hf2, lf1, hf1;
+    float w5[5];
     float m54, m53, m52, m51, m43, m42, m41, m32, m31, m21;
-    float inv_b0[6], db1[6];
     i8 B[6][6];
     u8 lg, ok, pad[2];
 };
+
+__device__ __forceinline__ void adj_x5(
+    float lf0, float hf0, float w5, float x5_lf, float x5_hf, float& lf, float& hf
+) {
+    const float a = w5 * x5_lf;
+    const float b = w5 * x5_hf;
+    lf = lf0 + fminf(a, b);
+    hf = hf0 + fmaxf(a, b);
+}
 
 __device__ __host__ __forceinline__ u32 add_mod(u32 a, u32 b, u32 m) {
     u32 s = a + b;
@@ -117,7 +131,7 @@ __device__ __forceinline__ void atomic_add_u8_sat(u32* addr, u32 shift, u32 val)
 }
 
 __global__ void k_proj(
-    const RawIdeal* __restrict__ raw, u32 n, const i64* __restrict__ V, ProjIdeal* __restrict__ out
+    const RawIdeal* __restrict__ raw, u32 n, ProjIdeal* __restrict__ out
 ) {
     const u32 k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= n) return;
@@ -130,10 +144,10 @@ __global__ void k_proj(
             i64 v = x % static_cast<i64>(ell);
             return static_cast<u32>(v < 0 ? v + ell : v);
         };
-        u32 aw = add_mod(mm(V[j * 6 + 0]), mul_mod(mm(V[j * 6 + 1]), w1, ell), ell);
-        aw = add_mod(aw, mul_mod(mm(V[j * 6 + 2]), w2, ell), ell);
-        u32 bw = add_mod(mm(V[j * 6 + 3]), mul_mod(mm(V[j * 6 + 4]), w1, ell), ell);
-        bw = add_mod(bw, mul_mod(mm(V[j * 6 + 5]), w2, ell), ell);
+        u32 aw = add_mod(mm(c_V[j * 6 + 0]), mul_mod(mm(c_V[j * 6 + 1]), w1, ell), ell);
+        aw = add_mod(aw, mul_mod(mm(c_V[j * 6 + 2]), w2, ell), ell);
+        u32 bw = add_mod(mm(c_V[j * 6 + 3]), mul_mod(mm(c_V[j * 6 + 4]), w1, ell), ell);
+        bw = add_mod(bw, mul_mod(mm(c_V[j * 6 + 5]), w2, ell), ell);
         u32 rb = mul_mod(r, bw, ell);
         A[j] = aw >= rb ? aw - rb : aw + ell - rb;
     }
@@ -291,9 +305,9 @@ __global__ void k_lll_b32(
             eb.m32 = dw(1, 3); eb.m31 = dw(0, 3); eb.m21 = dw(0, 2);
             auto bl = [&](int wi, float& lf, float& hf) {
                 double lo = 0.0, hi = 0.0;
-                for (int c = 0; c < 6; ++c) {
+                for (int c = 0; c < 5; ++c) {
                     const double wc = w[wi][c];
-                    const double p1 = wc * (c < 5 ? -32.0 : 0.0);
+                    const double p1 = wc * -32.0;
                     const double p2 = wc * 31.0;
                     lo += fmin(p1, p2);
                     hi += fmax(p1, p2);
@@ -306,10 +320,7 @@ __global__ void k_lll_b32(
             bl(2, eb.lf3, eb.hf3);
             bl(1, eb.lf2, eb.hf2);
             bl(0, eb.lf1, eb.hf1);
-            for (int c = 0; c < 6; ++c) {
-                eb.inv_b0[c] = eb.B[0][c] ? (1.f / static_cast<float>(eb.B[0][c])) : 0.f;
-                eb.db1[c] = -static_cast<float>(eb.B[1][c]) * eb.inv_b0[c];
-            }
+            for (int wi = 0; wi < 5; ++wi) eb.w5[wi] = static_cast<float>(w[wi][5]);
         }
     }
     if (!eb.ok && d_fail) atomicAdd(d_fail, 1u);
@@ -467,9 +478,9 @@ __global__ void k_lll_smem(
             eb.m32 = dw(1, 3); eb.m31 = dw(0, 3); eb.m21 = dw(0, 2);
             auto bl = [&](int wi, float& lf, float& hf) {
                 float lo = 0.f, hi = 0.f;
-                for (int c = 0; c < 6; ++c) {
+                for (int c = 0; c < 5; ++c) {
                     const float wc = w[wi][c];
-                    const float p1 = wc * (c < 5 ? -32.f : 0.f);
+                    const float p1 = wc * -32.f;
                     const float p2 = wc * 31.f;
                     lo += fminf(p1, p2);
                     hi += fmaxf(p1, p2);
@@ -482,10 +493,7 @@ __global__ void k_lll_smem(
             bl(2, eb.lf3, eb.hf3);
             bl(1, eb.lf2, eb.hf2);
             bl(0, eb.lf1, eb.hf1);
-            for (int c = 0; c < 6; ++c) {
-                eb.inv_b0[c] = eb.B[0][c] ? (1.f / static_cast<float>(eb.B[0][c])) : 0.f;
-                eb.db1[c] = -static_cast<float>(eb.B[1][c]) * eb.inv_b0[c];
-            }
+            for (int wi = 0; wi < 5; ++wi) eb.w5[wi] = w[wi][5];
         }
     }
     if (!eb.ok) {
@@ -648,7 +656,8 @@ __global__ void k_ref_l2(
     if (lh) atomicAdd(reinterpret_cast<unsigned long long*>(d_hits), static_cast<unsigned long long>(lh));
 }
 
-// MODE: 0 = NO_WRITE, 1 = U32_32768 (15b bucket + packed lg|pos), 2 = U16_524k (19b bucket + u16 pos).
+// MODE: 0 = NO_WRITE, 1 = U32_32768 (15b bucket + packed lg|pos20), 2 = U16_524k (19b bucket + u16 pos),
+//       3 = U32_64K_SINGLE_PASS (14b bucket per x5 plane + packed lg|pos16; requires x5_hi == x5_lo + 1u).
 template <int MODE>
 __device__ __forceinline__ void emit_u5u4(
     const BasisH& eb, i32 u5, i32 u4, u32 cap, u32 x5_lo, u32 x5_hi,
@@ -660,17 +669,31 @@ __device__ __forceinline__ void emit_u5u4(
     const i32 b03 = eb.B[0][3], b04 = eb.B[0][4], b05 = eb.B[0][5];
     const i32 b10 = eb.B[1][0], b11 = eb.B[1][1], b12 = eb.B[1][2];
     const i32 b13 = eb.B[1][3], b14 = eb.B[1][4], b15 = eb.B[1][5];
-    const float i0 = eb.inv_b0[0], i1 = eb.inv_b0[1], i2 = eb.inv_b0[2];
-    const float i3 = eb.inv_b0[3], i4 = eb.inv_b0[4], i5 = eb.inv_b0[5];
-    const float d0 = eb.db1[0], d1 = eb.db1[1], d2 = eb.db1[2];
-    const float d3 = eb.db1[3], d4 = eb.db1[4], d5 = eb.db1[5];
+    const float i0 = b00 ? (1.f / static_cast<float>(b00)) : 0.f;
+    const float i1 = b01 ? (1.f / static_cast<float>(b01)) : 0.f;
+    const float i2 = b02 ? (1.f / static_cast<float>(b02)) : 0.f;
+    const float i3 = b03 ? (1.f / static_cast<float>(b03)) : 0.f;
+    const float i4 = b04 ? (1.f / static_cast<float>(b04)) : 0.f;
+    const float i5 = b05 ? (1.f / static_cast<float>(b05)) : 0.f;
+    const float d0 = -static_cast<float>(b10) * i0;
+    const float d1 = -static_cast<float>(b11) * i1;
+    const float d2 = -static_cast<float>(b12) * i2;
+    const float d3 = -static_cast<float>(b13) * i3;
+    const float d4 = -static_cast<float>(b14) * i4;
+    const float d5 = -static_cast<float>(b15) * i5;
+    const float x5_lf = static_cast<float>(x5_lo);
+    const float x5_hf = static_cast<float>(x5_hi - 1u);
+    float lf3_0, hf3_0, lf2_0, hf2_0, lf1_0, hf1_0;
+    adj_x5(eb.lf3, eb.hf3, eb.w5[2], x5_lf, x5_hf, lf3_0, hf3_0);
+    adj_x5(eb.lf2, eb.hf2, eb.w5[1], x5_lf, x5_hf, lf2_0, hf2_0);
+    adj_x5(eb.lf1, eb.hf1, eb.w5[0], x5_lf, x5_hf, lf1_0, hf1_0);
     const float f5 = static_cast<float>(u5), f4 = static_cast<float>(u4);
-    const float lf3_b = eb.lf3 - f5 * eb.m53 - f4 * eb.m43;
-    const float hf3_b = eb.hf3 - f5 * eb.m53 - f4 * eb.m43;
-    const float lf2_4 = eb.lf2 - f5 * eb.m52 - f4 * eb.m42;
-    const float hf2_4 = eb.hf2 - f5 * eb.m52 - f4 * eb.m42;
-    const float lf1_4 = eb.lf1 - f5 * eb.m51 - f4 * eb.m41;
-    const float hf1_4 = eb.hf1 - f5 * eb.m51 - f4 * eb.m41;
+    const float lf3_b = lf3_0 - f5 * eb.m53 - f4 * eb.m43;
+    const float hf3_b = hf3_0 - f5 * eb.m53 - f4 * eb.m43;
+    const float lf2_4 = lf2_0 - f5 * eb.m52 - f4 * eb.m42;
+    const float hf2_4 = hf2_0 - f5 * eb.m52 - f4 * eb.m42;
+    const float lf1_4 = lf1_0 - f5 * eb.m51 - f4 * eb.m41;
+    const float hf1_4 = hf1_0 - f5 * eb.m51 - f4 * eb.m41;
     const i32 b0 = u5 * eb.B[5][0] + u4 * eb.B[4][0];
     const i32 b1 = u5 * eb.B[5][1] + u4 * eb.B[4][1];
     const i32 b2 = u5 * eb.B[5][2] + u4 * eb.B[4][2];
@@ -698,18 +721,18 @@ __device__ __forceinline__ void emit_u5u4(
             i32 e4 = c4 + u2 * eb.B[2][4] + lo1 * b14;
             i32 e5 = c5 + u2 * eb.B[2][5] + lo1 * b15;
             float p0l, p0h, p1l, p1h, p2l, p2h, p3l, p3h, p4l, p4h, p5l, p5h;
-            auto ic = [](i32 b, float invb, i32 e, float lc, float& pl, float& ph) {
+            auto ic = [](i32 b, float invb, i32 e, float lc, float hc, float& pl, float& ph) {
                 float fe = static_cast<float>(e);
-                if (!b) { pl = (fe < lc || fe > 31.f) ? 1e9f : -1e9f; ph = -pl; }
-                else if (b > 0) { pl = (lc - fe) * invb; ph = (31.f - fe) * invb; }
-                else { pl = (31.f - fe) * invb; ph = (lc - fe) * invb; }
+                if (!b) { pl = (fe < lc || fe > hc) ? 1e9f : -1e9f; ph = -pl; }
+                else if (b > 0) { pl = (lc - fe) * invb; ph = (hc - fe) * invb; }
+                else { pl = (hc - fe) * invb; ph = (lc - fe) * invb; }
             };
-            ic(b00, i0, e0, -32.f, p0l, p0h);
-            ic(b01, i1, e1, -32.f, p1l, p1h);
-            ic(b02, i2, e2, -32.f, p2l, p2h);
-            ic(b03, i3, e3, -32.f, p3l, p3h);
-            ic(b04, i4, e4, -32.f, p4l, p4h);
-            ic(b05, i5, e5, 0.f, p5l, p5h);
+            ic(b00, i0, e0, -32.f, 31.f, p0l, p0h);
+            ic(b01, i1, e1, -32.f, 31.f, p1l, p1h);
+            ic(b02, i2, e2, -32.f, 31.f, p2l, p2h);
+            ic(b03, i3, e3, -32.f, 31.f, p3l, p3h);
+            ic(b04, i4, e4, -32.f, 31.f, p4l, p4h);
+            ic(b05, i5, e5, x5_lf, x5_hf, p5l, p5h);
             const bool nz5 = (u5 | u4 | u3 | u2) != 0;
             for (i32 u1 = lo1; u1 <= hi1; ++u1) {
                 float fl0 = fmaxf(fmaxf(fmaxf(p0l, p1l), fmaxf(p2l, p3l)), fmaxf(p4l, p5l));
@@ -750,6 +773,18 @@ __device__ __forceinline__ void emit_u5u4(
                                     const u32 gs = atomicAdd(&d_bcnt[bkt], 1u);
                                     if (gs < cap) static_cast<u16*>(d_bkt_v)[static_cast<size_t>(bkt) * cap + gs] = pos;
                                     else atomicAdd(d_ov, 1u);
+                                } else if constexpr (MODE == 3) {
+                                    const u64 full = (static_cast<u64>(x5 - x5_lo) << 30) |
+                                                     (static_cast<u64>(x4) << 24) |
+                                                     (static_cast<u64>(x3) << 18) |
+                                                     (static_cast<u64>(x2) << 12) |
+                                                     (static_cast<u64>(x1) << 6) |
+                                                     static_cast<u64>(x0);
+                                    const u32 bkt = static_cast<u32>(full >> 16);
+                                    const u32 pk = (lg << 16) | (static_cast<u32>(full) & 0xffffu);
+                                    const u32 gs = atomicAdd(&d_bcnt[bkt], 1u);
+                                    if (gs < cap) static_cast<u32*>(d_bkt_v)[static_cast<size_t>(bkt) * cap + gs] = pk;
+                                    else atomicAdd(d_ov, 1u);
                                 }
                             }
                         }
@@ -762,7 +797,8 @@ __device__ __forceinline__ void emit_u5u4(
                 p2l = b02 ? p2l + d2 : ((e2 < -32 || e2 > 31) ? 1e9f : -1e9f); p2h = b02 ? p2h + d2 : -p2l;
                 p3l = b03 ? p3l + d3 : ((e3 < -32 || e3 > 31) ? 1e9f : -1e9f); p3h = b03 ? p3h + d3 : -p3l;
                 p4l = b04 ? p4l + d4 : ((e4 < -32 || e4 > 31) ? 1e9f : -1e9f); p4h = b04 ? p4h + d4 : -p4l;
-                p5l = b05 ? p5l + d5 : ((e5 < 0 || e5 > 31) ? 1e9f : -1e9f);   p5h = b05 ? p5h + d5 : -p5l;
+                p5l = b05 ? p5l + d5 : ((static_cast<u32>(e5) < x5_lo || static_cast<u32>(e5) >= x5_hi) ? 1e9f : -1e9f);
+                p5h = b05 ? p5h + d5 : -p5l;
             }
         }
     }
@@ -776,15 +812,17 @@ __device__ __forceinline__ void emit_u5(
     const BasisH& eb, i32 u5, u32 cap, u32 x5_lo, u32 x5_hi,
     void* db, u32* dc, u32* ov, u32* sk
 ) {
+    float lf4_0, hf4_0;
+    adj_x5(eb.lf4, eb.hf4, eb.w5[3], static_cast<float>(x5_lo), static_cast<float>(x5_hi - 1u), lf4_0, hf4_0);
     const float f5 = static_cast<float>(u5);
-    const i32 l4 = static_cast<i32>(ceilf((eb.lf4 - f5 * eb.m54) - 1e-4f));
-    const i32 h4 = static_cast<i32>(floorf((eb.hf4 - f5 * eb.m54) + 1e-4f));
+    const i32 l4 = static_cast<i32>(ceilf((lf4_0 - f5 * eb.m54) - 1e-4f));
+    const i32 h4 = static_cast<i32>(floorf((hf4_0 - f5 * eb.m54) + 1e-4f));
     for (i32 u4 = l4; u4 <= h4; ++u4) emit_u5u4<MODE>(eb, u5, u4, cap, x5_lo, x5_hi, db, dc, ov, sk);
 }
 
-// Tier 1: 1 CTA/ideal flattening (u5, u4) across blockDim.x threads.
+// Tier 1: 1 CTA/ideal flattening (u5, u4) across blockDim.x threads (<= 256).
 template <int MODE>
-__global__ void k_big_cta(
+__global__ __launch_bounds__(256, 3) void k_big_cta(
     const BasisH* __restrict__ b, u32 n, u32 cap, u32 x5_lo, u32 x5_hi,
     void* __restrict__ db, u32* __restrict__ dc, u32* __restrict__ ov, u32* __restrict__ sk
 ) {
@@ -792,14 +830,19 @@ __global__ void k_big_cta(
     if (bid >= n) return;
     const BasisH eb = b[bid];
     if (!eb.ok) return;
-    const i32 lo5 = static_cast<i32>(ceilf(eb.lf5 - 1e-4f));
-    const i32 hi5 = static_cast<i32>(floorf(eb.hf5 + 1e-4f));
+    const float x5_lf = static_cast<float>(x5_lo);
+    const float x5_hf = static_cast<float>(x5_hi - 1u);
+    float lf5_0, hf5_0, lf4_0, hf4_0;
+    adj_x5(eb.lf5, eb.hf5, eb.w5[4], x5_lf, x5_hf, lf5_0, hf5_0);
+    adj_x5(eb.lf4, eb.hf4, eb.w5[3], x5_lf, x5_hf, lf4_0, hf4_0);
+    const i32 lo5 = static_cast<i32>(ceilf(lf5_0 - 1e-4f));
+    const i32 hi5 = static_cast<i32>(floorf(hf5_0 + 1e-4f));
     u32 task = 0;
     const u32 tid = threadIdx.x, bsz = blockDim.x;
     for (i32 u5 = lo5; u5 <= hi5; ++u5) {
         const float f5 = static_cast<float>(u5);
-        const i32 lo4 = static_cast<i32>(ceilf((eb.lf4 - f5 * eb.m54) - 1e-4f));
-        const i32 hi4 = static_cast<i32>(floorf((eb.hf4 - f5 * eb.m54) + 1e-4f));
+        const i32 lo4 = static_cast<i32>(ceilf((lf4_0 - f5 * eb.m54) - 1e-4f));
+        const i32 hi4 = static_cast<i32>(floorf((hf4_0 - f5 * eb.m54) + 1e-4f));
         if (lo4 > hi4) continue;
         const u32 len = static_cast<u32>(hi4 - lo4 + 1);
         const u32 rem = (tid + bsz - (task % bsz)) % bsz;
@@ -810,9 +853,9 @@ __global__ void k_big_cta(
     }
 }
 
-// Tier 2: 1 warp/ideal flattening (u5, u4) across 32 lanes.
+// Tier 2: 1 warp/ideal flattening (u5, u4) across 32 lanes (256 thr/block, 3 blocks/SM -> 768 thr/SM).
 template <int MODE>
-__global__ void k_med_flat(
+__global__ __launch_bounds__(256, 3) void k_med_flat(
     const BasisH* __restrict__ b, u32 n, u32 cap, u32 x5_lo, u32 x5_hi,
     void* __restrict__ db, u32* __restrict__ dc, u32* __restrict__ ov, u32* __restrict__ sk
 ) {
@@ -821,13 +864,18 @@ __global__ void k_med_flat(
     if (wid >= n) return;
     const BasisH eb = b[wid];
     if (!eb.ok) return;
-    const i32 lo5 = static_cast<i32>(ceilf(eb.lf5 - 1e-4f));
-    const i32 hi5 = static_cast<i32>(floorf(eb.hf5 + 1e-4f));
+    const float x5_lf = static_cast<float>(x5_lo);
+    const float x5_hf = static_cast<float>(x5_hi - 1u);
+    float lf5_0, hf5_0, lf4_0, hf4_0;
+    adj_x5(eb.lf5, eb.hf5, eb.w5[4], x5_lf, x5_hf, lf5_0, hf5_0);
+    adj_x5(eb.lf4, eb.hf4, eb.w5[3], x5_lf, x5_hf, lf4_0, hf4_0);
+    const i32 lo5 = static_cast<i32>(ceilf(lf5_0 - 1e-4f));
+    const i32 hi5 = static_cast<i32>(floorf(hf5_0 + 1e-4f));
     u32 task = 0;
     for (i32 u5 = lo5; u5 <= hi5; ++u5) {
         const float f5 = static_cast<float>(u5);
-        const i32 lo4 = static_cast<i32>(ceilf((eb.lf4 - f5 * eb.m54) - 1e-4f));
-        const i32 hi4 = static_cast<i32>(floorf((eb.hf4 - f5 * eb.m54) + 1e-4f));
+        const i32 lo4 = static_cast<i32>(ceilf((lf4_0 - f5 * eb.m54) - 1e-4f));
+        const i32 hi4 = static_cast<i32>(floorf((hf4_0 - f5 * eb.m54) + 1e-4f));
         if (lo4 > hi4) continue;
         const u32 len = static_cast<u32>(hi4 - lo4 + 1);
         const u32 rem = (lane - task) & 31u;
@@ -838,9 +886,9 @@ __global__ void k_med_flat(
     }
 }
 
-// Tier 3: 1 thread/ideal.
+// Tier 3: 1 thread/ideal (256 thr/block, 2 blocks/SM -> 128 regs/thread eliminates local-mem spills).
 template <int MODE>
-__global__ void k_lg(
+__global__ __launch_bounds__(256, 2) void k_lg(
     const BasisH* __restrict__ b, u32 n, u32 cap, u32 x5_lo, u32 x5_hi,
     void* __restrict__ db, u32* __restrict__ dc, u32* __restrict__ ov, u32* __restrict__ sk
 ) {
@@ -848,14 +896,15 @@ __global__ void k_lg(
     if (idx >= n) return;
     const BasisH eb = b[idx];
     if (!eb.ok) return;
-    const i32 lo5 = static_cast<i32>(ceilf(eb.lf5 - 1e-4f));
-    const i32 hi5 = static_cast<i32>(floorf(eb.hf5 + 1e-4f));
+    float lf5_0, hf5_0;
+    adj_x5(eb.lf5, eb.hf5, eb.w5[4], static_cast<float>(x5_lo), static_cast<float>(x5_hi - 1u), lf5_0, hf5_0);
+    const i32 lo5 = static_cast<i32>(ceilf(lf5_0 - 1e-4f));
+    const i32 hi5 = static_cast<i32>(floorf(hf5_0 + 1e-4f));
     for (i32 u5 = lo5; u5 <= hi5; ++u5) emit_u5<MODE>(eb, u5, cap, x5_lo, x5_hi, db, dc, ov, sk);
 }
 
-// Real per-prime log2(p) candidate-emitting kernel for MODE==1 u32 buckets: pk = (lg << 24) | (full & 0xfffff).
-// Processes one 2^20 bucket in 16 sequential 64 KB dynamic-SMEM sub-planes so peak SMEM stays 64 KB
-// while accumulating exact per-prime log-norm weights (no flat constant emit_lg approximation!).
+// Single-pass real per-prime log2(p) candidate-emitting kernel for MODE==3 u32 buckets:
+// pk = (lg << 16) | (full & 0xffffu), 64 KB dynamic SMEM per 2^16 bucket (16x fewer DRAM reads vs 16-pass).
 __global__ void k_apply_u32_64k_smem_emit(
     const u32* __restrict__ db, const u32* __restrict__ dc, u32 cap, u32 nb,
     u32 x5_lo, u32 tg, u64* __restrict__ d_out_idx, u32* __restrict__ d_out_cnt, u32 out_cap
@@ -865,37 +914,29 @@ __global__ void k_apply_u32_64k_smem_emit(
     if (b >= nb) return;
     const u32 cnt = min(dc[b], cap);
     const u32* src = db + static_cast<size_t>(b) * cap;
-    for (u32 sub = 0u; sub < 16u; ++sub) {
-        const u32 lo = sub << 16;
-        const u32 hi = lo + 65536u;
-        for (u32 i = threadIdx.x; i < 16384u; i += blockDim.x) smem[i] = 0u;
-        __syncthreads();
-        for (u32 i = threadIdx.x; i < cnt; i += blockDim.x) {
-            const u32 pk = src[i];
-            const u32 pos20 = pk & 0xfffffu;
-            if (pos20 >= lo && pos20 < hi) {
-                const u32 pos16 = pos20 - lo;
-                const u32 lg = pk >> 24;
-                atomic_add_u8_sat(&smem[pos16 >> 2], (pos16 & 3u) << 3, lg);
-            }
-        }
-        __syncthreads();
-        for (u32 i = threadIdx.x; i < 16384u; i += blockDim.x) {
-            const u32 w = smem[i];
-            if (!w) continue;
-            #pragma unroll
-            for (u32 k = 0; k < 4u; ++k) {
-                if (((w >> (k * 8u)) & 0xffu) >= tg) {
-                    u32 slot = atomicAdd(d_out_cnt, 1u);
-                    if (slot < out_cap) {
-                        d_out_idx[slot] = (static_cast<u64>(x5_lo) << 30) +
-                                          (static_cast<u64>(b) << 20) +
-                                          static_cast<u64>(lo + i * 4u + k);
-                    }
+    for (u32 i = threadIdx.x; i < 16384u; i += blockDim.x) smem[i] = 0u;
+    __syncthreads();
+    for (u32 i = threadIdx.x; i < cnt; i += blockDim.x) {
+        const u32 pk = src[i];
+        const u32 pos16 = pk & 0xffffu;
+        const u32 lg = pk >> 16;
+        atomic_add_u8_sat(&smem[pos16 >> 2], (pos16 & 3u) << 3, lg);
+    }
+    __syncthreads();
+    for (u32 i = threadIdx.x; i < 16384u; i += blockDim.x) {
+        const u32 w = smem[i];
+        if (!w) continue;
+        #pragma unroll
+        for (u32 k = 0; k < 4u; ++k) {
+            if (((w >> (k * 8u)) & 0xffu) >= tg) {
+                u32 slot = atomicAdd(d_out_cnt, 1u);
+                if (slot < out_cap) {
+                    d_out_idx[slot] = (static_cast<u64>(x5_lo) << 30) +
+                                      (static_cast<u64>(b) << 16) +
+                                      static_cast<u64>(i * 4u + k);
                 }
             }
         }
-        __syncthreads();
     }
 }
 
@@ -986,14 +1027,24 @@ static void gauss2d(i64 ell, i64 s0, i32& u0, i32& u1, i32& v0, i32& v1) {
 }
 
 static std::vector<u32> sieve_primes(u32 lim) {
-    std::vector<u8> c(lim + 1, 0);
-    std::vector<u32> p;
-    for (u32 i = 2; i <= lim; ++i) {
-        if (c[i]) continue;
-        p.push_back(i);
-        if (static_cast<u64>(i) * i <= lim) {
-            for (u32 q = i * i; q <= lim; q += i) c[q] = 1;
+    if (lim < 2u) return {};
+    // Odd-only bitset sieve: 16 MB for lim=2^28 (fits in L3 cache vs 268 MB byte array).
+    const u32 half = (lim - 1u) >> 1; // represents odd 2*idx + 3 for idx in [0, half)
+    std::vector<u64> bits((static_cast<size_t>(half) + 63u) >> 6, 0ULL);
+    const u32 root = static_cast<u32>(std::sqrt(static_cast<double>(lim)));
+    for (u32 i = 3u; i <= root; i += 2u) {
+        const u32 idx = (i - 3u) >> 1;
+        if ((bits[idx >> 6] >> (idx & 63u)) & 1ULL) continue;
+        for (u64 q = static_cast<u64>(i) * i; q <= lim; q += static_cast<u64>(i) * 2u) {
+            const u64 qi = (q - 3u) >> 1;
+            bits[qi >> 6] |= (1ULL << (qi & 63u));
         }
+    }
+    std::vector<u32> p;
+    p.reserve(static_cast<size_t>(lim / std::max(1.0, std::log(static_cast<double>(lim)) - 1.1)));
+    p.push_back(2u);
+    for (u32 idx = 0u; idx < half; ++idx) {
+        if (!((bits[idx >> 6] >> (idx & 63u)) & 1ULL)) p.push_back(2u * idx + 3u);
     }
     return p;
 }
@@ -1328,17 +1379,15 @@ static int run_selftest(const char* k_str) {
     RawIdeal* d_raw = nullptr;
     ProjIdeal* d_proj = nullptr;
     BasisH* d_bas = nullptr;
-    i64* d_V = nullptr;
     u32* d_fail = nullptr;
     CUDA_CHECK(cudaMalloc(&d_raw, n_proj_test * sizeof(RawIdeal)));
     CUDA_CHECK(cudaMalloc(&d_proj, n_proj_test * sizeof(ProjIdeal)));
     CUDA_CHECK(cudaMalloc(&d_bas, n_proj_test * sizeof(BasisH)));
-    CUDA_CHECK(cudaMalloc(&d_V, 36 * sizeof(i64)));
     CUDA_CHECK(cudaMalloc(&d_fail, sizeof(u32)));
     CUDA_CHECK(cudaMemcpy(d_raw, h_raw, n_proj_test * sizeof(RawIdeal), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_V, V_id, 36 * sizeof(i64), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpyToSymbol(c_V, V_id, 36 * sizeof(i64)));
     CUDA_CHECK(cudaMemset(d_fail, 0, sizeof(u32)));
-    k_proj<<<1, 32>>>(d_raw, n_proj_test, d_V, d_proj);
+    k_proj<<<1, 32>>>(d_raw, n_proj_test, d_proj);
     CUDA_CHECK(cudaGetLastError());
     k_lll_b32<<<1, 32>>>(d_proj, n_proj_test, d_bas, d_fail, nullptr);
     CUDA_CHECK(cudaGetLastError());
@@ -1347,7 +1396,7 @@ static int run_selftest(const char* k_str) {
     CUDA_CHECK(cudaDeviceSynchronize());
     BasisH h_bas[2];
     CUDA_CHECK(cudaMemcpy(h_bas, d_bas, n_proj_test * sizeof(BasisH), cudaMemcpyDeviceToHost));
-    cudaFree(d_raw); cudaFree(d_proj); cudaFree(d_bas); cudaFree(d_V); cudaFree(d_fail);
+    cudaFree(d_raw); cudaFree(d_proj); cudaFree(d_bas); cudaFree(d_fail);
     const bool lll_ok = (h_bas[0].ok == 1);
 
     u16 h_u16[16];
@@ -1371,16 +1420,43 @@ static int run_selftest(const char* k_str) {
     CUDA_CHECK(cudaMemcpy(&smem_hits, d_sc, sizeof(u32), cudaMemcpyDeviceToHost));
     cudaFree(d_u16); cudaFree(d_cnt); cudaFree(d_sc);
 
+    // Verify MODE==3 single-pass k_apply_u32_64k_smem_emit (16x (lg=20 | pos=42) saturates >= 250 -> 1 hit at x5=3).
+    u32 h_u32[16];
+    for (u32 i = 0; i < 16u; ++i) h_u32[i] = (20u << 16) | 42u;
+    u32 *d_u32 = nullptr, *d_cnt3 = nullptr, *d_ocnt3 = nullptr;
+    u64* d_oidx3 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_u32, 16u * sizeof(u32)));
+    CUDA_CHECK(cudaMalloc(&d_cnt3, sizeof(u32)));
+    CUDA_CHECK(cudaMalloc(&d_ocnt3, sizeof(u32)));
+    CUDA_CHECK(cudaMalloc(&d_oidx3, 4u * sizeof(u64)));
+    CUDA_CHECK(cudaMemcpy(d_u32, h_u32, 16u * sizeof(u32), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_cnt3, &h_cnt, sizeof(u32), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_ocnt3, 0, sizeof(u32)));
+    k_apply_u32_64k_smem_emit<<<1, 256, 65536>>>(d_u32, d_cnt3, 16u, 1u, 3u, 250u, d_oidx3, d_ocnt3, 4u);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    u32 emit3_cnt = 0;
+    u64 emit3_idx = 0;
+    CUDA_CHECK(cudaMemcpy(&emit3_cnt, d_ocnt3, sizeof(u32), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&emit3_idx, d_oidx3, sizeof(u64), cudaMemcpyDeviceToHost));
+    cudaFree(d_u32); cudaFree(d_cnt3); cudaFree(d_ocnt3); cudaFree(d_oidx3);
+    const bool emit3_ok = (emit3_cnt == 1u) && (emit3_idx == ((3ULL << 30) | 42ULL));
+
+    // Verify odd-only bitset sieve_primes edge cases.
+    const bool sp_ok = sieve_primes(0u).empty() && sieve_primes(1u).empty() &&
+                       sieve_primes(2u).size() == 1u && sieve_primes(3u).size() == 2u &&
+                       sieve_primes(25u).size() == 9u && sieve_primes(1000u).size() == 168u;
+
     const bool mink_ok = test_minkowski_lll(k_str);
 
     // 16 * 20 saturates at 255 (>= 250) on byte 42 ONLY -> exactly 1 u32 word hit, zero bleed to byte 43.
-    if (h1 != h2 || h1 == 0 || smem_hits != 1u || !mink_ok || !lll_ok) {
-        std::fprintf(stderr, "[FAIL] sieve6d_h32_159 selftest: gauss=%llu/%llu smem_hits=%u (expected 1) mink_lll=%d lll_smem=%d\n",
+    if (h1 != h2 || h1 == 0 || smem_hits != 1u || !emit3_ok || !sp_ok || !mink_ok || !lll_ok) {
+        std::fprintf(stderr, "[FAIL] sieve6d_h32_159 selftest: gauss=%llu/%llu smem_hits=%u emit3=%d sp=%d mink_lll=%d lll_smem=%d\n",
                      static_cast<unsigned long long>(h1), static_cast<unsigned long long>(h2),
-                     smem_hits, mink_ok ? 1 : 0, lll_ok ? 1 : 0);
+                     smem_hits, emit3_ok ? 1 : 0, sp_ok ? 1 : 0, mink_ok ? 1 : 0, lll_ok ? 1 : 0);
         return 1;
     }
-    std::printf("[PASS] sieve6d_h32_159 selftest: small_gauss_l2 %llu == %llu (%u ideals), apply64k_smem sat=1, mink_lll=ok, lll_smem=ok\n",
+    std::printf("[PASS] sieve6d_h32_159 selftest: small_gauss_l2 %llu == %llu (%u ideals), apply64k_smem sat=1, emit3=ok, sp=ok, mink_lll=ok, lll_smem=ok\n",
                 static_cast<unsigned long long>(h1), static_cast<unsigned long long>(h2), n_sm);
     return 0;
 }
@@ -1451,8 +1527,8 @@ int main(int argc, char** argv) {
     u32 Bg = 268435456u;
     u32 lo_p = 65536u;
     u32 big_hi = 524288u;
-    u32 med_hi = 4194304u;
-    int big_tpb = 128;
+    u32 med_hi = 1572864u;
+    int big_tpb = 64;
 
     for (int i = 1; i < argc; ++i) {
         u64 tmp_u = 0ULL;
@@ -1471,7 +1547,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--lo-p") == 0 && i + 1 < argc && parse_u64_arg(argv[i + 1], tmp_u) && tmp_u < (1ULL << 30)) { lo_p = static_cast<u32>(tmp_u); ++i; }
         else if (std::strcmp(argv[i], "--big-hi") == 0 && i + 1 < argc && parse_u64_arg(argv[i + 1], tmp_u) && tmp_u < (1ULL << 30)) { big_hi = static_cast<u32>(tmp_u); ++i; }
         else if (std::strcmp(argv[i], "--med-hi") == 0 && i + 1 < argc && parse_u64_arg(argv[i + 1], tmp_u) && tmp_u < (1ULL << 30)) { med_hi = static_cast<u32>(tmp_u); ++i; }
-        else if (std::strcmp(argv[i], "--big-tpb") == 0 && i + 1 < argc && parse_u64_arg(argv[i + 1], tmp_u) && tmp_u <= 1024u) { big_tpb = static_cast<int>(tmp_u); ++i; }
+        else if (std::strcmp(argv[i], "--big-tpb") == 0 && i + 1 < argc && parse_u64_arg(argv[i + 1], tmp_u) && tmp_u <= 256u) { big_tpb = static_cast<int>(tmp_u); ++i; }
         else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -1482,7 +1558,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (Bg < 100u || Bg >= (1u << 30) || lo_p >= Bg || big_tpb <= 0 || big_tpb > 1024 ||
+    if (Bg < 100u || Bg >= (1u << 30) || lo_p >= Bg || big_tpb <= 0 || big_tpb > 256 ||
         x5_slice_lo >= 32u || emit_lg == 0u || emit_lg > 64u || emit_tg == 0u || emit_tg > 255u ||
         max_cands == 0u || max_cands > 16777216u || req_q_ell >= (1ULL << 32)) {
         std::fprintf(stderr, "ERROR: invalid CLI parameters\n");
@@ -1569,7 +1645,6 @@ int main(int argc, char** argv) {
     RawIdeal *drb = nullptr, *drm = nullptr, *drl = nullptr;
     ProjIdeal *dpb = nullptr, *dpm = nullptr, *dpl = nullptr;
     BasisH *dbb = nullptr, *dbm = nullptr, *dbl = nullptr;
-    i64* dV = nullptr;
     u32 *df = nullptr, *dbkt = nullptr, *dbc = nullptr, *dov = nullptr, *dsk = nullptr, *dsc = nullptr;
     CUDA_CHECK(cudaMalloc(&drb, std::max(1u, nb_i) * sizeof(RawIdeal)));
     CUDA_CHECK(cudaMalloc(&drm, std::max(1u, nm) * sizeof(RawIdeal)));
@@ -1580,7 +1655,6 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(&dbb, std::max(1u, nb_i) * sizeof(BasisH)));
     CUDA_CHECK(cudaMalloc(&dbm, std::max(1u, nm) * sizeof(BasisH)));
     CUDA_CHECK(cudaMalloc(&dbl, std::max(1u, nl) * sizeof(BasisH)));
-    CUDA_CHECK(cudaMalloc(&dV, 36 * sizeof(i64)));
     CUDA_CHECK(cudaMalloc(&df, sizeof(u32)));
     CUDA_CHECK(cudaMalloc(&dov, sizeof(u32)));
     CUDA_CHECK(cudaMalloc(&dsk, sizeof(u32)));
@@ -1593,10 +1667,10 @@ int main(int argc, char** argv) {
     if (nb_i) CUDA_CHECK(cudaMemcpy(drb, big.data(), nb_i * sizeof(RawIdeal), cudaMemcpyHostToDevice));
     if (nm) CUDA_CHECK(cudaMemcpy(drm, med.data(), nm * sizeof(RawIdeal), cudaMemcpyHostToDevice));
     if (nl) CUDA_CHECK(cudaMemcpy(drl, lg.data(), nl * sizeof(RawIdeal), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(dV, V, 36 * sizeof(i64), cudaMemcpyHostToDevice));
-    if (nb_i) { k_proj<<<(nb_i + 255u) / 256u, 256u>>>(drb, nb_i, dV, dpb); CUDA_CHECK(cudaGetLastError()); }
-    if (nm) { k_proj<<<(nm + 255u) / 256u, 256u>>>(drm, nm, dV, dpm); CUDA_CHECK(cudaGetLastError()); }
-    if (nl) { k_proj<<<(nl + 255u) / 256u, 256u>>>(drl, nl, dV, dpl); CUDA_CHECK(cudaGetLastError()); }
+    CUDA_CHECK(cudaMemcpyToSymbol(c_V, V, 36 * sizeof(i64)));
+    if (nb_i) { k_proj<<<(nb_i + 255u) / 256u, 256u>>>(drb, nb_i, dpb); CUDA_CHECK(cudaGetLastError()); }
+    if (nm) { k_proj<<<(nm + 255u) / 256u, 256u>>>(drm, nm, dpm); CUDA_CHECK(cudaGetLastError()); }
+    if (nl) { k_proj<<<(nl + 255u) / 256u, 256u>>>(drl, nl, dpl); CUDA_CHECK(cudaGetLastError()); }
     cudaEvent_t lll_e0, lll_e1;
     CUDA_CHECK(cudaEventCreate(&lll_e0));
     CUDA_CHECK(cudaEventCreate(&lll_e1));
@@ -1729,16 +1803,15 @@ int main(int argc, char** argv) {
     }
 
     if (!dump_cands_path.empty()) {
-        // Skip allocating unused u32 benchmark buffers and benchmark passes under --dump-cands.
-        // Uses MODE==1 (u32 packed pk=(lg<<24)|(full&0xfffff)) + k_apply_u32_64k_smem_emit so EVERY
-        // ideal contributes its REAL rounded log2(p) weight (no flat constant emit_lg approximation!).
+        // Single-pass real-lg emission via MODE==3: 16384 buckets of 2^16 points per x5 plane,
+        // pk = (lg << 16) | pos16 -> k_apply_u32_64k_smem_emit reads every bucket ONCE (16x fewer DRAM reads).
         double sum_inv_p = 0.0;
         for (const auto& r : big) sum_inv_p += 1.0 / static_cast<double>(r.ell);
         for (const auto& r : med) sum_inv_p += 1.0 / static_cast<double>(r.ell);
         for (const auto& r : lg) sum_inv_p += 1.0 / static_cast<double>(r.ell);
-        const u32 nb_e = 1024u; // 2^30 / 2^20 buckets per x5 plane
-        const u32 est_hits = static_cast<u32>(std::ceil(1048576.0 * sum_inv_p * 1.45));
-        const u32 cap_e = std::max<u32>(65536u, ((est_hits + 16383u) / 16384u) * 16384u);
+        const u32 nb_e = 16384u; // 2^30 / 2^16 buckets per x5 plane
+        const u32 est_hits = static_cast<u32>(std::ceil(65536.0 * sum_inv_p * 1.45));
+        const u32 cap_e = std::max<u32>(4096u, ((est_hits + 1023u) / 1024u) * 1024u);
         u32* dbkt_e = nullptr;
         u32 *dbc_e = nullptr, *d_out_cnt = nullptr;
         u64* d_out_idx = nullptr;
@@ -1750,9 +1823,9 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMemset(dov, 0, sizeof(u32)));
         CUDA_CHECK(cudaMemset(d_out_cnt, 0, sizeof(u32)));
         const u32 xlo = x5_slice_lo, xhi = x5_slice_lo + 1u;
-        if (nb_i) { k_big_cta<1><<<nb_i, big_tpb>>>(dbb, nb_i, cap_e, xlo, xhi, dbkt_e, dbc_e, dov, dsk); CUDA_CHECK(cudaGetLastError()); }
-        if (nm) { k_med_flat<1><<<(nm + 7u) / 8u, 256u>>>(dbm, nm, cap_e, xlo, xhi, dbkt_e, dbc_e, dov, dsk); CUDA_CHECK(cudaGetLastError()); }
-        if (nl) { k_lg<1><<<(nl + 255u) / 256u, 256u>>>(dbl, nl, cap_e, xlo, xhi, dbkt_e, dbc_e, dov, dsk); CUDA_CHECK(cudaGetLastError()); }
+        if (nb_i) { k_big_cta<3><<<nb_i, big_tpb>>>(dbb, nb_i, cap_e, xlo, xhi, dbkt_e, dbc_e, dov, dsk); CUDA_CHECK(cudaGetLastError()); }
+        if (nm) { k_med_flat<3><<<(nm + 7u) / 8u, 256u>>>(dbm, nm, cap_e, xlo, xhi, dbkt_e, dbc_e, dov, dsk); CUDA_CHECK(cudaGetLastError()); }
+        if (nl) { k_lg<3><<<(nl + 255u) / 256u, 256u>>>(dbl, nl, cap_e, xlo, xhi, dbkt_e, dbc_e, dov, dsk); CUDA_CHECK(cudaGetLastError()); }
         k_apply_u32_64k_smem_emit<<<nb_e, 256u, 65536u>>>(
             dbkt_e, dbc_e, cap_e, nb_e, xlo, emit_tg, d_out_idx, d_out_cnt, max_cands);
         CUDA_CHECK(cudaGetLastError());
@@ -1766,7 +1839,7 @@ int main(int argc, char** argv) {
         cudaFree(dbkt_e); cudaFree(dbc_e); cudaFree(d_out_idx); cudaFree(d_out_cnt);
         cudaEventDestroy(e0); cudaEventDestroy(e1);
         cudaFree(dbb); cudaFree(dbm); cudaFree(dbl);
-        cudaFree(dV); cudaFree(df); cudaFree(dov); cudaFree(dsk); cudaFree(dsc);
+        cudaFree(df); cudaFree(dov); cudaFree(dsk); cudaFree(dsc);
         if (dbkt) cudaFree(dbkt);
         if (dbc) cudaFree(dbc);
         if (ov_e) {
@@ -1804,7 +1877,7 @@ int main(int argc, char** argv) {
 
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     cudaFree(dbb); cudaFree(dbm); cudaFree(dbl);
-    cudaFree(dV); cudaFree(df); cudaFree(dov); cudaFree(dsk); cudaFree(dsc);
+    cudaFree(df); cudaFree(dov); cudaFree(dsk); cudaFree(dsc);
     cudaFree(dbkt); cudaFree(dbc);
     return tot_ov ? 1 : 0;
 }
