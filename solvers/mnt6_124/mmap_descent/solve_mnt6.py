@@ -118,13 +118,14 @@ class MmapFBTable:
         mask = self._mask
         unpack = _SLOT_STRUCT.unpack_from
         idx = _hash_key(side, ell, r_a, r_z) & mask
-        while True:
+        for _ in range(self._mask + 1):
             s_ell, s_ra, s_rz, s_side, vlo, vhi = unpack(mm, 4096 + (idx << 5))
             if s_ell == 0:
                 return None
             if s_ell == ell and s_ra == r_a and s_rz == r_z and s_side == side:
                 return vlo | (vhi << 64)
             idx = (idx + 1) & mask
+        return None
 
     def lookup(self, side: int, ell: int, wl: int, rl: int) -> int | None:
         """Lookup any ideal (side, ell, wl, rl), automatically applying C6-canonicalization and W6 phase."""
@@ -400,7 +401,7 @@ def selftest():
     print("[PASS] MNT6-124 MNT6FB01 table round-trip (W6_POW folding + truncation check) verified!")
 
 
-def cmd_serve(table_path: str, threads: int = 28, cluster_5a: bool = False, cluster_5b: Optional[bool] = None, verbose: bool = False):
+def cmd_serve(table_path: str, threads: int = 28, cluster_5a: Optional[bool] = None, cluster_5b: Optional[bool] = None, verbose: bool = False):
     """Persistent stdin/stdout server compatible with ecdlp-live-toolkit PreServer.
 
     Protocol:
@@ -416,12 +417,12 @@ def cmd_serve(table_path: str, threads: int = 28, cluster_5a: bool = False, clus
     """
     proto_out = sys.stdout
     sys.stdout = sys.stderr
-    from descent_engine import DescentLib, DescentSolver
-    ext = ".dylib" if sys.platform == "darwin" else ".so"
     tbl = None
     dlib = None
     solver = None
     try:
+        from descent_engine import DescentLib, DescentSolver
+        ext = ".dylib" if sys.platform == "darwin" else ".so"
         tbl = MmapFBTable(table_path)
         so_path = os.environ.get("MNT6_DESCENT_LIB") or str(Path(__file__).resolve().parent / f"libdescent_mnt6{ext}")
         dlib = DescentLib(table_path, so_path)

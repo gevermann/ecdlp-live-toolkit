@@ -541,7 +541,7 @@ class DescentSolver:
         self._lock = threading.RLock()
         self.cluster_stage5a = (os.environ.get("MNT6_CLUSTER_5A") == "1") if cluster_stage5a is None else bool(cluster_stage5a)
         if cluster_stage5b is None:
-            env_5b = os.environ.get("STAGE5B_CLUSTER", os.environ.get("MNT6_CLUSTER_5B", "0"))
+            env_5b = os.environ.get("STAGE5B_CLUSTER", "").strip() or os.environ.get("MNT6_CLUSTER_5B", "0").strip()
             self.cluster_stage5b = (env_5b == "1")
         else:
             self.cluster_stage5b = bool(cluster_stage5b)
@@ -1318,10 +1318,7 @@ class DescentSolver:
                     "resumed_count": int(entry["resumed_count"]),
                     "abandoned": bool(entry["abandoned"]),
                 })
-            tmp = path + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(payload, f, indent=1)
-            os.replace(tmp, path)
+            _atomic_write_json(path, payload)
         except Exception:
             pass
 
@@ -1350,7 +1347,8 @@ class DescentSolver:
             # of 0 (expired log_gt window) must fire immediately; it must never mean
             # "unlimited".  A non-positive configured default still disables the cap.
             if timeout_s is None:
-                attempt_timeout_s = float(os.environ.get("MNT6_5B_ATTEMPT_TIMEOUT_S", default_to))
+                raw_attempt_to = os.environ.get("MNT6_5B_ATTEMPT_TIMEOUT_S", "").strip()
+                attempt_timeout_s = float(raw_attempt_to or default_to)
                 timeout_enabled = attempt_timeout_s > 0
             else:
                 attempt_timeout_s = float(timeout_s)
@@ -1480,7 +1478,7 @@ class DescentSolver:
         elif max_split_attempts == 6:
             max_split_attempts = 12  # default raised from 6 when the caller did not override
         max_fresh_5b = int(os.environ.get("MNT6_MAX_FRESH_5B_ATTEMPTS", "3").strip() or "3")
-        raw_window_s = os.environ.get("MNT6_WINDOW_S", os.environ.get("FAILSAFE_S", "")).strip()
+        raw_window_s = os.environ.get("MNT6_WINDOW_S", "").strip() or os.environ.get("FAILSAFE_S", "").strip()
         window_s = float(raw_window_s) if raw_window_s else 5400.0
         fresh_min_rem_s = float(os.environ.get("MNT6_FRESH_5A_MIN_REM_S", "400").strip() or "400")
         stagnation_s = float(os.environ.get("MNT6_5B_STAGNATION_TIMEOUT_S", "300").strip() or "300")

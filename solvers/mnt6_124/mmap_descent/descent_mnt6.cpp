@@ -798,16 +798,21 @@ int mnt6_fb_open(const char* path) {
         if (p == MAP_FAILED) { close(g_fb_fd); g_fb_fd = -1; g_fb_len = 0; return -3; }
         g_fb_mm = static_cast<const u8*>(p);
         u32 version = 0, n_sm = 0;
-        u64 n_known = 0, n_slots = 0;
+        u64 n_known = 0, n_slots = 0, r_lo = 0, r_hi = 0;
         std::memcpy(&version, g_fb_mm + 8, 4);
         std::memcpy(&n_sm, g_fb_mm + 12, 4);
         std::memcpy(&n_known, g_fb_mm + 16, 8);
         std::memcpy(&n_slots, g_fb_mm + 24, 8);
+        std::memcpy(&r_lo, g_fb_mm + 48, 8);
+        std::memcpy(&r_hi, g_fb_mm + 56, 8);
         const bool bad_hdr = (std::memcmp(g_fb_mm, "MNT6HT01", 8) != 0) ||
                              (version != 1) || (n_sm != 3) ||
+                             (r_lo != 0x6e64e13b4e5969b7ULL) ||
+                             (r_hi != 0x0e9a93c834234c24ULL) ||
                              (n_slots == 0) || ((n_slots & (n_slots - 1)) != 0) ||
                              (n_known >= n_slots) ||
-                             (n_slots > (g_fb_len - 4096) / sizeof(Slot));
+                             (n_slots > (g_fb_len - 4096) / sizeof(Slot)) ||
+                             (g_fb_len != 4096 + size_t(n_slots) * sizeof(Slot));
         if (bad_hdr) {
             munmap(p, g_fb_len);
             g_fb_mm = nullptr;
@@ -1212,7 +1217,7 @@ int mnt6_stage5b_search(u32 q_side, u64 q_lo, u64 q_hi,
                 auto t_gpu1 = std::chrono::steady_clock::now();
                 const long long gpu_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_gpu1 - t_start).count();
                 const long long verify_budget_ms = (max_ms > 0) ? std::max<long long>(0, static_cast<long long>(max_ms) - gpu_elapsed_ms) : 0;
-                if (max_ms > 0 && verify_budget_ms == 0) stop_flag.store(true);
+                if (max_ms > 0 && verify_budget_ms == 0) return 0;
                 if (n_final >= 0) {
                     std::atomic<int> next_f{0};
                     std::atomic<u64> cnt_checked{0};
@@ -1648,7 +1653,7 @@ int mnt6_stage5b_search(u32 q_side, u64 q_lo, u64 q_hi,
                 if (ab[0] == 0 && ab[1] == 0 && ab[2] == 0) continue;
                 {
                     u64 g = 0;
-                    for (int j = 0; j < 6; ++j) g = std::gcd(g, u64(ab[j] < 0 ? -ab[j] : ab[j]));
+                    for (int j = 0; j < 6; ++j) g = std::gcd(g, u64_abs(ab[j]));
                     if (g > 1) continue;
                 }
 
@@ -1692,7 +1697,7 @@ int mnt6_stage5b_search(u32 q_side, u64 q_lo, u64 q_hi,
 
                 std::lock_guard<std::mutex> lk(cands_mu);
                 bool dup = false;
-                if (cd.max_miss != 0) {
+                if (cd.max_miss != 0 && cd.max_miss != ~0ULL) {
                     for (const auto& ex : cands) {
                         if (ex.max_miss == cd.max_miss && ex.n_miss == cd.n_miss) { dup = true; break; }
                     }
@@ -1986,8 +1991,9 @@ static bool factor_smooth_ecm_rec(const mpz_t n, int max_p_bits, int rho_steps, 
                 split = mont_ecm::ecm_mont_dispatch(d, n, 4000, 100000, 6, 0, g_small_primes);
             } else {
                 u32 b1 = (ecm_B1 > 6000) ? u32(ecm_B1) : 6000u;
+                u32 b2 = (u64(b1) <= UINT32_MAX / 25ULL) ? (b1 * 25u) : UINT32_MAX;
                 int nc = (ecm_curves > 8) ? ecm_curves : 8;
-                split = mont_ecm::ecm_mont_dispatch(d, n, b1, b1 * 25, nc, 0, g_small_primes);
+                split = mont_ecm::ecm_mont_dispatch(d, n, b1, b2, nc, 0, g_small_primes);
             }
         }
     } else {

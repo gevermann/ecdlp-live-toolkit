@@ -99,13 +99,53 @@ class TestConvertTable(unittest.TestCase):
             self.assertEqual(tbl.n_known, 2)
             self.assertEqual(tbl.lookup_canonical(0, 29, 1, 2), 11)
             self.assertEqual(tbl.lookup_canonical(1, 43, 3, 4), 22)
-        self.assertFalse(Path(str(out) + ".tmp").exists())
+        self.assertEqual(list(self.dir.glob("*.tmp")), [])
 
     def test_rejects_bad_magic(self):
         out = self.dir / "out.bin"
         _write_raw_inputs(self.dir, [(29, 1, 2, 0)], [1], [11], col_magic=0xDEADBEEF)
         self.assertNotEqual(self._run_conv(out).returncode, 0)
         self.assertFalse(out.exists())
+
+    def test_rejects_bad_vlogs_magic(self):
+        out = self.dir / "out.bin"
+        _write_raw_inputs(self.dir, [(29, 1, 2, 0)], [1], [11], vlog_magic=0xDEADBEEF)
+        self.assertNotEqual(self._run_conv(out).returncode, 0)
+        self.assertFalse(out.exists())
+
+    def test_rejects_tot_and_nsm_mismatch(self):
+        out = self.dir / "out.bin"
+        _write_raw_inputs(self.dir, [(29, 1, 2, 0), (43, 3, 4, 1)], [1, 1], [11, 22])
+        with open(self.dir / "vlogs.bin", "r+b") as fv:
+            fv.seek(4)
+            fv.write(struct.pack("<I", 1))
+        self.assertNotEqual(self._run_conv(out).returncode, 0)
+        with open(self.dir / "vlogs.bin", "r+b") as fv:
+            fv.seek(4)
+            fv.write(struct.pack("<2I", 2, 2))
+        self.assertNotEqual(self._run_conv(out).returncode, 0)
+
+    def test_rejects_bad_n_known_hdr(self):
+        out = self.dir / "out.bin"
+        for nk in (0, 2):
+            _write_raw_inputs(self.dir, [(29, 1, 2, 0)], [1], [11], n_known_hdr=nk)
+            self.assertNotEqual(self._run_conv(out).returncode, 0, f"n_known_hdr={nk}")
+
+    def test_rejects_dup_conflict(self):
+        out = self.dir / "out.bin"
+        _write_raw_inputs(self.dir, [(29, 1, 2, 0), (29, 1, 2, 0)], [1, 1], [11, 12])
+        self.assertNotEqual(self._run_conv(out).returncode, 0)
+
+    def test_rejects_invalid_side(self):
+        out = self.dir / "out.bin"
+        _write_raw_inputs(self.dir, [(29, 1, 2, 2)], [1], [11])
+        self.assertNotEqual(self._run_conv(out).returncode, 0)
+
+    def test_rejects_table_full(self):
+        out = self.dir / "out.bin"
+        # n_known_hdr=1 -> target=2 -> n_slots=2; 2 unique entries makes table 100% full
+        _write_raw_inputs(self.dir, [(29, 1, 2, 0), (43, 3, 4, 1)], [1, 1], [11, 22], n_known_hdr=1)
+        self.assertNotEqual(self._run_conv(out).returncode, 0)
 
     def test_rejects_ell_zero_sentinel(self):
         out = self.dir / "out.bin"
@@ -167,6 +207,8 @@ class TestDescentLibHardening(unittest.TestCase):
             _write_ht(self.dir / "non_pow2.bin", n_slots=3),
             _write_ht(self.dir / "full.bin", n_slots=4, n_known=4),
             _write_ht(self.dir / "trunc.bin", n_slots=4, extra_trunc=32),
+            _write_ht(self.dir / "bad_r.bin", n_slots=4, r_val=m6.R + 1),
+            _write_ht(self.dir / "trailing.bin", n_slots=4, fill_slots=bytes(5 * 32)),
         ]
         for p in bad_cases:
             self.assertLess(self.lib.mnt6_fb_open(str(p).encode()), 0, p.name)
@@ -222,7 +264,8 @@ class TestMontEcmHeader(unittest.TestCase):
                 '  assert(!mont_ecm::brent_rho_dispatch(out, n, 100));\n'
                 '  assert(!mont_ecm::ecm_mont_dispatch(out, n, 200, 1000, 1, 0, primes));\n'
                 '  mpz_set_ui(n, 1000003ULL * 1000033ULL);\n'
-                '  (void)mont_ecm::ecm_mont_t<2>(out, n, 200, 600, 2, -5, primes);\n'
+                '  bool hit = mont_ecm::ecm_mont_t<2>(out, n, 100, 250, 32, -5, primes);\n'
+                '  assert(hit && mpz_cmp_ui(out, 1) > 0 && mpz_cmp(out, n) < 0 && mpz_divisible_p(n, out));\n'
                 '  mpz_clear(n); mpz_clear(out);\n'
                 '  return 0;\n'
                 '}\n'
@@ -256,6 +299,13 @@ class TestPythonCoreHardening(unittest.TestCase):
             p_ok = _write_ht(d / "ok.bin", n_slots=4, n_known=0, sm_vlogs=(m6.R + 5, 2, 3))
             with s6.MmapFBTable(p_ok) as tbl:
                 self.assertEqual(tbl.sm_vlogs[0], 5)
+
+    def test_lookup_canonical_full_corrupt_table_terminates(self):
+        with tempfile.TemporaryDirectory(prefix="mnt6_tbl_full_") as td:
+            slot = struct.pack("<IIIIQQ", 29, 1, 2, 0, 11, 0)
+            p = _write_ht(Path(td) / "corrupt_full.bin", n_slots=4, n_known=0, fill_slots=slot * 4)
+            with s6.MmapFBTable(p) as tbl:
+                self.assertIsNone(tbl.lookup_canonical(0, 43, 3, 4))
 
     def test_factor_elem_ideals_exact_exp2_returns_none_not_nameerror(self):
         # p=29 (1 mod 7, 1 mod 4), side=1, exp=2 with a,b not divisible by p -> tot_v=0 != exp
@@ -302,6 +352,46 @@ class TestPythonCoreHardening(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 s2.log_gt(None, max_split_attempts=1)
 
+        # MNT6_WINDOW_S="" must fall back to FAILSAFE_S instead of 5400.0
+        seen_to = []
+        s3 = de.DescentSolver.__new__(de.DescentSolver)
+        s3.verbose = False
+        s3._pool5b = None
+        s3.get_vlog = lambda k: None
+        s3.log_t_g = 0
+        s3.find_initial_split = mock.Mock(return_value=(0, [1] + [0] * 11, [(29, 1)], [(29, 1, 1, 0, 1)]))
+        s3._log_kf_deg3_u = mock.Mock(side_effect=lambda uv, ideals, timeout_s=None, stagnation_timeout_s=None: (seen_to.append(timeout_s) or 0))
+        with mock.patch.dict(os.environ, {"MNT6_WINDOW_S": "", "FAILSAFE_S": "12", "MNT6_5B_ATTEMPT_TIMEOUT_S": ""}, clear=False):
+            self.assertEqual(s3.log_gt(None, max_split_attempts=1), 0)
+        self.assertEqual(len(seen_to), 1)
+        self.assertIsNotNone(seen_to[0])
+        self.assertLessEqual(seen_to[0], 12.1)
+
+        # MNT6_5B_ATTEMPT_TIMEOUT_S="" must not crash _log_kf_deg3_u(..., timeout_s=None)
+        s4 = de.DescentSolver.__new__(de.DescentSolver)
+        s4.verbose = False
+        s4._pool5b = None
+        s4.get_vlog = lambda k: 7
+        s4.stats = {"t_5c": 0.0}
+        s4.tbl = mock.Mock(sm_vlogs=(0, 0, 0))
+        calls = [0]
+        def fake_get_vlog(k):
+            calls[0] += 1
+            return None if calls[0] == 1 else 7
+        s4.get_vlog = fake_get_vlog
+        s4.descend_ideal = mock.Mock(return_value=7)
+        with mock.patch.dict(os.environ, {"MNT6_5B_ATTEMPT_TIMEOUT_S": ""}, clear=False):
+            s4._log_kf_deg3_u([1] + [0] * 11, [(29, 1, 1, 0, 1)], timeout_s=None)
+        s4.descend_ideal.assert_called_once()
+
+        # STAGE5B_CLUSTER="" must fall back to MNT6_CLUSTER_5B="1"
+        with tempfile.TemporaryDirectory(prefix="mnt6_c5b_env_") as td:
+            cpath = str(Path(td) / "cache.json")
+            with mock.patch.dict(os.environ, {"STAGE5B_CLUSTER": "", "MNT6_CLUSTER_5B": "1"}, clear=False):
+                s5 = de.DescentSolver(mock.Mock(), mock.Mock(), n_threads=1, cache_path=cpath, cluster_stage5a=False)
+                self.assertTrue(s5.cluster_stage5b)
+                s5.close()
+
     def test_cmd_serve_framing_and_cluster_5a_env(self):
         with tempfile.TemporaryDirectory(prefix="mnt6_serve_test_") as td:
             tbl_p = _write_ht(Path(td) / "tbl.bin", n_slots=4, n_known=0)
@@ -335,7 +425,7 @@ class TestPythonCoreHardening(unittest.TestCase):
                 mock.patch.object(de, "DescentLib", return_value=fake_dlib),
                 mock.patch.object(de, "DescentSolver", side_effect=fake_solver_ctor),
             ):
-                s6.cmd_serve(str(tbl_p), threads=1, cluster_5a=None, verbose=False)
+                s6.cmd_serve(str(tbl_p))
 
             lines = fake_out.getvalue().splitlines()
             self.assertEqual(lines[0], "ready")

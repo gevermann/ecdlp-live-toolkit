@@ -7,6 +7,7 @@
 #include <vector>
 #include <fstream>
 #include <iostream>
+#include <unistd.h>
 
 struct ColRec {
     uint32_t ell;
@@ -144,6 +145,10 @@ int main(int argc, char** argv) {
             std::cerr << "FATAL: known entry " << i << " has ell=0 (reserved empty-slot sentinel)\n";
             return 2;
         }
+        if (c.side > 1) {
+            std::cerr << "FATAL: known entry " << i << " has invalid side=" << unsigned(c.side) << " (expected 0 or 1)\n";
+            return 2;
+        }
         uint64_t vlo = vlogs[size_t(i) * 2];
         uint64_t vhi = vlogs[size_t(i) * 2 + 1];
         uint64_t idx = hash_key(c.side, c.ell, c.r_a, c.r_z) & mask;
@@ -189,6 +194,10 @@ int main(int argc, char** argv) {
         std::cerr << "FATAL: zero known entries inserted!\n";
         return 2;
     }
+    if (inserted >= n_slots) {
+        std::cerr << "FATAL: hash table 100% full (inserted=" << inserted << " >= n_slots=" << n_slots << ")\n";
+        return 2;
+    }
     if (inserted + dup_same != uint64_t(n_known_hdr)) {
         std::cerr << "WARNING: inserted+dup_same=" << (inserted + dup_same)
                   << " differs from vlogs header n_known=" << n_known_hdr << "\n";
@@ -210,19 +219,18 @@ int main(int argc, char** argv) {
     hdr.r_hi = 0x0e9a93c834234c24ULL;
     std::memcpy(hdr.sm_vlogs, sm_vlogs, 48);
 
-    std::string tmp_path = out_path + ".tmp";
+    std::string tmp_path = out_path + "." + std::to_string(getpid()) + ".tmp";
     std::ofstream fo(tmp_path, std::ios::binary | std::ios::trunc);
     if (!fo) { std::cerr << "Cannot open " << tmp_path << " for writing\n"; return 1; }
     fo.write(reinterpret_cast<const char*>(&hdr), sizeof(Header));
     fo.write(reinterpret_cast<const char*>(table.data()), n_slots * sizeof(Slot));
     fo.flush();
+    fo.close();
     if (!fo) {
         std::cerr << "Write error on " << tmp_path << "\n";
-        fo.close();
         std::remove(tmp_path.c_str());
         return 1;
     }
-    fo.close();
     if (std::rename(tmp_path.c_str(), out_path.c_str()) != 0) {
         std::cerr << "Failed to rename " << tmp_path << " -> " << out_path << "\n";
         std::remove(tmp_path.c_str());
