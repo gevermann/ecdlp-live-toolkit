@@ -27,10 +27,16 @@ M_MOD = m6.M_PARAM % P
 
 def _set_pdeathsig():
     """Ensure kernel sends SIGKILL if parent (e.g. sshd) dies."""
+    if sys.platform != "linux":
+        return
     try:
         libc = ctypes.CDLL("libc.so.6")
+        libc.prctl.argtypes = [
+            ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+        ]
+        libc.prctl.restype = ctypes.c_int
         PR_SET_PDEATHSIG = 1
-        libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
     except Exception:
         pass
 
@@ -99,10 +105,11 @@ def main():
     except OSError:
         pass
 
+    ext = ".dylib" if sys.platform == "darwin" else ".so"
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default=os.uname().nodename)
     ap.add_argument("--threads", type=int, default=14)
-    ap.add_argument("--so", default=str(HERE / "libdescent_mnt6_cpu.so"))
+    ap.add_argument("--so", default=str(HERE / f"libdescent_mnt6_cpu{ext}"))
     args = ap.parse_args()
 
     # Read single JSON job line from stdin BEFORE starting EOF watcher
@@ -119,11 +126,12 @@ def main():
     cof_lim_bits = int(job.get("cof_lim_bits", 345))
     ecm_B1 = int(job.get("ecm_B1", 8000))
     ecm_curves = int(job.get("ecm_curves", 6))
-    n_threads = int(job.get("threads", args.threads))
-    batch_size = int(job.get("batch_size", n_threads))
+    n_threads = max(1, int(job.get("threads", args.threads)))
+    batch_size = max(1, int(job.get("batch_size", n_threads)))
     max_rounds = int(job.get("max_rounds", 200))
     seed = int(job.get("seed", 20261220))
     host = job.get("host", args.host)
+    excluded = {int(x) for x in job.get("exclude_s", ())}
 
     lib = ctypes.CDLL(args.so)
     lib.mnt6_stage5a_kf_shortball_batch.argtypes = [
@@ -154,7 +162,15 @@ def main():
         z_list = []
         parts = []
         for _ in range(batch_size):
-            s = rng.randrange(1, R)
+            s = None
+            for _attempt in range(1024):
+                cand = rng.randrange(1, R)
+                if cand not in excluded:
+                    s = cand
+                    break
+            if s is None:
+                emit({"type": "done", "host": host, "rounds": rnd - 1, "elapsed_s": time.perf_counter() - t0})
+                return
             z = m6.fp6_mul(target_gt, m6.fp6_pow(t_g, s))
             B = kf_torus_lattice_12d(z)
             s_list.append(s)
@@ -169,23 +185,24 @@ def main():
         dt = time.perf_counter() - t0
         if rc == 1:
             idx = int(out_idx.value)
-            uv = [int(out_u[i]) for i in range(12)]
-            s = s_list[idx]
-            z = z_list[idx]
-            if verify_kf_torus(uv, z):
-                fac_str = out_fac.value.decode().strip()
-                pe = [[tok.split(":")[0], int(tok.split(":")[1])] for tok in fac_str.split()]
-                emit({
-                    "type": "hit",
-                    "host": host,
-                    "round": rnd,
-                    "bases_done": rnd * batch_size,
-                    "elapsed_s": dt,
-                    "s": str(s),
-                    "uv": uv,
-                    "pe": pe,
-                })
-                return
+            if 0 <= idx < batch_size:
+                uv = [int(out_u[i]) for i in range(12)]
+                s = s_list[idx]
+                z = z_list[idx]
+                if verify_kf_torus(uv, z):
+                    fac_str = out_fac.value.decode().strip()
+                    pe = [[tok.split(":")[0], int(tok.split(":")[1])] for tok in fac_str.split()]
+                    emit({
+                        "type": "hit",
+                        "host": host,
+                        "round": rnd,
+                        "bases_done": rnd * batch_size,
+                        "elapsed_s": dt,
+                        "s": str(s),
+                        "uv": uv,
+                        "pe": pe,
+                    })
+                    return
         emit({
             "type": "progress",
             "host": host,

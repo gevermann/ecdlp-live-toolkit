@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import queue
-import signal
+import shlex
 import subprocess
 import sys
 import threading
@@ -94,11 +95,11 @@ def _kill_proc(p: subprocess.Popen):
             pass
 
 
-def _reap_procs(procs: list[tuple[str, subprocess.Popen]]):
-    for _, p in procs:
+def _reap_procs(procs: list[tuple[str, subprocess.Popen, threading.Thread]]):
+    for _, p, _ in procs:
         _kill_proc(p)
     deadline = time.perf_counter() + 1.5
-    for _, p in procs:
+    for _, p, _ in procs:
         rem = max(0.05, deadline - time.perf_counter())
         try:
             p.wait(timeout=rem)
@@ -108,6 +109,54 @@ def _reap_procs(procs: list[tuple[str, subprocess.Popen]]):
                 p.wait(timeout=0.5)
             except Exception:
                 pass
+    for _, p, rth in procs:
+        if rth is not None and rth.is_alive():
+            rth.join(timeout=0.5)
+        streams = (p.stderr,) if (rth is not None and rth.is_alive()) else (p.stdout, p.stderr)
+        for st in streams:
+            if st is not None:
+                try:
+                    st.close()
+                except Exception:
+                    pass
+
+
+def _quote_remote_arg(val: str) -> str:
+    if val.startswith("~/"):
+        return "~/" + shlex.quote(val[2:])
+    return shlex.quote(val)
+
+
+def _build_worker_cmd(w: dict, name: str, threads: int) -> list[str]:
+    w_dir = w["dir"]
+    if not w.get("ssh"):
+        ext = ".dylib" if sys.platform == "darwin" else ".so"
+        so_path = w.get("so") or str(Path(w_dir) / f"libdescent_mnt6_cpu{ext}")
+        return [
+            "nice", "-n", "10",
+            sys.executable, "-u", str(Path(w_dir) / "stage5a_worker.py"),
+            "--host", name, "--threads", str(threads),
+            "--so", so_path,
+        ]
+    script_path = posixpath.join(w_dir, "stage5a_worker.py")
+    so_arg = w.get("so") or "libdescent_mnt6_cpu.so"
+    so_path = so_arg if so_arg.startswith(("/", "~/")) else posixpath.join(w_dir, so_arg)
+    remote_cmd = (
+        "nice -n 10 python3 -u "
+        f"{_quote_remote_arg(script_path)} --host {shlex.quote(name)} "
+        f"--threads {int(threads)} --so {_quote_remote_arg(so_path)}"
+    )
+    return [
+        "ssh",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=5",
+        "-o", "ServerAliveInterval=10",
+        "-o", "ServerAliveCountMax=2",
+        "-T",
+        "--",
+        w["ssh"],
+        remote_cmd,
+    ]
 
 
 def stage5a_cluster_split(
@@ -143,7 +192,7 @@ def stage5a_cluster_split(
         workers = load_default_workers()
 
     ev_q: queue.Queue = queue.Queue()
-    procs: list[tuple[str, subprocess.Popen]] = []
+    procs: list[tuple[str, subprocess.Popen, threading.Thread]] = []
     host_stats: dict[str, dict] = {}
     t0 = time.perf_counter()
 
@@ -155,7 +204,10 @@ def stage5a_cluster_split(
                     continue
                 try:
                     msg = json.loads(line)
-                    ev_q.put((name, msg))
+                    if not isinstance(msg, dict):
+                        ev_q.put((name, {"type": "log", "host": name, "text": line}))
+                    else:
+                        ev_q.put((name, msg))
                 except json.JSONDecodeError:
                     ev_q.put((name, {"type": "log", "host": name, "text": line}))
         except Exception as exc:
@@ -180,28 +232,18 @@ def stage5a_cluster_split(
     )
 
     try:
+        seen_names: set[str] = set()
         for idx, w in enumerate(workers):
-            name = w["name"]
-            threads = int(w["threads"])
+            raw_name = str(w.get("name") or w.get("ssh") or "local")
+            name = raw_name
+            suf = 2
+            while name in seen_names:
+                name = f"{raw_name}-{suf}"
+                suf += 1
+            seen_names.add(name)
+            threads = max(1, int(w["threads"]))
             w_seed = stage5a_worker_seed(seed, idx)
-            w_dir = w["dir"]
-            if w["ssh"] is None:
-                cmd = [
-                    "nice", "-n", "10",
-                    sys.executable, "-u", f"{w_dir}/stage5a_worker.py",
-                    "--host", name, "--threads", str(threads),
-                    "--so", f"{w_dir}/libdescent_mnt6_cpu.so",
-                ]
-            else:
-                cmd = [
-                    "ssh",
-                    "-o", "BatchMode=yes",
-                    "-o", "ConnectTimeout=5",
-                    "-o", "ServerAliveInterval=10",
-                    "-o", "ServerAliveCountMax=2",
-                    w["ssh"],
-                    f"nice -n 10 python3 -u {w_dir}/stage5a_worker.py --host {name} --threads {threads} --so {w_dir}/libdescent_mnt6_cpu.so",
-                ]
+            cmd = _build_worker_cmd(w, name, threads)
             try:
                 p = subprocess.Popen(
                     cmd,
@@ -209,6 +251,7 @@ def stage5a_cluster_split(
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     text=True,
+                    errors="replace",
                     bufsize=1,
                 )
             except Exception as exc:
@@ -228,6 +271,7 @@ def stage5a_cluster_split(
                 "batch_size": threads,
                 "max_rounds": worker_max_rounds,
                 "seed": w_seed,
+                "exclude_s": [str(x) for x in sorted(excluded)],
             }
             try:
                 p.stdin.write(json.dumps(job) + "\n")
@@ -236,17 +280,34 @@ def stage5a_cluster_split(
                 if verbose:
                     print(f"  [5a-cluster] failed to send job to {name}: {exc}", flush=True)
                 _kill_proc(p)
+                try:
+                    p.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        p.kill()
+                        p.wait(timeout=0.5)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+                for st in (p.stdout, p.stderr):
+                    if st is not None:
+                        try:
+                            st.close()
+                        except Exception:
+                            pass
                 continue
 
             host_stats[name] = {"threads": threads, "rounds": 0, "bases": 0, "elapsed_s": 0.0, "ready": False}
-            procs.append((name, p))
-            threading.Thread(target=reader_thread, args=(name, p), daemon=True).start()
+            rth = threading.Thread(target=reader_thread, args=(name, p), daemon=True)
+            procs.append((name, p, rth))
+            rth.start()
 
         if not procs:
             raise RuntimeError("Stage 5a cluster: no workers could be spawned")
 
         def live_threads() -> int:
-            return sum(host_stats[n]["threads"] for n, _ in procs if n not in dead_before_ready)
+            return sum(host_stats[n]["threads"] for n, _, _ in procs if n not in dead_before_ready)
 
         spawned_threads = live_threads()
         if max_total_bases is None:
@@ -263,6 +324,23 @@ def stage5a_cluster_split(
         def total_bases() -> int:
             return sum(int(v["bases"]) for v in host_stats.values())
 
+        def _update_stats(st: dict, msg: dict) -> None:
+            if "round" in msg:
+                try:
+                    st["rounds"] = int(msg["round"])
+                except (TypeError, ValueError):
+                    pass
+            if "bases_done" in msg:
+                try:
+                    st["bases"] = int(msg["bases_done"])
+                except (TypeError, ValueError):
+                    pass
+            if "elapsed_s" in msg:
+                try:
+                    st["elapsed_s"] = float(msg["elapsed_s"])
+                except (TypeError, ValueError):
+                    pass
+
         budget_hit = False
         active = len(procs)
         while active > 0:
@@ -277,9 +355,7 @@ def stage5a_cluster_split(
                     print(f"  [5a-cluster] {name} ready ({msg.get('threads')}t)", flush=True)
             elif mtype == "progress":
                 st = host_stats[name]
-                st["rounds"] = msg.get("round", st["rounds"])
-                st["bases"] = msg.get("bases_done", st["bases"])
-                st["elapsed_s"] = msg.get("elapsed_s", st["elapsed_s"])
+                _update_stats(st, msg)
                 tot_bases = total_bases()
                 if verbose and (st["rounds"] % 3 == 0):
                     dt = time.perf_counter() - t0
@@ -293,26 +369,43 @@ def stage5a_cluster_split(
                     break
             elif mtype == "hit":
                 st = host_stats[name]
-                st["rounds"] = msg.get("round", st["rounds"])
-                st["bases"] = msg.get("bases_done", st["bases"])
-                st["elapsed_s"] = msg.get("elapsed_s", st["elapsed_s"])
-                s = int(msg["s"])
-                uv = [int(x) for x in msg["uv"]]
-                pe = [(int(p_s), int(e)) for p_s, e in msg["pe"]]
+                _update_stats(st, msg)
+                try:
+                    s = int(msg["s"])
+                    uv = [int(x) for x in msg["uv"]]
+                    if len(uv) != 12:
+                        raise ValueError(f"expected 12 uv ints, got {len(uv)}")
+                    pe = [(int(p_s), int(e)) for p_s, e in msg["pe"]]
+                except (KeyError, TypeError, ValueError) as exc:
+                    if verbose:
+                        print(f"  [5a-cluster] {name} sent malformed hit ({exc}), ignoring", flush=True)
+                    if total_bases() >= budget:
+                        budget_hit = True
+                        break
+                    continue
                 if s in excluded:
                     n_skipped_excluded += 1
                     if verbose:
                         print(f"  [5a-cluster] {name} hit already-failed s={s}; skipping and continuing search", flush=True)
+                    if total_bases() >= budget:
+                        budget_hit = True
+                        break
                     continue
                 z = m6.fp6_mul(target_gt, m6.fp6_pow(t_g, s))
                 if not verify_fn(uv, z):
                     if verbose:
                         print(f"  [5a-cluster] {name} hit failed torus check, continuing", flush=True)
+                    if total_bases() >= budget:
+                        budget_hit = True
+                        break
                     continue
                 ideals = factor_ideals_fn(uv, pe)
                 if ideals is None:
                     if verbose:
                         print(f"  [5a-cluster] {name} hit failed ideal factorization, continuing", flush=True)
+                    if total_bases() >= budget:
+                        budget_hit = True
+                        break
                     continue
                 dt = time.perf_counter() - t0
                 max_b = max((p.bit_length() for p, _, _, _, _ in ideals), default=0)
