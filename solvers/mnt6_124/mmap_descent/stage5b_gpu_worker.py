@@ -149,11 +149,6 @@ def main():
                     emit({"ok": False, "id": req_id, "error": str(exc)})
             elif cmd == "search":
                 try:
-                    for item in msg.get("extra", ()):
-                        side, ell, wl, rl = int(item[0]), int(item[1]), int(item[2]), int(item[3])
-                        if 0 < ell < (1 << 64):
-                            lib.mnt6_fb_add_extra(side, ell, wl, rl)
-
                     q_side = int(msg["q_side"])
                     q = int(msg["q"])
                     basis6 = msg["basis6"]
@@ -175,6 +170,13 @@ def main():
                         raise ValueError("H must be a length-6 list")
                     b_arr = (ctypes.c_int64 * 36)(*[int(x) for row in basis6 for x in row])
                     h_arr = (ctypes.c_int * 6)(*[int(x) for x in H])
+                    extra_items = [
+                        (int(item[0]), int(item[1]), int(item[2]), int(item[3]))
+                        for item in msg.get("extra", ())
+                    ]
+                    for side, ell, wl, rl in extra_items:
+                        if 0 < ell < (1 << 64):
+                            lib.mnt6_fb_add_extra(side, ell, wl, rl)
                     out_ab = (ctypes.c_int64 * (max_cands * 6))()
                     out_nm = (ctypes.c_int * max_cands)()
                     out_mm = (ctypes.c_uint64 * max_cands)()

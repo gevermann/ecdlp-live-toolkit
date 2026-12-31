@@ -97,15 +97,28 @@ class _WorkerState:
         self.gpu_s = 0.0
         self.errors = 0
         self.thread: Optional[threading.Thread] = None
+        self.boot_thread: Optional[threading.Thread] = None
+        self.stderr_thread: Optional[threading.Thread] = None
         self.stdin_lock = threading.Lock()
         self.stdout_buf: bytearray = bytearray()
         self.stderr_tail: collections.deque = collections.deque(maxlen=32)
 
 
-def _close_pipes(proc: Optional[subprocess.Popen], include_stdout: bool = True) -> None:
+def _close_pipes(
+    proc: Optional[subprocess.Popen],
+    include_stdin: bool = True,
+    include_stdout: bool = True,
+    include_stderr: bool = True,
+) -> None:
     if proc is None:
         return
-    streams = (proc.stdin, proc.stdout, proc.stderr) if include_stdout else (proc.stdin, proc.stderr)
+    streams = []
+    if include_stdin:
+        streams.append(proc.stdin)
+    if include_stdout:
+        streams.append(proc.stdout)
+    if include_stderr:
+        streams.append(proc.stderr)
     for st in streams:
         if st is not None:
             try:
@@ -114,7 +127,13 @@ def _close_pipes(proc: Optional[subprocess.Popen], include_stdout: bool = True) 
                 pass
 
 
-def _close_proc(proc: Optional[subprocess.Popen], kill: bool = True, close_stdout: bool = True) -> None:
+def _close_proc(
+    proc: Optional[subprocess.Popen],
+    kill: bool = True,
+    err_thread: Optional[threading.Thread] = None,
+    include_stdin: bool = True,
+    include_stdout: bool = True,
+) -> None:
     if proc is None:
         return
     if kill:
@@ -124,7 +143,15 @@ def _close_proc(proc: Optional[subprocess.Popen], kill: bool = True, close_stdou
                 proc.wait(timeout=2)
         except Exception:
             pass
-    _close_pipes(proc, include_stdout=close_stdout)
+    if err_thread is not None and err_thread.is_alive() and err_thread is not threading.current_thread():
+        err_thread.join(timeout=0.5)
+    err_alive = err_thread is not None and err_thread.is_alive()
+    _close_pipes(
+        proc,
+        include_stdin=include_stdin,
+        include_stdout=include_stdout,
+        include_stderr=not err_alive,
+    )
 
 
 def _start_stderr_drain(tail: collections.deque, proc: subprocess.Popen, name: str) -> Optional[threading.Thread]:
@@ -346,15 +373,16 @@ class Stage5bClusterPool:
                         errors="replace",
                         bufsize=1,
                     )
-                    _start_stderr_drain(tail, proc, ws.name)
+                    err_th = _start_stderr_drain(tail, proc, ws.name)
                     with self._lock:
+                        ws.stderr_thread = err_th
                         if self._closed:
                             should_abort = True
                         else:
                             ws.proc = proc
                             should_abort = False
                     if should_abort:
-                        _close_proc(proc, kill=True)
+                        _close_proc(proc, kill=True, err_thread=err_th)
                         return
                     line = _read_line_with_buf(proc.stdout, self.startup_timeout_s, ws.stdout_buf)
                     if not line:
@@ -368,15 +396,17 @@ class Stage5bClusterPool:
                         if self._closed:
                             p_abort = ws.proc
                             ws.proc = None
+                            abort_err_th = ws.stderr_thread
                             abort_closed = True
                         else:
                             ws.has_cuda = True
                             ws.alive = True
                             p_abort = None
+                            abort_err_th = None
                             abort_closed = False
                     if abort_closed:
                         if p_abort is not None:
-                            _close_proc(p_abort, kill=True)
+                            _close_proc(p_abort, kill=True, err_thread=abort_err_th)
                         return
                     if self.verbose:
                         att_tag = f', attempt={attempt}' if attempt > 1 else ''
@@ -388,8 +418,12 @@ class Stage5bClusterPool:
                         ws.alive = False
                         p_kill = ws.proc
                         ws.proc = None
+                        err_th_local = ws.stderr_thread
                     if p_kill is not None:
-                        _close_proc(p_kill, kill=True)
+                        _close_proc(p_kill, kill=True, err_thread=err_th_local)
+                    elif proc is not None and not self._closed:
+                        # Handle failure before ws.proc registration (e.g. _start_stderr_drain raised).
+                        _close_proc(proc, kill=True, err_thread=err_th_local)
                     if self.verbose:
                         print(f'  [5b-cluster] {ws.name} non-transient boot failure ({exc}); skipping host', flush=True)
                     return
@@ -399,8 +433,13 @@ class Stage5bClusterPool:
                         ws.alive = False
                         p_kill = ws.proc
                         ws.proc = None
+                        err_th_local = ws.stderr_thread
                     if p_kill is not None:
-                        _close_proc(p_kill, kill=True)
+                        _close_proc(p_kill, kill=True, err_thread=err_th_local)
+                    elif proc is not None and not self._closed:
+                        _close_proc(proc, kill=True, err_thread=err_th_local)
+                    if self._close_ev.is_set():
+                        return
                     if attempt < max_attempts:
                         delay = backoffs[min(attempt - 1, len(backoffs) - 1)]
                         if self.verbose:
@@ -415,7 +454,11 @@ class Stage5bClusterPool:
             if self.verbose:
                 print(f'  [5b-cluster] {ws.name} unavailable after {max_attempts} attempts ({last_exc}); continuing without it', flush=True)
 
-        boot_threads = [threading.Thread(target=_boot_remote, args=(ws,), daemon=True) for ws in remote_states]
+        boot_threads = []
+        for ws in remote_states:
+            bt = threading.Thread(target=_boot_remote, args=(ws,), daemon=True)
+            ws.boot_thread = bt
+            boot_threads.append(bt)
         with self._lock:
             if self._closed:
                 return
@@ -443,7 +486,10 @@ class Stage5bClusterPool:
         # Start one dedicated worker loop thread per active GPU
         for ws in active_workers:
             t = threading.Thread(target=self._worker_loop, args=(ws,), name=f'gpu5b-{ws.name}', daemon=True)
-            ws.thread = t
+            with self._lock:
+                if self._closed:
+                    return
+                ws.thread = t
             t.start()
 
     @property
@@ -623,7 +669,8 @@ class Stage5bClusterPool:
                         ws.busy = False
                         proc = ws.proc
                         ws.proc = None
-                    _close_proc(proc, kill=True)
+                        err_th = ws.stderr_thread
+                    _close_proc(proc, kill=True, err_thread=err_th)
                     self._requeue_job(job, last_exc=exc)
                     return
             finally:
@@ -673,11 +720,13 @@ class Stage5bClusterPool:
                 remote_procs.append((w, proc))
 
         # Best-effort non-blocking 'quit' across all remotes in parallel, then one shared wait window.
+        quit_bytes = (json.dumps({'cmd': 'quit'}) + '\n').encode('utf-8')
         for w, proc in remote_procs:
-            if proc.poll() is None and w.stdin_lock.acquire(blocking=False):
+            if proc.poll() is None and proc.stdin is not None and w.stdin_lock.acquire(blocking=False):
                 try:
-                    proc.stdin.write(json.dumps({'cmd': 'quit'}) + '\n')
-                    proc.stdin.flush()
+                    fd_in = proc.stdin.fileno()
+                    os.set_blocking(fd_in, False)
+                    os.write(fd_in, quit_bytes)
                 except Exception:
                     pass
                 finally:
@@ -690,7 +739,7 @@ class Stage5bClusterPool:
                     proc.wait(timeout=rem)
                 except Exception:
                     pass
-        # Kill remaining remote procs first (without closing stdout while reader threads may still read).
+        # Kill remaining remote procs first (without closing pipes while reader threads may still read).
         for _, proc in remote_procs:
             if proc.poll() is None:
                 try:
@@ -706,7 +755,17 @@ class Stage5bClusterPool:
             if w.thread is not None and w.thread.is_alive() and w.thread is not threading.current_thread():
                 w.thread.join(timeout=None if w.local else 5)
 
-        boot_alive = any(t.is_alive() for t in boot_threads)
         for w, proc in remote_procs:
-            reader_alive = (w.thread is not None and w.thread.is_alive()) or boot_alive
-            _close_pipes(proc, include_stdout=not reader_alive)
+            err_th = w.stderr_thread
+            if err_th is not None and err_th.is_alive() and err_th is not threading.current_thread():
+                err_th.join(timeout=0.5)
+            w_boot_alive = w.boot_thread is not None and w.boot_thread.is_alive()
+            w_run_alive = w.thread is not None and w.thread.is_alive()
+            reader_alive = w_boot_alive or w_run_alive
+            err_alive = err_th is not None and err_th.is_alive()
+            _close_pipes(
+                proc,
+                include_stdin=not reader_alive,
+                include_stdout=not reader_alive,
+                include_stderr=not err_alive,
+            )

@@ -85,6 +85,23 @@ class TestClusterHardening(unittest.TestCase):
             if wfd >= 0:
                 os.close(wfd)
 
+        # Multi-line chunk, separate buf isolation, and closed fileno() safety
+        r2, w2 = os.pipe()
+        buf_a, buf_b = bytearray(), bytearray()
+        try:
+            os.write(w2, b"m1\nm2\n")
+            self.assertEqual(c5b._readline_timeout(_PipeWrap(r2), 0.5, buf_a), "m1\n")
+            self.assertEqual(len(buf_b), 0)
+            self.assertEqual(c5b._readline_timeout(_PipeWrap(r2), 0.5, buf_a), "m2\n")
+        finally:
+            os.close(r2)
+            os.close(w2)
+        self.assertIsNone(c5b._readline_timeout(_PipeWrap(r2), 0.1, buf_a))
+
+        # Strict 2-arg monkeypatch compatibility for _readline_timeout
+        with mock.patch.object(c5b, "_readline_timeout", lambda s, to: '{"ok": true}\n'):
+            self.assertEqual(c5b._read_line_with_buf(object(), 1.0, bytearray()), '{"ok": true}\n')
+
     def test_stderr_drain_over_128k_and_non_utf8_does_not_deadlock(self):
         import collections
         proc = subprocess.Popen(
@@ -253,9 +270,39 @@ class TestClusterHardening(unittest.TestCase):
                 with self.assertRaises(RuntimeError, msg=repr(bad_resp)):
                     pool._run_remote(ws, job)
 
-        # Also test null so/table config handling
-        cmd_null = c5b._build_remote_cmd({"ssh": "u@h", "dir": "~/mnt6", "so": None, "table": None}, 0, "n")
-        self.assertIn("~/mnt6/libdescent_mnt6.so", cmd_null[-1])
+        # Also verify _boot_remote cleans up proc if _start_stderr_drain raises before ws.proc registration
+        leaked = []
+
+        def fake_popen_raise(cmd, **kwargs):
+            p = mock.Mock()
+            p.poll.return_value = None
+            p.stdin = mock.Mock()
+            p.stdout = mock.Mock()
+            p.stderr = mock.Mock()
+            leaked.append(p)
+            return p
+
+        pool2 = c5b.Stage5bClusterPool(
+            mock.Mock(has_cuda=True),
+            local_threads=1,
+            remote_workers=[{"name": "err", "ssh": "u@h", "dir": "/tmp", "threads": 2}],
+            verbose=False,
+        )
+        with (
+            mock.patch.object(c5b.subprocess, "Popen", side_effect=fake_popen_raise),
+            mock.patch.object(c5b, "_start_stderr_drain", side_effect=RuntimeError("no threads")),
+            mock.patch.object(c5b.time, "sleep", lambda _: None),
+        ):
+            pool2.start()
+        pool2.close()
+        self.assertEqual(len(leaked), 3)
+        for p in leaked:
+            p.kill.assert_called()
+
+        # Also test null so/table config handling and ~/ path quoting with spaces
+        cmd_null = c5b._build_remote_cmd({"ssh": "u@h", "dir": "~/my mnt6", "so": None, "table": None}, 0, "n")
+        self.assertIn("~/'my mnt6/libdescent_mnt6.so'", cmd_null[-1])
+        self.assertIn("~/'my mnt6/mnt6_raullen_fb.bin'", cmd_null[-1])
         self.assertIn("--threads 1", cmd_null[-1])
 
         orig = RuntimeError("boom-original")
@@ -270,8 +317,9 @@ class TestClusterHardening(unittest.TestCase):
         # Spawn a tiny python worker via mock Popen that sends malformed hit then exits
         events = [
             json.dumps({"type": "ready", "threads": 1}) + "\n",
+            "[]\n",
             json.dumps({"type": "hit", "s": "not-an-int", "uv": [], "pe": []}) + "\n",
-            json.dumps({"type": "hit", "s": "1", "uv": [0, 1], "pe": [], "round": "bad", "bases_done": "bad"}) + "\n",
+            json.dumps({"type": "hit", "s": "1", "uv": [0, 1], "pe": [], "round": "bad", "bases_done": 5}) + "\n",
         ]
         spawned_cmds = []
 
@@ -291,7 +339,7 @@ class TestClusterHardening(unittest.TestCase):
             {"name": "node", "ssh": None, "threads": 2, "dir": str(HERE)},
         ]
         with mock.patch.object(c5a.subprocess, "Popen", side_effect=fake_popen):
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(RuntimeError) as ctx:
                 c5a.stage5a_cluster_split(
                     ((1, 0, 0), (0, 0, 0)),
                     ((1, 0, 0), (0, 0, 0)),
@@ -301,9 +349,10 @@ class TestClusterHardening(unittest.TestCase):
                     workers=workers,
                     verbose=False,
                 )
+        self.assertIn("total_bases=", str(ctx.exception))
         hosts = [c[c.index("--host") + 1] for c in spawned_cmds]
         threads = [int(c[c.index("--threads") + 1]) for c in spawned_cmds]
-        self.assertEqual(len(set(hosts)), 3)
+        self.assertEqual(hosts, ["node", "node-2", "node-3"])
         self.assertEqual(threads, [1, 1, 2])
 
     def test_stage5b_gpu_worker_survives_malformed_search(self):
@@ -316,14 +365,17 @@ class TestClusterHardening(unittest.TestCase):
             "fl.mnt6_fb_close.return_value = None\n"
             "sys.argv = ['stage5b_gpu_worker.py', '--so', 'x', '--table', 'y', '--threads', '2', '--name', 't']\n"
             "sys.stdin = io.StringIO("
+            "'not-json\\n'"
             "'[]\\n'"
             "'{\"cmd\": \"search\", \"id\": 1}\\n'"
-            "'{\"cmd\": \"search\", \"id\": 2, \"max_cands\": 0, \"q_side\": 0, \"q\": \"29\", \"basis6\": [], \"H\": [], \"tg\": 1, \"tf\": 1, \"max_p_g\": 32, \"max_p_f\": 32, \"max_miss\": 1}\\n'"
+            "'{\"cmd\": \"search\", \"id\": 2, \"max_cands\": 0, \"q_side\": 0, \"q\": \"29\", \"basis6\": [], \"H\": [], \"tg\": 1, \"tf\": 1, \"max_p_g\": 32, \"max_p_f\": 32, \"max_miss\": 1, \"extra\": [[0,29,1,2]]}\\n'"
             "'{\"cmd\": \"search\", \"id\": 3, \"max_cands\": 1, \"q_side\": 0, \"q\": \"29\", \"basis6\": [[0,0,0,0,0,0],[0,0,0,0,0,0],[0,0,0,0,0,0],[0,0,0,0,0,0],[0,0,0,0,0,0],[0,0,0,0,0,0]], \"H\": [1,2], \"tg\": 1, \"tf\": 1, \"max_p_g\": 32, \"max_p_f\": 32, \"max_miss\": 1}\\n'"
-            "'{\"cmd\": \"ping\", \"id\": 4}\\n'"
-            "'{\"cmd\": \"quit\", \"id\": 5}\\n')\n"
+            "'{\"cmd\": \"search\", \"id\": 4, \"max_cands\": 1, \"q_side\": 0, \"q\": \"29\", \"basis6\": [[0,0]], \"H\": [1,2,3,4,5,6], \"tg\": 1, \"tf\": 1, \"max_p_g\": 32, \"max_p_f\": 32, \"max_miss\": 1}\\n'"
+            "'{\"cmd\": \"ping\", \"id\": 5}\\n'"
+            "'{\"cmd\": \"quit\", \"id\": 6}\\n')\n"
             "with mock.patch.object(w, 'load_lib', return_value=(fl, False)):\n"
             "    w.main()\n"
+            "assert fl.mnt6_fb_add_extra.call_count == 0, 'invalid search mutated extra cache'\n"
         )
         r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -332,15 +384,19 @@ class TestClusterHardening(unittest.TestCase):
         self.assertFalse(lines[1]["ok"])
         self.assertIsNone(lines[1]["id"])
         self.assertFalse(lines[2]["ok"])
-        self.assertEqual(lines[2]["id"], 1)
+        self.assertIsNone(lines[2]["id"])
         self.assertFalse(lines[3]["ok"])
-        self.assertEqual(lines[3]["id"], 2)
+        self.assertEqual(lines[3]["id"], 1)
         self.assertFalse(lines[4]["ok"])
-        self.assertEqual(lines[4]["id"], 3)
-        self.assertTrue(lines[5]["pong"])
-        self.assertEqual(lines[5]["id"], 4)
-        self.assertTrue(lines[6]["bye"])
-        self.assertEqual(lines[6]["id"], 5)
+        self.assertEqual(lines[4]["id"], 2)
+        self.assertFalse(lines[5]["ok"])
+        self.assertEqual(lines[5]["id"], 3)
+        self.assertFalse(lines[6]["ok"])
+        self.assertEqual(lines[6]["id"], 4)
+        self.assertTrue(lines[7]["pong"])
+        self.assertEqual(lines[7]["id"], 5)
+        self.assertTrue(lines[8]["bye"])
+        self.assertEqual(lines[8]["id"], 6)
 
         # Also verify _redirect_stdout_to_stderr does not corrupt proto stream when fd 2 is closed (2>&-)
         fd2_script = (

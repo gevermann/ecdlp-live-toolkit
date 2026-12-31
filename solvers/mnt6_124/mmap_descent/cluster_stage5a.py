@@ -204,7 +204,10 @@ def stage5a_cluster_split(
                     continue
                 try:
                     msg = json.loads(line)
-                    ev_q.put((name, msg))
+                    if not isinstance(msg, dict):
+                        ev_q.put((name, {"type": "log", "host": name, "text": line}))
+                    else:
+                        ev_q.put((name, msg))
                 except json.JSONDecodeError:
                     ev_q.put((name, {"type": "log", "host": name, "text": line}))
         except Exception as exc:
@@ -248,6 +251,7 @@ def stage5a_cluster_split(
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
                     text=True,
+                    errors="replace",
                     bufsize=1,
                 )
             except Exception as exc:
@@ -320,6 +324,23 @@ def stage5a_cluster_split(
         def total_bases() -> int:
             return sum(int(v["bases"]) for v in host_stats.values())
 
+        def _update_stats(st: dict, msg: dict) -> None:
+            if "round" in msg:
+                try:
+                    st["rounds"] = int(msg["round"])
+                except (TypeError, ValueError):
+                    pass
+            if "bases_done" in msg:
+                try:
+                    st["bases"] = int(msg["bases_done"])
+                except (TypeError, ValueError):
+                    pass
+            if "elapsed_s" in msg:
+                try:
+                    st["elapsed_s"] = float(msg["elapsed_s"])
+                except (TypeError, ValueError):
+                    pass
+
         budget_hit = False
         active = len(procs)
         while active > 0:
@@ -334,15 +355,7 @@ def stage5a_cluster_split(
                     print(f"  [5a-cluster] {name} ready ({msg.get('threads')}t)", flush=True)
             elif mtype == "progress":
                 st = host_stats[name]
-                try:
-                    if "round" in msg:
-                        st["rounds"] = int(msg["round"])
-                    if "bases_done" in msg:
-                        st["bases"] = int(msg["bases_done"])
-                    if "elapsed_s" in msg:
-                        st["elapsed_s"] = float(msg["elapsed_s"])
-                except (TypeError, ValueError):
-                    pass
+                _update_stats(st, msg)
                 tot_bases = total_bases()
                 if verbose and (st["rounds"] % 3 == 0):
                     dt = time.perf_counter() - t0
@@ -356,15 +369,7 @@ def stage5a_cluster_split(
                     break
             elif mtype == "hit":
                 st = host_stats[name]
-                try:
-                    if "round" in msg:
-                        st["rounds"] = int(msg["round"])
-                    if "bases_done" in msg:
-                        st["bases"] = int(msg["bases_done"])
-                    if "elapsed_s" in msg:
-                        st["elapsed_s"] = float(msg["elapsed_s"])
-                except (TypeError, ValueError):
-                    pass
+                _update_stats(st, msg)
                 try:
                     s = int(msg["s"])
                     uv = [int(x) for x in msg["uv"]]
