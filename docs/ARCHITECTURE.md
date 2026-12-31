@@ -62,12 +62,12 @@ In the short-time regime ($\mu t \ll 1$), median solve time scales as $p_{50} \p
 ## 3. Heavy Curves (`bn-96` & `eccp-109`)
 
 - **`bn-96` (`solvers/bn96/`):** Exploits the 6-fold GLV + negation equivalence class ($a=0$, $3 \mid (p-1)$, $3 \mid (n-1)$) with 3-limb PTX CIOS Montgomery arithmetic (`-DW109_R96`), deferred `(A0, A1)` scalar accumulation, GPU start-point init, and `--wait-target` pre-loaded RAM table (`dpserver109`).
-- **`eccp-109` (`solvers/eccp109/`):** Radix-$2^{29}$ 4-limb CIOS Montgomery CUDA walker (`-DW109_R116`, with inline PTX scalar mod-$n$ and CTZ-BGCD inversion) paired with a **1 GiB 256-bit Blocked Bloom Filter** (`dpfilter109.h`, `mkfilter109.c`):
-  - For a `21.8 Psteps` (`649M` DP) table, `mkfilter109` packs all keys into a 1 GiB filter (`1024 MiB`, 32-byte blocks) with a measured `0.33%` false-positive rate, checked directly on the worker host (`--filter table_21p.bf`). It emits `FILTER_HIT` lines on stdout for external DP shippers while still recording local `.dp` files, so only ~0.3% of non-matching DPs need to be shipped. (Like any Bloom filter it has no false negatives, so no real table hit is dropped.)
+- **`eccp-109` (`solvers/eccp109/`):** Radix-$2^{29}$ 4-limb CIOS Montgomery CUDA walker (`-DW109_R116`, with inline PTX scalar mod-$n$ and CTZ-BGCD inversion) paired with a **256-bit Blocked Bloom Filter** (`dpfilter109.h`, `mkfilter109.c`):
+  - The current published table on HF (`pre_eccp109_110p_8g.bf`, `110.82 Psteps` / `3.303B` DPs: `414` `table_mode=1` shards incl. `jok2000`'s `70.93 Psteps` MIT contribution + `112` solved `2026-12-11` shards from [proof #4322](https://ecdlp.live/proof/4322)) uses an **8.0 GiB** filter (`--log2-mb 13`, `20.81` bits/key) with a measured **`0.0330%` false-positive rate** (`0/131,840` FN), checked directly on the worker host (`--filter pre_eccp109_110p_8g.bf`). Legacy filters remain on HF (`pre_eccp109_merged.bf`: `4.0 GiB`, `92.72 Psteps`, `0.439%` FPR; `pre_eccp109_21p.bf`: `1.0 GiB`, `21.8 Psteps`, `0.33%` FPR). It emits `FILTER_HIT` lines on stdout for external DP shippers while still recording local `.dp`/`.dp16` files, so only `~0.033%` of non-matching DPs need to be checked against the shards. (Like any Bloom filter it has no false negatives, so no real table hit is dropped.)
 
-### 3.1 Blackwell (`sm_120`) `15+1` Double-Buffered WarpSpec (`k_pwalk_ws_noa_109`, PR #93)
+### 3.1 Blackwell (`sm_120`) `15+1` Double-Buffered WarpSpec (`k_pwalk_ws_noa_109`, PR #93/#108)
 
-The opt-in `--ws` / `PRE_WS=1` kernel in `solvers/eccp109/src/rho109.cu` preserves **bit-exact `-DW109_R116` walk parity** with `walk109.h` and the published `21.8 Psteps` HF Bloom filter (`step_digest = d5fededd6918362f`, `dpb = 25`, `step_bits = 13`, `r = 8192`) while reaching **`30.24 Gsteps/s`** on a single 500 W RTX 5090 (**`+23.4–23.9%`** over the Kaliski `coop` baseline `24.41–24.50 G/s`).
+The opt-in `--ws` / `PRE_WS=1` kernel in `solvers/eccp109/src/rho109.cu` preserves **bit-exact `-DW109_R116` walk parity** with `walk109.h` and the published `110.82 Psteps` / `21.8 Psteps` HF Bloom filters (`step_digest = d5fededd6918362f`, `dpb = 25`, `step_bits = 13`, `r = 8192`) while reaching **`32.67 Gsteps/s`** on a single `500 W` RTX 5090 post-PR #108 (`WS109_K_REG=3`, **`35.449 Gsteps/s`** at `600 W` in PR #100 prior to #108; PR #93 was `30.24 G/s` at `500 W`, **`+23.4–23.9%`** over Kaliski `coop` `24.41–24.50 G/s`).
 
 **Key microarchitectural lessons:**
 - **Consumer Blackwell `sm_120` caps dynamic SMEM at `99 KiB` (`101,376 B`), NOT `227 KiB`:** Allocating `B_BANK = 7` (`W = 14`) with a naive `sh_comm[10]` buffer hits `100 KiB` and fails `cudaFuncSetAttribute` with `invalid argument`. Switching to a **2-phase `sh_comm[5]`** exchange fits cleanly at **`97.5 KiB`** on both `sm_89` and `sm_120`.
@@ -84,7 +84,8 @@ The opt-in `--ws` / `PRE_WS=1` kernel in `solvers/eccp109/src/rho109.cu` preserv
 | WS v2 (+ PTX `mul/mad.wide` + fused `sub2/sub_p`) | `29.742` | `+21.9%` | `100` / `0` | Epoch-stamped `ws_pol` streaming |
 | WS v3 (+ PTX `sub.cc/subc.cc` in `d_f_sub4`) | `30.354` | `+24.4%` | `100` / `0` | Tighter borrow chain |
 | WS v4 (+ `L1::evict_last` / `L2::evict_last` `MXY`) | `30.469` | `+24.8%` | `100` / `0` | Interleaved `MXY` stays resident |
-| **WS v5 — shipped (`B_BANK=7`, `W=14`, `sh_comm[5]`)** | **`30.238`** (`28s`) | **`+23.4–23.9%`** | **`102` / `0`** | `97.5 KiB <= 99 KiB`; `secp112r1`: **`29.860 G/s`** |
+| WS v5 — PR #93 (`B_BANK=7`, `W=14`, `sh_comm[5]`) | `30.238` (`28s`) | `+23.4–23.9%` | `102` / `0` | `97.5 KiB <= 99 KiB`; `secp112r1`: `29.860 G/s` |
+| **WS v6 — shipped PR #108 (`WS109_K_REG=3`, `sh_comm[10]`)** | **`32.668`** (`+2.14%` vs `31.985` A/B) | **`+33.4–33.9%`** | **`116` / `0`** | `55.0 KiB <= 64 KiB` carveout (`~73 KiB` L1 for `MXY`); `secp112r1`: **`32.130 G/s`** (`+2.09%` vs `31.472`) |
 
 **Negative ablations (what did *not* work):**
 
@@ -98,9 +99,10 @@ The opt-in `--ws` / `PRE_WS=1` kernel in `solvers/eccp109/src/rho109.cu` preserv
 
 *(Diagnostic `r=256` WS v1 hit `28.92 G/s`, `+14.2%` vs `r=8192` WS v1 `25.32 G/s`, confirming the remaining ceiling vs tiny-table SMEM kernels is the 256 KiB `MXY` table required for `pre_eccp109_21p.bf` parity.)*
 
-**`32× RTX 5090` projected time & cost (at measured `30.24 G/s` @ `500 W`, `$0.453/GPU-h` OD):**
-- With `21.8 P` HF table (`13.08 P` mean online, Exponential): **`3.75 h` mean (`2.60 h` median)**, **`~$54` mean** (`-53 min` vs `coop`).
-- Fresh / no table (`21.27 P` mean, Rayleigh): **`6.11 h` mean (`5.08 h` median)**, **`~$89` mean** (`-1h 26m` vs `coop`).
+**`32× RTX 5090` projected time & cost (at measured `32.67 G/s` @ `500 W` post-PR #108, `$0.453/GPU-h` OD):**
+- With `110.82 P` HF table (`pre_eccp109_110p_8g.bf`, `2.54 P` mean / `1.80 P` median online): **`40.5 min` mean (`28.7 min` median)**, **`~$10` mean**.
+- With legacy `21.8 P` HF table (`13.08 P` mean online, Exponential): `3.48 h` mean (`2.41 h` median), `~$50` mean (was `3.75 h` / `~$54` at PR #93's `30.24 G/s`).
+- Fresh / no table (`21.27 P` mean, Rayleigh): `5.65 h` mean (`4.70 h` median), `~$82` mean (was `6.11 h` / `~$89` at PR #93's `30.24 G/s`).
 
 ### 3.2 `ecdlp-96` (`solvers/pre96/`, PR #94)
 

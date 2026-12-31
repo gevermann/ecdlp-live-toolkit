@@ -219,7 +219,7 @@
       "status": "broken",
       "attack_class": "warpspec-rho",
       "solver_dir": "solvers/eccp109",
-      "table_note": "21.8 Psteps (649M DPs, 1 GiB Bloom filter on HF)",
+      "table_note": "110.82 Psteps (3.303B DPs, 8 GiB Bloom filter pre_eccp109_110p_8g.bf on HF)",
       "best_live_at": "7.54h (odinfree)",
       "build_cmd": "nvcc -O3 -std=c++17 -arch=sm_120 -DW109_R116 -I solvers/eccp109/src solvers/eccp109/src/rho109.cu -o solvers/eccp109/rho109 -lpthread",
       "bench_cmd": "SM=120 bash tools/gpu_bench.sh eccp109"
