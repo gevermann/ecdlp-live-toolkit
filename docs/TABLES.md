@@ -254,6 +254,6 @@ Expected `selftest` output on 8× RTX 5090 with the sidecar present: **`mean ~67
 ## 4. Pairing, Characteristic-3, and NFS Tables
 
 - **`mnt4-126`:** Run `python3 solvers/mnt4_126/fetch_table.py` (downloads & SHA-256-verifies `mnt4_126_fb_logs.bin` from `raullenchai/open-research`; optionally grow with `enrich_table.py` into `.extra.bin`).
-- **`mnt6-124`:** Run `python3 solvers/mnt6_124/fetch_table.py` (downloads & SHA-256-verifies `vlogs.bin`, `col_map.bin`, and `verify_rels.bin` into `data/tables/mnt6_124/`).
+- **`mnt6-124`:** Run `python3 solvers/mnt6_124/fetch_table.py` (downloads & SHA-256-verifies `vlogs.bin`, `col_map.bin`, and `verify_rels.bin` into `data/tables/mnt6_124/`). For the mmap-descent solver in `solvers/mnt6_124/mmap_descent/`, then run `make -C solvers/mnt6_124/mmap_descent convert_table && solvers/mnt6_124/mmap_descent/convert_table --dir data/tables/mnt6_124`, which builds the local 1024 MiB mmap hash table `mnt6_raullen_fb.bin` from Raullen Chai & MachineFi Labs' Apache-2.0 `mnt6-124-vlogs-v1` release (`col_map.bin` + `vlogs.bin`); no table data is committed to this repository (see [solvers/mnt6_124/mmap_descent/README.md](../solvers/mnt6_124/mmap_descent/README.md)).
 - **`char3-97` / `char3-163`:** Built locally via `precompute_fb` / `precompute_fb_163` into `fb_char3_*.bin` + `.glog` (see [solvers/char3/README.md](../solvers/char3/README.md)).
 - **`cp3-240`:** Canonical `autom3.2g` relation shards (`raw_canonical_i16/sq1/q0000m/` + `sieved_q_ranges.json`, see [solvers/cp3_240/README.md](../solvers/cp3_240/README.md)).
