@@ -101,14 +101,26 @@ static inline u64 powmod64(u64 a, u64 e, u64 m) {
     return r;
 }
 
+static inline u64 u64_abs(i64 x) {
+    return (x < 0) ? (0ULL - u64(x)) : u64(x);
+}
+
+static inline u64 mod_i64_u64(i64 x, u64 p) {
+    if (x >= 0) return u64(x) % p;
+    u64 r = (0ULL - u64(x)) % p;
+    return (r == 0) ? 0ULL : (p - r);
+}
+
 static inline void canon_c6_u64(u64 ell, u64 wl, u64 rl, u64& out_wl, u64& out_rl) {
+    if (ell == 0) { out_wl = 0; out_rl = 0; return; }
     u64 cw = wl % ell, cz = rl % ell;
     u64 bw = cw, bz = cz;
+    const u128 ell128 = u128(ell);
     for (int j = 1; j < 6; ++j) {
         // Phi(w, z) = (1 - w - w^2, -z) mod ell
         u64 w2 = mulmod64(cw, cw, ell);
-        u64 s = (cw + w2) % ell;
-        cw = (1 + ell - s) % ell;
+        u64 s = u64((u128(cw) + u128(w2)) % ell128);
+        cw = u64((u128(1) + ell128 - u128(s)) % ell128);
         cz = (cz == 0) ? 0 : (ell - cz);
         if (cw < bw || (cw == bw && cz < bz)) {
             bw = cw;
@@ -120,10 +132,10 @@ static inline void canon_c6_u64(u64 ell, u64 wl, u64 rl, u64& out_wl, u64& out_r
 }
 
 static bool fb_has_canonical_u64(u32 side, u64 ell, u64 cw, u64 cz) {
-    if (g_fb_slots && ell <= 0xFFFFFFFFULL) {
+    if (g_fb_slots && ell > 0 && ell <= 0xFFFFFFFFULL) {
         u32 e32 = u32(ell), w32 = u32(cw), z32 = u32(cz);
         u64 idx = hash_key_ht(side, e32, w32, z32) & g_fb_mask;
-        while (true) {
+        for (u64 step = 0; step <= g_fb_mask; ++step) {
             const Slot& s = g_fb_slots[idx];
             if (s.ell == 0) break;
             if (s.ell == e32 && s.r_a == w32 && s.r_z == z32 && s.side == side) return true;
@@ -326,13 +338,13 @@ static u64 brent_rho_u64(u64 n, int max_steps) {
         int steps = 0;
         while (g == 1 && steps < max_steps) {
             x = y;
-            for (u64 i = 0; i < r; ++i) y = (mulmod64(y, y, n) + c) % n;
+            for (u64 i = 0; i < r; ++i) y = u64((u128(mulmod64(y, y, n)) + c) % u128(n));
             u64 k = 0;
             while (k < r && g == 1 && steps < max_steps) {
                 ys = y;
                 u64 m = std::min<u64>(128, r - k);
                 for (u64 i = 0; i < m; ++i) {
-                    y = (mulmod64(y, y, n) + c) % n;
+                    y = u64((u128(mulmod64(y, y, n)) + c) % u128(n));
                     u64 diff = (x > y) ? (x - y) : (y - x);
                     q = mulmod64(q, diff, n);
                 }
@@ -344,7 +356,7 @@ static u64 brent_rho_u64(u64 n, int max_steps) {
         }
         if (g == n) {
             do {
-                ys = (mulmod64(ys, ys, n) + c) % n;
+                ys = u64((u128(mulmod64(ys, ys, n)) + c) % u128(n));
                 u64 diff = (x > ys) ? (x - ys) : (ys - x);
                 g = gcd64(diff, n);
             } while (g == 1);
@@ -459,7 +471,7 @@ static bool factor_smooth_rec(const mpz_t n, int max_p_bits, int rho_steps, bool
         mpz_clear(a); mpz_clear(b);
         return ok;
     }
-    if (mpz_probab_prime_p(n, 3) > 0) {
+    if (mpz_probab_prime_p(n, 25) > 0) {
         if (int(bits) > max_p_bits || bits > 120) return false;
         u64 lo = mpz_get_ui(n);
         mpz_t hi_z; mpz_init(hi_z);
@@ -567,16 +579,17 @@ static bool find_h_roots_u64(u64 p, u64 out_w[3]) {
     if (p % 7 != 1 && p % 7 != 6) return false;
     // Poly mod h(x) = x^3 + x^2 - 2x - 1
     struct P3 { u64 c[3]; };
+    const u128 p128 = u128(p);
     auto mul3 = [&](P3 a, P3 b) -> P3 {
-        u64 t0 = mulmod64(a.c[0], b.c[0], p);
-        u64 t1 = (mulmod64(a.c[0], b.c[1], p) + mulmod64(a.c[1], b.c[0], p)) % p;
-        u64 t2 = (mulmod64(a.c[0], b.c[2], p) + mulmod64(a.c[1], b.c[1], p) + mulmod64(a.c[2], b.c[0], p)) % p;
-        u64 t3 = (mulmod64(a.c[1], b.c[2], p) + mulmod64(a.c[2], b.c[1], p)) % p;
-        u64 t4 = mulmod64(a.c[2], b.c[2], p);
+        u128 t0 = mulmod64(a.c[0], b.c[0], p);
+        u128 t1 = (u128(mulmod64(a.c[0], b.c[1], p)) + mulmod64(a.c[1], b.c[0], p)) % p128;
+        u128 t2 = (u128(mulmod64(a.c[0], b.c[2], p)) + mulmod64(a.c[1], b.c[1], p) + mulmod64(a.c[2], b.c[0], p)) % p128;
+        u128 t3 = (u128(mulmod64(a.c[1], b.c[2], p)) + mulmod64(a.c[2], b.c[1], p)) % p128;
+        u128 t4 = mulmod64(a.c[2], b.c[2], p);
         // x^3 = -x^2 + 2x + 1, x^4 = 3x^2 - x - 1
-        u64 r0 = (t0 + t3 + p - t4) % p;
-        u64 r1 = (t1 + 2 * t3 + p - t4) % p;
-        u64 r2 = (t2 + p - t3 + 3 * t4) % p;
+        u64 r0 = u64((t0 + t3 + p128 - t4) % p128);
+        u64 r1 = u64((t1 + 2 * t3 + p128 - t4) % p128);
+        u64 r2 = u64((t2 + p128 - t3 + 3 * t4) % p128);
         return P3{{r0, r1, r2}};
     };
     auto pow3 = [&](P3 a, u64 e) -> P3 {
@@ -598,7 +611,7 @@ static bool find_h_roots_u64(u64 p, u64 out_w[3]) {
                 size_t d = a.size() - b.size();
                 u64 f = mulmod64(a.back(), inv, p);
                 for (size_t i = 0; i < b.size(); ++i)
-                    a[d + i] = (a[d + i] + p - mulmod64(f, b[i], p)) % p;
+                    a[d + i] = u64((u128(a[d + i]) + p128 - mulmod64(f, b[i], p)) % p128);
                 trim(a);
             }
             std::swap(a, b);
@@ -610,34 +623,41 @@ static bool find_h_roots_u64(u64 p, u64 out_w[3]) {
     for (u64 a = 0; a < 40 && w0 == ~0ULL; ++a) {
         P3 base{{a % p, 1, 0}};
         P3 pw = pow3(base, (p - 1) >> 1);
-        pw.c[0] = (pw.c[0] + p - 1) % p;
+        pw.c[0] = (pw.c[0] == 0) ? (p - 1) : (pw.c[0] - 1);
         auto g = poly_gcd(H, {pw.c[0], pw.c[1], pw.c[2]});
         if (g.size() == 2) {
             w0 = mulmod64((p - g[0]) % p, powmod64(g[1], p - 2, p), p);
         } else if (g.size() == 3) {
             // H / g is linear: since sum of roots = -1, root = -1 - (-g[1]/g[2]) = g[1]/g[2] - 1
             u64 s = mulmod64(g[1], powmod64(g[2], p - 2, p), p);
-            w0 = (s + p - 1) % p;
+            w0 = (s == 0) ? (p - 1) : (s - 1);
         }
     }
     if (w0 == ~0ULL) return false;
     // Other two roots via C_3 automorphism sigma(w) = w^2 - 2!
-    u64 w1 = (mulmod64(w0, w0, p) + p - 2) % p;
-    u64 w2 = (mulmod64(w1, w1, p) + p - 2) % p;
+    u64 w1 = u64((u128(mulmod64(w0, w0, p)) + p128 - 2) % p128);
+    u64 w2 = u64((u128(mulmod64(w1, w1, p)) + p128 - 2) % p128);
     out_w[0] = w0; out_w[1] = w1; out_w[2] = w2;
     return true;
 }
 
+static inline int bit_length_u128(u128 v) {
+    if (v == 0) return 0;
+    u64 hi = u64(v >> 64);
+    return hi ? (128 - __builtin_clzll(hi)) : (64 - __builtin_clzll(u64(v)));
+}
+
 // Check ideal validity & count missing ideals for a candidate (a, b) with factored N_g / N_f.
 // Returns -1 if invalid (e.g. non-zero-vlog inert/degree-2 f-side prime), else n_missing.
-static inline bool child_allowed_u128(u32 parent_side, u128 parent_q, u32 child_side, u64 child_q) {
+static inline bool child_allowed_u128(u32 parent_side, u128 parent_q, u32 child_side, u128 child_q) {
+    if (parent_q == 0 || child_q == 0) return false;
     if (child_side == parent_side) {
-        if (u128(child_q) < parent_q) return true;
+        if (child_q < parent_q) return true;
         // small parents: allow a missing same-side child up to 2 bits larger (depth/visiting caps prevent loops)
-        return parent_q < (u128(1) << 34) && u128(child_q) < (parent_q << 2);
+        return parent_q < (u128(1) << 34) && child_q < (parent_q << 2);
     }
-    int pqb = (parent_q >> 64) ? (128 - __builtin_clzll(u64(parent_q >> 64))) : (64 - __builtin_clzll(u64(parent_q)));
-    int cqb = 64 - __builtin_clzll(child_q);
+    int pqb = bit_length_u128(parent_q);
+    int cqb = bit_length_u128(child_q);
     if (parent_side == 1) return cqb <= std::max(37, pqb + 3);
     return cqb <= ((pqb <= 35) ? std::min(pqb - 2, 31) : (pqb - 4));
 }
@@ -648,15 +668,17 @@ static int check_side_ideals(u32 side, const i64 a[3], const i64 b[3],
     int n_miss = 0;
     for (const auto& [p128, exp] : pe) {
         if (p128 > u128(0xFFFFFFFFFFFFFFFFULL)) {
-            // > 64-bit prime: check p % 7
+            // > 64-bit prime: check p % 7 (and p % 4 == 1 on f-side to avoid non-free conjugate quadratics)
             u64 p7 = u64(p128 % 7);
             if (p7 != 1 && p7 != 6) continue; // inert in K_3 -> vlog == 0
-            // Treat as missing (Stage 5b will descend)
+            if (side == 1 && (u64(p128) & 3ULL) != 1ULL) return -1;
+            if (!child_allowed_u128(parent_side, parent_q, side, p128)) return -1;
             ++n_miss;
             out_max_miss = ~0ULL;
             continue;
         }
         u64 p = u64(p128);
+        const u128 p_mod = u128(p);
         if (p % 7 != 1 && p % 7 != 6) continue; // inert or ramified (7) in K_3 -> vlog == 0
         if (side == 0) {
             u64 mm = M_PARAM % p;
@@ -670,19 +692,19 @@ static int check_side_ideals(u32 side, const i64 a[3], const i64 b[3],
                 u64 wl = w_roots[iw];
                 u64 w2 = mulmod64(wl, wl, p);
                 auto eval3 = [&](const i64 c[3]) -> u64 {
-                    i64 c0 = c[0] % i64(p); if (c0 < 0) c0 += i64(p);
-                    i64 c1 = c[1] % i64(p); if (c1 < 0) c1 += i64(p);
-                    i64 c2 = c[2] % i64(p); if (c2 < 0) c2 += i64(p);
-                    return (u64(c0) + mulmod64(u64(c1), wl, p) + mulmod64(u64(c2), w2, p)) % p;
+                    u64 c0 = mod_i64_u64(c[0], p);
+                    u64 c1 = mod_i64_u64(c[1], p);
+                    u64 c2 = mod_i64_u64(c[2], p);
+                    return u64((u128(c0) + mulmod64(c1, wl, p) + mulmod64(c2, w2, p)) % p_mod);
                 };
                 u64 av = eval3(a), bv = eval3(b);
                 for (int ir = 0; ir < 2; ++ir) {
-                    if ((av + mulmod64(bv, r_roots[ir], p)) % p == 0) {
+                    if (u64((u128(av) + mulmod64(bv, r_roots[ir], p)) % p_mod) == 0) {
                         ++hits;
                         u64 cw, cz;
                         canon_c6_u64(p, wl, r_roots[ir], cw, cz);
                         if (!fb_has_canonical_u64(0, p, cw, cz)) {
-                            if (!child_allowed_u128(parent_side, parent_q, 0, p)) return -1;
+                            if (!child_allowed_u128(parent_side, parent_q, 0, p128)) return -1;
                             ++n_miss;
                             if (p > out_max_miss) out_max_miss = p;
                         }
@@ -698,7 +720,7 @@ static int check_side_ideals(u32 side, const i64 a[3], const i64 b[3],
             if ((p & 3ULL) == 1) {
                 u64 im = sqrt_mod64(p - 1, p);
                 for (int s = 0; s < 2; ++s) {
-                    u64 c = (s == 0) ? ((4 + im) % p) : ((4 + p - im) % p);
+                    u64 c = (s == 0) ? u64((u128(4) + im) % p_mod) : u64((u128(4) + p_mod - im) % p_mod);
                     u64 rt = sqrt_mod64(c, p);
                     if (rt != ~0ULL) {
                         r_roots[nr++] = rt;
@@ -722,19 +744,19 @@ static int check_side_ideals(u32 side, const i64 a[3], const i64 b[3],
                 u64 wl = w_roots[iw];
                 u64 w2 = mulmod64(wl, wl, p);
                 auto eval3 = [&](const i64 c[3]) -> u64 {
-                    i64 c0 = c[0] % i64(p); if (c0 < 0) c0 += i64(p);
-                    i64 c1 = c[1] % i64(p); if (c1 < 0) c1 += i64(p);
-                    i64 c2 = c[2] % i64(p); if (c2 < 0) c2 += i64(p);
-                    return (u64(c0) + mulmod64(u64(c1), wl, p) + mulmod64(u64(c2), w2, p)) % p;
+                    u64 c0 = mod_i64_u64(c[0], p);
+                    u64 c1 = mod_i64_u64(c[1], p);
+                    u64 c2 = mod_i64_u64(c[2], p);
+                    return u64((u128(c0) + mulmod64(c1, wl, p) + mulmod64(c2, w2, p)) % p_mod);
                 };
                 u64 av = eval3(a), bv = eval3(b);
                 for (int ir = 0; ir < nr; ++ir) {
-                    if ((av + mulmod64(bv, r_roots[ir], p)) % p == 0) {
+                    if (u64((u128(av) + mulmod64(bv, r_roots[ir], p)) % p_mod) == 0) {
                         ++hits;
                         u64 cw, cz;
                         canon_c6_u64(p, wl, r_roots[ir], cw, cz);
                         if (!fb_has_canonical_u64(1, p, cw, cz)) {
-                            if (!child_allowed_u128(parent_side, parent_q, 1, p)) return -1;
+                            if (!child_allowed_u128(parent_side, parent_q, 1, p128)) return -1;
                             ++n_miss;
                             if (p > out_max_miss) out_max_miss = p;
                         }
@@ -759,39 +781,71 @@ static std::string u128_to_str(u128 v) {
 extern "C" {
 
 int mnt6_fb_open(const char* path) {
-    init_tables();
-    if (g_fb_mm) { munmap((void*)g_fb_mm, g_fb_len); g_fb_mm = nullptr; }
-    if (g_fb_fd >= 0) { close(g_fb_fd); g_fb_fd = -1; }
-    g_fb_slots = nullptr;
-    g_fb_mask = 0;
-    g_fb_len = 0;
-    g_fb_fd = open(path, O_RDONLY);
-    if (g_fb_fd < 0) return -1;
-    struct stat st{};
-    if (fstat(g_fb_fd, &st) != 0 || st.st_size < 4096) { close(g_fb_fd); g_fb_fd = -1; return -2; }
-    g_fb_len = size_t(st.st_size);
-    void* p = mmap(nullptr, g_fb_len, PROT_READ, MAP_SHARED, g_fb_fd, 0);
-    if (p == MAP_FAILED) { close(g_fb_fd); g_fb_fd = -1; return -3; }
-    g_fb_mm = static_cast<const u8*>(p);
-    if (std::memcmp(g_fb_mm, "MNT6HT01", 8) != 0) { munmap(p, g_fb_len); g_fb_mm = nullptr; close(g_fb_fd); g_fb_fd = -1; return -4; }
-    u64 n_slots = 0;
-    std::memcpy(&n_slots, g_fb_mm + 24, 8);
-    g_fb_mask = n_slots - 1;
-    g_fb_slots = reinterpret_cast<const Slot*>(g_fb_mm + 4096);
-    return 0;
+    try {
+        init_tables();
+        if (g_fb_mm) { munmap((void*)g_fb_mm, g_fb_len); g_fb_mm = nullptr; }
+        if (g_fb_fd >= 0) { close(g_fb_fd); g_fb_fd = -1; }
+        g_fb_slots = nullptr;
+        g_fb_mask = 0;
+        g_fb_len = 0;
+        if (!path || path[0] == '\0') return -1;
+        g_fb_fd = open(path, O_RDONLY);
+        if (g_fb_fd < 0) return -1;
+        struct stat st{};
+        if (fstat(g_fb_fd, &st) != 0 || st.st_size < 4096) { close(g_fb_fd); g_fb_fd = -1; return -2; }
+        g_fb_len = size_t(st.st_size);
+        void* p = mmap(nullptr, g_fb_len, PROT_READ, MAP_SHARED, g_fb_fd, 0);
+        if (p == MAP_FAILED) { close(g_fb_fd); g_fb_fd = -1; g_fb_len = 0; return -3; }
+        g_fb_mm = static_cast<const u8*>(p);
+        u32 version = 0, n_sm = 0;
+        u64 n_known = 0, n_slots = 0, r_lo = 0, r_hi = 0;
+        std::memcpy(&version, g_fb_mm + 8, 4);
+        std::memcpy(&n_sm, g_fb_mm + 12, 4);
+        std::memcpy(&n_known, g_fb_mm + 16, 8);
+        std::memcpy(&n_slots, g_fb_mm + 24, 8);
+        std::memcpy(&r_lo, g_fb_mm + 48, 8);
+        std::memcpy(&r_hi, g_fb_mm + 56, 8);
+        const bool bad_hdr = (std::memcmp(g_fb_mm, "MNT6HT01", 8) != 0) ||
+                             (version != 1) || (n_sm != 3) ||
+                             (r_lo != 0x6e64e13b4e5969b7ULL) ||
+                             (r_hi != 0x0e9a93c834234c24ULL) ||
+                             (n_slots == 0) || ((n_slots & (n_slots - 1)) != 0) ||
+                             (n_known >= n_slots) ||
+                             (n_slots > (g_fb_len - 4096) / sizeof(Slot)) ||
+                             (g_fb_len != 4096 + size_t(n_slots) * sizeof(Slot));
+        if (bad_hdr) {
+            munmap(p, g_fb_len);
+            g_fb_mm = nullptr;
+            close(g_fb_fd);
+            g_fb_fd = -1;
+            g_fb_len = 0;
+            return -4;
+        }
+        g_fb_mask = n_slots - 1;
+        g_fb_slots = reinterpret_cast<const Slot*>(g_fb_mm + 4096);
+        return 0;
+    } catch (...) {
+        return -99;
+    }
 }
 
 void mnt6_fb_close() {
     if (g_fb_mm) { munmap((void*)g_fb_mm, g_fb_len); g_fb_mm = nullptr; }
     if (g_fb_fd >= 0) { close(g_fb_fd); g_fb_fd = -1; }
     g_fb_slots = nullptr;
+    g_fb_mask = 0;
+    g_fb_len = 0;
 }
 
 void mnt6_fb_add_extra(u32 side, u64 ell, u64 wl, u64 rl) {
-    u64 cw, cz;
-    canon_c6_u64(ell, wl, rl, cw, cz);
-    std::lock_guard<std::mutex> lk(g_extra_mu);
-    g_extra_known.insert(ExtraKey{ell, cw, cz, side});
+    if (ell == 0) return;
+    try {
+        u64 cw, cz;
+        canon_c6_u64(ell, wl, rl, cw, cz);
+        std::lock_guard<std::mutex> lk(g_extra_mu);
+        g_extra_known.insert(ExtraKey{ell, cw, cz, side});
+    } catch (...) {
+    }
 }
 
 void mnt6_fb_clear_extra() {
@@ -800,24 +854,29 @@ void mnt6_fb_clear_extra() {
 }
 
 int mnt6_factor_str(const char* num_str, int max_p_bits, int rho_steps, char* out_buf, int out_len) {
-    init_tables();
-    mpz_t n;
-    mpz_init(n);
-    if (mpz_set_str(n, num_str, 10) != 0) { mpz_clear(n); return -1; }
-    std::vector<std::pair<u128, int>> pe;
-    bool ok = factor_smooth_full(n, max_p_bits, 65536, rho_steps, true, pe);
-    mpz_clear(n);
-    if (!ok) return 0;
-    std::string s;
-    for (size_t i = 0; i < pe.size(); ++i) {
-        if (i) s.push_back(' ');
-        s += u128_to_str(pe[i].first);
-        s.push_back(':');
-        s += std::to_string(pe[i].second);
+    if (!num_str || !out_buf || out_len <= 0) return -1;
+    try {
+        init_tables();
+        mpz_t n;
+        mpz_init(n);
+        if (mpz_set_str(n, num_str, 10) != 0) { mpz_clear(n); return -1; }
+        std::vector<std::pair<u128, int>> pe;
+        bool ok = factor_smooth_full(n, max_p_bits, 65536, rho_steps, true, pe);
+        mpz_clear(n);
+        if (!ok) return 0;
+        std::string s;
+        for (size_t i = 0; i < pe.size(); ++i) {
+            if (i) s.push_back(' ');
+            s += u128_to_str(pe[i].first);
+            s.push_back(':');
+            s += std::to_string(pe[i].second);
+        }
+        if (int(s.size()) + 1 > out_len) return -2;
+        std::memcpy(out_buf, s.c_str(), s.size() + 1);
+        return 1;
+    } catch (...) {
+        return -99;
     }
-    if (int(s.size()) + 1 > out_len) return -2;
-    std::memcpy(out_buf, s.c_str(), s.size() + 1);
-    return 1;
 }
 
 // Stage 5a parallel torus lattice smoothness search.
@@ -1012,6 +1071,12 @@ int mnt6_stage5b_search(u32 q_side, u64 q_lo, u64 q_hi,
                         int max_missing, int max_cands,
                         int n_threads, int max_ms,
                         i64* out_ab, int* out_n_miss, u64* out_max_miss) {
+    if (!basis || !H || !out_ab || !out_n_miss || !out_max_miss) return -1;
+    if (q_side > 1 || max_cands <= 0 || (q_lo == 0 && q_hi == 0)) return -1;
+    for (int k = 0; k < 6; ++k) {
+        if (H[k] < 0 || H[k] > 4096) return -1;
+    }
+    try {
     init_tables();
     struct ProjIdeal {
         u32 ell;
@@ -1150,7 +1215,9 @@ int mnt6_stage5b_search(u32 q_side, u64 q_lo, u64 q_hi,
                     s_raw_survs.data(), MAX_GPU_FINAL,
                     &raw_total, &gpu_nf_pass, &gpu_ng_pass);
                 auto t_gpu1 = std::chrono::steady_clock::now();
-                const long long verify_budget_ms = (max_ms > 0) ? std::max<long long>(max_ms, 3000) : 0;
+                const long long gpu_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_gpu1 - t_start).count();
+                const long long verify_budget_ms = (max_ms > 0) ? std::max<long long>(0, static_cast<long long>(max_ms) - gpu_elapsed_ms) : 0;
+                if (max_ms > 0 && verify_budget_ms == 0) return 0;
                 if (n_final >= 0) {
                     std::atomic<int> next_f{0};
                     std::atomic<u64> cnt_checked{0};
@@ -1184,7 +1251,7 @@ int mnt6_stage5b_search(u32 q_side, u64 q_lo, u64 q_hi,
                             if (ab[0] == 0 && ab[1] == 0 && ab[2] == 0) continue;
                             {
                                 u64 g = 0;
-                                for (int j = 0; j < 6; ++j) g = std::gcd(g, u64(ab[j] < 0 ? -ab[j] : ab[j]));
+                                for (int j = 0; j < 6; ++j) g = std::gcd(g, u64_abs(ab[j]));
                                 if (g > 1) continue;
                             }
                             for (int j = 0; j < 3; ++j) {
@@ -1225,7 +1292,7 @@ int mnt6_stage5b_search(u32 q_side, u64 q_lo, u64 q_hi,
 
                             std::lock_guard<std::mutex> lk(cands_mu);
                             bool dup = false;
-                            if (cd.max_miss != 0) {
+                            if (cd.max_miss != 0 && cd.max_miss != ~0ULL) {
                                 for (const auto& ex : cands) {
                                     if (ex.max_miss == cd.max_miss && ex.n_miss == cd.n_miss) { dup = true; break; }
                                 }
@@ -1320,7 +1387,7 @@ int mnt6_stage5b_search(u32 q_side, u64 q_lo, u64 q_hi,
                             if (ab[0] == 0 && ab[1] == 0 && ab[2] == 0) continue;
                             {
                                 u64 g = 0;
-                                for (int j = 0; j < 6; ++j) g = std::gcd(g, u64(ab[j] < 0 ? -ab[j] : ab[j]));
+                                for (int j = 0; j < 6; ++j) g = std::gcd(g, u64_abs(ab[j]));
                                 if (g > 1) continue;
                             }
                             for (int j = 0; j < 3; ++j) {
@@ -1440,7 +1507,7 @@ int mnt6_stage5b_search(u32 q_side, u64 q_lo, u64 q_hi,
 
                             std::lock_guard<std::mutex> lk(cands_mu);
                             bool dup = false;
-                            if (cd.max_miss != 0) {
+                            if (cd.max_miss != 0 && cd.max_miss != ~0ULL) {
                                 for (const auto& ex : cands) {
                                     if (ex.max_miss == cd.max_miss && ex.n_miss == cd.n_miss) { dup = true; break; }
                                 }
@@ -1586,7 +1653,7 @@ int mnt6_stage5b_search(u32 q_side, u64 q_lo, u64 q_hi,
                 if (ab[0] == 0 && ab[1] == 0 && ab[2] == 0) continue;
                 {
                     u64 g = 0;
-                    for (int j = 0; j < 6; ++j) g = std::gcd(g, u64(ab[j] < 0 ? -ab[j] : ab[j]));
+                    for (int j = 0; j < 6; ++j) g = std::gcd(g, u64_abs(ab[j]));
                     if (g > 1) continue;
                 }
 
@@ -1630,7 +1697,7 @@ int mnt6_stage5b_search(u32 q_side, u64 q_lo, u64 q_hi,
 
                 std::lock_guard<std::mutex> lk(cands_mu);
                 bool dup = false;
-                if (cd.max_miss != 0) {
+                if (cd.max_miss != 0 && cd.max_miss != ~0ULL) {
                     for (const auto& ex : cands) {
                         if (ex.max_miss == cd.max_miss && ex.n_miss == cd.n_miss) { dup = true; break; }
                     }
@@ -1668,6 +1735,9 @@ int mnt6_stage5b_search(u32 q_side, u64 q_lo, u64 q_hi,
         out_max_miss[i] = cands[i].max_miss;
     }
     return n_ret;
+    } catch (...) {
+        return -99;
+    }
 }
 
 } // extern "C"
@@ -1771,9 +1841,9 @@ bool ecm_stage1_mpz(mpz_t out, const mpz_t n, u32 B1, int n_curves) {
             if (mpz_cmp_ui(g, 1) > 0 && mpz_cmp(g, n) < 0) { mpz_set(out, g); found = true; }
         }
         // Stage 2 (standard Montgomery BSGS with step D=210, B2 = 25 * B1) when B1 >= 4000
-        if (!found && B1 >= 4000) {
+        if (!found && B1 >= 4000 && u64(B1) <= UINT32_MAX / 25ULL) {
             const u32 D = 210;
-            const u32 B2 = B1 * 25;
+            const u64 B2 = u64(B1) * 25ULL;
             // Precompute baby steps k*P for odd k <= D/2 coprime to 210 (24 values)
             // First compute 2*P, then step by 2*P up to 105*P
             MPoint P2, cur, prev, nxt, Q, Qprev, Qnxt;
@@ -1806,7 +1876,7 @@ bool ecm_stage1_mpz(mpz_t out, const mpz_t n, u32 B1, int n_curves) {
             mpz_t prod; mpz_init_set_ui(prod, 1);
             // Iterate giant steps m*D from m0*D up to B2
             int gcnt = 0;
-            for (u32 m = m0; m * D <= B2 + D / 2; ++m) {
+            for (u64 m = m0; m * D <= B2 + D / 2; ++m) {
                 // Accumulate (X_Q * Z_b - Z_Q * X_b) for coprime offsets j in [1..105]
                 for (int j = 1; j <= 105; j += 2) {
                     if (j % 3 == 0 || j % 5 == 0 || j % 7 == 0) continue;
@@ -1862,7 +1932,7 @@ static inline bool mpz_is_bad_prime(const mpz_t z, int max_p_bits) {
         if (int(64 - __builtin_clzll(v)) > max_p_bits) return true;
         return !prime_ok_split_u64(v);
     }
-    if (mpz_probab_prime_p(z, 3) > 0) {
+    if (mpz_probab_prime_p(z, 25) > 0) {
         if (int(b) > max_p_bits || b > 120) return true;
         u64 lo = mpz_get_ui(z);
         mpz_t hi_z; mpz_init(hi_z); mpz_tdiv_q_2exp(hi_z, z, 64);
@@ -1894,7 +1964,7 @@ static bool factor_smooth_ecm_rec(const mpz_t n, int max_p_bits, int rho_steps, 
         mpz_clear(a); mpz_clear(b);
         return ok;
     }
-    if (mpz_probab_prime_p(n, 3) > 0) {
+    if (mpz_probab_prime_p(n, 25) > 0) {
         if (int(bits) > max_p_bits || bits > 120) return false;
         u64 lo = mpz_get_ui(n);
         mpz_t hi_z; mpz_init(hi_z); mpz_tdiv_q_2exp(hi_z, n, 64);
@@ -1921,8 +1991,9 @@ static bool factor_smooth_ecm_rec(const mpz_t n, int max_p_bits, int rho_steps, 
                 split = mont_ecm::ecm_mont_dispatch(d, n, 4000, 100000, 6, 0, g_small_primes);
             } else {
                 u32 b1 = (ecm_B1 > 6000) ? u32(ecm_B1) : 6000u;
+                u32 b2 = (u64(b1) <= UINT32_MAX / 25ULL) ? (b1 * 25u) : UINT32_MAX;
                 int nc = (ecm_curves > 8) ? ecm_curves : 8;
-                split = mont_ecm::ecm_mont_dispatch(d, n, b1, b1 * 25, nc, 0, g_small_primes);
+                split = mont_ecm::ecm_mont_dispatch(d, n, b1, b2, nc, 0, g_small_primes);
             }
         }
     } else {
@@ -2669,6 +2740,8 @@ int mnt6_stage5a_kf_shortball_batch(const char* bases_str, int n_bases,
                                     int cof_lim_bits, int max_p_bits, int ecm_B1, int ecm_curves,
                                     int n_threads,
                                     int* out_base_idx, i64 out_u[12], char* out_fac_buf, int out_fac_len) {
+    if (!bases_str || !out_base_idx || !out_u || !out_fac_buf || n_bases < 0 || out_fac_len <= 0) return -1;
+    try {
     init_tables();
     kf_bernstein::init_pb_1m();
     // Parse n_bases * 144 decimal integers
@@ -2708,7 +2781,7 @@ int mnt6_stage5a_kf_shortball_batch(const char* bases_str, int n_bases,
     const bool first_hit = env_fh && env_fh[0] == '1';
     std::atomic<bool> stop_scan{false};
     const char* env_stop = std::getenv("MNT6_5A_STOP_BITS");
-    const int stop_bits = env_stop ? std::atoi(env_stop) : 0;  // >0: may stop early once best max_p <= stop_bits
+    const int stop_bits = env_stop ? int(std::clamp<long>(std::strtol(env_stop, nullptr, 10), 0, 1024)) : 0;  // >0: may stop early once best max_p <= stop_bits
     i64 best_u[12] = {};
     std::string best_fac;
 
@@ -2729,7 +2802,7 @@ int mnt6_stage5a_kf_shortball_batch(const char* bases_str, int n_bases,
                 std::istringstream iss(lll_out);
                 for (int i = 0; i < 12 && parse_ok; ++i)
                     for (int j = 0; j < 12 && parse_ok; ++j) {
-                        if (!(iss >> red[i][j]) || std::llabs(red[i][j]) > (1LL << 42)) parse_ok = false;
+                        if (!(iss >> red[i][j]) || u64_abs(red[i][j]) > (1ULL << 42)) parse_ok = false;
                     }
             }
             if (!parse_ok) continue;
@@ -2892,5 +2965,8 @@ int mnt6_stage5a_kf_shortball_batch(const char* bases_str, int n_bases,
     std::memcpy(out_u, best_u, sizeof(best_u));
     std::memcpy(out_fac_buf, best_fac.c_str(), best_fac.size() + 1);
     return 1;
+    } catch (...) {
+        return -99;
+    }
 }
 } // extern "C"

@@ -169,6 +169,13 @@ jobs:
         run: python3 solvers/mnt6_124/solve_mnt6.py selftest
       - name: mnt6-124 unit & mocked serve tests
         run: python3 tests/test_mnt6_124.py
+      - name: build solvers/mnt6_124/mmap_descent (CPU path + convert_table)
+        run: make -C solvers/mnt6_124/mmap_descent
+      - name: mnt6-124 mmap_descent mock & hardening tests
+        run: |
+          python3 solvers/mnt6_124/mmap_descent/test_5b_fixes_mock.py
+          python3 solvers/mnt6_124/mmap_descent/test_5b_adaptive.py
+          python3 solvers/mnt6_124/mmap_descent/test_mmap_hardening.py
 
   char3:
     strategy:

@@ -70,7 +70,7 @@ fatbin: descent_mnt6.cpp descent_sieve_cuda.cu descent_stage2_cuda.cu descent_si
 	  $(CUDA_HOME)/lib64/libcudart_static.a -ldl -lrt
 
 convert_table: convert_table.cpp
-	$(CXX) -O2 -std=c++17 -o $@ convert_table.cpp
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -o $@ convert_table.cpp
 
 clean:
 	rm -f $(LIB) $(CPU_LIB) convert_table descent_sieve_cuda.o descent_stage2_cuda.o \

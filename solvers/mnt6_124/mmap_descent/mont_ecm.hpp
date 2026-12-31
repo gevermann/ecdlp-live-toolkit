@@ -17,18 +17,22 @@ struct Mont {
     u64 one[N];
     u64 inv64;
 
-    static inline void mpz_to_limbs(u64 out[N], const mpz_t z) {
+    static inline bool mpz_to_limbs(u64 out[N], const mpz_t z) {
+        if (mpz_sgn(z) < 0) return false;
+        if (mpz_sgn(z) > 0 && (mpz_sizeinbase(z, 2) + 63) / 64 > size_t(N)) return false;
         std::memset(out, 0, sizeof(u64) * N);
         size_t cnt = 0;
         mpz_export(out, &cnt, -1, sizeof(u64), 0, 0, z);
+        return cnt <= size_t(N);
     }
 
     static inline void limbs_to_mpz(mpz_t z, const u64 in[N]) {
         mpz_import(z, N, -1, sizeof(u64), 0, 0, in);
     }
 
-    void init(const mpz_t mod) {
-        mpz_to_limbs(n, mod);
+    bool init(const mpz_t mod) {
+        if (mpz_cmp_ui(mod, 1) <= 0 || !mpz_odd_p(mod)) return false;
+        if (!mpz_to_limbs(n, mod)) return false;
         u64 x = 1;
         for (int i = 0; i < 6; ++i) x *= (2ULL - n[0] * x);
         inv64 = ~x + 1ULL;
@@ -36,11 +40,12 @@ struct Mont {
         mpz_init_set_ui(t, 1);
         mpz_mul_2exp(t, t, 64 * N);
         mpz_mod(t, t, mod);
-        mpz_to_limbs(one, t);
+        bool ok = mpz_to_limbs(one, t);
         mpz_mul_2exp(t, t, 64 * N);
         mpz_mod(t, t, mod);
-        mpz_to_limbs(r2, t);
+        ok = ok && mpz_to_limbs(r2, t);
         mpz_clear(t);
+        return ok;
     }
 
     static inline bool geq(const u64 a[N], const u64 b[N]) {
@@ -220,7 +225,7 @@ static inline void mont_ladder(Pt<N>& P, u64 k, const u64 A24[N], const Mont<N>&
 template <int N>
 bool brent_rho_t(mpz_t out, const mpz_t mod, int max_steps) {
     Mont<N> M;
-    M.init(mod);
+    if (!M.init(mod)) return false;
     mpz_t tmp, g; mpz_init(tmp); mpz_init(g);
     bool found = false;
     const u64 c_lim = (max_steps <= 2000) ? 1ULL : 2ULL;
@@ -267,7 +272,7 @@ bool brent_rho_t(mpz_t out, const mpz_t mod, int max_steps) {
 template <int N>
 bool pollard_pm1_t(mpz_t out, const mpz_t mod, u32 B1, u32 B2, const std::vector<u32>& primes) {
     Mont<N> M;
-    M.init(mod);
+    if (!M.init(mod)) return false;
     u64 a[N], diff[N];
     M.to_mont_ui(a, 2);
     mpz_t tmp, g; mpz_init(tmp); mpz_init(g);
@@ -303,6 +308,7 @@ bool pollard_pm1_t(mpz_t out, const mpz_t mod, u32 B1, u32 B2, const std::vector
         for (int k = 2; k <= 64; ++k) M.mul(pows[k], pows[k - 1], a2);
 
         u64 prev_p = primes[idx];
+        if (prev_p > B2) { mpz_clear(tmp); mpz_clear(g); return false; }
         u64 cur[N], prod[N];
         M.pow_ui(cur, a, prev_p);
         M.sub(prod, cur, M.one);
@@ -339,15 +345,16 @@ bool pollard_pm1_t(mpz_t out, const mpz_t mod, u32 B1, u32 B2, const std::vector
 template <int N>
 bool ecm_mont_t(mpz_t out, const mpz_t mod, u32 B1, u32 B2, int n_curves, int sigma_offset, const std::vector<u32>& primes) {
     Mont<N> M;
-    M.init(mod);
+    if (!M.init(mod)) return false;
     mpz_t sig, u, v, num, den, inv, g, tmp;
     mpz_init(sig); mpz_init(u); mpz_init(v);
     mpz_init(num); mpz_init(den); mpz_init(inv); mpz_init(g); mpz_init(tmp);
     bool found = false;
 
+    const u64 base_idx = (sigma_offset < 0) ? 0ULL : u64(sigma_offset);
     for (int ci = 0; ci < n_curves && !found; ++ci) {
         // Suyama parameterization
-        mpz_set_ui(sig, u64(6 + (sigma_offset + ci) * 17));
+        mpz_set_ui(sig, 6ULL + (base_idx + u64(ci)) * 17ULL);
         mpz_mul(u, sig, sig); mpz_sub_ui(u, u, 5); mpz_mod(u, u, mod);
         mpz_mul_ui(v, sig, 4); mpz_mod(v, v, mod);
         // X0 = u^3, Z0 = v^3
@@ -408,9 +415,6 @@ bool ecm_mont_t(mpz_t out, const mpz_t mod, u32 B1, u32 B2, int n_curves, int si
             Pt<N> GP = P;
             mont_ladder(GP, D, A24, M);
             u32 m0 = B1 / D; if (m0 < 1) m0 = 1;
-            Pt<N> Qprev = GP, Q = GP, Qnxt;
-            if (m0 > 1) mont_ladder(Qprev, m0 - 1, A24, M);
-            mont_ladder(Q, m0, A24, M);
 
             static constexpr int COP210[24] = {
                 0, 5, 6, 8, 9, 11, 14, 15, 18, 20, 21, 23,
@@ -419,7 +423,33 @@ bool ecm_mont_t(mpz_t out, const mpz_t mod, u32 B1, u32 B2, int n_curves, int si
             u64 prod[N], t1[N], t2[N];
             M.copy(prod, M.one);
             int gcnt = 0;
-            for (u32 m = m0; m * D <= B2 + D / 2; ++m) {
+            Pt<N> Qprev, Q, Qnxt;
+            u32 m_start = m0;
+            if (m0 == 1) {
+                // Handle m=1 directly so the differential ladder starts at (GP, 2*GP)
+                // instead of passing difference Q - Qprev = O to xadd.
+                Q = GP;
+                if (u64(1) * D <= u64(B2) + D / 2) {
+                    for (int k = 0; k < 24; ++k) {
+                        int bi = COP210[k];
+                        M.mul(t1, Q.X, bZ[bi]);
+                        M.mul(t2, Q.Z, bX[bi]);
+                        M.sub(t1, t1, t2);
+                        M.mul(prod, prod, t1);
+                    }
+                    ++gcnt;
+                }
+                Qprev = GP;
+                xdbl(Q, GP, A24, M);
+                m_start = 2;
+            } else {
+                Qprev = GP;
+                Q = GP;
+                if (m0 > 2) mont_ladder(Qprev, m0 - 1, A24, M);
+                mont_ladder(Q, m0, A24, M);
+            }
+            const u64 m_lim = u64(B2) + D / 2;
+            for (u64 m = m_start; m * D <= m_lim; ++m) {
                 for (int k = 0; k < 24; ++k) {
                     int bi = COP210[k];
                     M.mul(t1, Q.X, bZ[bi]);
@@ -449,7 +479,9 @@ bool ecm_mont_t(mpz_t out, const mpz_t mod, u32 B1, u32 B2, int n_curves, int si
 
 // Dispatchers by limb count (2..6 limbs = 65..384 bits)
 inline bool brent_rho_dispatch(mpz_t out, const mpz_t mod, int max_steps) {
+    if (mpz_cmp_ui(mod, 1) <= 0 || !mpz_odd_p(mod)) return false;
     size_t bits = mpz_sizeinbase(mod, 2);
+    if (bits > 384) return false;
     if (bits <= 128) return brent_rho_t<2>(out, mod, max_steps);
     if (bits <= 192) return brent_rho_t<3>(out, mod, max_steps);
     if (bits <= 256) return brent_rho_t<4>(out, mod, max_steps);
@@ -458,7 +490,9 @@ inline bool brent_rho_dispatch(mpz_t out, const mpz_t mod, int max_steps) {
 }
 
 inline bool pollard_pm1_dispatch(mpz_t out, const mpz_t mod, u32 B1, u32 B2, const std::vector<u32>& primes) {
+    if (mpz_cmp_ui(mod, 1) <= 0 || !mpz_odd_p(mod)) return false;
     size_t bits = mpz_sizeinbase(mod, 2);
+    if (bits > 384) return false;
     if (bits <= 128) return pollard_pm1_t<2>(out, mod, B1, B2, primes);
     if (bits <= 192) return pollard_pm1_t<3>(out, mod, B1, B2, primes);
     if (bits <= 256) return pollard_pm1_t<4>(out, mod, B1, B2, primes);
@@ -467,7 +501,9 @@ inline bool pollard_pm1_dispatch(mpz_t out, const mpz_t mod, u32 B1, u32 B2, con
 }
 
 inline bool ecm_mont_dispatch(mpz_t out, const mpz_t mod, u32 B1, u32 B2, int n_curves, int sigma_offset, const std::vector<u32>& primes) {
+    if (mpz_cmp_ui(mod, 1) <= 0 || !mpz_odd_p(mod)) return false;
     size_t bits = mpz_sizeinbase(mod, 2);
+    if (bits > 384) return false;
     if (bits <= 128) return ecm_mont_t<2>(out, mod, B1, B2, n_curves, sigma_offset, primes);
     if (bits <= 192) return ecm_mont_t<3>(out, mod, B1, B2, n_curves, sigma_offset, primes);
     if (bits <= 256) return ecm_mont_t<4>(out, mod, B1, B2, n_curves, sigma_offset, primes);
