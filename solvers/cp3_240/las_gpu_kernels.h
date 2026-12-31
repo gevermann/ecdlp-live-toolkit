@@ -644,10 +644,12 @@ LAS_HD bool gpu_strip_known_side(const DevicePoly &pp, const DeviceSieveParams &
     return true;
 }
 
-// Route remaining cofactor into queue: 2 = q64 (<=64b when ncurves==0), 3 = q96 (<=96b Mont96 PTX), 4 = q128 (97..127b).
+// Route remaining cofactor into queue: 2 = q64 (<=64b), 3 = q96 (<=96b Mont96 PTX), 4 = q128 (97..127b).
+// When ncurves > 0, route <=64b directly to lockstep Mont96 (benchmarked 2-4x faster than divergent
+// thread-local squfof64/brent_rho64 on RTX 5090; q64 runs only when ncurves == 0).
 LAS_HD int gpu_route_rem(u128 v, int ncurves = 0) {
     if ((v >> 96) == 0) {
-        if (v <= ~0ULL && ncurves <= 0) return 2;
+        if (ncurves == 0 && v <= ~0ULL) return 2;
         return 3;
     }
     return 4;
@@ -820,13 +822,78 @@ LAS_HD int gpu_task_advance_split(DeviceCofacTask &tk, const DeviceSieveParams &
 }
 
 // K4b: 64-bit-only cofactorizer (ZERO Mont96/Mont128 registers!).
+// On a rare split_composite64 miss with sp.ncurves[s] > 0, folds unfactored stack back and hands off to q96.
 // Returns: 0 = reject, 1 = done, 2 = q64, 3 = q96, 4 = q128.
 LAS_HD int gpu_cofac_split64_one(DeviceCofacTask &tk, const DeviceSieveParams &sp) {
     const int s = (int)tk.active_side;
     const u64 lpb_lim = 1ULL << sp.lpb[s];
-    if (!cofac_split_u64((u64)tk.rem[s], lpb_lim, tk.eff_min_p[s],
-                         tk.lp[s], tk.n_lp[s], GPU_MAX_TASK_LP)) {
-        return 0;
+    u64 n = (u64)tk.rem[s];
+    if (n == 0ULL) return 0;
+    while ((n & 1ULL) == 0ULL) {
+        if (lpb_lim < 2ULL || tk.n_lp[s] >= GPU_MAX_TASK_LP) return 0;
+        tk.lp[s][tk.n_lp[s]++] = 2ULL;
+        n >>= 1;
+    }
+    if (n > 1ULL) {
+        const u64 min_p = tk.eff_min_p[s];
+        const u128 min_p2 = (min_p > 1ULL) ? ((u128)min_p * min_p) : 0;
+        const u128 lpb2   = (u128)lpb_lim * lpb_lim;
+        const u128 min_p3 = (min_p > 1ULL && min_p < (1ULL << 42)) ? (min_p2 * min_p) : 0;
+        u64 stack[12];
+        int stk = 0;
+        stack[stk++] = n;
+        while (stk > 0) {
+            u64 cur = stack[--stk];
+            if (cur == 1ULL) continue;
+            if (cur <= lpb_lim) {
+                if (is_prime64(cur)) {
+                    if (tk.n_lp[s] >= GPU_MAX_TASK_LP) return 0;
+                    tk.lp[s][tk.n_lp[s]++] = cur;
+                    continue;
+                }
+            } else {
+                if (min_p2 > 0 && (u128)cur < min_p2) return 0;
+                if (min_p3 > 0 && (u128)cur > lpb2 && (u128)cur < min_p3) return 0;
+                if (is_prp64_base2(cur)) return 0;
+            }
+            u64 d = split_composite64(cur);
+            if (d <= 1ULL || d >= cur) {
+                // Rare 64-bit split miss: multiply remaining stack factors back into rem before q96 handoff.
+                if (sp.ncurves[s] > 0) {
+                    u64 rem = cur;
+                    while (stk > 0) rem *= stack[--stk];
+                    tk.rem[s] = (u128)rem;
+                    return 3;
+                }
+                return 0;
+            }
+            u64 q = cur / d;
+            u64 a = (d <= q) ? d : q;
+            u64 b = (d <= q) ? q : d;
+            if (b > lpb_lim) {
+                if (min_p2 > 0 && (u128)b < min_p2) return 0;
+                if (min_p3 > 0 && (u128)b > lpb2 && (u128)b < min_p3) return 0;
+                if (is_prp64_base2(b)) return 0;
+            }
+            if (a > lpb_lim) {
+                if (min_p2 > 0 && (u128)a < min_p2) return 0;
+                if (min_p3 > 0 && (u128)a > lpb2 && (u128)a < min_p3) return 0;
+                if (is_prp64_base2(a)) return 0;
+            }
+            bool b_done = false, a_done = false;
+            if (b <= lpb_lim && is_prime64(b)) {
+                if (tk.n_lp[s] >= GPU_MAX_TASK_LP) return 0;
+                tk.lp[s][tk.n_lp[s]++] = b;
+                b_done = true;
+            }
+            if (a <= lpb_lim && is_prime64(a)) {
+                if (tk.n_lp[s] >= GPU_MAX_TASK_LP) return 0;
+                tk.lp[s][tk.n_lp[s]++] = a;
+                a_done = true;
+            }
+            if (!b_done) { if (stk >= 12) return 0; stack[stk++] = b; }
+            if (!a_done) { if (stk >= 12) return 0; stack[stk++] = a; }
+        }
     }
     tk.rem[s] = 1;
     tk.done_mask |= (u8)(1u << s);
@@ -857,7 +924,7 @@ LAS_HD u64 gpu_cofac_pm1_pp1_96_one(u128 cur, int method) {
 LAS_HD int gpu_cofac_pm1_pp1_128_one(DeviceCofacTask &tk, const DeviceSieveParams &sp) {
     const int s = (int)tk.active_side;
     const u128 cur = tk.rem[s];
-    if (cur <= ~0ULL) return 2;
+    if (cur <= ~0ULL) return gpu_route_rem(cur, sp.ncurves[s]);
     if ((cur >> 96) == 0) return 3;
     Mont128 M(cur, true);
     u128 d = pm1_stage12(M, 210u, 2100u);

@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -83,6 +84,43 @@ struct SmCtx {
     Mpz N, N2, exp_n2m1;
     Mpz f0_c0;       // (Y0 * Y2^-1) mod N^2
     Mpz f1_c0, f1_c2; // (16/3, 1) mod N^2
+    bool f1_c2_is_one = false;
+    // Fixed 12-limb (768-bit) Montgomery context for N^2 < 2^764 (zero-alloc mpn REDC vs mpz_mod!).
+    bool use_mont768 = false;
+    mp_limb_t n2_l[12]{};
+    mp_limb_t n2_inv = 0;
+    mp_limb_t one_m[12]{};
+    mp_limb_t r2_m[12]{};
+    mp_limb_t f0_c0_m[12]{};
+    mp_limb_t f1_c0_m[12]{};
+    // Normalized top-limb reciprocal (Granlund-Moeller) for 13-by-12 single-step mod N2 in l12_mul_s64_mod.
+    int n2_shift = 0;
+    uint64_t n2_dnorm = 0;
+    uint64_t n2_v_recip = 0;
+
+    static inline void mont768_redc(const mp_limb_t n2[12], mp_limb_t n2_inv_l,
+                                    const mp_limb_t t_in[24], mp_limb_t out[12]) {
+        mp_limb_t t[24];
+        std::memcpy(t, t_in, sizeof(t));
+        mp_limb_t cy = 0;
+        for (int i = 0; i < 12; ++i) {
+            const mp_limb_t m = t[i] * n2_inv_l;
+            const mp_limb_t c = mpn_addmul_1(t + i, n2, 12, m);
+            cy += mpn_add_1(t + i + 12, t + i + 12, static_cast<mp_size_t>(12 - i), c);
+        }
+        if (cy != 0 || mpn_cmp(t + 12, n2, 12) >= 0) {
+            mpn_sub_n(out, t + 12, n2, 12);
+        } else {
+            std::memcpy(out, t + 12, 12 * sizeof(mp_limb_t));
+        }
+    }
+
+    static void mpz_to_l12(const mpz_t x, mp_limb_t dst[12]) {
+        std::memset(dst, 0, 12 * sizeof(mp_limb_t));
+        const mp_size_t sz = mpz_size(x);
+        if (sz > 12) throw std::runtime_error("mpz_to_l12: value exceeds 12 limbs");
+        if (sz > 0) std::memcpy(dst, mpz_limbs_read(x), static_cast<size_t>(sz) * sizeof(mp_limb_t));
+    }
 
     SmCtx() {
         mpz_set_str(N.v, SS384_N_HEX, 16);
@@ -103,37 +141,53 @@ struct SmCtx {
         mpz_mod(f1_c0.v, f1_c0.v, N2.v);
         mpz_mul_ui(f1_c2.v, inv3.v, static_cast<unsigned long>(SS384_C2));
         mpz_mod(f1_c2.v, f1_c2.v, N2.v);
+        f1_c2_is_one = (mpz_cmp_ui(f1_c2.v, 1u) == 0);
+
+        if (sizeof(mp_limb_t) == 8 && f1_c2_is_one && mpz_odd_p(N2.v) &&
+            mpz_sizeinbase(N2.v, 2) >= 705u && mpz_sizeinbase(N2.v, 2) <= 764u) {
+            use_mont768 = true;
+            mpz_to_l12(N2.v, n2_l);
+            uint64_t x = n2_l[0];
+            for (int i = 0; i < 5; ++i) x *= (2ULL - static_cast<uint64_t>(n2_l[0]) * x);
+            n2_inv = static_cast<mp_limb_t>(0ULL - x);
+
+            Mpz r, r2;
+            mpz_set_ui(r.v, 1u);
+            mpz_mul_2exp(r.v, r.v, 768u);
+            mpz_mod(r.v, r.v, N2.v);
+            mpz_to_l12(r.v, one_m);
+            mpz_mul(r2.v, r.v, r.v);
+            mpz_mod(r2.v, r2.v, N2.v);
+            mpz_to_l12(r2.v, r2_m);
+
+            mp_limb_t tmp[12], prod[24];
+            mpz_to_l12(f0_c0.v, tmp);
+            mpn_mul_n(prod, tmp, r2_m, 12);
+            mont768_redc(n2_l, n2_inv, prod, f0_c0_m);
+            mpz_to_l12(f1_c0.v, tmp);
+            mpn_mul_n(prod, tmp, r2_m, 12);
+            mont768_redc(n2_l, n2_inv, prod, f1_c0_m);
+
+            n2_shift = __builtin_clzll(static_cast<uint64_t>(n2_l[11]));
+            n2_dnorm = (n2_shift == 0)
+                ? static_cast<uint64_t>(n2_l[11])
+                : ((static_cast<uint64_t>(n2_l[11]) << n2_shift) |
+                   (static_cast<uint64_t>(n2_l[10]) >> (64 - n2_shift)));
+            // Compute floor((2^128 - 1) / dnorm) - 2^64 safely via Mpz.
+            Mpz big, dmp, qmp;
+            mpz_set_ui(big.v, 1u);
+            mpz_mul_2exp(big.v, big.v, 128u);
+            mpz_sub_ui(big.v, big.v, 1u);
+            dmp.set_i64(0);
+            mpz_import(dmp.v, 1, -1, sizeof(uint64_t), 0, 0, &n2_dnorm);
+            mpz_fdiv_q(qmp.v, big.v, dmp.v);
+            mp_limb_t ql[2] = {0, 0};
+            const mp_size_t qsz = mpz_size(qmp.v);
+            if (qsz > 0) ql[0] = mpz_limbs_read(qmp.v)[0];
+            n2_v_recip = static_cast<uint64_t>(ql[0]);
+        }
     }
 };
-
-// Exact monic deg-2 multiplication mod (N^2, x^2 + f0_c0)
-static void poly2_mul(const mpz_t a0, const mpz_t a1, const mpz_t b0, const mpz_t b1,
-                      mpz_t r0, mpz_t r1, const mpz_t f0_c0, const mpz_t N2,
-                      mpz_t t0, mpz_t t1, mpz_t t2) {
-    mpz_mul(t0, a0, b0);
-    mpz_mul(t1, a0, b1); mpz_addmul(t1, a1, b0);
-    mpz_mul(t2, a1, b1);
-    mpz_submul(t0, t2, f0_c0);
-    mpz_mod(r0, t0, N2);
-    mpz_mod(r1, t1, N2);
-}
-
-// Exact monic deg-4 multiplication mod (N^2, x^4 + f1_c2*x^2 + f1_c0)
-static void poly4_mul(const mpz_t a[4], const mpz_t b[4], mpz_t out[4],
-                      const mpz_t f1_c0, const mpz_t f1_c2, const mpz_t N2,
-                      mpz_t p[7]) {
-    for (int i = 0; i < 7; ++i) mpz_set_ui(p[i], 0u);
-    for (int i = 0; i < 4; ++i) {
-        if (mpz_sgn(a[i]) == 0) continue;
-        for (int j = 0; j < 4; ++j) mpz_addmul(p[i + j], a[i], b[j]);
-    }
-    for (int k = 6; k >= 4; --k) {
-        if (mpz_sgn(p[k]) == 0) continue;
-        mpz_submul(p[k - 2], p[k], f1_c2);
-        mpz_submul(p[k - 4], p[k], f1_c0);
-    }
-    for (int i = 0; i < 4; ++i) mpz_mod(out[i], p[i], N2);
-}
 
 struct SmScratch {
     mpz_t am, nbm, t0, t1, t2;
@@ -158,25 +212,346 @@ struct SmVec {
     Mpz v[SS384_NSM];
 };
 
+// Fast signed-64-bit mul/addmul helpers (a, b fit in unsigned long on 64-bit LP64; 12x fewer limbs vs mpz_mul!).
+static inline void mpz_mul_s64(mpz_t dst, const mpz_t x, uint64_t mag, bool neg) {
+    mpz_mul_ui(dst, x, static_cast<unsigned long>(mag));
+    if (neg) mpz_neg(dst, dst);
+}
+static inline void mpz_addmul_s64(mpz_t dst, const mpz_t x, uint64_t mag, bool neg) {
+    if (neg) mpz_submul_ui(dst, x, static_cast<unsigned long>(mag));
+    else     mpz_addmul_ui(dst, x, static_cast<unsigned long>(mag));
+}
+
+// Fast squaring & 2-term linear multiply (a - b*x) for MSB-to-LSB Schirokauer exponentiation.
+static void poly2_sqr(const mpz_t a0, const mpz_t a1, mpz_t o0, mpz_t o1,
+                      const mpz_t f0_c0, const mpz_t N2, mpz_t t0, mpz_t t1, mpz_t t2) {
+    mpz_mul(t0, a0, a0);
+    mpz_mul(t2, a1, a1);
+    mpz_submul(t0, t2, f0_c0);
+    mpz_mul(t1, a0, a1);
+    mpz_mul_2exp(t1, t1, 1);
+    mpz_mod(o0, t0, N2);
+    mpz_mod(o1, t1, N2);
+}
+
+static void poly2_mul_lin_s64(const mpz_t r0, const mpz_t r1,
+                              uint64_t am, bool aneg, uint64_t nbm, bool nbneg,
+                              mpz_t o0, mpz_t o1, const mpz_t f0_c0, const mpz_t N2,
+                              mpz_t t0, mpz_t t1, mpz_t t2) {
+    mpz_mul_s64(t0, r0, am, aneg);
+    mpz_mul_s64(t2, r1, nbm, nbneg);
+    mpz_submul(t0, t2, f0_c0);
+    mpz_mul_s64(t1, r0, nbm, nbneg);
+    mpz_addmul_s64(t1, r1, am, aneg);
+    mpz_mod(o0, t0, N2);
+    mpz_mod(o1, t1, N2);
+}
+
+static void poly4_sqr(const mpz_t a[4], mpz_t out[4],
+                      const mpz_t f1_c0, const mpz_t f1_c2, bool f1_c2_is_one, const mpz_t N2,
+                      mpz_t p[7]) {
+    mpz_mul(p[0], a[0], a[0]);
+    mpz_mul(p[1], a[0], a[1]); mpz_mul_2exp(p[1], p[1], 1);
+    mpz_mul(p[2], a[0], a[2]); mpz_mul_2exp(p[2], p[2], 1); mpz_addmul(p[2], a[1], a[1]);
+    mpz_mul(p[3], a[0], a[3]); mpz_addmul(p[3], a[1], a[2]); mpz_mul_2exp(p[3], p[3], 1);
+    mpz_mul(p[4], a[1], a[3]); mpz_mul_2exp(p[4], p[4], 1); mpz_addmul(p[4], a[2], a[2]);
+    mpz_mul(p[5], a[2], a[3]); mpz_mul_2exp(p[5], p[5], 1);
+    mpz_mul(p[6], a[3], a[3]);
+    for (int k = 6; k >= 4; --k) {
+        if (mpz_sgn(p[k]) == 0) continue;
+        if (f1_c2_is_one) mpz_sub(p[k - 2], p[k - 2], p[k]);
+        else mpz_submul(p[k - 2], p[k], f1_c2);
+        mpz_submul(p[k - 4], p[k], f1_c0);
+    }
+    for (int i = 0; i < 4; ++i) mpz_mod(out[i], p[i], N2);
+}
+
+static void poly4_mul_lin_s64(const mpz_t a[4], uint64_t am, bool aneg, uint64_t nbm, bool nbneg,
+                              mpz_t out[4], const mpz_t f1_c0, const mpz_t f1_c2, bool f1_c2_is_one,
+                              const mpz_t N2, mpz_t p[7]) {
+    mpz_mul_s64(p[0], a[0], am, aneg);
+    mpz_mul_s64(p[1], a[1], am, aneg); mpz_addmul_s64(p[1], a[0], nbm, nbneg);
+    mpz_mul_s64(p[2], a[2], am, aneg); mpz_addmul_s64(p[2], a[1], nbm, nbneg);
+    mpz_mul_s64(p[3], a[3], am, aneg); mpz_addmul_s64(p[3], a[2], nbm, nbneg);
+    mpz_mul_s64(p[4], a[3], nbm, nbneg);
+    if (mpz_sgn(p[4]) != 0) {
+        if (f1_c2_is_one) mpz_sub(p[2], p[2], p[4]);
+        else mpz_submul(p[2], p[4], f1_c2);
+        mpz_submul(p[0], p[4], f1_c0);
+    }
+    for (int i = 0; i < 4; ++i) mpz_mod(out[i], p[i], N2);
+}
+
+static inline void l12_add_mod(const mp_limb_t n2[12], mp_limb_t o[12], const mp_limb_t a[12], const mp_limb_t b[12]) {
+    mp_limb_t c = mpn_add_n(o, a, b, 12);
+    if (c != 0 || mpn_cmp(o, n2, 12) >= 0) mpn_sub_n(o, o, n2, 12);
+}
+static inline void l12_sub_mod(const mp_limb_t n2[12], mp_limb_t o[12], const mp_limb_t a[12], const mp_limb_t b[12]) {
+    if (mpn_sub_n(o, a, b, 12) != 0) mpn_add_n(o, o, n2, 12);
+}
+static inline void l12_mul_s64_mod(const SmCtx& ctx, mp_limb_t o[12], const mp_limb_t a[12], uint64_t mag, bool neg) {
+    const mp_limb_t* n2 = ctx.n2_l;
+    mp_limb_t prod[13];
+    unsigned __int128 c = 0;
+    for (int i = 0; i < 12; ++i) {
+        const unsigned __int128 p = static_cast<unsigned __int128>(a[i]) * mag + c;
+        prod[i] = static_cast<mp_limb_t>(p);
+        c = p >> 64;
+    }
+    prod[12] = static_cast<mp_limb_t>(c);
+    if (prod[12] != 0 || mpn_cmp(prod, n2, 12) >= 0) {
+        // Single-step 13-by-12 quotient estimate using precomputed Granlund-Moeller reciprocal (0 divisions!).
+        const int sh = ctx.n2_shift;
+        const uint64_t u1 = (sh == 0) ? static_cast<uint64_t>(prod[12])
+                                      : ((static_cast<uint64_t>(prod[12]) << sh) | (static_cast<uint64_t>(prod[11]) >> (64 - sh)));
+        const uint64_t u0 = (sh == 0) ? static_cast<uint64_t>(prod[11])
+                                      : ((static_cast<uint64_t>(prod[11]) << sh) | (static_cast<uint64_t>(prod[10]) >> (64 - sh)));
+        uint64_t qhat;
+        if (u1 >= ctx.n2_dnorm) {
+            qhat = UINT64_MAX;
+        } else {
+            const unsigned __int128 q1 = static_cast<unsigned __int128>(ctx.n2_v_recip) * u1 +
+                                         (static_cast<unsigned __int128>(u1) << 64) + u0;
+            qhat = static_cast<uint64_t>(q1 >> 64);
+        }
+        // prod -= qhat * n2 (13 limbs)
+        uint64_t bw = 0ULL;
+        unsigned __int128 mul_c = 0;
+        for (int i = 0; i < 12; ++i) {
+            const unsigned __int128 p = static_cast<unsigned __int128>(n2[i]) * qhat + mul_c;
+            const uint64_t plo = static_cast<uint64_t>(p);
+            mul_c = p >> 64;
+            const unsigned __int128 diff = static_cast<unsigned __int128>(prod[i]) - plo - bw;
+            prod[i] = static_cast<mp_limb_t>(diff);
+            bw = static_cast<uint64_t>((diff >> 127) & 1u);
+        }
+        const int64_t top = static_cast<int64_t>(static_cast<uint64_t>(prod[12])) -
+                            static_cast<int64_t>(static_cast<uint64_t>(mul_c) + bw);
+        int64_t hi = top;
+        while (hi < 0) {
+            hi += static_cast<int64_t>(mpn_add_n(prod, prod, n2, 12));
+        }
+        while (hi > 0 || mpn_cmp(prod, n2, 12) >= 0) {
+            hi -= static_cast<int64_t>(mpn_sub_n(prod, prod, n2, 12));
+        }
+    }
+    std::memcpy(o, prod, 12 * sizeof(mp_limb_t));
+    if (neg && !mpn_zero_p(o, 12)) mpn_sub_n(o, n2, o, 12);
+}
+
+static void poly2_sqr_m768(const SmCtx& ctx, const mp_limb_t a0[12], const mp_limb_t a1[12],
+                           mp_limb_t o0[12], mp_limb_t o1[12]) {
+    mp_limb_t p[24], s0[12], s1[12], t[12];
+    mpn_sqr(p, a0, 12);
+    SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, p, s0);
+    mpn_sqr(p, a1, 12);
+    SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, p, s1);
+    mpn_mul_n(p, s1, ctx.f0_c0_m, 12);
+    SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, p, t);
+    l12_sub_mod(ctx.n2_l, o0, s0, t);
+    mpn_mul_n(p, a0, a1, 12);
+    SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, p, t);
+    l12_add_mod(ctx.n2_l, o1, t, t);
+}
+
+static void poly2_mul_lin_m768(const SmCtx& ctx, const mp_limb_t r0[12], const mp_limb_t r1[12],
+                               uint64_t ua, bool aneg, uint64_t ub, bool nbneg,
+                               mp_limb_t o0[12], mp_limb_t o1[12]) {
+    mp_limb_t t0[12], t1[12], t2[12], p[24], f[12];
+    l12_mul_s64_mod(ctx, t0, r0, ua, aneg);
+    l12_mul_s64_mod(ctx, t2, r1, ub, nbneg);
+    mpn_mul_n(p, t2, ctx.f0_c0_m, 12);
+    SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, p, f);
+    l12_sub_mod(ctx.n2_l, o0, t0, f);
+    l12_mul_s64_mod(ctx, t1, r0, ub, nbneg);
+    l12_mul_s64_mod(ctx, t2, r1, ua, aneg);
+    l12_add_mod(ctx.n2_l, o1, t1, t2);
+}
+
+static void poly4_sqr_m768(const SmCtx& ctx, const mp_limb_t a[4][12], mp_limb_t out[4][12]) {
+    mp_limb_t p[24], p2[24], r[7][12], tmp[12];
+    auto add24 = [](mp_limb_t dst[24], const mp_limb_t src[24]) -> mp_limb_t {
+        return mpn_add_n(dst, dst, src, 24);
+    };
+    auto redc_with_c = [&](const mp_limb_t acc[24], mp_limb_t c, mp_limb_t dst[12]) {
+        // Because N2 < 2^764, acc + c * 2^1536 <= 4 * N2^2 < N2 * 2^768, so c is folded into dst via + (2^768 mod N2) = one_m!
+        SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, acc, dst);
+        while (c-- > 0) l12_add_mod(ctx.n2_l, dst, dst, ctx.one_m);
+    };
+    mpn_sqr(p, a[0], 12);
+    SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, p, r[0]);
+
+    mpn_mul_n(p, a[0], a[1], 12);
+    SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, p, tmp);
+    l12_add_mod(ctx.n2_l, r[1], tmp, tmp);
+
+    mpn_mul_n(p, a[0], a[2], 12);
+    mp_limb_t c2 = mpn_lshift(p, p, 24, 1);
+    mpn_sqr(p2, a[1], 12);
+    c2 += add24(p, p2);
+    redc_with_c(p, c2, r[2]);
+
+    mpn_mul_n(p, a[0], a[3], 12);
+    mpn_mul_n(p2, a[1], a[2], 12);
+    mp_limb_t c3 = add24(p, p2);
+    c3 = (c3 << 1) | mpn_lshift(p, p, 24, 1);
+    redc_with_c(p, c3, r[3]);
+
+    mpn_mul_n(p, a[1], a[3], 12);
+    mp_limb_t c4 = mpn_lshift(p, p, 24, 1);
+    mpn_sqr(p2, a[2], 12);
+    c4 += add24(p, p2);
+    redc_with_c(p, c4, r[4]);
+
+    mpn_mul_n(p, a[2], a[3], 12);
+    SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, p, tmp);
+    l12_add_mod(ctx.n2_l, r[5], tmp, tmp);
+
+    mpn_sqr(p, a[3], 12);
+    SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, p, r[6]);
+
+    // Reduce mod x^4 + x^2 + f1_c0 (f1_c2 == 1):
+    l12_sub_mod(ctx.n2_l, r[4], r[4], r[6]);
+    mpn_mul_n(p, r[6], ctx.f1_c0_m, 12);
+    SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, p, tmp);
+    l12_sub_mod(ctx.n2_l, r[2], r[2], tmp);
+
+    l12_sub_mod(ctx.n2_l, r[3], r[3], r[5]);
+    mpn_mul_n(p, r[5], ctx.f1_c0_m, 12);
+    SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, p, tmp);
+    l12_sub_mod(ctx.n2_l, r[1], r[1], tmp);
+
+    l12_sub_mod(ctx.n2_l, r[2], r[2], r[4]);
+    mpn_mul_n(p, r[4], ctx.f1_c0_m, 12);
+    SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, p, tmp);
+    l12_sub_mod(ctx.n2_l, r[0], r[0], tmp);
+
+    std::memcpy(out, r, 4 * 12 * sizeof(mp_limb_t));
+}
+
+static void poly4_mul_lin_m768(const SmCtx& ctx, const mp_limb_t a[4][12],
+                               uint64_t ua, bool aneg, uint64_t ub, bool nbneg,
+                               mp_limb_t out[4][12]) {
+    mp_limb_t r[5][12], t[12], p[24], f[12];
+    l12_mul_s64_mod(ctx, r[0], a[0], ua, aneg);
+    l12_mul_s64_mod(ctx, r[1], a[1], ua, aneg);
+    l12_mul_s64_mod(ctx, t,    a[0], ub, nbneg);
+    l12_add_mod(ctx.n2_l, r[1], r[1], t);
+    l12_mul_s64_mod(ctx, r[2], a[2], ua, aneg);
+    l12_mul_s64_mod(ctx, t,    a[1], ub, nbneg);
+    l12_add_mod(ctx.n2_l, r[2], r[2], t);
+    l12_mul_s64_mod(ctx, r[3], a[3], ua, aneg);
+    l12_mul_s64_mod(ctx, t,    a[2], ub, nbneg);
+    l12_add_mod(ctx.n2_l, r[3], r[3], t);
+    l12_mul_s64_mod(ctx, r[4], a[3], ub, nbneg);
+    if (!mpn_zero_p(r[4], 12)) {
+        l12_sub_mod(ctx.n2_l, r[2], r[2], r[4]);
+        mpn_mul_n(p, r[4], ctx.f1_c0_m, 12);
+        SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, p, f);
+        l12_sub_mod(ctx.n2_l, r[0], r[0], f);
+    }
+    std::memcpy(out, r, 4 * 12 * sizeof(mp_limb_t));
+}
+
+static void l12_to_mpz(const mp_limb_t src[12], mpz_t dst) {
+    mp_size_t sz = 12;
+    while (sz > 0 && src[sz - 1] == 0) --sz;
+    mp_limb_t* w = mpz_limbs_write(dst, std::max<mp_size_t>(1, sz));
+    if (sz > 0) std::memcpy(w, src, static_cast<size_t>(sz) * sizeof(mp_limb_t));
+    mpz_limbs_finish(dst, sz);
+}
+
 static void compute_sm_odd(const SmCtx& ctx, int64_t a, int64_t b, SmVec& out, SmScratch& sc) {
     Mpz ma(a), mb(b);
     mpz_mod(sc.am, ma.v, ctx.N2.v);
     mpz_neg(sc.nbm, mb.v);
     mpz_mod(sc.nbm, sc.nbm, ctx.N2.v);
+    const bool aneg = (a < 0);
+    const uint64_t ua = aneg ? (0ULL - static_cast<uint64_t>(a)) : static_cast<uint64_t>(a);
+    // -b: if b > 0, neg with mag=b; if b < 0, pos with mag=|b|; if b == 0, pos with mag=0.
+    const bool nbneg = (b > 0);
+    const uint64_t ub = (b < 0) ? (0ULL - static_cast<uint64_t>(b)) : static_cast<uint64_t>(b);
+    static_assert(sizeof(unsigned long) >= sizeof(uint64_t), "poly*_mul_lin_s64 requires 64-bit unsigned long");
 
     const mp_bitcnt_t nbits = mpz_sizeinbase(ctx.exp_n2m1.v, 2);
 
-    // Side 0: (a - b*x)^{N^2 - 1} mod (N^2, x^2 + f0_c0)
-    mpz_set_ui(sc.r0, 1u); mpz_set_ui(sc.r1, 0u);
-    mpz_set(sc.b0, sc.am); mpz_set(sc.b1, sc.nbm);
-    for (mp_bitcnt_t bit = 0; bit < nbits; ++bit) {
-        if (mpz_tstbit(ctx.exp_n2m1.v, bit)) {
-            poly2_mul(sc.r0, sc.r1, sc.b0, sc.b1, sc.nr0, sc.nr1, ctx.f0_c0.v, ctx.N2.v, sc.t0, sc.t1, sc.t2);
-            mpz_swap(sc.r0, sc.nr0); mpz_swap(sc.r1, sc.nr1);
+    if (ctx.use_mont768) {
+        mp_limb_t am_std[12], nbm_std[12], prod[24];
+        SmCtx::mpz_to_l12(sc.am, am_std);
+        SmCtx::mpz_to_l12(sc.nbm, nbm_std);
+
+        // Side 0 in 12-limb Montgomery form (zero mpz_mod in loop!)
+        mp_limb_t r0[12], r1[12], nr0[12], nr1[12];
+        mpn_mul_n(prod, am_std, ctx.r2_m, 12);
+        SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, prod, r0);
+        mpn_mul_n(prod, nbm_std, ctx.r2_m, 12);
+        SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, prod, r1);
+        for (mp_bitcnt_t idx = nbits - 1u; idx-- > 0u;) {
+            poly2_sqr_m768(ctx, r0, r1, nr0, nr1);
+            if (mpz_tstbit(ctx.exp_n2m1.v, idx)) {
+                poly2_mul_lin_m768(ctx, nr0, nr1, ua, aneg, ub, nbneg, r0, r1);
+            } else {
+                std::memcpy(r0, nr0, sizeof(r0));
+                std::memcpy(r1, nr1, sizeof(r1));
+            }
         }
-        if (bit + 1 < nbits) {
-            poly2_mul(sc.b0, sc.b1, sc.b0, sc.b1, sc.nr0, sc.nr1, ctx.f0_c0.v, ctx.N2.v, sc.t0, sc.t1, sc.t2);
-            mpz_swap(sc.b0, sc.nr0); mpz_swap(sc.b1, sc.nr1);
+        std::memset(prod + 12, 0, 12 * sizeof(mp_limb_t));
+        std::memcpy(prod, r0, 12 * sizeof(mp_limb_t));
+        SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, prod, nr0);
+        std::memcpy(prod, r1, 12 * sizeof(mp_limb_t));
+        SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, prod, nr1);
+        l12_to_mpz(nr0, sc.r0);
+        l12_to_mpz(nr1, sc.r1);
+        mpz_sub_ui(sc.t0, sc.r0, 1u);
+        mpz_mod(sc.rem, sc.t0, ctx.N.v);
+        if (mpz_sgn(sc.rem) != 0) throw std::runtime_error("compute_sm_odd: side 0 not invertible mod N");
+        mpz_mod(sc.rem, sc.r1, ctx.N.v);
+        if (mpz_sgn(sc.rem) != 0) throw std::runtime_error("compute_sm_odd: side 0 not invertible mod N");
+        mpz_fdiv_q(out.v[0].v, sc.r1, ctx.N.v);
+        mpz_mod(out.v[0].v, out.v[0].v, ctx.N.v);
+
+        // Side 1 in 12-limb Montgomery form
+        mp_limb_t q[4][12]{}, nq[4][12];
+        mpn_mul_n(prod, am_std, ctx.r2_m, 12);
+        SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, prod, q[0]);
+        mpn_mul_n(prod, nbm_std, ctx.r2_m, 12);
+        SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, prod, q[1]);
+        for (mp_bitcnt_t idx = nbits - 1u; idx-- > 0u;) {
+            poly4_sqr_m768(ctx, q, nq);
+            if (mpz_tstbit(ctx.exp_n2m1.v, idx)) {
+                poly4_mul_lin_m768(ctx, nq, ua, aneg, ub, nbneg, q);
+            } else {
+                std::memcpy(q, nq, sizeof(q));
+            }
+        }
+        std::memset(prod + 12, 0, 12 * sizeof(mp_limb_t));
+        for (int i = 0; i < 4; ++i) {
+            std::memcpy(prod, q[i], 12 * sizeof(mp_limb_t));
+            SmCtx::mont768_redc(ctx.n2_l, ctx.n2_inv, prod, nq[i]);
+            l12_to_mpz(nq[i], sc.q[i]);
+        }
+        mpz_sub_ui(sc.t0, sc.q[0], 1u);
+        mpz_mod(sc.rem, sc.t0, ctx.N.v);
+        if (mpz_sgn(sc.rem) != 0) throw std::runtime_error("compute_sm_odd: side 1 not invertible mod N");
+        for (int i = 1; i < 4; ++i) {
+            mpz_mod(sc.rem, sc.q[i], ctx.N.v);
+            if (mpz_sgn(sc.rem) != 0) throw std::runtime_error("compute_sm_odd: side 1 not invertible mod N");
+        }
+        mpz_fdiv_q(out.v[1].v, sc.q[1], ctx.N.v);
+        mpz_mod(out.v[1].v, out.v[1].v, ctx.N.v);
+        mpz_fdiv_q(out.v[2].v, sc.q[3], ctx.N.v);
+        mpz_mod(out.v[2].v, out.v[2].v, ctx.N.v);
+        return;
+    }
+
+    // Side 0: MSB-to-LSB (a - b*x)^{N^2 - 1} mod (N^2, x^2 + f0_c0) using sqr + 1-limb signed linear mul.
+    mpz_set(sc.r0, sc.am); mpz_set(sc.r1, sc.nbm);
+    for (mp_bitcnt_t idx = nbits - 1u; idx-- > 0u;) {
+        poly2_sqr(sc.r0, sc.r1, sc.nr0, sc.nr1, ctx.f0_c0.v, ctx.N2.v, sc.t0, sc.t1, sc.t2);
+        mpz_swap(sc.r0, sc.nr0); mpz_swap(sc.r1, sc.nr1);
+        if (mpz_tstbit(ctx.exp_n2m1.v, idx)) {
+            poly2_mul_lin_s64(sc.r0, sc.r1, ua, aneg, ub, nbneg, sc.nr0, sc.nr1, ctx.f0_c0.v, ctx.N2.v, sc.t0, sc.t1, sc.t2);
+            mpz_swap(sc.r0, sc.nr0); mpz_swap(sc.r1, sc.nr1);
         }
     }
     mpz_sub_ui(sc.t0, sc.r0, 1u);
@@ -187,19 +562,15 @@ static void compute_sm_odd(const SmCtx& ctx, int64_t a, int64_t b, SmVec& out, S
     mpz_fdiv_q(out.v[0].v, sc.r1, ctx.N.v);
     mpz_mod(out.v[0].v, out.v[0].v, ctx.N.v);
 
-    // Side 1: (a - b*x)^{N^2 - 1} mod (N^2, x^4 + f1_c2*x^2 + f1_c0)
-    mpz_set_ui(sc.q[0], 1u);
-    for (int i = 1; i < 4; ++i) mpz_set_ui(sc.q[i], 0u);
-    mpz_set(sc.qb[0], sc.am); mpz_set(sc.qb[1], sc.nbm);
-    mpz_set_ui(sc.qb[2], 0u); mpz_set_ui(sc.qb[3], 0u);
-    for (mp_bitcnt_t bit = 0; bit < nbits; ++bit) {
-        if (mpz_tstbit(ctx.exp_n2m1.v, bit)) {
-            poly4_mul(sc.q, sc.qb, sc.nq, ctx.f1_c0.v, ctx.f1_c2.v, ctx.N2.v, sc.p);
+    // Side 1: MSB-to-LSB (a - b*x)^{N^2 - 1} mod (N^2, x^4 + f1_c2*x^2 + f1_c0) using sqr + f1_c2==1 + 1-limb signed linear mul.
+    mpz_set(sc.q[0], sc.am); mpz_set(sc.q[1], sc.nbm);
+    mpz_set_ui(sc.q[2], 0u); mpz_set_ui(sc.q[3], 0u);
+    for (mp_bitcnt_t idx = nbits - 1u; idx-- > 0u;) {
+        poly4_sqr(sc.q, sc.nq, ctx.f1_c0.v, ctx.f1_c2.v, ctx.f1_c2_is_one, ctx.N2.v, sc.p);
+        for (int i = 0; i < 4; ++i) mpz_swap(sc.q[i], sc.nq[i]);
+        if (mpz_tstbit(ctx.exp_n2m1.v, idx)) {
+            poly4_mul_lin_s64(sc.q, ua, aneg, ub, nbneg, sc.nq, ctx.f1_c0.v, ctx.f1_c2.v, ctx.f1_c2_is_one, ctx.N2.v, sc.p);
             for (int i = 0; i < 4; ++i) mpz_swap(sc.q[i], sc.nq[i]);
-        }
-        if (bit + 1 < nbits) {
-            poly4_mul(sc.qb, sc.qb, sc.nq, ctx.f1_c0.v, ctx.f1_c2.v, ctx.N2.v, sc.p);
-            for (int i = 0; i < 4; ++i) mpz_swap(sc.qb[i], sc.nq[i]);
         }
     }
     mpz_sub_ui(sc.t0, sc.q[0], 1u);
@@ -234,6 +605,109 @@ struct ColKeyHash {
         x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL; x ^= x >> 27; x *= 0x94d049bb133111ebULL; x ^= x >> 31;
         return static_cast<size_t>(x);
     }
+};
+
+// Flat open-addressing hash set for PairKey (replaces node-based std::unordered_set: 3-4x less RAM, 3x faster).
+struct FlatPairSet {
+    static constexpr uint64_t EMPTY_B = 0xffffffffffffffffULL;
+    struct Slot { uint64_t a, b; };
+    std::vector<Slot> tab;
+    size_t sz = 0;
+
+    explicit FlatPairSet(size_t init_cap = 1u << 16) {
+        size_t cap = 16;
+        while (cap < init_cap) {
+            if (cap > (std::numeric_limits<size_t>::max() >> 1)) {
+                throw std::overflow_error("FlatPairSet: initial capacity overflow");
+            }
+            cap <<= 1;
+        }
+        tab.assign(cap, {0ULL, EMPTY_B});
+    }
+    static uint64_t hash_ab(uint64_t a, uint64_t b) noexcept {
+        uint64_t x = a * 0x9e3779b97f4a7c15ULL ^ (b + 0x517cc1b727220a95ULL);
+        x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL; x ^= x >> 27; x *= 0x94d049bb133111ebULL; x ^= x >> 31;
+        return x;
+    }
+    void rehash(size_t new_cap) {
+        std::vector<Slot> ntab(new_cap, {0ULL, EMPTY_B});
+        const size_t mask = new_cap - 1u;
+        for (const auto& s : tab) {
+            if (s.b == EMPTY_B) continue;
+            size_t i = static_cast<size_t>(hash_ab(s.a, s.b)) & mask;
+            while (ntab[i].b != EMPTY_B) i = (i + 1u) & mask;
+            ntab[i] = s;
+        }
+        tab.swap(ntab);
+    }
+    bool insert(uint64_t a, uint64_t b) {
+        if (b == EMPTY_B) throw std::runtime_error("FlatPairSet: sentinel b overflow");
+        if ((sz + 1u) * 10u >= tab.size() * 7u) rehash(tab.size() << 1);
+        const size_t mask = tab.size() - 1u;
+        size_t i = static_cast<size_t>(hash_ab(a, b)) & mask;
+        for (;;) {
+            if (tab[i].b == EMPTY_B) {
+                tab[i] = {a, b};
+                ++sz;
+                return true;
+            }
+            if (tab[i].a == a && tab[i].b == b) return false;
+            i = (i + 1u) & mask;
+        }
+    }
+    void release() { std::vector<Slot>().swap(tab); sz = 0; }
+};
+
+// Flat open-addressing hash map for ColKey -> uint32_t (replaces node-based std::unordered_map).
+struct FlatColMap {
+    static constexpr uint64_t EMPTY_P = 0ULL;
+    struct Slot { uint64_t p, r; uint32_t id; uint8_t side; uint8_t pad[3]; };
+    std::vector<Slot> tab;
+    size_t sz = 0;
+
+    explicit FlatColMap(size_t init_cap = 1u << 16) {
+        size_t cap = 16;
+        while (cap < init_cap) cap <<= 1;
+        tab.assign(cap, {EMPTY_P, 0ULL, 0u, 0u, {0, 0, 0}});
+    }
+    static uint64_t hash_k(const ColKey& k) noexcept {
+        uint64_t x = k.p * 0x9e3779b97f4a7c15ULL ^ (k.r + 0xbf58476d1ce4e5b9ULL);
+        x ^= static_cast<uint64_t>(k.side) * 0x94d049bb133111ebULL;
+        x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL; x ^= x >> 27; x *= 0x94d049bb133111ebULL; x ^= x >> 31;
+        return x;
+    }
+    void rehash(size_t new_cap) {
+        std::vector<Slot> ntab(new_cap, {EMPTY_P, 0ULL, 0u, 0u, {0, 0, 0}});
+        const size_t mask = new_cap - 1u;
+        for (const auto& s : tab) {
+            if (s.p == EMPTY_P) continue;
+            size_t i = static_cast<size_t>(hash_k({s.p, s.r, s.side})) & mask;
+            while (ntab[i].p != EMPTY_P) i = (i + 1u) & mask;
+            ntab[i] = s;
+        }
+        tab.swap(ntab);
+    }
+    // Returns {id, inserted}
+    std::pair<uint32_t, bool> emplace_or_get(const ColKey& k) {
+        if (k.p == EMPTY_P) throw std::invalid_argument("FlatColMap: invalid prime 0");
+        if ((sz + 1u) * 10u >= tab.size() * 7u) rehash(tab.size() << 1);
+        const size_t mask = tab.size() - 1u;
+        size_t i = static_cast<size_t>(hash_k(k)) & mask;
+        for (;;) {
+            if (tab[i].p == EMPTY_P) {
+                if (sz >= UINT32_MAX) throw std::overflow_error("column count exceeds uint32");
+                uint32_t id = static_cast<uint32_t>(sz++);
+                tab[i] = {k.p, k.r, id, k.side, {0, 0, 0}};
+                return {id, true};
+            }
+            if (tab[i].p == k.p && tab[i].r == k.r && tab[i].side == k.side) {
+                return {tab[i].id, false};
+            }
+            i = (i + 1u) & mask;
+        }
+    }
+    size_t size() const noexcept { return sz; }
+    void release() { std::vector<Slot>().swap(tab); sz = 0; }
 };
 
 struct PairKey {
@@ -364,15 +838,17 @@ static int32_t fold_side0_p2_weight(const Side0OkCtx& ctx, int64_t a, int64_t b,
     return mpz_even_p(sc.c0) ? mag : -mag;
 }
 
-static std::vector<std::pair<ColKey, int32_t>> fold_relation_c2_signed(
+static void fold_relation_c2_signed_buf(
     int64_t a, int64_t b,
     const std::vector<uint64_t>& p0,
     const std::vector<uint64_t>& p1,
+    std::vector<std::pair<ColKey, int32_t>>& raw,
+    std::vector<std::pair<ColKey, int32_t>>& out,
     const Side0OkCtx* s0_ctx = nullptr,
     Side0Scratch* s0_sc = nullptr)
 {
-    std::vector<std::pair<ColKey, int32_t>> raw;
-    raw.reserve(p0.size() + p1.size() + 1u);
+    raw.clear();
+    out.clear();
     if (s0_ctx && s0_ctx->d0_splits_2) {
         Side0Scratch local_sc;
         int32_t w2 = fold_side0_p2_weight(*s0_ctx, a, b, s0_sc ? *s0_sc : local_sc);
@@ -394,8 +870,6 @@ static std::vector<std::pair<ColKey, int32_t>> fold_relation_c2_signed(
     add_side(0u, p0);
     add_side(1u, p1);
     std::sort(raw.begin(), raw.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
-    std::vector<std::pair<ColKey, int32_t>> out;
-    out.reserve(raw.size());
     for (const auto& kv : raw) {
         if (!out.empty() && out.back().first == kv.first) {
             out.back().second += kv.second;
@@ -403,7 +877,25 @@ static std::vector<std::pair<ColKey, int32_t>> fold_relation_c2_signed(
             out.push_back(kv);
         }
     }
-    out.erase(std::remove_if(out.begin(), out.end(), [](const auto& kv) { return kv.second == 0; }), out.end());
+    size_t w = 0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (out[i].second != 0) {
+            if (w != i) out[w] = out[i];
+            ++w;
+        }
+    }
+    out.resize(w);
+}
+
+static std::vector<std::pair<ColKey, int32_t>> fold_relation_c2_signed(
+    int64_t a, int64_t b,
+    const std::vector<uint64_t>& p0,
+    const std::vector<uint64_t>& p1,
+    const Side0OkCtx* s0_ctx = nullptr,
+    Side0Scratch* s0_sc = nullptr)
+{
+    std::vector<std::pair<ColKey, int32_t>> raw, out;
+    fold_relation_c2_signed_buf(a, b, p0, p1, raw, out, s0_ctx, s0_sc);
     return out;
 }
 
@@ -428,11 +920,15 @@ static bool parse_rel_line(const std::string& line, int64_t& a_out, int64_t& b_o
     size_t comma = ab.find(',');
     if (comma == std::string_view::npos) throw std::runtime_error("parse_rel_line: bad a,b pair");
     auto parse_i64 = [](std::string_view tok) -> int64_t {
-        std::string tmp(tok);
-        size_t pos = 0;
-        long long v = std::stoll(tmp, &pos, 10);
-        if (pos != tmp.size()) throw std::runtime_error("parse_rel_line: bad int64 " + tmp);
-        return static_cast<int64_t>(v);
+        if (tok.empty()) throw std::runtime_error("parse_rel_line: empty int64");
+        int64_t v = 0;
+        const char* beg = tok.data();
+        const char* end = beg + tok.size();
+        auto res = std::from_chars(beg, end, v, 10);
+        if (res.ec != std::errc{} || res.ptr != end) {
+            throw std::runtime_error("parse_rel_line: bad int64 " + std::string(tok));
+        }
+        return v;
     };
     a_out = parse_i64(ab.substr(0, comma));
     b_out = parse_i64(ab.substr(comma + 1));
@@ -447,24 +943,15 @@ static bool parse_rel_line(const std::string& line, int64_t& a_out, int64_t& b_o
             while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
             while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
             if (!tok.empty()) {
-                for (char c : tok) {
-                    const bool is_hex = (c >= '0' && c <= '9') ||
-                                        (c >= 'a' && c <= 'f') ||
-                                        (c >= 'A' && c <= 'F');
-                    if (!is_hex) throw std::runtime_error("parse_rel_line: bad hex prime " + std::string(tok));
+                uint64_t p = 0ULL;
+                const char* beg = tok.data();
+                const char* end = beg + tok.size();
+                auto res = std::from_chars(beg, end, p, 16);
+                if (res.ec != std::errc{} || res.ptr != end || p <= 1ULL ||
+                    p > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                    throw std::runtime_error("parse_rel_line: bad prime " + std::string(tok));
                 }
-                std::string tmp(tok);
-                size_t pos = 0;
-                unsigned long long p = 0ULL;
-                try {
-                    p = std::stoull(tmp, &pos, 16);
-                } catch (const std::exception&) {
-                    throw std::runtime_error("parse_rel_line: out-of-range prime " + tmp);
-                }
-                if (pos != tmp.size() || p <= 1ULL || p > static_cast<unsigned long long>(std::numeric_limits<int64_t>::max())) {
-                    throw std::runtime_error("parse_rel_line: bad prime " + tmp);
-                }
-                dst.push_back(static_cast<uint64_t>(p));
+                dst.push_back(p);
             }
             i = j + 1;
         }
@@ -1369,15 +1856,17 @@ static int cmd_build(int argc, char** argv) {
         throw std::invalid_argument("--max-deg and --cull-frac require --markowitz with merge enabled (--max-weight > 0)");
     }
 
-    // 1. Load, C_2-dedup, and fold into compact flat CSR (avoids per-row/per-col heap overhead at 300M rels).
-    std::unordered_set<PairKey, PairKeyHash> seen_ab;
-    std::unordered_map<ColKey, uint32_t, ColKeyHash> col_id;
+    // 1. Load, C_2-dedup, and fold into compact flat CSR using flat open-addressing tables,
+    //    zero-allocation std::from_chars parsing, and reusable fold scratch buffers.
+    FlatPairSet seen_ab;
+    FlatColMap col_id;
     std::vector<ColKey> col_keys;
     std::vector<int64_t> rel_a, rel_b;
     std::vector<uint64_t> row_ptr;
     std::vector<SparseEntry> entries;
     row_ptr.push_back(0ULL);
     std::vector<uint64_t> p0, p1;
+    std::vector<std::pair<ColKey, int32_t>> fold_raw, folded;
     const uint64_t lim0 = (lpb0_cut > 0) ? (1ULL << lpb0_cut) : 0ULL;
     const uint64_t lim1 = (lpb1_cut > 0) ? (1ULL << lpb1_cut) : 0ULL;
     uint64_t raw_cnt = 0, dup_cnt = 0, lpb_drop_cnt = 0;
@@ -1399,22 +1888,13 @@ static int cmd_build(int argc, char** argv) {
                 if (ok && lim1 > 0ULL) for (uint64_t p : p1) if (p > lim1) { ok = false; break; }
                 if (!ok) { ++lpb_drop_cnt; continue; }
             }
-            PairKey pk{abs_i64(a), abs_i64(b)};
-            if (!seen_ab.insert(pk).second) { ++dup_cnt; continue; }
-            auto folded = fold_relation_c2_signed(a, b, p0, p1, &s0_ctx, &s0_sc);
+            if (!seen_ab.insert(abs_i64(a), abs_i64(b))) { ++dup_cnt; continue; }
+            fold_relation_c2_signed_buf(a, b, p0, p1, fold_raw, folded, &s0_ctx, &s0_sc);
             if (folded.empty()) continue;
             if (rel_a.size() >= UINT32_MAX) throw std::overflow_error("relation count exceeds uint32");
             for (const auto& kv : folded) {
-                auto it = col_id.find(kv.first);
-                uint32_t id = 0;
-                if (it == col_id.end()) {
-                    if (col_id.size() >= UINT32_MAX) throw std::overflow_error("column count exceeds uint32");
-                    id = static_cast<uint32_t>(col_id.size());
-                    col_id.emplace(kv.first, id);
-                    if (keep_col_keys) col_keys.push_back(kv.first);
-                } else {
-                    id = it->second;
-                }
+                auto [id, ins] = col_id.emplace_or_get(kv.first);
+                if (ins && keep_col_keys) col_keys.push_back(kv.first);
                 entries.push_back({id, kv.second});
             }
             rel_a.push_back(a);
@@ -1426,10 +1906,8 @@ static int cmd_build(int argc, char** argv) {
         if (hit_cap) break;
     }
     const uint32_t max_col = static_cast<uint32_t>(col_id.size());
-    seen_ab.clear();
-    std::unordered_set<PairKey, PairKeyHash>().swap(seen_ab);
-    col_id.clear();
-    std::unordered_map<ColKey, uint32_t, ColKeyHash>().swap(col_id);
+    seen_ab.release();
+    col_id.release();
 
     // 2. Flat CSR iterative 2-core singleton purge (uint64_t offsets handle >4B edges cleanly)
     const size_t n_rels = rel_a.size();

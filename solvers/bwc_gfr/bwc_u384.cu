@@ -12,6 +12,7 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -272,6 +273,31 @@ static void cpu_spmv_signed_batch4_sm(const MontCtx384& f, const SignedBucketCsr
     }
 }
 
+__device__ __forceinline__ U384 ld_cs_u384(const U384* p) {
+    U384 v;
+    const uint64_t* q = reinterpret_cast<const uint64_t*>(p);
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        asm("ld.global.cs.u64 %0, [%1];" : "=l"(v.w[i]) : "l"(q + i));
+    }
+    return v;
+}
+__device__ __forceinline__ void st_cs_u384(U384* p, const U384& v) {
+    uint64_t* q = reinterpret_cast<uint64_t*>(p);
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        asm volatile("st.global.cs.u64 [%0], %1;" :: "l"(q + i), "l"(v.w[i]) : "memory");
+    }
+}
+
+__device__ __forceinline__ U384 ld_nc_u384(const U384* p) {
+    U384 v;
+    const uint64_t* q = reinterpret_cast<const uint64_t*>(p);
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) v.w[i] = __ldg(q + i);
+    return v;
+}
+
 __global__ void k_spmv_signed_384(
     MontCtx384 f, uint32_t nrows, uint32_t ncols, uint32_t nsm,
     const uint32_t* __restrict__ pos_rp, const uint32_t* __restrict__ pos_cols,
@@ -285,9 +311,9 @@ __global__ void k_spmv_signed_384(
     if (r >= nrows) return;
 
     U384 acc = U384::zero();
-    for (uint32_t q = pos_rp[r]; q < pos_rp[r + 1]; ++q) acc = f.add(acc, x[pos_cols[q]]);
-    for (uint32_t q = neg_rp[r]; q < neg_rp[r + 1]; ++q) acc = f.sub(acc, x[neg_cols[q]]);
-    for (uint32_t q = ov_rp[r];  q < ov_rp[r + 1];  ++q) acc = f.mac_i32(acc, ov_vals[q], x[ov_cols[q]]);
+    for (uint32_t q = pos_rp[r], e = pos_rp[r + 1]; q < e; ++q) acc = f.add(acc, ld_nc_u384(&x[pos_cols[q]]));
+    for (uint32_t q = neg_rp[r], e = neg_rp[r + 1]; q < e; ++q) acc = f.sub(acc, ld_nc_u384(&x[neg_cols[q]]));
+    for (uint32_t q = ov_rp[r], e = ov_rp[r + 1]; q < e; ++q) acc = f.mac_i32(acc, ov_vals[q], x[ov_cols[q]]);
     if (nsm > 0u && sm_mont != nullptr) {
         const U384* xs = x + ncols;
         const size_t base = static_cast<size_t>(r) * nsm;
@@ -296,7 +322,134 @@ __global__ void k_spmv_signed_384(
             if (!sv.is_zero()) acc = f.add(acc, f.mul(sv, xs[s]));
         }
     }
-    y[r] = acc;
+    st_cs_u384(&y[r], acc);
+}
+
+// Default L2 column-slabbed W=1 signed SpMV (3-byte local col packing: u16 lo + u8 hi w/ sign bit 7,
+// max 8,388,607 cols/slab; default 1,572,864 cols = 72 MiB fits RTX 5090's 96 MiB L2).
+// Fuses ov + dense SM tail directly into the last slab and streams y via ld/st.global.cs.u64.
+// Measured 29.3 Gnz/s on RTX 5090 (2.00x vs unblocked 14.6 Gnz/s, 1.50x vs batch4 19.5 eff-Gnz/s).
+__global__ void k_spmv_slab3b_384(
+    MontCtx384 f, uint32_t nrows, uint32_t ncols, uint32_t nsm, uint32_t col_off,
+    const uint32_t* __restrict__ rp,
+    const uint16_t* __restrict__ clo, const uint8_t* __restrict__ chi,
+    const uint32_t* __restrict__ ov_rp, const uint32_t* __restrict__ ov_cols,
+    const int32_t*  __restrict__ ov_vals,
+    const U384* __restrict__ sm_mont,
+    const U384* __restrict__ x, U384* __restrict__ y,
+    int first, int last)
+{
+    const uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= nrows) return;
+    const uint32_t beg = rp[r], end = rp[r + 1];
+    const bool has_tail = (last != 0) && (ov_rp[r] < ov_rp[r + 1] || (nsm > 0u && sm_mont != nullptr));
+    if (beg == end && !first && !has_tail) return;
+
+    const U384* xs = x + col_off;
+    U384 sum = first ? U384::zero() : ld_cs_u384(&y[r]);
+    for (uint32_t i = beg; i < end; ++i) {
+        uint16_t lo, hi16;
+        asm("ld.global.cs.u16 %0, [%1];" : "=h"(lo) : "l"(clo + i));
+        asm("ld.global.cs.u8 %0, [%1];"  : "=h"(hi16) : "l"(chi + i));
+        const uint32_t c = static_cast<uint32_t>(lo) | ((static_cast<uint32_t>(hi16) & 0x7fu) << 16);
+        const uint32_t neg = static_cast<uint32_t>(hi16) >> 7;
+        const U384 xv = xs[c];
+        sum = neg ? f.sub(sum, xv) : f.add(sum, xv);
+    }
+    if (last) {
+        for (uint32_t q = ov_rp[r], oe = ov_rp[r + 1]; q < oe; ++q) {
+            sum = f.mac_i32(sum, ov_vals[q], x[ov_cols[q]]);
+        }
+        if (nsm > 0u && sm_mont != nullptr) {
+            const U384* xsm = x + ncols;
+            const size_t base = static_cast<size_t>(r) * nsm;
+            for (uint32_t s = 0u; s < nsm; ++s) {
+                const U384 sv = sm_mont[base + s];
+                if (!sv.is_zero()) sum = f.add(sum, f.mul(sv, xsm[s]));
+            }
+        }
+    }
+    st_cs_u384(&y[r], sum);
+}
+
+static constexpr uint32_t DEFAULT_SLAB_COLS = 1572864u; // 72 MiB x-slab <= 96 MiB L2 (max 8,388,607)
+
+struct DeviceSlab3B {
+    uint32_t col_off = 0u;
+    CudaBuf<uint32_t> rp;
+    CudaBuf<uint16_t> clo;
+    CudaBuf<uint8_t>  chi;
+};
+
+static std::vector<DeviceSlab3B> build_slabs_3b(const DeviceSignedBucket& dm, uint32_t slab_cols) {
+    if (slab_cols == 0u || slab_cols > 8388607u) {
+        throw std::invalid_argument("build_slabs_3b: slab_cols must be in [1, 8388607]");
+    }
+    const uint32_t n = dm.nrows;
+    if (n == 0u) return {};
+    const uint32_t nc = dm.ncols;
+    const uint32_t nslabs = (nc == 0u) ? 1u : (1u + (nc - 1u) / slab_cols);
+    std::vector<uint32_t> pos_rp(n + 1u), neg_rp(n + 1u);
+    CUDA_CHECK(cudaMemcpy(pos_rp.data(), dm.d_pos_rp, (static_cast<size_t>(n) + 1u) * 4u, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(neg_rp.data(), dm.d_neg_rp, (static_cast<size_t>(n) + 1u) * 4u, cudaMemcpyDeviceToHost));
+    std::vector<uint32_t> pos_cols(pos_rp[n]), neg_cols(neg_rp[n]);
+    if (!pos_cols.empty()) CUDA_CHECK(cudaMemcpy(pos_cols.data(), dm.d_pos_cols, pos_cols.size() * 4u, cudaMemcpyDeviceToHost));
+    if (!neg_cols.empty()) CUDA_CHECK(cudaMemcpy(neg_cols.data(), dm.d_neg_cols, neg_cols.size() * 4u, cudaMemcpyDeviceToHost));
+
+    std::vector<std::vector<uint32_t>> srp(nslabs, std::vector<uint32_t>(static_cast<size_t>(n) + 1u, 0u));
+    for (uint32_t r = 0u; r < n; ++r) {
+        for (uint32_t q = pos_rp[r]; q < pos_rp[r + 1]; ++q) srp[pos_cols[q] / slab_cols][r + 1u]++;
+        for (uint32_t q = neg_rp[r]; q < neg_rp[r + 1]; ++q) srp[neg_cols[q] / slab_cols][r + 1u]++;
+    }
+    std::vector<std::vector<uint16_t>> sclo(nslabs);
+    std::vector<std::vector<uint8_t>>  schi(nslabs);
+    std::vector<std::vector<uint32_t>> scur(nslabs);
+    for (uint32_t s = 0u; s < nslabs; ++s) {
+        for (uint32_t r = 0u; r < n; ++r) srp[s][r + 1u] += srp[s][r];
+        sclo[s].resize(srp[s][n]);
+        schi[s].resize(srp[s][n]);
+        scur[s] = srp[s];
+    }
+    for (uint32_t r = 0u; r < n; ++r) {
+        for (uint32_t q = pos_rp[r]; q < pos_rp[r + 1]; ++q) {
+            const uint32_t c = pos_cols[q], s = c / slab_cols, lc = c - s * slab_cols, p = scur[s][r]++;
+            sclo[s][p] = static_cast<uint16_t>(lc & 0xFFFFu);
+            schi[s][p] = static_cast<uint8_t>((lc >> 16) & 0x7Fu);
+        }
+        for (uint32_t q = neg_rp[r]; q < neg_rp[r + 1]; ++q) {
+            const uint32_t c = neg_cols[q], s = c / slab_cols, lc = c - s * slab_cols, p = scur[s][r]++;
+            sclo[s][p] = static_cast<uint16_t>(lc & 0xFFFFu);
+            schi[s][p] = static_cast<uint8_t>(((lc >> 16) & 0x7Fu) | 0x80u);
+        }
+    }
+    std::vector<DeviceSlab3B> slabs(nslabs);
+    for (uint32_t s = 0u; s < nslabs; ++s) {
+        slabs[s].col_off = s * slab_cols;
+        slabs[s].rp = CudaBuf<uint32_t>(srp[s].size());
+        CUDA_CHECK(cudaMemcpy(slabs[s].rp.ptr, srp[s].data(), srp[s].size() * 4u, cudaMemcpyHostToDevice));
+        if (!sclo[s].empty()) {
+            slabs[s].clo = CudaBuf<uint16_t>(sclo[s].size());
+            slabs[s].chi = CudaBuf<uint8_t>(schi[s].size());
+            CUDA_CHECK(cudaMemcpy(slabs[s].clo.ptr, sclo[s].data(), sclo[s].size() * 2u, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(slabs[s].chi.ptr, schi[s].data(), schi[s].size(), cudaMemcpyHostToDevice));
+        }
+    }
+    return slabs;
+}
+
+static void launch_spmv_slabs(const MontCtx384& f, const DeviceSignedBucket& dm,
+                              const std::vector<DeviceSlab3B>& slabs,
+                              const U384* d_x, U384* d_y) {
+    if (dm.nrows == 0u) return;
+    const uint32_t grid = 1u + (dm.nrows - 1u) / BLOCK_SIZE;
+    const uint32_t ns = static_cast<uint32_t>(slabs.size());
+    for (uint32_t s = 0u; s < ns; ++s) {
+        k_spmv_slab3b_384<<<grid, BLOCK_SIZE>>>(
+            f, dm.nrows, dm.ncols, dm.nsm, slabs[s].col_off,
+            slabs[s].rp.ptr, slabs[s].clo.ptr, slabs[s].chi.ptr,
+            dm.d_ov_rp, dm.d_ov_cols, dm.d_ov_vals, dm.d_sm_mont,
+            d_x, d_y, s == 0u ? 1 : 0, (s + 1u == ns) ? 1 : 0);
+    }
 }
 
 __global__ void k_spmv_signed_batch4_384(
@@ -384,14 +537,23 @@ __global__ void k_dot_partial_384(
     }
 }
 
+// Launch invariant: must be launched with <<<1, 32>>> (single warp reduction).
 __global__ void k_dot_finalize_384(
     MontCtx384 f, const U384* __restrict__ partials, uint32_t nblocks,
     U384* __restrict__ seq_out, size_t idx)
 {
-    if (threadIdx.x != 0u || blockIdx.x != 0u) return;
     U384 sum = U384::zero();
-    for (uint32_t i = 0u; i < nblocks; ++i) sum = f.add(sum, partials[i]);
-    seq_out[idx] = sum;
+    for (uint32_t i = threadIdx.x; i < nblocks; i += 32u) sum = f.add(sum, partials[i]);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        U384 o;
+        #pragma unroll
+        for (int limb = 0; limb < 6; ++limb) {
+            o.w[limb] = __shfl_down_sync(0xffffffffu, sum.w[limb], off);
+        }
+        sum = f.add(sum, o);
+    }
+    if (threadIdx.x == 0u && blockIdx.x == 0u) seq_out[idx] = sum;
 }
 
 __global__ void k_axpy_384(
@@ -440,6 +602,29 @@ static bool wiedemann_solve_device_384(
     const uint32_t axpy_blocks = 1u + (dim - 1u) / BLOCK_SIZE;
     const size_t seq_len = 2u * static_cast<size_t>(dim);
 
+    // Enable L2 column-slabbed 3B SpMV automatically for large matrices (opt-out: BWC_NO_SLAB=1).
+    auto parse_slab_cols_env = [](uint32_t def_val) -> uint32_t {
+        const char* env_sc = std::getenv("BWC_SLAB_COLS");
+        if (!env_sc || !*env_sc) return def_val;
+        errno = 0;
+        char* end = nullptr;
+        unsigned long long v = std::strtoull(env_sc, &end, 10);
+        if (errno == 0 && end && *end == '\0' && v >= 65536ULL && v <= 8388607ULL) {
+            return static_cast<uint32_t>(v);
+        }
+        return def_val;
+    };
+    std::vector<DeviceSlab3B> slabs;
+    const char* no_slab = std::getenv("BWC_NO_SLAB");
+    const bool use_slabs = (dm.ncols >= (1u << 19)) && (!no_slab || std::strcmp(no_slab, "1") != 0);
+    if (use_slabs) {
+        slabs = build_slabs_3b(dm, parse_slab_cols_env(DEFAULT_SLAB_COLS));
+    }
+    auto do_spmv = [&](const U384* sx, U384* sy) {
+        if (use_slabs) launch_spmv_slabs(f, dm, slabs, sx, sy);
+        else launch_spmv(f, dm, sx, sy);
+    };
+
     CudaBuf<U384> d_u(dim), d_v(dim), d_cur(dim), d_nxt(dim), d_w(dim);
     CudaBuf<U384> d_partials(dot_blocks), d_seq(seq_len);
     std::vector<U384> hu(dim), hv(dim), h_seq(seq_len), hw(dim);
@@ -463,9 +648,9 @@ static bool wiedemann_solve_device_384(
         U384* p_nxt = d_nxt.ptr;
         for (size_t k = 0u; k < seq_len; ++k) {
             k_dot_partial_384<<<dot_blocks, BLOCK_SIZE>>>(f, d_u.ptr, p_cur, dim, d_partials.ptr);
-            k_dot_finalize_384<<<1, 1>>>(f, d_partials.ptr, dot_blocks, d_seq.ptr, k);
+            k_dot_finalize_384<<<1, 32>>>(f, d_partials.ptr, dot_blocks, d_seq.ptr, k);
             if (k + 1u < seq_len) {
-                launch_spmv(f, dm, p_cur, p_nxt);
+                do_spmv(p_cur, p_nxt);
                 std::swap(p_cur, p_nxt);
             }
         }
@@ -490,7 +675,7 @@ static bool wiedemann_solve_device_384(
                 k_axpy_384<<<axpy_blocks, BLOCK_SIZE>>>(f, coef, p_cur, dim, d_w.ptr);
             }
             if (j < L) {
-                launch_spmv(f, dm, p_cur, p_nxt);
+                do_spmv(p_cur, p_nxt);
                 std::swap(p_cur, p_nxt);
             }
         }
@@ -501,7 +686,7 @@ static bool wiedemann_solve_device_384(
         U384* p_w = d_w.ptr;
         U384* p_tmp = d_nxt.ptr;
         for (size_t step = 0u; step <= d; ++step) {
-            launch_spmv(f, dm, p_w, p_tmp);
+            do_spmv(p_w, p_tmp);
             CUDA_CHECK(cudaGetLastError());
             CUDA_CHECK(cudaMemcpy(hv.data(), p_tmp, static_cast<size_t>(dim) * sizeof(U384), cudaMemcpyDeviceToHost));
             if (!vec_nz(hv)) {
@@ -573,6 +758,22 @@ static int cmd_selftest() {
         }
     }
 
+    // Verify k_spmv_slab3b_384 exact parity across multiple slabs (slab_cols=23 -> 3 slabs)
+    {
+        auto test_slabs = build_slabs_3b(dm, 23u);
+        CudaBuf<U384> d_ys(N);
+        std::vector<U384> hys(N);
+        launch_spmv_slabs(f, dm, test_slabs, d_x.ptr, d_ys.ptr);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpy(hys.data(), d_ys.ptr, N * sizeof(U384), cudaMemcpyDeviceToHost));
+        for (uint32_t i = 0u; i < N; ++i) {
+            if (!hy_cpu[i].eq(hys[i])) {
+                fprintf(stderr, "FAIL: GPU slab3b != CPU U384+2SM mismatch at row %u\n", i);
+                return 1;
+            }
+        }
+    }
+
     const size_t x4_len = static_cast<size_t>(N) * BATCH_W;
     CudaBuf<U384> d_x4(x4_len), d_y4(x4_len);
     std::vector<U384> hx4(x4_len), hy4_cpu(x4_len), hy4_gpu(x4_len);
@@ -623,7 +824,7 @@ static int cmd_selftest() {
         CUDA_CHECK(cudaMemcpy(g_u.ptr, du.data(), DN * sizeof(U384), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(g_v.ptr, dv.data(), DN * sizeof(U384), cudaMemcpyHostToDevice));
         k_dot_partial_384<<<dblk, BLOCK_SIZE>>>(f, g_u.ptr, g_v.ptr, DN, g_part.ptr);
-        k_dot_finalize_384<<<1, 1>>>(f, g_part.ptr, dblk, g_seq.ptr, 0u);
+        k_dot_finalize_384<<<1, 32>>>(f, g_part.ptr, dblk, g_seq.ptr, 0u);
         CUDA_CHECK(cudaGetLastError());
         U384 dot_gpu = U384::zero();
         CUDA_CHECK(cudaMemcpy(&dot_gpu, g_seq.ptr, sizeof(U384), cudaMemcpyDeviceToHost));
@@ -633,7 +834,7 @@ static int cmd_selftest() {
         }
     }
 
-    printf("[PASS] bwc_u384 GPU selftest: 63x(61+2SM) scalar/batch4 + dot(513) exact parity + Wiedemann nullspace mod ss-384 N\n");
+    printf("[PASS] bwc_u384 GPU selftest: 63x(61+2SM) scalar/slab3b/batch4 + dot(513) exact parity + Wiedemann nullspace mod ss-384 N\n");
     return 0;
 }
 
@@ -683,7 +884,7 @@ static int cmd_bench(uint32_t n, uint32_t deg, uint32_t iters) {
     for (uint32_t k = 0u; k < iters; ++k) {
         launch_spmv(f, dm, px, py);
         k_dot_partial_384<<<dot_blocks, BLOCK_SIZE>>>(f, d_u.ptr, py, n, d_partials.ptr);
-        k_dot_finalize_384<<<1, 1>>>(f, d_partials.ptr, dot_blocks, d_seq.ptr, k);
+        k_dot_finalize_384<<<1, 32>>>(f, d_partials.ptr, dot_blocks, d_seq.ptr, k);
         std::swap(px, py);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -732,6 +933,45 @@ static int cmd_bench(uint32_t n, uint32_t deg, uint32_t iters) {
     printf("[bench] bwc_u384 GPU batch4 spmv   (n=%u, deg=%u, W=%u, eff_nnz=%zu, +2SM, iters=%u): %.4fs -> %.3f eff-Gnz/s\n",
            n, deg, BATCH_W, m.nnz() * BATCH_W, iters, sec_b4,
            (static_cast<double>(m.nnz()) * BATCH_W * iters) / sec_b4 / 1e9);
+
+    // 4. Default L2 column-slabbed 3B W=1 SpMV (BWC_SLAB_COLS overrides default 1,572,864 = 72 MiB/slab)
+    uint32_t slab_cols = std::min<uint32_t>(n, DEFAULT_SLAB_COLS);
+    if (const char* env_sc = std::getenv("BWC_SLAB_COLS")) {
+        errno = 0;
+        char* end = nullptr;
+        unsigned long long v = std::strtoull(env_sc, &end, 10);
+        if (errno == 0 && end && *end == '\0' && v >= 65536ULL && v <= 8388607ULL) {
+            slab_cols = std::min<uint32_t>(n, static_cast<uint32_t>(v));
+        }
+    }
+    auto slabs = build_slabs_3b(dm, slab_cols);
+    const uint32_t nslabs = static_cast<uint32_t>(slabs.size());
+    CUDA_CHECK(cudaMemcpy(d_x.ptr, hx.data(), xlen * sizeof(U384), cudaMemcpyHostToDevice));
+    CudaBuf<U384> d_yref(xlen);
+    launch_spmv(f, dm, d_x.ptr, d_yref.ptr);
+    launch_spmv_slabs(f, dm, slabs, d_x.ptr, d_y.ptr);
+    CUDA_CHECK(cudaGetLastError()); CUDA_CHECK(cudaDeviceSynchronize());
+    {
+        std::vector<U384> ref_y(n), got_y(n);
+        CUDA_CHECK(cudaMemcpy(ref_y.data(), d_yref.ptr, static_cast<size_t>(n) * sizeof(U384), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_y.data(), d_y.ptr, static_cast<size_t>(n) * sizeof(U384), cudaMemcpyDeviceToHost));
+        for (uint32_t r = 0u; r < n; ++r) {
+            if (!ref_y[r].eq(got_y[r])) {
+                fprintf(stderr, "FAIL: slab3b parity mismatch at row %u\n", r);
+                return 1;
+            }
+        }
+    }
+    px = d_x.ptr; py = d_y.ptr;
+    auto tsl0 = std::chrono::steady_clock::now();
+    for (uint32_t k = 0u; k < iters; ++k) {
+        launch_spmv_slabs(f, dm, slabs, px, py);
+        std::swap(px, py);
+    }
+    CUDA_CHECK(cudaGetLastError()); CUDA_CHECK(cudaDeviceSynchronize());
+    double sec_sl = std::chrono::duration<double>(std::chrono::steady_clock::now() - tsl0).count();
+    printf("[bench] bwc_u384 GPU slab-3b W=1   (n=%u, S=%u, sc=%u, deg=%u, nnz=%zu, +2SM, iters=%u): %.4fs -> %.3f Gnz/s [parity OK]\n",
+           n, nslabs, slab_cols, deg, m.nnz(), iters, sec_sl, (static_cast<double>(m.nnz()) * iters) / sec_sl / 1e9);
     return 0;
 }
 

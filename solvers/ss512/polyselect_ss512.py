@@ -264,25 +264,26 @@ def _is_x_n2_eq_x_mod_n(c4, c2, c0, n):
     return _jacobi(disc, n) == 1 or _jacobi(c0 * c4, n) == 1
 
 
-def search_even42(curve_id, max_c4=11, bound=23):
-    """Search 2-clean Even(4,2) Conjugation pairs for curve_id."""
+def search_even42(curve_id, max_c4=11, bound=23, allow_even_side1=False, w0=0.0):
+    """Search Even(4,2) Conjugation pairs for curve_id (2-clean by default; allow_even_side1 unlocks better alpha1)."""
     c = CURVES[curve_id]
     p = c["p"]
     n = c["n"]
     primes = _small_primes(150)
     best = None
     checked = 0
-    start_b = -bound if (bound & 1) else -(bound - 1)
+    step_c = 1 if allow_even_side1 else 2
+    start_b = -bound if (allow_even_side1 or (bound & 1)) else -(bound - 1)
 
-    for c4 in range(1, max_c4 + 1, 2):
+    for c4 in range(1, max_c4 + 1, step_c):
         inv2c4 = pow(2 * c4, -1, p)
-        for c0 in range(start_b, bound + 1, 2):
+        for c0 in range(start_b, bound + 1, step_c):
             if c0 == 0:
                 continue
-            for c2 in range(start_b, bound + 1, 2):
+            for c2 in range(start_b, bound + 1, step_c):
                 if c2 == 0 or math.gcd(c4, abs(c2), abs(c0)) != 1:
                     continue
-                if not _is_side1_mod2_clean(c4, c2, c0):
+                if not allow_even_side1 and not _is_side1_mod2_clean(c4, c2, c0):
                     continue
                 if not _is_irreducible_biquadratic(c4, c2, c0):
                     continue
@@ -313,8 +314,9 @@ def search_even42(curve_id, max_c4=11, bound=23):
                     sqrt_uv = math.log2(max(1, math.hypot(y0, y2)))
                     a0, a1 = _alpha_even42(c4, c2, c0, y2, y0, primes)
                     skew = math.sqrt(max(1e-30, abs(y0) / max(1, y2)))
-                    # Combined score: log2(||Y||) + (a0 + a1) / ln(2)
-                    score = sqrt_uv + (a0 + a1) / math.log(2.0)
+                    # Combined score: (1-w0)*log2(||Y||) + w0*log2(||c||) + (a0 + a1) / ln(2)
+                    c_bits = math.log2(max(1, math.sqrt(c4 * c4 + c2 * c2 + c0 * c0)))
+                    score = (1.0 - w0) * sqrt_uv + w0 * c_bits + (a0 + a1) / math.log(2.0)
                     if best is None or score < best["score"]:
                         # Construct exact m in F_{p^2} \ F_p: m = (0, sqrt(-y))
                         m = (0, pow((-y) % p, (p + 1) // 4, p))
@@ -336,7 +338,8 @@ def search_even42(curve_id, max_c4=11, bound=23):
                             "checked": checked,
                         }
     if best is None:
-        raise RuntimeError(f"no 2-clean Even(4,2) poly found for {curve_id}")
+        kind = "Even(4,2)" if allow_even_side1 else "2-clean Even(4,2)"
+        raise RuntimeError(f"no {kind} poly found for {curve_id}")
     return best
 
 
@@ -416,7 +419,8 @@ def export_cado_side_order(cand, out_path):
     p = CURVES[cand["curve_id"]]["p"]
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
     with open(out_path, "w") as fp:
-        fp.write(f"# {cand['curve_id']} 2-clean Even(4,2) Conjugation NFS (autom2-neg: x -> -x, sqside=0)\n")
+        tag = "2-clean Even(4,2)" if _is_side1_mod2_clean(cand["c4"], cand["c2"], cand["c0"]) else "Even(4,2)"
+        fp.write(f"# {cand['curve_id']} {tag} Conjugation NFS (autom2-neg: x -> -x, sqside=0)\n")
         fp.write(f"# sqrt|uv|={cand['sqrt_uv_bits']:.2f}b max_y={cand['max_y_bits']}b "
                  f"alpha0={cand['alpha0']:.2f} alpha1={cand['alpha1']:.2f} skew={cand['skew']:.3f} imag={cand['imag']}\n")
         fp.write(f"n: {p}\n")
@@ -437,8 +441,14 @@ def main():
     ap.add_argument("--max-c4", type=int, default=13)
     ap.add_argument("--bound", type=int, default=31)
     ap.add_argument("--export-dir", default=os.path.dirname(os.path.abspath(__file__)))
+    ap.add_argument("--allow-even-side1", action="store_true",
+                    help="Allow even (c4,c2,c0) on side 1 (removes +ln(2) alpha1(2) penalty; p=2 folded in filter)")
+    ap.add_argument("--w0", type=float, default=0.0,
+                    help="Optional Dickman weight balancing side-1 log2||c|| vs side-0 log2||Y|| (e.g. 0.4-0.6)")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
+    if not math.isfinite(args.w0) or args.w0 < 0.0 or args.w0 > 1.0:
+        raise ValueError(f"--w0 must be finite in [0.0, 1.0], got {args.w0}")
 
     targets = ["ss-512", "ss-512-trapdoor"] if args.curve == "all" else [args.curve]
     if args.selftest:
@@ -458,7 +468,8 @@ def main():
         a0_5, _ = _alpha_even42(1, 1, 1, 2, 3, [5])
         assert abs(a0_5 - (1.0 / 4.0 - 5.0 / 12.0) * math.log(5.0)) < 1e-12, a0_5
     for cid in targets:
-        best = search_even42(cid, max_c4=args.max_c4, bound=args.bound)
+        best = search_even42(cid, max_c4=args.max_c4, bound=args.bound,
+                             allow_even_side1=args.allow_even_side1, w0=args.w0)
         verify_sm_rank3(best)
         fname = "ss512_even42.poly" if cid == "ss-512" else "ss512_trapdoor_even42.poly"
         out_path = os.path.join(args.export_dir, fname)

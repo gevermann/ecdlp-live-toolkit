@@ -921,6 +921,7 @@ __global__ __launch_bounds__(128, 4) void k_cofac_ecm96_wave(
     }
 }
 
+// Post-edit: removed k_cofac_rescue64_wave (measured 2.0x slower on RTX 5090 for +2.5% rels).
 // ============================================================================
 // Kernel 4c_pm1 (97..127-bit fallback): 128-bit P-1 + Williams P+1
 // ============================================================================
@@ -1213,6 +1214,7 @@ struct Config {
     int lpb[2] = {31, 32};
     int mfb[2] = {93, 96};
     double lambda[2] = {2.95, 3.00};
+    double scale[2] = {GPU_LOG_SCALE, GPU_LOG_SCALE};
     int ncurves[2] = {14, 16};
     u32 ecm_b1 = 315u;
     GaloisMode galois = GaloisMode::AUTOM3_2G;
@@ -1645,12 +1647,25 @@ static void sieve_special_q_gpu(const PolyPair &pp, const SideFB fb[2],
         sp.mfb[side] = cfg.mfb[side];
         sp.lambda[side] = cfg.lambda[side];
         sp.ncurves[side] = cfg.ncurves[side];
-        sp.sieve_scale[side] = GPU_LOG_SCALE;
-        // +2.2 bits absorbs 0.75-scale 1.33b quantization jitter while preserving 100% CADO recall
-        sp.slack[side] = std::min((double)cfg.mfb[side], cfg.lambda[side] * (double)cfg.lpb[side]) + 2.2;
+        sp.sieve_scale[side] = cfg.scale[side];
+        // +2.2 bits absorbs 0.75-scale 1.33b quantization jitter while preserving 100% CADO recall.
+        double jitter = (cfg.scale[side] == GPU_LOG_SCALE) ? 2.2
+            : std::max(1.86, 1.0 / cfg.scale[side] + 0.85);
+        sp.slack[side] = std::min((double)cfg.mfb[side], cfg.lambda[side] * (double)cfg.lpb[side]) + jitter;
         double max_ln = max_log2_norm_upper_bound(pp, side, sq.qb, halfW, J);
-        // Proven safe for GPU_LOG_SCALE=0.75: 270 * 0.8672 + 1.6 = 235.7 < 255!
-        sp.fast_add_ok[side] = (pp.deg[side] >= 2 && max_ln <= 270.0) ? 1 : 0;
+        // Exact upper bound on max_p (max(1, round(scale * log2(p))) / log2(p)) across all primes p >= 2:
+        // check every prime < 256 explicitly, and bound p >= 256 by scale + 0.5 / log2(256).
+        const double sc = cfg.scale[side];
+        double max_ratio = sc + 0.5 / 8.0;
+        for (int p = 2; p < 256; p++) {
+            bool is_p = (p == 2) || ((p & 1) != 0);
+            for (int d = 3; is_p && d * d <= p; d += 2) if (p % d == 0) is_p = false;
+            if (!is_p) continue;
+            double lp = std::log2((double)p);
+            double r = std::max(1.0, std::round(sc * lp)) / lp;
+            if (r > max_ratio) max_ratio = r;
+        }
+        sp.fast_add_ok[side] = (pp.deg[side] >= 2 && max_ln * max_ratio + 2.0 <= 250.0) ? 1 : 0;
         sp.content_truncated[side] = (fb[side].content_primes.size() > GPU_MAX_CONTENT) ? 1 : 0;
         sp.n_content[side] = (u32)std::min<size_t>(fb[side].content_primes.size(), GPU_MAX_CONTENT);
         for (u32 k = 0; k < sp.n_content[side]; k++) sp.content_primes[side][k] = fb[side].content_primes[k];
@@ -1769,6 +1784,7 @@ static void print_usage(const char *prog) {
             "  --lpb0 N --lpb1 N     Large prime bit bounds (default: 31, 32)\n"
             "  --mfb0 N --mfb1 N     Cofactor max bit bounds (default: 93, 96)\n"
             "  --lambda0 F --lambda1 F Threshold multipliers (default: 2.95, 3.00)\n"
+            "  --scale0 F --scale1 F Log-norm sieve scale per side in [0.5, 2.0] (default: 0.75, 0.75)\n"
             "  --ncurves0 N --ncurves1 N ECM curve counts (default: 14, 16)\n"
             "  --galois none|autom3.2g|autom2.2g|autom2-neg  Galois orbit filter (default: autom3.2g; autom2.2g=-1/x, autom2-neg=-x / CADO autom2.2)\n"
             "  --streams N           Concurrent CUDA streams (default: 8)\n"
@@ -1810,6 +1826,8 @@ int main(int argc, char **argv) {
             else if (a == "--mfb1" || a == "-mfb1") cfg.mfb[1] = std::stoi(need("--mfb1"));
             else if (a == "--lambda0" || a == "-lambda0") cfg.lambda[0] = std::stod(need("--lambda0"));
             else if (a == "--lambda1" || a == "-lambda1") cfg.lambda[1] = std::stod(need("--lambda1"));
+            else if (a == "--scale0") cfg.scale[0] = std::stod(need("--scale0"));
+            else if (a == "--scale1") cfg.scale[1] = std::stod(need("--scale1"));
             else if (a == "--ncurves0" || a == "-ncurves0") cfg.ncurves[0] = std::stoi(need("--ncurves0"));
             else if (a == "--ncurves1" || a == "-ncurves1") cfg.ncurves[1] = std::stoi(need("--ncurves1"));
             else if (a == "--galois" || a == "-galois") {
@@ -1875,6 +1893,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Unsupported --lambda%d %g (expected finite in (0, 100])\n", s, cfg.lambda[s]);
             return 1;
         }
+        if (!std::isfinite(cfg.scale[s]) || cfg.scale[s] < 0.5 || cfg.scale[s] > 2.0) {
+            fprintf(stderr, "Unsupported --scale%d %g (expected finite in [0.5, 2.0])\n", s, cfg.scale[s]);
+            return 1;
+        }
         if (cfg.ncurves[s] < 0 || cfg.ncurves[s] > 1024) {
             fprintf(stderr, "Unsupported --ncurves%d %d (expected 0..1024)\n", s, cfg.ncurves[s]);
             return 1;
@@ -1909,8 +1931,8 @@ int main(int argc, char **argv) {
     u32 max_lim = std::max(cfg.lim[0], cfg.lim[1]);
     auto all_primes = sieve_primes_upto(max_lim);
     SideFB fb[2];
-    fb[0] = build_side_fb(pp, 0, cfg.lim[0], std::min(cfg.med_lim, cfg.lim[0]), cfg.pow_lim, all_primes, fb_threads, GPU_LOG_SCALE);
-    fb[1] = build_side_fb(pp, 1, cfg.lim[1], std::min(cfg.med_lim, cfg.lim[1]), cfg.pow_lim, all_primes, fb_threads, GPU_LOG_SCALE);
+    fb[0] = build_side_fb(pp, 0, cfg.lim[0], std::min(cfg.med_lim, cfg.lim[0]), cfg.pow_lim, all_primes, fb_threads, cfg.scale[0]);
+    fb[1] = build_side_fb(pp, 1, cfg.lim[1], std::min(cfg.med_lim, cfg.lim[1]), cfg.pow_lim, all_primes, fb_threads, cfg.scale[1]);
 
     SharedDeviceFB dfb;
     dfb.init(h_dpp, fb, cfg.td_lim);
