@@ -27,12 +27,16 @@ M_MOD = m6.M_PARAM % P
 
 def _set_pdeathsig():
     """Ensure kernel sends SIGKILL if parent (e.g. sshd) dies."""
+    if sys.platform != "linux":
+        return
     try:
         libc = ctypes.CDLL("libc.so.6")
-        libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong]
+        libc.prctl.argtypes = [
+            ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+        ]
         libc.prctl.restype = ctypes.c_int
         PR_SET_PDEATHSIG = 1
-        libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
     except Exception:
         pass
 
@@ -158,9 +162,15 @@ def main():
         z_list = []
         parts = []
         for _ in range(batch_size):
-            s = rng.randrange(1, R)
-            while s in excluded:
-                s = rng.randrange(1, R)
+            s = None
+            for _attempt in range(1024):
+                cand = rng.randrange(1, R)
+                if cand not in excluded:
+                    s = cand
+                    break
+            if s is None:
+                emit({"type": "done", "host": host, "rounds": rnd - 1, "elapsed_s": time.perf_counter() - t0})
+                return
             z = m6.fp6_mul(target_gt, m6.fp6_pow(t_g, s))
             B = kf_torus_lattice_12d(z)
             s_list.append(s)

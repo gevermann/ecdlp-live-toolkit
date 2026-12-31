@@ -16,18 +16,33 @@ import time
 
 def _set_pdeathsig():
     """Ensure kernel sends SIGKILL if parent (e.g. sshd) dies."""
+    if sys.platform != "linux":
+        return
     try:
         libc = ctypes.CDLL("libc.so.6")
-        libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong]
+        libc.prctl.argtypes = [
+            ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+        ]
         libc.prctl.restype = ctypes.c_int
-        libc.prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+        libc.prctl(1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
     except Exception:
         pass
 
 
 def _redirect_stdout_to_stderr():
     """Keep JSON-lines protocol on a private dup of stdout so C/CUDA printf goes to stderr."""
+    if sys.stdout is None or sys.stdout.closed:
+        raise RuntimeError("stdout is closed")
     sys.stdout.flush()
+    # Ensure fd 2 is open before dup(1); otherwise dup(1) would allocate fd 2 and dup2(2, 1)
+    # would point stdout/stderr back at the JSON protocol stream.
+    try:
+        os.fstat(2)
+    except OSError:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        if devnull_fd != 2:
+            os.dup2(devnull_fd, 2)
+            os.close(devnull_fd)
     proto_fd = os.dup(1)
     os.dup2(2, 1)
     return os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
@@ -104,16 +119,19 @@ def main():
             try:
                 msg = json.loads(line)
             except Exception as exc:
-                emit({"ok": False, "error": f"bad_json: {exc}"})
+                emit({"ok": False, "id": None, "error": f"bad_json: {exc}"})
+                continue
+            if not isinstance(msg, dict):
+                emit({"ok": False, "id": None, "error": f"expected_json_object: {type(msg).__name__}"})
                 continue
 
             cmd = msg.get("cmd")
             req_id = msg.get("id", 0)
             if cmd == "quit":
-                emit({"ok": True, "bye": True})
+                emit({"ok": True, "id": req_id, "bye": True})
                 break
             elif cmd == "ping":
-                emit({"ok": True, "pong": True, "has_cuda": has_cuda})
+                emit({"ok": True, "id": req_id, "pong": True, "has_cuda": has_cuda})
             elif cmd == "add_extra":
                 try:
                     for item in msg.get("items", ()):
@@ -151,6 +169,10 @@ def main():
                     n_threads = max(1, min(int(msg.get("n_threads", args.threads)), max(1, args.threads)))
                     max_ms = int(msg.get("max_ms", 15000))
 
+                    if not (isinstance(basis6, list) and len(basis6) == 6 and all(isinstance(r, list) and len(r) == 6 for r in basis6)):
+                        raise ValueError("basis6 must be a 6x6 list")
+                    if not (isinstance(H, list) and len(H) == 6):
+                        raise ValueError("H must be a length-6 list")
                     b_arr = (ctypes.c_int64 * 36)(*[int(x) for row in basis6 for x in row])
                     h_arr = (ctypes.c_int * 6)(*[int(x) for x in H])
                     out_ab = (ctypes.c_int64 * (max_cands * 6))()

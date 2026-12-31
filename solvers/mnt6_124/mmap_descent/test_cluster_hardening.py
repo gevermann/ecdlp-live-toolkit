@@ -61,38 +61,82 @@ class TestClusterHardening(unittest.TestCase):
 
     def test_readline_timeout_partial_and_multiline_pipe(self):
         rfd, wfd = os.pipe()
+        buf = bytearray()
         try:
             st = _PipeWrap(rfd)
             # Partial line must time out instead of blocking
             os.write(wfd, b"partial-no-newline")
             t0 = time.monotonic()
-            self.assertIsNone(c5b._readline_timeout(st, 0.15))
+            self.assertIsNone(c5b._readline_timeout(st, 0.15, buf))
             self.assertLess(time.monotonic() - t0, 1.0)
-            # Complete first line and deliver second line in same write
-            os.write(wfd, b"-done\nline-two\n")
-            self.assertEqual(c5b._readline_timeout(st, 0.5), "partial-no-newline-done\n")
-            self.assertEqual(c5b._readline_timeout(st, 0.5), "line-two\n")
+            # Split multibyte UTF-8 across chunks must decode cleanly when complete
+            os.write(wfd, b"-done\n\xc3")
+            self.assertEqual(c5b._readline_timeout(st, 0.5, buf), "partial-no-newline-done\n")
+            self.assertIsNone(c5b._readline_timeout(st, 0.1, buf))
+            os.write(wfd, b"\xa9\nleftover")
+            self.assertEqual(c5b._readline_timeout(st, 0.5, buf), "é\n")
             os.close(wfd)
             wfd = -1
-            self.assertIsNone(c5b._readline_timeout(st, 0.2))
+            # EOF with leftover partial line returns remainder once, then None
+            self.assertEqual(c5b._readline_timeout(st, 0.2, buf), "leftover")
+            self.assertIsNone(c5b._readline_timeout(st, 0.2, buf))
         finally:
-            c5b._clear_stream_buf(_PipeWrap(rfd))
             os.close(rfd)
             if wfd >= 0:
                 os.close(wfd)
 
-    def test_stderr_drain_over_128k_does_not_deadlock(self):
+    def test_stderr_drain_over_128k_and_non_utf8_does_not_deadlock(self):
+        import collections
         proc = subprocess.Popen(
-            [sys.executable, "-c", "import sys; sys.stderr.write('x\\n' * 80000); sys.stderr.flush(); print('ok')"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+            [
+                sys.executable, "-c",
+                "import sys; sys.stderr.buffer.write(b'\\xff\\xfe bad\\n' + b'x\\n' * 80000); "
+                "sys.stderr.buffer.flush(); print('ok')",
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", bufsize=1,
         )
-        ws = c5b._WorkerState(name="drain", rank=1, threads=1)
-        c5b._start_stderr_drain(ws, proc)
-        line = c5b._readline_timeout(proc.stdout, 5.0)
+        tail = collections.deque(maxlen=32)
+        th = c5b._start_stderr_drain(tail, proc, "drain")
+        line = c5b._readline_timeout(proc.stdout, 5.0, bytearray())
         self.assertEqual(line, "ok\n")
         self.assertEqual(proc.wait(timeout=5), 0)
+        if th is not None:
+            th.join(timeout=2)
         c5b._close_proc(proc, kill=False)
-        self.assertTrue(len(ws.stderr_tail) > 0)
+        self.assertTrue(len(tail) > 0)
+
+    def test_close_racing_slow_boot_kills_proc_promptly(self):
+        booted = threading.Event()
+        proc_holder = []
+        real_popen = subprocess.Popen
+
+        def fake_popen(cmd, **kwargs):
+            p = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, errors="replace", bufsize=1,
+            )
+            proc_holder.append(p)
+            booted.set()
+            return p
+
+        pool = c5b.Stage5bClusterPool(
+            mock.Mock(has_cuda=True),
+            local_threads=1,
+            remote_workers=[{"name": "slow", "ssh": "u@h", "dir": "/tmp", "threads": 2, "so": None, "table": None}],
+            verbose=False,
+            startup_timeout_s=30.0,
+        )
+        with mock.patch.object(c5b.subprocess, "Popen", side_effect=fake_popen):
+            st_th = threading.Thread(target=pool.start)
+            st_th.start()
+            self.assertTrue(booted.wait(timeout=5))
+            t0 = time.monotonic()
+            pool.close()
+            st_th.join(timeout=5)
+            self.assertFalse(st_th.is_alive())
+            self.assertLess(time.monotonic() - t0, 5.0)
+            self.assertIsNotNone(proc_holder[0].poll())
 
     def test_callback_can_call_pool_methods_without_deadlock(self):
         class BusyDlib:
@@ -198,9 +242,21 @@ class TestClusterHardening(unittest.TestCase):
             params={"q_side": 0, "q": 29, "basis6": [[0] * 6] * 6, "H": [1] * 6,
                     "tg": 10, "tf": 10, "max_p_g": 32, "max_p_f": 32, "max_miss": 1},
         )
-        with mock.patch.object(c5b, "_readline_timeout", return_value=json.dumps({"ok": True, "id": 999, "cands": []})):
-            with self.assertRaises(RuntimeError):
-                pool._run_remote(ws, job)
+        for bad_resp in (
+            {"ok": True, "id": 999, "cands": []},
+            {"ok": True, "pong": True},
+            {"ok": True, "id": None, "cands": []},
+            {"ok": True, "id": True, "cands": []},
+            ["not", "a", "dict"],
+        ):
+            with mock.patch.object(c5b, "_readline_timeout", return_value=json.dumps(bad_resp)):
+                with self.assertRaises(RuntimeError, msg=repr(bad_resp)):
+                    pool._run_remote(ws, job)
+
+        # Also test null so/table config handling
+        cmd_null = c5b._build_remote_cmd({"ssh": "u@h", "dir": "~/mnt6", "so": None, "table": None}, 0, "n")
+        self.assertIn("~/mnt6/libdescent_mnt6.so", cmd_null[-1])
+        self.assertIn("--threads 1", cmd_null[-1])
 
         orig = RuntimeError("boom-original")
         pool._requeue_job(job, last_exc=orig)
@@ -215,6 +271,7 @@ class TestClusterHardening(unittest.TestCase):
         events = [
             json.dumps({"type": "ready", "threads": 1}) + "\n",
             json.dumps({"type": "hit", "s": "not-an-int", "uv": [], "pe": []}) + "\n",
+            json.dumps({"type": "hit", "s": "1", "uv": [0, 1], "pe": [], "round": "bad", "bases_done": "bad"}) + "\n",
         ]
         spawned_cmds = []
 
@@ -229,8 +286,9 @@ class TestClusterHardening(unittest.TestCase):
             return p
 
         workers = [
-            {"name": "dup", "ssh": None, "threads": 0, "dir": str(HERE)},
-            {"name": "dup", "ssh": None, "threads": -2, "dir": str(HERE)},
+            {"name": "node", "ssh": None, "threads": 0, "dir": str(HERE)},
+            {"name": "node-2", "ssh": "", "threads": -2, "dir": str(HERE)},
+            {"name": "node", "ssh": None, "threads": 2, "dir": str(HERE)},
         ]
         with mock.patch.object(c5a.subprocess, "Popen", side_effect=fake_popen):
             with self.assertRaises(RuntimeError):
@@ -245,8 +303,8 @@ class TestClusterHardening(unittest.TestCase):
                 )
         hosts = [c[c.index("--host") + 1] for c in spawned_cmds]
         threads = [int(c[c.index("--threads") + 1]) for c in spawned_cmds]
-        self.assertEqual(len(set(hosts)), 2)
-        self.assertEqual(threads, [1, 1])
+        self.assertEqual(len(set(hosts)), 3)
+        self.assertEqual(threads, [1, 1, 2])
 
     def test_stage5b_gpu_worker_survives_malformed_search(self):
         script = (
@@ -258,10 +316,12 @@ class TestClusterHardening(unittest.TestCase):
             "fl.mnt6_fb_close.return_value = None\n"
             "sys.argv = ['stage5b_gpu_worker.py', '--so', 'x', '--table', 'y', '--threads', '2', '--name', 't']\n"
             "sys.stdin = io.StringIO("
+            "'[]\\n'"
             "'{\"cmd\": \"search\", \"id\": 1}\\n'"
             "'{\"cmd\": \"search\", \"id\": 2, \"max_cands\": 0, \"q_side\": 0, \"q\": \"29\", \"basis6\": [], \"H\": [], \"tg\": 1, \"tf\": 1, \"max_p_g\": 32, \"max_p_f\": 32, \"max_miss\": 1}\\n'"
-            "'{\"cmd\": \"ping\"}\\n'"
-            "'{\"cmd\": \"quit\"}\\n')\n"
+            "'{\"cmd\": \"search\", \"id\": 3, \"max_cands\": 1, \"q_side\": 0, \"q\": \"29\", \"basis6\": [[0,0,0,0,0,0],[0,0,0,0,0,0],[0,0,0,0,0,0],[0,0,0,0,0,0],[0,0,0,0,0,0],[0,0,0,0,0,0]], \"H\": [1,2], \"tg\": 1, \"tf\": 1, \"max_p_g\": 32, \"max_p_f\": 32, \"max_miss\": 1}\\n'"
+            "'{\"cmd\": \"ping\", \"id\": 4}\\n'"
+            "'{\"cmd\": \"quit\", \"id\": 5}\\n')\n"
             "with mock.patch.object(w, 'load_lib', return_value=(fl, False)):\n"
             "    w.main()\n"
         )
@@ -270,11 +330,33 @@ class TestClusterHardening(unittest.TestCase):
         lines = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
         self.assertEqual(lines[0]["type"], "ready")
         self.assertFalse(lines[1]["ok"])
-        self.assertEqual(lines[1]["id"], 1)
+        self.assertIsNone(lines[1]["id"])
         self.assertFalse(lines[2]["ok"])
-        self.assertEqual(lines[2]["id"], 2)
-        self.assertTrue(lines[3]["pong"])
-        self.assertTrue(lines[4]["bye"])
+        self.assertEqual(lines[2]["id"], 1)
+        self.assertFalse(lines[3]["ok"])
+        self.assertEqual(lines[3]["id"], 2)
+        self.assertFalse(lines[4]["ok"])
+        self.assertEqual(lines[4]["id"], 3)
+        self.assertTrue(lines[5]["pong"])
+        self.assertEqual(lines[5]["id"], 4)
+        self.assertTrue(lines[6]["bye"])
+        self.assertEqual(lines[6]["id"], 5)
+
+        # Also verify _redirect_stdout_to_stderr does not corrupt proto stream when fd 2 is closed (2>&-)
+        fd2_script = (
+            "import os, sys\n"
+            f"sys.path.insert(0, {str(HERE)!r})\n"
+            "import stage5b_gpu_worker as w\n"
+            "os.close(2)\n"
+            "proto = w._redirect_stdout_to_stderr()\n"
+            "print('noise-to-stderr', flush=True)\n"
+            "proto.write('{\"ok\": true}\\n')\n"
+            "proto.flush()\n"
+            "proto.close()\n"
+        )
+        r2 = subprocess.run([sys.executable, "-c", fd2_script], capture_output=True, text=True, check=False)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual(r2.stdout.strip(), '{"ok": true}')
 
 
 if __name__ == "__main__":

@@ -95,11 +95,11 @@ def _kill_proc(p: subprocess.Popen):
             pass
 
 
-def _reap_procs(procs: list[tuple[str, subprocess.Popen]]):
-    for _, p in procs:
+def _reap_procs(procs: list[tuple[str, subprocess.Popen, threading.Thread]]):
+    for _, p, _ in procs:
         _kill_proc(p)
     deadline = time.perf_counter() + 1.5
-    for _, p in procs:
+    for _, p, _ in procs:
         rem = max(0.05, deadline - time.perf_counter())
         try:
             p.wait(timeout=rem)
@@ -109,7 +109,11 @@ def _reap_procs(procs: list[tuple[str, subprocess.Popen]]):
                 p.wait(timeout=0.5)
             except Exception:
                 pass
-        for st in (p.stdout, p.stderr):
+    for _, p, rth in procs:
+        if rth is not None and rth.is_alive():
+            rth.join(timeout=0.5)
+        streams = (p.stderr,) if (rth is not None and rth.is_alive()) else (p.stdout, p.stderr)
+        for st in streams:
             if st is not None:
                 try:
                     st.close()
@@ -117,9 +121,15 @@ def _reap_procs(procs: list[tuple[str, subprocess.Popen]]):
                     pass
 
 
+def _quote_remote_arg(val: str) -> str:
+    if val.startswith("~/"):
+        return "~/" + shlex.quote(val[2:])
+    return shlex.quote(val)
+
+
 def _build_worker_cmd(w: dict, name: str, threads: int) -> list[str]:
     w_dir = w["dir"]
-    if w.get("ssh") is None:
+    if not w.get("ssh"):
         ext = ".dylib" if sys.platform == "darwin" else ".so"
         so_path = w.get("so") or str(Path(w_dir) / f"libdescent_mnt6_cpu{ext}")
         return [
@@ -130,11 +140,11 @@ def _build_worker_cmd(w: dict, name: str, threads: int) -> list[str]:
         ]
     script_path = posixpath.join(w_dir, "stage5a_worker.py")
     so_arg = w.get("so") or "libdescent_mnt6_cpu.so"
-    so_path = so_arg if so_arg.startswith("/") else posixpath.join(w_dir, so_arg)
+    so_path = so_arg if so_arg.startswith(("/", "~/")) else posixpath.join(w_dir, so_arg)
     remote_cmd = (
         "nice -n 10 python3 -u "
-        f"{shlex.quote(script_path)} --host {shlex.quote(name)} "
-        f"--threads {int(threads)} --so {shlex.quote(so_path)}"
+        f"{_quote_remote_arg(script_path)} --host {shlex.quote(name)} "
+        f"--threads {int(threads)} --so {_quote_remote_arg(so_path)}"
     )
     return [
         "ssh",
@@ -182,7 +192,7 @@ def stage5a_cluster_split(
         workers = load_default_workers()
 
     ev_q: queue.Queue = queue.Queue()
-    procs: list[tuple[str, subprocess.Popen]] = []
+    procs: list[tuple[str, subprocess.Popen, threading.Thread]] = []
     host_stats: dict[str, dict] = {}
     t0 = time.perf_counter()
 
@@ -222,7 +232,11 @@ def stage5a_cluster_split(
         seen_names: set[str] = set()
         for idx, w in enumerate(workers):
             raw_name = str(w.get("name") or w.get("ssh") or "local")
-            name = raw_name if raw_name not in seen_names else f"{raw_name}-{idx}"
+            name = raw_name
+            suf = 2
+            while name in seen_names:
+                name = f"{raw_name}-{suf}"
+                suf += 1
             seen_names.add(name)
             threads = max(1, int(w["threads"]))
             w_seed = stage5a_worker_seed(seed, idx)
@@ -281,14 +295,15 @@ def stage5a_cluster_split(
                 continue
 
             host_stats[name] = {"threads": threads, "rounds": 0, "bases": 0, "elapsed_s": 0.0, "ready": False}
-            procs.append((name, p))
-            threading.Thread(target=reader_thread, args=(name, p), daemon=True).start()
+            rth = threading.Thread(target=reader_thread, args=(name, p), daemon=True)
+            procs.append((name, p, rth))
+            rth.start()
 
         if not procs:
             raise RuntimeError("Stage 5a cluster: no workers could be spawned")
 
         def live_threads() -> int:
-            return sum(host_stats[n]["threads"] for n, _ in procs if n not in dead_before_ready)
+            return sum(host_stats[n]["threads"] for n, _, _ in procs if n not in dead_before_ready)
 
         spawned_threads = live_threads()
         if max_total_bases is None:
@@ -319,9 +334,15 @@ def stage5a_cluster_split(
                     print(f"  [5a-cluster] {name} ready ({msg.get('threads')}t)", flush=True)
             elif mtype == "progress":
                 st = host_stats[name]
-                st["rounds"] = msg.get("round", st["rounds"])
-                st["bases"] = msg.get("bases_done", st["bases"])
-                st["elapsed_s"] = msg.get("elapsed_s", st["elapsed_s"])
+                try:
+                    if "round" in msg:
+                        st["rounds"] = int(msg["round"])
+                    if "bases_done" in msg:
+                        st["bases"] = int(msg["bases_done"])
+                    if "elapsed_s" in msg:
+                        st["elapsed_s"] = float(msg["elapsed_s"])
+                except (TypeError, ValueError):
+                    pass
                 tot_bases = total_bases()
                 if verbose and (st["rounds"] % 3 == 0):
                     dt = time.perf_counter() - t0
@@ -335,12 +356,20 @@ def stage5a_cluster_split(
                     break
             elif mtype == "hit":
                 st = host_stats[name]
-                st["rounds"] = msg.get("round", st["rounds"])
-                st["bases"] = msg.get("bases_done", st["bases"])
-                st["elapsed_s"] = msg.get("elapsed_s", st["elapsed_s"])
+                try:
+                    if "round" in msg:
+                        st["rounds"] = int(msg["round"])
+                    if "bases_done" in msg:
+                        st["bases"] = int(msg["bases_done"])
+                    if "elapsed_s" in msg:
+                        st["elapsed_s"] = float(msg["elapsed_s"])
+                except (TypeError, ValueError):
+                    pass
                 try:
                     s = int(msg["s"])
                     uv = [int(x) for x in msg["uv"]]
+                    if len(uv) != 12:
+                        raise ValueError(f"expected 12 uv ints, got {len(uv)}")
                     pe = [(int(p_s), int(e)) for p_s, e in msg["pe"]]
                 except (KeyError, TypeError, ValueError) as exc:
                     if verbose:

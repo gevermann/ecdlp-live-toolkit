@@ -97,25 +97,24 @@ class _WorkerState:
         self.gpu_s = 0.0
         self.errors = 0
         self.thread: Optional[threading.Thread] = None
+        self.stdin_lock = threading.Lock()
+        self.stdout_buf: bytearray = bytearray()
         self.stderr_tail: collections.deque = collections.deque(maxlen=32)
 
 
-_LINE_BUFS_LOCK = threading.Lock()
-_LINE_BUFS: dict[int, bytearray] = {}
-
-
-def _clear_stream_buf(stream) -> None:
-    if stream is None:
+def _close_pipes(proc: Optional[subprocess.Popen], include_stdout: bool = True) -> None:
+    if proc is None:
         return
-    try:
-        fd = stream.fileno()
-    except Exception:
-        return
-    with _LINE_BUFS_LOCK:
-        _LINE_BUFS.pop(fd, None)
+    streams = (proc.stdin, proc.stdout, proc.stderr) if include_stdout else (proc.stdin, proc.stderr)
+    for st in streams:
+        if st is not None:
+            try:
+                st.close()
+            except Exception:
+                pass
 
 
-def _close_proc(proc: Optional[subprocess.Popen], kill: bool = True) -> None:
+def _close_proc(proc: Optional[subprocess.Popen], kill: bool = True, close_stdout: bool = True) -> None:
     if proc is None:
         return
     if kill:
@@ -125,34 +124,36 @@ def _close_proc(proc: Optional[subprocess.Popen], kill: bool = True) -> None:
                 proc.wait(timeout=2)
         except Exception:
             pass
-    _clear_stream_buf(proc.stdout)
-    for st in (proc.stdin, proc.stdout, proc.stderr):
-        if st is not None:
-            try:
-                st.close()
-            except Exception:
-                pass
+    _close_pipes(proc, include_stdout=close_stdout)
 
 
-def _start_stderr_drain(ws: _WorkerState, proc: subprocess.Popen) -> None:
+def _start_stderr_drain(tail: collections.deque, proc: subprocess.Popen, name: str) -> Optional[threading.Thread]:
     err_stream = proc.stderr
     if err_stream is None:
-        return
+        return None
 
     def _drain():
         try:
             for line in err_stream:
-                ws.stderr_tail.append(line.rstrip("\r\n"))
+                tail.append(line.rstrip("\r\n"))
         except Exception:
             pass
 
-    threading.Thread(target=_drain, name=f"stderr-{ws.name}", daemon=True).start()
+    th = threading.Thread(target=_drain, name=f"stderr-{name}", daemon=True)
+    th.start()
+    return th
 
 
 def _stderr_summary(ws: _WorkerState) -> str:
     if not ws.stderr_tail:
         return ""
     return " | stderr: " + " ; ".join(list(ws.stderr_tail)[-3:])
+
+
+def _quote_remote_arg(val: str) -> str:
+    if val.startswith("~/"):
+        return "~/" + shlex.quote(val[2:])
+    return shlex.quote(val)
 
 
 class _NonTransientBootError(RuntimeError):
@@ -162,15 +163,15 @@ class _NonTransientBootError(RuntimeError):
 def _build_remote_cmd(cfg: dict, threads: int, name: str) -> list[str]:
     wdir = cfg["dir"]
     script = posixpath.join(wdir, "stage5b_gpu_worker.py")
-    so_cfg = cfg.get("so", "libdescent_mnt6.so")
-    table_cfg = cfg.get("table", "mnt6_raullen_fb.bin")
-    so_path = so_cfg if so_cfg.startswith("/") else posixpath.join(wdir, so_cfg)
-    table_path = table_cfg if table_cfg.startswith("/") else posixpath.join(wdir, table_cfg)
+    so_cfg = cfg.get("so") or "libdescent_mnt6.so"
+    table_cfg = cfg.get("table") or "mnt6_raullen_fb.bin"
+    so_path = so_cfg if so_cfg.startswith(("/", "~/")) else posixpath.join(wdir, so_cfg)
+    table_path = table_cfg if table_cfg.startswith(("/", "~/")) else posixpath.join(wdir, table_cfg)
     remote_cmd = (
-        f"nice -n 10 python3 -u {shlex.quote(script)} "
-        f"--so {shlex.quote(so_path)} "
-        f"--table {shlex.quote(table_path)} "
-        f"--threads {int(threads)} --name {shlex.quote(name)}"
+        f"nice -n 10 python3 -u {_quote_remote_arg(script)} "
+        f"--so {_quote_remote_arg(so_path)} "
+        f"--table {_quote_remote_arg(table_path)} "
+        f"--threads {max(1, int(threads))} --name {shlex.quote(name)}"
     )
     return [
         "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
@@ -179,37 +180,68 @@ def _build_remote_cmd(cfg: dict, threads: int, name: str) -> list[str]:
     ]
 
 
-def _readline_timeout(stream, timeout_s: float) -> Optional[str]:
-    """Read one newline-terminated UTF-8 line using selectors + os.read + monotonic deadline."""
-    fd = stream.fileno()
+def _readline_timeout_buf(stream, timeout_s: float, buf: Optional[bytearray] = None) -> Optional[str]:
+    """Read one newline-terminated UTF-8 line using selectors + os.read + monotonic deadline.
+
+    Callers owning a persistent stream should pass a per-stream bytearray `buf`
+    (never a module-global fd-keyed map) so closing/reusing fds cannot leak or cross-read.
+    """
+    if buf is None:
+        buf = bytearray()
+    try:
+        fd = stream.fileno()
+    except (OSError, ValueError):
+        return None
     deadline = time.monotonic() + max(0.0, float(timeout_s))
-    with _LINE_BUFS_LOCK:
-        buf = _LINE_BUFS.setdefault(fd, bytearray())
-    while True:
-        nl = buf.find(b"\n")
-        if nl >= 0:
-            raw = bytes(buf[:nl + 1])
-            del buf[:nl + 1]
-            return raw.decode("utf-8", errors="replace")
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            return None
-        with selectors.DefaultSelector() as sel:
-            sel.register(fd, selectors.EVENT_READ)
-            events = sel.select(timeout=rem)
-        if not events:
-            return None
+    try:
+        sel = selectors.DefaultSelector()
+    except (OSError, ValueError):
+        return None
+    with sel:
         try:
-            chunk = os.read(fd, 4096)
-        except OSError:
+            sel.register(fd, selectors.EVENT_READ)
+        except (OSError, ValueError):
             return None
-        if not chunk:
-            if buf:
-                raw = bytes(buf)
-                buf.clear()
+        while True:
+            nl = buf.find(b"\n")
+            if nl >= 0:
+                raw = bytes(buf[:nl + 1])
+                del buf[:nl + 1]
                 return raw.decode("utf-8", errors="replace")
-            return None
-        buf.extend(chunk)
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            try:
+                events = sel.select(timeout=rem)
+            except (OSError, ValueError):
+                return None
+            if not events:
+                return None
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                return None
+            if not chunk:
+                if buf:
+                    raw = bytes(buf)
+                    buf.clear()
+                    return raw.decode("utf-8", errors="replace")
+                return None
+            buf.extend(chunk)
+
+
+def _readline_timeout(stream, timeout_s: float, buf: Optional[bytearray] = None) -> Optional[str]:
+    return _readline_timeout_buf(stream, timeout_s, buf)
+
+
+_DEFAULT_READLINE_TIMEOUT = _readline_timeout
+_REAL_TIME_SLEEP = time.sleep
+
+
+def _read_line_with_buf(stream, timeout_s: float, buf: bytearray) -> Optional[str]:
+    if _readline_timeout is _DEFAULT_READLINE_TIMEOUT:
+        return _readline_timeout_buf(stream, timeout_s, buf)
+    return _readline_timeout(stream, timeout_s)
 
 
 class Stage5bClusterPool:
@@ -232,6 +264,7 @@ class Stage5bClusterPool:
         self._lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
         self._closed = False
+        self._close_ev = threading.Event()
         self._job_seq = 0
         self._heap: list[tuple[int, int, Stage5bJob]] = []
 
@@ -239,6 +272,7 @@ class Stage5bClusterPool:
         self._extra_log: list[tuple[int, int, int, int]] = []
 
         self._workers: list[_WorkerState] = []
+        self._remote_states: list[_WorkerState] = []
         self._boot_threads: list[threading.Thread] = []
         self._started = False
 
@@ -253,27 +287,37 @@ class Stage5bClusterPool:
                 self._extra_log.extend(initial_extra)
 
         # Worker 0: the local GPU (direct ctypes call into local_dlib)
-        local_w = _WorkerState(name="local", rank=0, threads=self.local_threads, local=True)
+        local_w = _WorkerState(name="local", rank=0, threads=max(1, int(self.local_threads)), local=True)
         local_w.alive = True
         local_w.has_cuda = bool(getattr(self.local_dlib, 'has_cuda', False))
         # local_dlib already loaded initial_extra during DescentSolver.__init__
         with self._extra_lock:
             local_w.synced_extra_idx = len(self._extra_log)
         with self._lock:
+            if self._closed:
+                return
             self._workers.append(local_w)
 
         # Spawn all remote SSH GPU workers in parallel
         remote_states: list[_WorkerState] = []
         only_env = os.environ.get('MNT6_5B_HOSTS', '').strip()
         allowed = {h.strip() for h in only_env.split(',') if h.strip()} if only_env else None
+        seen_names: set[str] = {"local"}
 
         for cfg in self.remote_cfgs:
-            if allowed is not None and cfg['name'] not in allowed:
+            raw_name = str(cfg.get('name') or cfg.get('ssh') or 'remote')
+            if allowed is not None and raw_name not in allowed:
                 continue
+            name = raw_name
+            suf = 2
+            while name in seen_names:
+                name = f'{raw_name}-{suf}'
+                suf += 1
+            seen_names.add(name)
             ws = _WorkerState(
-                name=cfg['name'],
+                name=name,
                 rank=int(cfg.get('rank', 10)),
-                threads=int(cfg.get('threads', 16)),
+                threads=max(1, int(cfg.get('threads', 16))),
                 local=False,
                 cfg=cfg,
             )
@@ -289,7 +333,9 @@ class Stage5bClusterPool:
                     if self._closed:
                         return
                 proc = None
-                ws.stderr_tail.clear()
+                tail: collections.deque = collections.deque(maxlen=32)
+                ws.stderr_tail = tail
+                ws.stdout_buf = bytearray()
                 try:
                     proc = subprocess.Popen(
                         cmd,
@@ -297,25 +343,41 @@ class Stage5bClusterPool:
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
+                        errors="replace",
                         bufsize=1,
                     )
-                    _start_stderr_drain(ws, proc)
-                    ws.proc = proc
-                    line = _readline_timeout(proc.stdout, self.startup_timeout_s)
+                    _start_stderr_drain(tail, proc, ws.name)
+                    with self._lock:
+                        if self._closed:
+                            should_abort = True
+                        else:
+                            ws.proc = proc
+                            should_abort = False
+                    if should_abort:
+                        _close_proc(proc, kill=True)
+                        return
+                    line = _read_line_with_buf(proc.stdout, self.startup_timeout_s, ws.stdout_buf)
                     if not line:
                         raise RuntimeError(f'handshake timeout / EOF{_stderr_summary(ws)}')
                     msg = json.loads(line)
-                    if msg.get('type') != 'ready':
+                    if not isinstance(msg, dict) or msg.get('type') != 'ready':
                         raise _NonTransientBootError(f'bad handshake: {msg}{_stderr_summary(ws)}')
                     if not msg.get('has_cuda'):
                         raise _NonTransientBootError(f'remote worker reports has_cuda=False{_stderr_summary(ws)}')
                     with self._lock:
                         if self._closed:
-                            _close_proc(proc, kill=True)
+                            p_abort = ws.proc
                             ws.proc = None
-                            return
-                        ws.has_cuda = True
-                        ws.alive = True
+                            abort_closed = True
+                        else:
+                            ws.has_cuda = True
+                            ws.alive = True
+                            p_abort = None
+                            abort_closed = False
+                    if abort_closed:
+                        if p_abort is not None:
+                            _close_proc(p_abort, kill=True)
+                        return
                     if self.verbose:
                         att_tag = f', attempt={attempt}' if attempt > 1 else ''
                         print(f'  [5b-cluster] {ws.name} ready (CUDA, {ws.threads}t, init={msg.get("init_ms")}ms{att_tag})', flush=True)
@@ -324,9 +386,10 @@ class Stage5bClusterPool:
                     last_exc = exc
                     with self._lock:
                         ws.alive = False
-                    if proc is not None:
-                        _close_proc(proc, kill=True)
+                        p_kill = ws.proc
                         ws.proc = None
+                    if p_kill is not None:
+                        _close_proc(p_kill, kill=True)
                     if self.verbose:
                         print(f'  [5b-cluster] {ws.name} non-transient boot failure ({exc}); skipping host', flush=True)
                     return
@@ -334,19 +397,29 @@ class Stage5bClusterPool:
                     last_exc = exc
                     with self._lock:
                         ws.alive = False
-                    if proc is not None:
-                        _close_proc(proc, kill=True)
+                        p_kill = ws.proc
                         ws.proc = None
+                    if p_kill is not None:
+                        _close_proc(p_kill, kill=True)
                     if attempt < max_attempts:
                         delay = backoffs[min(attempt - 1, len(backoffs) - 1)]
                         if self.verbose:
                             print(f'  [5b-cluster] {ws.name} boot attempt {attempt}/{max_attempts} failed ({exc}); retrying in {delay:.0f}s', flush=True)
-                        time.sleep(delay)
+                        if time.sleep is _REAL_TIME_SLEEP:
+                            if self._close_ev.wait(delay):
+                                return
+                        else:
+                            time.sleep(delay)
+                            if self._close_ev.is_set():
+                                return
             if self.verbose:
                 print(f'  [5b-cluster] {ws.name} unavailable after {max_attempts} attempts ({last_exc}); continuing without it', flush=True)
 
         boot_threads = [threading.Thread(target=_boot_remote, args=(ws,), daemon=True) for ws in remote_states]
         with self._lock:
+            if self._closed:
+                return
+            self._remote_states = remote_states
             self._boot_threads = boot_threads
         for t in boot_threads:
             t.start()
@@ -355,6 +428,7 @@ class Stage5bClusterPool:
 
         with self._lock:
             self._boot_threads = []
+            self._remote_states = []
             if self._closed:
                 return
             for ws in sorted(remote_states, key=lambda w: w.rank):
@@ -458,7 +532,8 @@ class Stage5bClusterPool:
         job.finish(cands, ws.name, dt)
 
     def _run_remote(self, ws: _WorkerState, job: Stage5bJob):
-        proc = ws.proc
+        with self._lock:
+            proc = ws.proc
         if proc is None or proc.poll() is not None:
             raise RuntimeError(f'remote worker process exited{_stderr_summary(ws)}')
         delta = self._drain_extra(ws)
@@ -481,15 +556,19 @@ class Stage5bClusterPool:
             'extra': [[s, e, w, r] for (s, e, w, r) in delta],
         }
         t0 = time.perf_counter()
-        proc.stdin.write(json.dumps(req) + '\n')
-        proc.stdin.flush()
+        with ws.stdin_lock:
+            proc.stdin.write(json.dumps(req) + '\n')
+            proc.stdin.flush()
         timeout_s = max(45.0, (int(p.get('max_ms', 15000)) / 1000.0) + 35.0)
-        line = _readline_timeout(proc.stdout, timeout_s)
+        line = _read_line_with_buf(proc.stdout, timeout_s, ws.stdout_buf)
         if not line:
             raise RuntimeError(f'remote timeout/EOF after {timeout_s:.0f}s{_stderr_summary(ws)}')
         resp = json.loads(line)
-        if resp.get('id') is not None and int(resp['id']) != job.job_id:
-            raise RuntimeError(f'remote response id mismatch: got {resp.get("id")}, expected {job.job_id}')
+        if not isinstance(resp, dict):
+            raise RuntimeError(f'remote response is not a JSON object: {type(resp).__name__}')
+        resp_id = resp.get('id')
+        if isinstance(resp_id, bool) or not isinstance(resp_id, int) or resp_id != job.job_id:
+            raise RuntimeError(f'remote response id mismatch: got {resp_id!r}, expected {job.job_id}')
         if not resp.get('ok'):
             raise RuntimeError(f'remote error: {resp.get("error")}{_stderr_summary(ws)}')
         dt = time.perf_counter() - t0
@@ -567,35 +646,67 @@ class Stage5bClusterPool:
             if self._closed:
                 return
             self._closed = True
+            self._close_ev.set()
             while self._heap:
                 _, _, job = heapq.heappop(self._heap)
                 job.cancelled.set()
                 pending_jobs.append(job)
             boot_threads = list(self._boot_threads)
+            remote_states = list(self._remote_states)
             workers = list(self._workers)
             self._cv.notify_all()
         for job in pending_jobs:
             job.finish([], 'closed', 0.0)
+
+        # Grab remote procs from both active workers and in-flight boot states so close()
+        # unblocks boot threads and worker reads immediately instead of waiting on timeouts.
+        remote_procs: list[tuple[_WorkerState, subprocess.Popen]] = []
+        seen_ids: set[int] = set()
+        for w in workers + remote_states:
+            if w.local or id(w) in seen_ids:
+                continue
+            seen_ids.add(id(w))
+            with self._lock:
+                proc = w.proc
+                w.proc = None
+            if proc is not None:
+                remote_procs.append((w, proc))
+
+        # Best-effort non-blocking 'quit' across all remotes in parallel, then one shared wait window.
+        for w, proc in remote_procs:
+            if proc.poll() is None and w.stdin_lock.acquire(blocking=False):
+                try:
+                    proc.stdin.write(json.dumps({'cmd': 'quit'}) + '\n')
+                    proc.stdin.flush()
+                except Exception:
+                    pass
+                finally:
+                    w.stdin_lock.release()
+        deadline = time.monotonic() + 1.0
+        for _, proc in remote_procs:
+            if proc.poll() is None:
+                rem = max(0.0, deadline - time.monotonic())
+                try:
+                    proc.wait(timeout=rem)
+                except Exception:
+                    pass
+        # Kill remaining remote procs first (without closing stdout while reader threads may still read).
+        for _, proc in remote_procs:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+
         for t in boot_threads:
-            if t.is_alive():
+            if t.is_alive() and t is not threading.current_thread():
                 t.join(timeout=5)
-        # First join worker threads that are idle/finishing remote RPCs; kill remote procs
-        # to unblock any thread stuck inside a remote read, then wait for local_dlib to return
-        # cleanly so callers never invoke dlib.close() while a local search is still active.
         for w in workers:
-            if not w.local:
-                with self._lock:
-                    proc = w.proc
-                    w.proc = None
-                if proc is not None:
-                    try:
-                        if proc.poll() is None:
-                            proc.stdin.write(json.dumps({'cmd': 'quit'}) + '\n')
-                            proc.stdin.flush()
-                            proc.wait(timeout=3)
-                    except Exception:
-                        pass
-                    _close_proc(proc, kill=True)
-        for w in workers:
-            if w.thread is not None and w.thread.is_alive():
+            if w.thread is not None and w.thread.is_alive() and w.thread is not threading.current_thread():
                 w.thread.join(timeout=None if w.local else 5)
+
+        boot_alive = any(t.is_alive() for t in boot_threads)
+        for w, proc in remote_procs:
+            reader_alive = (w.thread is not None and w.thread.is_alive()) or boot_alive
+            _close_pipes(proc, include_stdout=not reader_alive)
