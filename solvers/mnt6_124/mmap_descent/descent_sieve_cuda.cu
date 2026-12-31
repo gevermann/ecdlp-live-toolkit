@@ -45,14 +45,15 @@ __global__ void stage5b_sieve_kernel(
 
     if (tg4 > 0u) {
         const uint4* pg4 = reinterpret_cast<const uint4*>(d_pg);
-        for (int idx = (int)threadIdx.x; idx < n_pg; idx += (int)blockDim.x) {
-            uint4 v0 = pg4[(size_t)2 * (size_t)idx];
-            uint4 v1 = pg4[(size_t)2 * (size_t)idx + 1];
+        for (size_t idx = (size_t)threadIdx.x; idx < (size_t)n_pg; idx += (size_t)blockDim.x) {
+            uint4 v0 = pg4[(size_t)2 * idx];
+            uint4 v1 = pg4[(size_t)2 * idx + 1];
             uint32_t ell = v0.x;
             if (ell < 2u) continue;
             uint32_t magic = v0.y;
             uint32_t lw = v0.z;
             uint32_t st1 = v0.w;
+            if (st1 >= ell) st1 %= ell;
             int64_t num = (int64_t)H0 + (int64_t)c2 * (int64_t)v1.x + (int64_t)c3 * (int64_t)v1.y
                         + (int64_t)c4 * (int64_t)v1.z + (int64_t)c5 * (int64_t)v1.w
                         - (int64_t)H1 * (int64_t)st1 + (int64_t)pad * (int64_t)ell;
@@ -67,16 +68,14 @@ __global__ void stage5b_sieve_kernel(
             if (ell >= (uint32_t)L0) {
                 for (int i1 = 0, off = 0; i1 < L1; ++i1, off += L0) {
                     if (r0 < (uint32_t)L0) atomicAdd(&s[off + r0], lw);
-                    r0 += st1;
-                    if (r0 >= ell) r0 -= ell;
+                    r0 = (r0 >= ell - st1) ? (r0 - (ell - st1)) : (r0 + st1);
                 }
             } else {
                 for (int i1 = 0, off = 0; i1 < L1; ++i1, off += L0) {
-                    for (int pos = (int)r0; pos < L0; pos += (int)ell) {
+                    for (uint32_t pos = r0; pos < (uint32_t)L0; pos += ell) {
                         atomicAdd(&s[off + pos], lw);
                     }
-                    r0 += st1;
-                    if (r0 >= ell) r0 -= ell;
+                    r0 = (r0 >= ell - st1) ? (r0 - (ell - st1)) : (r0 + st1);
                 }
             }
         }
@@ -84,14 +83,15 @@ __global__ void stage5b_sieve_kernel(
 
     if (tf4 > 0u) {
         const uint4* pf4 = reinterpret_cast<const uint4*>(d_pf);
-        for (int idx = (int)threadIdx.x; idx < n_pf; idx += (int)blockDim.x) {
-            uint4 v0 = pf4[(size_t)2 * (size_t)idx];
-            uint4 v1 = pf4[(size_t)2 * (size_t)idx + 1];
+        for (size_t idx = (size_t)threadIdx.x; idx < (size_t)n_pf; idx += (size_t)blockDim.x) {
+            uint4 v0 = pf4[(size_t)2 * idx];
+            uint4 v1 = pf4[(size_t)2 * idx + 1];
             uint32_t ell = v0.x;
             if (ell < 2u) continue;
             uint32_t magic = v0.y;
             uint32_t lw = v0.z; // pre-shifted << 16
             uint32_t st1 = v0.w;
+            if (st1 >= ell) st1 %= ell;
             int64_t num = (int64_t)H0 + (int64_t)c2 * (int64_t)v1.x + (int64_t)c3 * (int64_t)v1.y
                         + (int64_t)c4 * (int64_t)v1.z + (int64_t)c5 * (int64_t)v1.w
                         - (int64_t)H1 * (int64_t)st1 + (int64_t)pad * (int64_t)ell;
@@ -106,16 +106,14 @@ __global__ void stage5b_sieve_kernel(
             if (ell >= (uint32_t)L0) {
                 for (int i1 = 0, off = 0; i1 < L1; ++i1, off += L0) {
                     if (r0 < (uint32_t)L0) atomicAdd(&s[off + r0], lw);
-                    r0 += st1;
-                    if (r0 >= ell) r0 -= ell;
+                    r0 = (r0 >= ell - st1) ? (r0 - (ell - st1)) : (r0 + st1);
                 }
             } else {
                 for (int i1 = 0, off = 0; i1 < L1; ++i1, off += L0) {
-                    for (int pos = (int)r0; pos < L0; pos += (int)ell) {
+                    for (uint32_t pos = r0; pos < (uint32_t)L0; pos += ell) {
                         atomicAdd(&s[off + pos], lw);
                     }
-                    r0 += st1;
-                    if (r0 >= ell) r0 -= ell;
+                    r0 = (r0 >= ell - st1) ? (r0 - (ell - st1)) : (r0 + st1);
                 }
             }
         }
@@ -225,7 +223,7 @@ static bool ensure_dev(T*& ptr, size_t& cap, size_t need) {
 
 static bool validate_sieve_dims(int n_pg, int n_pf, int n_outers, int H0, int H1, int pad, int max_out, size_t& shmem_out) {
     if (n_pg < 0 || n_pf < 0 || n_outers < 0 || H0 < 0 || H1 < 0 || pad < 0 || max_out < 0) return false;
-    if (H0 > 6144 || H1 > 6144) return false;
+    if (H0 > 6144 || H1 > 6144 || pad > 65536) return false;
     const size_t L0 = (size_t)2 * (size_t)H0 + 1;
     const size_t L1 = (size_t)2 * (size_t)H1 + 1;
     if (L0 > (48 * 1024 / sizeof(uint32_t)) / L1) return false;

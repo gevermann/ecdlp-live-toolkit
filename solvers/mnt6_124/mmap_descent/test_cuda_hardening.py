@@ -129,6 +129,12 @@ class TestCudaHardening(unittest.TestCase):
         raw.value = 99; nf.value = 88; ng.value = 77
         self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve_and_filter(None, 0, None, 0, outers, -1, 2, 2, 1, 0, 0, basis, 29, 0, 0, 32, 32, out, 4, ctypes.byref(raw), ctypes.byref(nf), ctypes.byref(ng)), -3)
         self.assertEqual((raw.value, nf.value, ng.value), (0, 0, 0))
+        raw.value = 99; nf.value = 88; ng.value = 77
+        self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve_and_filter(None, 0, None, 0, outers, 1, 2, 2, 1, 0, 0, basis, 29, 0, 0, 32, 32, out, -1, ctypes.byref(raw), ctypes.byref(nf), ctypes.byref(ng)), -3)
+        self.assertEqual((raw.value, nf.value, ng.value), (0, 0, 0))
+        raw.value = 99; nf.value = 88; ng.value = 77
+        self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve_and_filter(None, 0, None, 0, outers, 1, 2, 2, 70000, 0, 0, basis, 29, 0, 0, 32, 32, out, 4, ctypes.byref(raw), ctypes.byref(nf), ctypes.byref(ng)), -3)
+        self.assertEqual((raw.value, nf.value, ng.value), (0, 0, 0))
         self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve_and_filter(None, 0, None, 0, outers, 1, 2, 2, 1, 0, 0, basis, 29, 0, 2, 32, 32, out, 4, ctypes.byref(raw), ctypes.byref(nf), ctypes.byref(ng)), -3)
         self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve_and_filter(None, 0, None, 0, outers, 1, 2, 2, 1, 0, 0, basis, 29, 0, 0, -1, 32, out, 4, ctypes.byref(raw), ctypes.byref(nf), ctypes.byref(ng)), -3)
         self.assertEqual(self.lib.mnt6_cuda_stage5b_sieve_and_filter(None, 0, None, 0, outers, 1, 2, 2, 1, 0, 0, None, 29, 0, 0, 32, 32, out, 4, ctypes.byref(raw), ctypes.byref(nf), ctypes.byref(ng)), -3)
@@ -159,24 +165,36 @@ class TestCudaHardening(unittest.TestCase):
         self.assertEqual(rc_trunc, 4)
         self.assertEqual(raw.value, 9)
 
-        # Include an ell=0 / ell=1 ideal (must be skipped safely, never infinite-loop) and a valid ideal
-        ideals = (ProjIdealGPU * 3)(
+        # Exercise tg4 > 0 / tf4 > 0 so the kernel actually executes ell<2 skip, st1>=ell wrap,
+        # negative num % fallback, >=2^32 num % fallback, and barrett_mod.
+        pg = (ProjIdealGPU * 5)(
             ProjIdealGPU(0, 0, 10, 0, 0, 0, 0, 0),
             ProjIdealGPU(1, 0, 10, 0, 0, 0, 0, 0),
-            ProjIdealGPU(13, (1 << 32) // 13, 10, 1, 1, 1, 1, 1),
+            ProjIdealGPU(13, (1 << 32) // 13, 10, 2, 1, 0, 0, 0),
+            ProjIdealGPU(0xFFFFFFFB, (1 << 32) // 0xFFFFFFFB, 10, 0xFFFFFFF0, 0, 0, 0, 0xFFFFFFF0),
+            ProjIdealGPU(3, (1 << 32) // 3, 10, 10, 0, 0, 0, 0),
         )
+        pf = (ProjIdealGPU * 5)(
+            ProjIdealGPU(0, 0, 10 << 16, 0, 0, 0, 0, 0),
+            ProjIdealGPU(1, 0, 10 << 16, 0, 0, 0, 0, 0),
+            ProjIdealGPU(13, (1 << 32) // 13, 10 << 16, 2, 1, 0, 0, 0),
+            ProjIdealGPU(0xFFFFFFFB, (1 << 32) // 0xFFFFFFFB, 10 << 16, 0xFFFFFFF0, 0, 0, 0, 0xFFFFFFF0),
+            ProjIdealGPU(3, (1 << 32) // 3, 10 << 16, 10, 0, 0, 0, 0),
+        )
+        outers_neg = (Outer4GPU * 2)(Outer4GPU(0, 0, 0, -10), Outer4GPU(0, 0, 0, 10))
         basis = (ctypes.c_int64 * 36)()
         for j in range(6):
             basis[j * 6 + j] = 1
         nf = ctypes.c_uint32(0)
         ng = ctypes.c_uint32(0)
+        # pad=0 with st1=0xFFFFFFF0 and c5=10 exercises both negative and >=2^32 num paths
         rc_f = self.lib.mnt6_cuda_stage5b_sieve_and_filter(
-            ideals, 3, ideals, 3, outers, 1, 1, 1, 0, 0, 0,
+            pg, 5, pf, 5, outers_neg, 2, 1, 1, 0, 1, 1,
             basis, 13, 0, 0, 40, 40, out, 16,
             ctypes.byref(raw), ctypes.byref(nf), ctypes.byref(ng),
         )
         self.assertGreaterEqual(rc_f, 0)
-        self.assertEqual(raw.value, 9)
+        self.assertGreater(raw.value, 0)
 
 
 if __name__ == "__main__":

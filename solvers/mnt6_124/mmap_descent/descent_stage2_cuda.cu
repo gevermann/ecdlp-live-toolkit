@@ -976,9 +976,9 @@ __global__ void stage2_nf_filter_kernel(
     u384_trial_div(nf, c_n_primes_2048);
     if (ul_bits(nf) > 185) return;
 
-    // 2000 total steps (walk + check) matches prior cycle depth (~1000 check steps) now that
+    // 2048 total steps (walk + check) matches prior cycle depth (~1000 check steps) now that
     // Mont::brent_rho counts initial-walk iterations against max_steps.
-    int res = gpu_check_smooth<false>(nf, max_p_f_bits, 2000, false);
+    int res = gpu_check_smooth<false>(nf, max_p_f_bits, 2048, false);
     if (res > 0) {
         uint32_t pos = atomicAdd(d_nf_cnt, 1U);
         if (pos < max_nf_out) out_nf_pass[pos] = sv;
@@ -1027,8 +1027,9 @@ __global__ void stage2_ng_filter_kernel(
     u384_trial_div(ng, c_n_primes_8192);
     if (ul_bits(ng) > 280) return;
 
-    // 8000/12000 total steps (walk + check) matches prior cycle depth (~4000/6000 check steps).
-    int rho_steps = (max_p_g_bits <= 36) ? 8000 : 12000;
+    // 8000/14206 total steps (walk + check) matches prior cycle depth (~4000/6000 check steps)
+    // across NL=2 (14206), NL=3 (7103), and NL=4 (3551) without halting inside the initial walk.
+    int rho_steps = (max_p_g_bits <= 36) ? 8000 : 14206;
     int res = gpu_check_smooth<true>(ng, max_p_g_bits, rho_steps, true);
     if (res > 0) {
         uint32_t pos = atomicAdd(d_final_cnt, 1U);
