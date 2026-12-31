@@ -1776,7 +1776,7 @@ bool ecm_stage1_mpz(mpz_t out, const mpz_t n, u32 B1, int n_curves) {
             MPoint P2, cur, prev, nxt, Q, Qprev, Qnxt;
             xdbl(P2, P, A24, n, t1, t2, t3, t4);
             // Store X_j, Z_j for j = 1, 3, ..., 105 (index j/2)
-            std::vector<mpz_t> bX(53), bZ(53);
+            mpz_t bX[53], bZ[53];
             for (int i = 0; i < 53; ++i) { mpz_init(bX[i]); mpz_init(bZ[i]); }
             mpz_set(bX[0], P.X); mpz_set(bZ[0], P.Z);
             // 3*P = xadd(P2, P, P)
