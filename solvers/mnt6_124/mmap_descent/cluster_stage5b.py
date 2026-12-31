@@ -359,7 +359,10 @@ class Stage5bClusterPool:
                 with self._lock:
                     if self._closed:
                         return
+                    ws.stderr_thread = None
                 proc = None
+                err_th = None
+                proc_registered = False
                 tail: collections.deque = collections.deque(maxlen=32)
                 ws.stderr_tail = tail
                 ws.stdout_buf = bytearray()
@@ -380,6 +383,7 @@ class Stage5bClusterPool:
                             should_abort = True
                         else:
                             ws.proc = proc
+                            proc_registered = True
                             should_abort = False
                     if should_abort:
                         _close_proc(proc, kill=True, err_thread=err_th)
@@ -421,9 +425,9 @@ class Stage5bClusterPool:
                         err_th_local = ws.stderr_thread
                     if p_kill is not None:
                         _close_proc(p_kill, kill=True, err_thread=err_th_local)
-                    elif proc is not None and not self._closed:
-                        # Handle failure before ws.proc registration (e.g. _start_stderr_drain raised).
-                        _close_proc(proc, kill=True, err_thread=err_th_local)
+                    elif proc is not None and not proc_registered:
+                        # Clean up proc if failure occurred before ws.proc registration (e.g. _start_stderr_drain raised).
+                        _close_proc(proc, kill=True, err_thread=err_th)
                     if self.verbose:
                         print(f'  [5b-cluster] {ws.name} non-transient boot failure ({exc}); skipping host', flush=True)
                     return
@@ -436,8 +440,8 @@ class Stage5bClusterPool:
                         err_th_local = ws.stderr_thread
                     if p_kill is not None:
                         _close_proc(p_kill, kill=True, err_thread=err_th_local)
-                    elif proc is not None and not self._closed:
-                        _close_proc(proc, kill=True, err_thread=err_th_local)
+                    elif proc is not None and not proc_registered:
+                        _close_proc(proc, kill=True, err_thread=err_th)
                     if self._close_ev.is_set():
                         return
                     if attempt < max_attempts:
