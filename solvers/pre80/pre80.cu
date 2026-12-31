@@ -26,6 +26,7 @@
 #include <poll.h>
 #include <unistd.h>
 #include <atomic>
+#include <mutex>
 #include <thread>
 #include <vector>
 #include <algorithm>
@@ -185,7 +186,7 @@ __device__ __forceinline__ fe fneg_n(fe x) {
 }
 
 __device__ __forceinline__ fe red1(u32 a, u32 b, u32 c) {
-  // Conditional subtract P = (0xFFFFFFBF, 0xFFFFFFFF, 0x0000FFFF)
+  // Conditional subtract P = (0xFFFFFFBF, 0xFFFFFFFF, 0x0000FFFF): taken w.p. 65/2^80, so uniform branch beats selp!
   if (c > P2_C || (c == P2_C && (b == P1_C && a >= P0_C))) {
     u32 ra, rb, rc;
     asm("sub.cc.u32  %0, %3, %6;\n\t"
@@ -682,7 +683,7 @@ __global__ void k_init_q80(const u32 *__restrict__ B, u32 *__restrict__ S, const
       if (iszero(dd)) dd = {1u, 0u, 0u};
       acc = fmul(acc, dd);
     }
-    fe inv = finv(acc);
+    fe inv = kinv(acc);
     for (int i = (int)W - 1; i >= 0; i--) {
       u32 w = (u32)i * T + gid;
       fe bx = {B[w], B[NW + w], B[2 * NW + w]};
@@ -727,7 +728,7 @@ __global__ void k_init_q80(const u32 *__restrict__ B, u32 *__restrict__ S, const
     if (iszero(dd)) dd = {1u, 0u, 0u};
     acc = fmul(acc, dd);
   }
-  fe inv = finv(acc);
+  fe inv = kinv(acc);
   for (int i = (int)W - 1; i >= 0; i--) {
     u32 w = (u32)i * T + gid;
     if (S[12 * NW + w] == DEAD) continue;
@@ -762,7 +763,7 @@ k_serve80(u32 *__restrict__ S, const u32 *__restrict__ Mt, const u32 *__restrict
           const u32 *__restrict__ toff, const u64 *__restrict__ tent,
           volatile u32 *__restrict__ hit_cnt, const volatile u32 *__restrict__ stop_flag,
           Hit80 *__restrict__ hits, Params pr) {
-  __shared__ fe s_lpre[128 * W];
+  __shared__ fe s_lpre[128 * (W > 1 ? W - 1 : 1)];
   __shared__ u32 s_stop;
   // kinv's 2^-k fix-up table: a shared copy in serve mode, the global one is a far load at the end of kinv (+0.7%).
   // Build mode keeps the global table: the extra address register made k_serve80<4,1> spill.
@@ -813,7 +814,7 @@ k_serve80(u32 *__restrict__ S, const u32 *__restrict__ Mt, const u32 *__restrict
           continue;
         }
         if (first_i < 0) { first_i = i; acc = dd; }
-        else { s_lpre[i * 128 + tid] = acc; acc = fmul_lz(acc, dd); }
+        else { s_lpre[(i - 1) * 128 + tid] = acc; acc = fmul_lz(acc, dd); }
       }
     }
     fe inv = block_inv80(acc, BUILD_MODE ? d_kt80 : s_kt);
@@ -833,7 +834,7 @@ k_serve80(u32 *__restrict__ S, const u32 *__restrict__ Mt, const u32 *__restrict
       fe my = {m23.y, m45.x, m45.y};
       fe dd = fsub(mx, x);
       fe di = inv;
-      if (i != first_i) { di = fmul_lz(inv, s_lpre[i * 128 + tid]); inv = fmul_lz(inv, dd); }
+      if (i != first_i) { di = fmul_lz(inv, s_lpre[(i - 1) * 128 + tid]); inv = fmul_lz(inv, dd); }
       fe lam = fmul(fsub(my, y), di);
       fe x3 = fsub(fsub(fsqr(lam), x), mx);
       if (((x3.b >> 8) & 2047u) == k) {
@@ -846,7 +847,15 @@ k_serve80(u32 *__restrict__ S, const u32 *__restrict__ Mt, const u32 *__restrict
       }
       fe y3 = fsub(fmul(lam, fsub(x, x3)), y);
       bool neg_y = gthalf(y3);
-      if (neg_y) y3 = fsub({0u, 0u, 0u}, y3);
+      if (neg_y) {
+        u32 na, nb, nc;
+        asm("sub.cc.u32  %0, %3, %6;\n\t"
+            "subc.cc.u32 %1, %4, %7;\n\t"
+            "subc.u32    %2, %5, %8;"
+            : "=&r"(na), "=&r"(nb), "=&r"(nc)
+            : "r"(P0_C), "r"(P1_C), "r"(P2_C), "r"(y3.a), "r"(y3.b), "r"(y3.c));
+        y3 = {na, nb, nc};
+      }
       lx[i] = x3; ly[i] = y3;
       fe a_cur = {0u, 0u, 0u};
       if constexpr (BUILD_MODE) {
@@ -905,9 +914,396 @@ k_serve80(u32 *__restrict__ S, const u32 *__restrict__ Mt, const u32 *__restrict
   }
 }
 
+__device__ __forceinline__ void d_bar80(u32 id, u32 nthr) {
+  asm volatile("bar.sync %0, %1;" :: "r"(id), "r"(nthr) : "memory");
+}
+
+// 15+1 Warp-Specialized serve kernel for ecdlp-80 (15 worker warps = 480 threads in 5 groups of 3,
+// 1 dedicated inverter warp = wid 15, double-buffered B_BANK walkers/bank = 2*B_BANK walkers/thread).
+// Keeps lx, ly, lst 100% register-resident; optional SoA s_Mt (48 KiB) eliminates L1 Mt misses.
+static constexpr u32 WS80_W_WALK  = 15u;
+static constexpr u32 WS80_N_GRP   = 5u;
+static constexpr u32 WS80_THREADS = 512u;
+static constexpr u32 WS80_WALK_T  = WS80_W_WALK * 32u;
+
+template<int B_BANK, int USE_SMEM_MT>
+__host__ __device__ static constexpr size_t ws80_smem_bytes() {
+  constexpr size_t SH_PREF = (size_t)(B_BANK - 1);
+  constexpr size_t words =
+      3u * (2u * SH_PREF * WS80_W_WALK * 32u) +  // s_p0, s_p1, s_p2
+      3u * (2u * WS80_N_GRP * 32u) +              // s_g0, s_g1, s_g2
+      3u * (2u * WS80_N_GRP * 32u) +              // s_c0, s_c1, s_c2
+      81u * 3u +                                  // s_kt
+      (USE_SMEM_MT ? 6u * 2049u : 0u);            // optional SoA s_Mt
+  return words * sizeof(u32);
+}
+
+template<u32 C> struct Ws80Tag { static constexpr u32 value = C; };
+
+template<int B_BANK, int USE_SMEM_MT, int GLOBAL_Y = 0>
+__global__ void __launch_bounds__(WS80_THREADS, 1)
+k_serve80_ws(u32 *__restrict__ S, const u32 *__restrict__ Mt,
+             const u32 *__restrict__ toff, const u64 *__restrict__ tent,
+             volatile u32 *__restrict__ hit_cnt, Hit80 *__restrict__ hits, Params pr) {
+  static_assert(B_BANK >= 2 && B_BANK <= 6, "B_BANK must be 2..6");
+  static_assert(ws80_smem_bytes<B_BANK, USE_SMEM_MT>() <= 99u * 1024u, "ws80 SMEM exceeds 99 KiB opt-in limit");
+  constexpr u32 SH_PREF = (u32)(B_BANK - 1);
+  constexpr u32 PREF_ELEMS = 2u * SH_PREF * WS80_W_WALK * 32u;
+  constexpr u32 GRP_ELEMS  = 2u * WS80_N_GRP * 32u;
+  constexpr u32 COMM_ELEMS = 2u * WS80_N_GRP * 32u;
+  extern __shared__ u32 smem[];
+  __shared__ u32 s_stop;
+  u32 *const s_p0 = smem;
+  u32 *const s_p1 = s_p0 + PREF_ELEMS;
+  u32 *const s_p2 = s_p1 + PREF_ELEMS;
+  u32 *const s_g0 = s_p2 + PREF_ELEMS;
+  u32 *const s_g1 = s_g0 + GRP_ELEMS;
+  u32 *const s_g2 = s_g1 + GRP_ELEMS;
+  u32 *const s_c0 = s_g2 + GRP_ELEMS;
+  u32 *const s_c1 = s_c0 + COMM_ELEMS;
+  u32 *const s_c2 = s_c1 + COMM_ELEMS;
+  u32 *const s_kt = s_c2 + COMM_ELEMS;
+  u32 *const s_mx0 = USE_SMEM_MT ? (s_kt + 81u * 3u) : nullptr;
+  u32 *const s_mx1 = USE_SMEM_MT ? (s_mx0 + 2049u) : nullptr;
+  u32 *const s_mx2 = USE_SMEM_MT ? (s_mx1 + 2049u) : nullptr;
+  u32 *const s_my0 = USE_SMEM_MT ? (s_mx2 + 2049u) : nullptr;
+  u32 *const s_my1 = USE_SMEM_MT ? (s_my0 + 2049u) : nullptr;
+  u32 *const s_my2 = USE_SMEM_MT ? (s_my1 + 2049u) : nullptr;
+
+  const u32 tid  = threadIdx.x;
+  for (u32 q = tid; q < 81u * 3u; q += WS80_THREADS) s_kt[q] = d_kt80[q];
+  if constexpr (USE_SMEM_MT) {
+    for (u32 k = tid; k < 2049u; k += WS80_THREADS) {
+      s_mx0[k] = __ldg(&Mt[k * 6 + 0]); s_mx1[k] = __ldg(&Mt[k * 6 + 1]); s_mx2[k] = __ldg(&Mt[k * 6 + 2]);
+      s_my0[k] = __ldg(&Mt[k * 6 + 3]); s_my1[k] = __ldg(&Mt[k * 6 + 4]); s_my2[k] = __ldg(&Mt[k * 6 + 5]);
+    }
+  }
+  const u32 wid  = tid >> 5;
+  const u32 lane = tid & 31u;
+  const u32 grp  = wid / 3u;
+  const u32 gr   = wid % 3u;
+  const u32 gid  = blockIdx.x * WS80_WALK_T + tid;
+  const u32 NW   = pr.T * (u32)(2 * B_BANK);
+  const u32 steps = pr.iters;
+  if (steps == 0u) return;
+  __syncthreads();
+
+  auto ld_mx = [&](u32 k) -> fe {
+    if constexpr (USE_SMEM_MT) return {s_mx0[k], s_mx1[k], s_mx2[k]};
+    const uint2 m01 = __ldg(reinterpret_cast<const uint2 *>(Mt + k * 6));
+    return {m01.x, m01.y, __ldg(&Mt[k * 6 + 2])};
+  };
+  auto ld_mxy = [&](u32 k, fe &mx, fe &my) {
+    if constexpr (USE_SMEM_MT) {
+      mx = {s_mx0[k], s_mx1[k], s_mx2[k]};
+      my = {s_my0[k], s_my1[k], s_my2[k]};
+    } else {
+      const uint2 m01 = __ldg(reinterpret_cast<const uint2 *>(Mt + k * 6));
+      const uint2 m23 = __ldg(reinterpret_cast<const uint2 *>(Mt + k * 6 + 2));
+      const uint2 m45 = __ldg(reinterpret_cast<const uint2 *>(Mt + k * 6 + 4));
+      mx = {m01.x, m01.y, m23.x};
+      my = {m23.y, m45.x, m45.y};
+    }
+  };
+  auto ld_pref = [&](u32 bank, u32 slot) -> fe {
+    const u32 o = ((bank * SH_PREF + slot) * WS80_W_WALK + wid) * 32u + lane;
+    return {s_p0[o], s_p1[o], s_p2[o]};
+  };
+  auto st_pref = [&](u32 bank, u32 slot, fe v) {
+    const u32 o = ((bank * SH_PREF + slot) * WS80_W_WALK + wid) * 32u + lane;
+    s_p0[o] = v.a; s_p1[o] = v.b; s_p2[o] = v.c;
+  };
+  auto ld_grp = [&](u32 bank, u32 g) -> fe {
+    const u32 o = (bank * WS80_N_GRP + g) * 32u + lane;
+    return {s_g0[o], s_g1[o], s_g2[o]};
+  };
+  auto st_grp = [&](u32 bank, u32 g, fe v) {
+    const u32 o = (bank * WS80_N_GRP + g) * 32u + lane;
+    s_g0[o] = v.a; s_g1[o] = v.b; s_g2[o] = v.c;
+  };
+  auto ld_comm = [&](u32 slot) -> fe {
+    const u32 o = slot * 32u + lane;
+    return {s_c0[o], s_c1[o], s_c2[o]};
+  };
+  auto st_comm = [&](u32 slot, fe v) {
+    const u32 o = slot * 32u + lane;
+    s_c0[o] = v.a; s_c1[o] = v.b; s_c2[o] = v.c;
+  };
+
+  fe pp0 = {1u, 0u, 0u}, pp1 = {1u, 0u, 0u};
+  auto publish_acc = [&](u32 bank, fe acc) {
+    const u32 c0 = grp * 2u;
+    if (gr == 0u)      st_grp(bank, grp, acc);
+    else if (gr == 1u) st_comm(c0, acc);
+    else               st_comm(c0 + 1u, acc);
+    d_bar80(grp + 1u, 96u);
+    const fe o1 = (gr == 0u) ? ld_comm(c0) : ld_grp(bank, grp);
+    const fe o2 = (gr == 2u) ? ld_comm(c0) : ld_comm(c0 + 1u);
+    const fe pp = fmul_lz(o1, o2);
+    d_bar80(grp + 1u, 96u);
+    if (gr == 0u) st_grp(bank, grp, fmul_lz(acc, pp));
+    if (bank) pp1 = pp; else pp0 = pp;
+  };
+  auto acquire_inv = [&](u32 bank) -> fe {
+    const fe ginv = ld_grp(bank, grp);
+    d_bar80(grp + 1u, 96u);
+    return fmul_lz(ginv, bank ? pp1 : pp0);
+  };
+  auto invert_bank = [&](u32 bank) {
+    const fe a0 = ld_grp(bank, 0u), a1 = ld_grp(bank, 1u), a2 = ld_grp(bank, 2u),
+             a3 = ld_grp(bank, 3u), a4 = ld_grp(bank, 4u);
+    const fe p1 = fmul_lz(a0, a1);
+    const fe p2 = fmul_lz(p1, a2);
+    const fe p3 = fmul_lz(p2, a3);
+    fe rinv = kinv_t(fmul(p3, a4), s_kt);
+    st_grp(bank, 4u, fmul_lz(rinv, p3)); rinv = fmul_lz(rinv, a4);
+    st_grp(bank, 3u, fmul_lz(rinv, p2)); rinv = fmul_lz(rinv, a3);
+    st_grp(bank, 2u, fmul_lz(rinv, p1)); rinv = fmul_lz(rinv, a2);
+    st_grp(bank, 1u, fmul_lz(rinv, a0)); rinv = fmul_lz(rinv, a1);
+    st_grp(bank, 0u, rinv);
+  };
+
+  fe lx[2 * B_BANK];
+  fe ly[GLOBAL_Y ? 1 : (2 * B_BANK)];
+  u32 lst[2 * B_BANK];
+  u32 skip_pair = 0u; // bit (bank*16 + i)
+  auto ld_y = [&](u32 slot, u32 w) -> fe {
+    if constexpr (GLOBAL_Y) return {S[3 * NW + w], S[4 * NW + w], S[5 * NW + w]};
+    return ly[slot];
+  };
+  auto st_y = [&](u32 slot, u32 w, fe y) {
+    if constexpr (GLOBAL_Y) { S[3 * NW + w] = y.a; S[4 * NW + w] = y.b; S[5 * NW + w] = y.c; }
+    else { ly[slot] = y; }
+  };
+
+  if (wid < WS80_W_WALK) {
+    #pragma unroll
+    for (u32 bank = 0u; bank < 2u; ++bank) {
+      fe acc = {1u, 0u, 0u};
+      #pragma unroll
+      for (int i = 0; i < B_BANK; ++i) {
+        const u32 slot = bank * (u32)B_BANK + (u32)i;
+        const u32 w = slot * pr.T + gid;
+        const fe x = {S[w], S[NW + w], S[2 * NW + w]};
+        const fe y = {S[3 * NW + w], S[4 * NW + w], S[5 * NW + w]};
+        const u32 st = pack_st(S[12 * NW + w], S[13 * NW + w]);
+        lx[slot] = x; if constexpr (!GLOBAL_Y) ly[slot] = y; lst[slot] = st;
+        const u32 off = st & 0xFFFu;
+        fe dd = {1u, 0u, 0u};
+        if (off == PACK_DEAD) {
+          skip_pair |= (1u << (bank * 16u + (u32)i));
+        } else {
+          const u32 k = ((x.b >> 8) + off) & 2047u;
+          dd = fsub(ld_mx(k), x);
+          if (iszero(dd)) {
+            WState ns = restart_reg<0>(S, NW, w, Mt, nullptr, pr.jmax);
+            lx[slot] = ns.x; st_y(slot, w, ns.y); lst[slot] = pack_st(ns.off, ns.len);
+            skip_pair |= (1u << (bank * 16u + (u32)i));
+            dd = {1u, 0u, 0u};
+          }
+        }
+        if (i > 0) st_pref(bank, (u32)(i - 1), acc);
+        acc = (i == 0) ? dd : fmul_lz(acc, dd);
+      }
+      publish_acc(bank, acc);
+    }
+  }
+  __syncthreads();
+  if (wid == WS80_W_WALK) invert_bank(0u);
+  if (tid == 0u) s_stop = 0u;
+  __syncthreads();
+
+  auto run_bank_step = [&](auto cur_c, bool need_fwd) {
+    constexpr u32 cur = decltype(cur_c)::value;
+    if (wid < WS80_W_WALK) {
+      fe inv = acquire_inv(cur);
+      fe next_acc = {1u, 0u, 0u};
+      #pragma unroll
+      for (int i = B_BANK - 1; i >= 0; --i) {
+        const u32 slot = cur * (u32)B_BANK + (u32)i;
+        const u32 sbit = 1u << (cur * 16u + (u32)i);
+        const bool was_skip = (skip_pair & sbit) != 0u;
+        const fe di = (i > 0) ? fmul_lz(inv, ld_pref(cur, (u32)(i - 1))) : inv;
+        fe ndx = {1u, 0u, 0u};
+        bool now_skip = false;
+        if (was_skip) {
+          const u32 st = lst[slot];
+          if ((st & 0xFFFu) == PACK_DEAD) {
+            now_skip = true;
+          } else if (need_fwd) {
+            const u32 w = slot * pr.T + gid;
+            const fe x = lx[slot];
+            const u32 k = ((x.b >> 8) + (st & 0xFFFu)) & 2047u;
+            ndx = fsub(ld_mx(k), x);
+            if (iszero(ndx)) {
+              WState ns = restart_reg<0>(S, NW, w, Mt, nullptr, pr.jmax);
+              lx[slot] = ns.x; st_y(slot, w, ns.y); lst[slot] = pack_st(ns.off, ns.len);
+              now_skip = true; ndx = {1u, 0u, 0u};
+            }
+          }
+        } else {
+          const u32 w = slot * pr.T + gid;
+          const u32 st = lst[slot];
+          const u32 off = st & 0xFFFu;
+          const fe x = lx[slot], y = ld_y(slot, w);
+          const u32 k = ((x.b >> 8) + off) & 2047u;
+          fe mx, my;
+          ld_mxy(k, mx, my);
+          const fe dd = fsub(mx, x);
+          if (i > 0) inv = fmul_lz(inv, dd);
+          const fe lam = fmul(fsub(my, y), di);
+          fe x3 = fsub(fsub(fsqr(lam), x), mx);
+          fe y3 = y;
+          u32 nst = st;
+          if (((x3.b >> 8) & 2047u) == k) {
+            const u32 noff = off + 1u;
+            if (noff >= 2048u) {
+              WState ns = restart_reg<0>(S, NW, w, Mt, nullptr, pr.jmax);
+              x3 = ns.x; y3 = ns.y; nst = pack_st(ns.off, ns.len);
+            } else {
+              x3 = x; nst = (st & ~0xFFFu) | noff;
+            }
+          } else {
+            y3 = fsub(fmul(lam, fsub(x, x3)), y);
+            if (gthalf(y3)) {
+              u32 na, nb, nc;
+              asm("sub.cc.u32  %0, %3, %6;\n\t"
+                  "subc.cc.u32 %1, %4, %7;\n\t"
+                  "subc.u32    %2, %5, %8;"
+                  : "=&r"(na), "=&r"(nb), "=&r"(nc)
+                  : "r"(P0_C), "r"(P1_C), "r"(P2_C), "r"(y3.a), "r"(y3.b), "r"(y3.c));
+              y3 = {na, nb, nc};
+            }
+            if ((x3.a & pr.dpmask) == 0u) {
+              if (toff && tent) {
+                const u64 key = ((u64)x3.a >> 16) | ((u64)x3.b << 16) | ((u64)x3.c << 48);
+                const u32 b = (u32)(key >> (64 - BB));
+                const u32 mid = (u32)(key >> (64 - BB - 32));
+                u32 lo = __ldg(&toff[b]), hi = __ldg(&toff[b + 1u]);
+                while (lo < hi) {
+                  const u32 m = lo + ((hi - lo) >> 1);
+                  if ((u32)(__ldg(&tent[m]) >> 32) < mid) lo = m + 1u;
+                  else hi = m;
+                }
+                const u32 end = __ldg(&toff[b + 1u]);
+                for (u32 pos = lo; pos < end; pos++) {
+                  const u64 e = __ldg(&tent[pos]);
+                  if ((u32)(e >> 32) != mid) break;
+                  const u32 idx = atomicAdd((u32 *)hit_cnt, 1u);
+                  if (idx < pr.cap) hits[idx] = {x3.a, x3.b, x3.c, w + pr.woff, S[14 * NW + w], (u32)e, 0u, 0u, 0u, pos};
+                }
+              }
+              WState ns = restart_reg<0>(S, NW, w, Mt, nullptr, pr.jmax);
+              x3 = ns.x; y3 = ns.y; nst = pack_st(ns.off, ns.len);
+            } else {
+              const u32 len = (st >> 12) + 1u;
+              if (len >= pr.maxlen) {
+                WState ns = restart_reg<0>(S, NW, w, Mt, nullptr, pr.jmax);
+                x3 = ns.x; y3 = ns.y; nst = pack_st(ns.off, ns.len);
+              } else {
+                nst = len << 12;
+              }
+            }
+          }
+          lx[slot] = x3; st_y(slot, w, y3); lst[slot] = nst;
+          if ((nst & 0xFFFu) == PACK_DEAD) {
+            now_skip = true;
+          } else if (need_fwd) {
+            const u32 nk = ((x3.b >> 8) + (nst & 0xFFFu)) & 2047u;
+            ndx = fsub(ld_mx(nk), x3);
+            if (iszero(ndx)) {
+              WState ns = restart_reg<0>(S, NW, w, Mt, nullptr, pr.jmax);
+              lx[slot] = ns.x; st_y(slot, w, ns.y); lst[slot] = pack_st(ns.off, ns.len);
+              now_skip = true; ndx = {1u, 0u, 0u};
+            }
+          }
+        }
+        if (now_skip) skip_pair |= sbit; else skip_pair &= ~sbit;
+        if (need_fwd) {
+          if (i > 0) st_pref(cur, (u32)(i - 1), ndx);
+          else next_acc = ndx;
+        }
+      }
+      if (need_fwd) {
+        fe acc = next_acc;
+        #pragma unroll
+        for (int i = 1; i < B_BANK; ++i) {
+          const fe ndx = ld_pref(cur, (u32)(i - 1));
+          st_pref(cur, (u32)(i - 1), acc);
+          acc = fmul_lz(acc, ndx);
+        }
+        publish_acc(cur, acc);
+      }
+    } else {
+      if (need_fwd || cur == 0u) invert_bank(cur ^ 1u);
+    }
+  };
+
+  for (u32 it = 0u; it < steps; ++it) {
+    if ((it & 15u) == 0u && s_stop) break;
+    const bool need_fwd = (it + 1u < steps);
+    run_bank_step(Ws80Tag<0u>{}, need_fwd);
+    __syncthreads();
+    run_bank_step(Ws80Tag<1u>{}, need_fwd);
+    if ((it & 15u) == 15u && tid == 0u) s_stop = (*hit_cnt != 0u);
+    __syncthreads();
+  }
+
+  if (wid < WS80_W_WALK) {
+    #pragma unroll
+    for (u32 slot = 0u; slot < (u32)(2 * B_BANK); ++slot) {
+      const u32 w = slot * pr.T + gid;
+      S[w] = lx[slot].a; S[NW + w] = lx[slot].b; S[2 * NW + w] = lx[slot].c;
+      if constexpr (!GLOBAL_Y) {
+        S[3 * NW + w] = ly[slot].a; S[4 * NW + w] = ly[slot].b; S[5 * NW + w] = ly[slot].c;
+      }
+      const u32 off = lst[slot] & 0xFFFu;
+      S[12 * NW + w] = (off == PACK_DEAD) ? DEAD : off;
+      S[13 * NW + w] = lst[slot] >> 12;
+    }
+  }
+}
+
 static void launch_serve80(u32 grid, u32 blk, u32 *dS, const u32 *dM,
                            const u32 *dToff, const u64 *dTent, volatile u32 *dHitCnt,
                            const volatile u32 *dStop, Hit80 *dHits, Params pr) {
+  static const int use_ws = (int)env_u32("PRE80_WS", 1u, 0u, 1u);
+  static const int ws_smem_mt = (int)env_u32("PRE80_WS_SMEM_MT", 1u, 0u, 1u);
+  const bool can_ws = use_ws && (pr.T % WS80_WALK_T) == 0u && (pr.W == 4u || pr.W == 6u || pr.W == 8u);
+  if (can_ws) {
+    static std::mutex ws_mu;
+    static bool ws_done[64] = {};
+    int cdev = 0; CK(cudaGetDevice(&cdev));
+    const u32 ws_grid = pr.T / WS80_WALK_T;
+    {
+      std::lock_guard<std::mutex> lk(ws_mu);
+      if (cdev < 0 || cdev >= 64 || !ws_done[cdev]) {
+        CK(cudaFuncSetAttribute(k_serve80_ws<2, 0, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ws80_smem_bytes<2, 0>()));
+        CK(cudaFuncSetAttribute(k_serve80_ws<2, 1, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ws80_smem_bytes<2, 1>()));
+        CK(cudaFuncSetAttribute(k_serve80_ws<3, 0, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ws80_smem_bytes<3, 0>()));
+        CK(cudaFuncSetAttribute(k_serve80_ws<3, 1, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ws80_smem_bytes<3, 1>()));
+        CK(cudaFuncSetAttribute(k_serve80_ws<4, 0, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ws80_smem_bytes<4, 0>()));
+        CK(cudaFuncSetAttribute(k_serve80_ws<4, 1, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ws80_smem_bytes<4, 1>()));
+        if (cdev >= 0 && cdev < 64) ws_done[cdev] = true;
+      }
+    }
+    if (pr.W == 4u) {
+      if (ws_smem_mt) k_serve80_ws<2, 1, 0><<<ws_grid, WS80_THREADS, ws80_smem_bytes<2, 1>()>>>(dS, dM, dToff, dTent, dHitCnt, dHits, pr);
+      else            k_serve80_ws<2, 0, 0><<<ws_grid, WS80_THREADS, ws80_smem_bytes<2, 0>()>>>(dS, dM, dToff, dTent, dHitCnt, dHits, pr);
+    } else if (pr.W == 6u) {
+      if (ws_smem_mt) k_serve80_ws<3, 1, 0><<<ws_grid, WS80_THREADS, ws80_smem_bytes<3, 1>()>>>(dS, dM, dToff, dTent, dHitCnt, dHits, pr);
+      else            k_serve80_ws<3, 0, 0><<<ws_grid, WS80_THREADS, ws80_smem_bytes<3, 0>()>>>(dS, dM, dToff, dTent, dHitCnt, dHits, pr);
+    } else {
+      if (ws_smem_mt) k_serve80_ws<4, 1, 0><<<ws_grid, WS80_THREADS, ws80_smem_bytes<4, 1>()>>>(dS, dM, dToff, dTent, dHitCnt, dHits, pr);
+      else            k_serve80_ws<4, 0, 0><<<ws_grid, WS80_THREADS, ws80_smem_bytes<4, 0>()>>>(dS, dM, dToff, dTent, dHitCnt, dHits, pr);
+    }
+    return;
+  }
+  if (pr.W == 6u) {
+    fprintf(stderr, "pre80_cuda: W=6 requires PRE80_WS=1 and T divisible by %u (got T=%u, PRE80_WS=%d)\n",
+            WS80_WALK_T, pr.T, use_ws);
+    exit(2);
+  }
   // Shared-memory carveout: by default the driver gives this kernel the maximum shared memory, which leaves
   // L1 too small for the 48 KB step table Mt (read twice per step, random rows).  Asking for 50% keeps 4
   // blocks/SM resident at W<=4 and gives the rest to L1: W=4 kernel 29.4 -> 38.9 Gsteps/s on an RTX 5090.
@@ -1199,8 +1595,8 @@ int main(int argc, char **argv) {
   if (!strcmp(argv[1], "bench")) {
     int dev = argc > 2 ? atoi(argv[2]) : 0;
     u32 T = env_u32("PRE80_T", 87040u, 1u, 1u << 24);
-    u32 W = env_u32("PRE80_W", 4u, 1u, 8u);
-    if (W != 1u && W != 2u && W != 4u && W != 8u) W = 4u;
+    u32 W = env_u32("PRE80_W", 4u, 1u, 12u);
+    if (W != 1u && W != 2u && W != 4u && W != 6u && W != 8u) W = 4u;
     CK(cudaSetDevice(dev));
     u32 *hM = (u32 *)malloc((R + 1) * 6 * 4);
     for (int k = 0; k < R; k++) { tolimbs(Mx[k], hM + k * 6); tolimbs(My[k], hM + k * 6 + 3); }
@@ -1500,7 +1896,7 @@ int main(int argc, char **argv) {
       } else if (!strcmp(argv[i], "--T") && i + 1 < argc) T = (u32)atoi(argv[++i]);
       else if (!strcmp(argv[i], "--W") && i + 1 < argc) W = (u32)atoi(argv[++i]);
     }
-    if (W != 1u && W != 2u && W != 4u && W != 8u) W = 4u;
+    if (W != 1u && W != 2u && W != 4u && W != 6u && W != 8u) W = 4u;
     if (devs.empty()) devs.push_back(0);
     double t0 = now_s();
     if (!load_table(tbl)) { fprintf(stderr, "cannot load %s\n", tbl); return 1; }

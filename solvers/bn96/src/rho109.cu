@@ -84,6 +84,7 @@
 #include <vector>
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -140,6 +141,7 @@ enum { P_ACC = 0, P_KF = 4, NPRE = 5 };
 #endif
 #define OFF_DEAD 0xFFFFFFFFu
 #define OFF_PEND 0xFFFFFFFEu
+#define OFF_PARK 0xFFFFFFFDu
 #define KF_SKIP  0xFFFFFFFFu
 #define KF_OFFNZ 0x00010000u
 #define REC_WORDS 10u        /* x[4], a[4] (bit 127 = neg), w, j */
@@ -311,6 +313,7 @@ __device__ __forceinline__ fe d_mneg(fe a, fe m) {
         "addc.u32        %3, %4, 0;\n\t" \
         : "+&r"(t0), "+&r"(t1), "+&r"(t2), "+&r"(t3), "=&r"(_t4), "=&r"(_c0) \
         : "r"(p.l0), "r"(p.l1), "r"(p.l2), "r"(_m)); \
+    (void)_t4; (void)_c0; \
   } while (0)
 
 #define D_MM96_ROW(bi) do { \
@@ -338,6 +341,7 @@ __device__ __forceinline__ fe d_mneg(fe a, fe m) {
         "addc.u32        %3, %4, 0;\n\t" \
         : "+&r"(t0), "+&r"(t1), "+&r"(t2), "+&r"(t3), "+&r"(_t4), "=&r"(_c0) \
         : "r"(p.l0), "r"(p.l1), "r"(p.l2), "r"(_m)); \
+    (void)_t4; (void)_c0; \
   } while (0)
 
 __device__ __forceinline__ fe d_mm_lazy(fe a, fe b, fe p, u32 n0) {
@@ -364,6 +368,7 @@ __device__ __forceinline__ fe d_mm(fe a, fe b, fe p, u32 n0) { return d_mm_lazy(
         "addc.u32        %3, %5, 0;\n\t" \
         : "+&r"(rb), "+&r"(rc), "+&r"(rd), "+&r"(top), "=&r"(_c0), "=&r"(_t1) \
         : "r"(p.l0), "r"(p.l1), "r"(p.l2), "r"(_m), "r"(ra)); \
+    (void)_c0; (void)_t1; \
   } while (0)
 
 __device__ __forceinline__ fe d_msqr_lazy_fast(fe a, fe p, u32 n0) {
@@ -382,6 +387,7 @@ __device__ __forceinline__ fe d_msqr_lazy_fast(fe a, fe p, u32 n0) {
       "addc.u32        %4, 0, 0;\n\t"
       : "=&r"(w1), "=&r"(w2), "=&r"(w3), "=&r"(w4), "=&r"(w5), "=&r"(c1)
       : "r"(a.l0), "r"(a.l1), "r"(a.l2));
+  (void)c1;
   asm("mul.lo.u32      %0, %6, %6;\n\t"
       "mad.hi.cc.u32   %1, %6, %6, %9;\n\t"
       "madc.lo.cc.u32  %2, %7, %7, %10;\n\t"
@@ -534,10 +540,190 @@ __device__ __forceinline__ fe d_finv_bn96(fe x, fe p, u32 n0) {
   return d_mred(r, p);
 #endif
 }
+/* ---------------------- 3x32 Kaliski + 15+1 WarpSpec (bn-96) -------------------- */
+#ifdef W109_R96
+#ifndef WS96_B_BANK
+#define WS96_B_BANK 4u
+#endif
+W109_STATIC_ASSERT(W109_STEP_BITS <= 13, "W109_R96 WS meta requires W109_STEP_BITS <= 13");
+static constexpr u32 WS96_W_WALK  = 15u;
+static constexpr u32 WS96_N_GRP   = 5u;
+static constexpr u32 WS96_THREADS = 512u;
+static_assert(WS96_B_BANK >= 2u, "WS96_B_BANK must be >= 2");
+static constexpr u32 WS96_SH_PREF = WS96_B_BANK - 1u;
+static constexpr u32 WS96_COMM_SLOTS = 2u * WS96_N_GRP;
+static constexpr u32 WS96_WALK_T  = WS96_W_WALK * 32u;
+/* SoA 3-word storage: 12 B/elem (zero wasted 4th word), 64.9 KiB @ B_BANK=6, 43.5 KiB @ B_BANK=4. */
+static constexpr u32 WS96_PREF_ELEMS = 2u * WS96_SH_PREF * WS96_W_WALK * 32u;
+static constexpr u32 WS96_GRP_ELEMS  = 2u * WS96_N_GRP * 32u;
+static constexpr u32 WS96_COMM_ELEMS = WS96_COMM_SLOTS * 32u;
+static constexpr size_t WS96_SMEM_BYTES =
+    (size_t)(WS96_PREF_ELEMS + WS96_GRP_ELEMS + WS96_COMM_ELEMS) * 3u * sizeof(u32) + 101u * 3u * sizeof(u32);
+static_assert(WS96_SMEM_BYTES <= 99u * 1024u, "WS96_SMEM_BYTES exceeds 99 KiB opt-in limit");
+
+/* 2^(288 - k) mod p for p = 0x800edc33324abaad30caa07b, k = 96..196 (101 entries). */
+static __device__ __constant__ u32 d_kal_T_bn96[101 * 3] = {
+  0x38c166e7u, 0x2e8d9f29u, 0x6bd1dd1fu, 0x34c603b1u, 0x306c2cebu, 0x75f05ca9u,
+  0x32c85216u, 0x315b73ccu, 0x7aff9c6eu, 0x1964290bu, 0x18adb9e6u, 0x3d7fce37u,
+  0xa51764c3u, 0x257c3a49u, 0x5ec75535u, 0x6af1029fu, 0x2be37a7bu, 0x6f6b18b4u,
+  0x4dddd18du, 0xaf171a94u, 0x77bcfa73u, 0xbf543904u, 0x70b0eaa0u, 0x7be5eb53u,
+  0x5faa1c82u, 0xb8587550u, 0x3df2f5a9u, 0x2fd50e41u, 0xdc2c3aa8u, 0x1ef97ad4u,
+  0xb04fd75eu, 0x073b7aaau, 0x4f842b84u, 0x5827ebafu, 0x039dbd55u, 0x27c215c2u,
+  0x44794615u, 0x9af43c01u, 0x53e878fau, 0x3aa1f348u, 0xe69f7b57u, 0x69fbaa96u,
+  0x9d50f9a4u, 0x734fbdabu, 0x34fdd54bu, 0xcea87cd2u, 0xb9a7ded5u, 0x1a7eeaa5u,
+  0xe7543e69u, 0xdcd3ef6au, 0x0d3f7552u, 0x0c0f6f72u, 0x078f550cu, 0x46a728c3u,
+  0x0607b7b9u, 0x83c7aa86u, 0x23539461u, 0x9b692c1au, 0x5b093299u, 0x51b1384au,
+  0xcdb4960du, 0x2d84994cu, 0x28d89c25u, 0xff3f9b44u, 0x2fe7a9fcu, 0x5473bc2cu,
+  0x7f9fcda2u, 0x17f3d4feu, 0x2a39de16u, 0x3fcfe6d1u, 0x0bf9ea7fu, 0x151cef0bu,
+  0x384d43a6u, 0x1f225296u, 0x4a95e59fu, 0x1c26a1d3u, 0x8f91294bu, 0x254af2cfu,
+  0x2678a127u, 0x60edf1fcu, 0x52ace781u, 0xaba1a0d1u, 0x499c5654u, 0x695de1dau,
+  0xee3620a6u, 0xbdf38880u, 0x74b65f06u, 0x771b1053u, 0x5ef9c440u, 0x3a5b2f83u,
+  0xd3f2d867u, 0x48a23f76u, 0x5d3505dbu, 0x025ebc71u, 0x3d767d12u, 0x6ea1f107u,
+  0x9994ae76u, 0x37e09bdfu, 0x7758669du, 0xccca573bu, 0x9bf04defu, 0x3bac334eu,
+  0x7eca7bdbu, 0xe71d844eu, 0x5ddd87c0u, 0xd7ca8e2bu, 0x0cb41f7du, 0x6ef631fau,
+  0x844a9753u, 0x9f7f6d15u, 0x77828716u, 0x5a8a9be7u, 0xe8e513e1u, 0x7bc8b1a4u,
+  0x45aa9e31u, 0x0d97e747u, 0x7debc6ecu, 0x3b3a9f56u, 0x9ff150fau, 0x7efd518fu,
+  0x1d9d4fabu, 0xcff8a87du, 0x3f7ea8c7u, 0x2733f813u, 0x8121b195u, 0x5fc6c27du,
+  0x2bff4c47u, 0x59b63621u, 0x6feacf58u, 0x2e64f661u, 0xc6007867u, 0x77fcd5c5u,
+  0x2f97cb6eu, 0x7c25998au, 0x7c05d8fcu, 0x17cbe5b7u, 0x3e12ccc5u, 0x3e02ec7eu,
+  0x244b4319u, 0xb82ec3b9u, 0x5f08e458u, 0x2a8af1cau, 0xf53cbf33u, 0x6f8be045u,
+  0x954578e5u, 0xfa9e5f99u, 0x37c5f022u, 0x63080cb0u, 0x16748d23u, 0x5bea662bu,
+  0xb1840658u, 0x8b3a4691u, 0x2df53315u, 0xd8c2032cu, 0xc59d2348u, 0x16fa998au,
+  0x6c610196u, 0x62ce91a4u, 0x0b7d4cc5u, 0x363080cbu, 0xb16748d2u, 0x05bea662u,
+  0xb37d90a3u, 0xf1d901bfu, 0x42e6c14au, 0x7224188fu, 0x1211de36u, 0x617acebfu,
+  0xd1775c85u, 0x222e4c71u, 0x70c4d579u, 0x8120fe80u, 0x2a3c838fu, 0x7869d8d6u,
+  0xc0907f40u, 0x151e41c7u, 0x3c34ec6bu, 0xe0483fa0u, 0x8a8f20e3u, 0x1e1a7635u,
+  0xf0241fd0u, 0xc5479071u, 0x0f0d3b1au, 0xf8120fe8u, 0x62a3c838u, 0x07869d8du,
+  0x7c0907f4u, 0xb151e41cu, 0x03c34ec6u, 0x3e0483fau, 0x58a8f20eu, 0x01e1a763u,
+  0x1f0241fdu, 0xac547907u, 0x00f0d3b1u, 0x27e6713cu, 0x6f4f99dau, 0x407fd7f2u,
+  0x13f3389eu, 0x37a7ccedu, 0x203febf9u, 0x89f99c4fu, 0x9bd3e676u, 0x101ff5fcu,
+  0xdd621e65u, 0xe70f5091u, 0x48176917u, 0x87165f70u, 0x8cad059fu, 0x641322a5u,
+  0xc38b2fb8u, 0xc65682cfu, 0x32099152u, 0xe1c597dcu, 0x632b4167u, 0x1904c8a9u,
+  0xf0e2cbeeu, 0xb195a0b3u, 0x0c826454u, 0xf87165f7u, 0x58cad059u, 0x0641322au,
+  0x949e0339u, 0xc58ac583u, 0x4328072eu, 0x62b451dau, 0xfbeac018u, 0x619b71b0u,
+  0x315a28edu, 0x7df5600cu, 0x30cdb8d8u, 0xb11264b4u, 0xd8200d5cu, 0x586e4a85u,
+  0x5889325au, 0xec1006aeu, 0x2c372542u, 0x2c44992du, 0x76080357u, 0x161b92a1u,
+  0x2e879cd4u, 0x54295f02u, 0x4b15376au, 0x1743ce6au, 0x2a14af81u, 0x258a9bb5u,
+  0x8ba1e735u, 0x950a57c0u, 0x12c54ddau, 0xde3643d8u, 0xe3aa8936u, 0x496a1506u,
+  0x6f1b21ecu, 0x71d5449bu, 0x24b50a83u, 0xb78d90f6u, 0xb8eaa24du, 0x125a8541u,
+  0xdbc6c87bu, 0xdc755126u, 0x092d42a0u, 0x0648b47bu, 0x076005eau, 0x449e0f6au,
+  0x9b89aa7bu, 0x9cd5604bu, 0x625675ceu, 0x662a257bu, 0xe7900d7cu, 0x7132a900u,
+  0xcb7a62fbu, 0x0ced6414u, 0x78a0c29au, 0xfe2281bbu, 0x9f9c0f60u, 0x7c57cf66u,
+  0x1776911bu, 0xe8f36507u, 0x7e3355ccu, 0x242098cbu, 0x0d9f0fdau, 0x7f211900u,
+  0xaa759ca3u, 0x9ff4e543u, 0x7f97fa99u, 0x6da01e8fu, 0x691fcff8u, 0x7fd36b66u,
+  0xcf355f85u, 0xcdb54552u, 0x7ff123ccu, 0x00000000u, 0x00000000u, 0x80000000u,
+  0x00000000u, 0x00000000u, 0x40000000u, 0x00000000u, 0x00000000u, 0x20000000u,
+  0x00000000u, 0x00000000u, 0x10000000u,
+};
+static __device__ __constant__ u32 d_bn96_n0 = 0xd9e3c14du;
+__host__ __device__ __forceinline__ int ws_is_bn96(fe p) {
+  return p.l0 == 0x30caa07bu && p.l1 == 0x324abaadu && p.l2 == 0x800edc33u && p.l3 == 0u;
+}
+__device__ __forceinline__ void bn96_shr3v(u32 &a, u32 &b, u32 &c, int &k) {
+  k = 0;
+  while (a == 0u && (b | c) != 0u) { a = b; b = c; c = 0u; k += 32; }
+  if (a != 0u) {
+    int tz = __ffs(a) - 1;
+    if (tz > 0) { a = __funnelshift_r(a, b, tz); b = __funnelshift_r(b, c, tz); c >>= tz; k += tz; }
+  }
+}
+__device__ __forceinline__ void bn96_shl3(u32 &a, u32 &b, u32 &c, int tz) {
+  if (tz >= 64) { c = a << (tz - 64); b = 0u; a = 0u; }
+  else if (tz >= 32) { int s = tz - 32; c = __funnelshift_l(a, b, s); b = a << s; a = 0u; }
+  else if (tz > 0) { c = __funnelshift_l(b, c, tz); b = __funnelshift_l(a, b, tz); a <<= tz; }
+}
+__device__ __noinline__ fe d_kal96_bn96_t(fe x, const u32 *ktab) {
+  if (d_iszero(x)) return fe_make(0u, 0u, 0u, 0u);
+  const fe P = fe_make(0x30caa07bu, 0x324abaadu, 0x800edc33u, 0u);
+  u32 u0 = P.l0, u1 = P.l1, u2 = P.l2, v0 = x.l0, v1 = x.l1, v2 = x.l2;
+  u32 r0 = 0u, r1 = 0u, r2 = 0u, s0 = 1u, s1 = 0u, s2 = 0u, flip = 0u;
+  int k;
+  bn96_shr3v(v0, v1, v2, k);
+  for (;;) {
+    u32 lw = u0 - v0;
+    while (lw != 0u) {
+      {
+        const int tz = __clz(__brev(lw));
+        u32 a0, a1, a2, bw, b0, b1, b2;
+        asm("sub.cc.u32 %0, %4, %7;\n\tsubc.cc.u32 %1, %5, %8;\n\tsubc.cc.u32 %2, %6, %9;\n\tsubc.u32 %3, 0, 0;"
+            : "=&r"(a0), "=&r"(a1), "=&r"(a2), "=r"(bw) : "r"(u0), "r"(u1), "r"(u2), "r"(v0), "r"(v1), "r"(v2));
+        asm("sub.cc.u32 %0, %3, %6;\n\tsubc.cc.u32 %1, %4, %7;\n\tsubc.u32 %2, %5, %8;"
+            : "=&r"(b0), "=&r"(b1), "=&r"(b2) : "r"(v0), "r"(v1), "r"(v2), "r"(u0), "r"(u1), "r"(u2));
+        const bool lt = bw != 0u;
+        const u32 d0 = lt ? b0 : a0, d1 = lt ? b1 : a1, d2 = lt ? b2 : a2;
+        u32 m0, m1, m2;
+        asm("add.cc.u32 %0, %3, %6;\n\taddc.cc.u32 %1, %4, %7;\n\taddc.u32 %2, %5, %8;"
+            : "=&r"(m0), "=&r"(m1), "=&r"(m2) : "r"(r0), "r"(r1), "r"(r2), "r"(s0), "r"(s1), "r"(s2));
+        const u32 h0 = lt ? r0 : s0, h1 = lt ? r1 : s1, h2 = lt ? r2 : s2;
+        v0 = lt ? u0 : v0; v1 = lt ? u1 : v1; v2 = lt ? u2 : v2;
+        flip ^= bw;
+        u0 = __funnelshift_r(d0, d1, tz); u1 = __funnelshift_r(d1, d2, tz); u2 = d2 >> tz;
+        s2 = __funnelshift_l(h1, h2, tz); s1 = __funnelshift_l(h0, h1, tz); s0 = h0 << tz;
+        r0 = m0; r1 = m1; r2 = m2;
+        k += tz;
+        lw = u0 - v0;
+      }
+      if (lw == 0u) break;
+      {
+        const int tz = __clz(__brev(lw));
+        u32 a0, a1, a2, bw, b0, b1, b2;
+        asm("sub.cc.u32 %0, %4, %7;\n\tsubc.cc.u32 %1, %5, %8;\n\tsubc.cc.u32 %2, %6, %9;\n\tsubc.u32 %3, 0, 0;"
+            : "=&r"(a0), "=&r"(a1), "=&r"(a2), "=r"(bw) : "r"(u0), "r"(u1), "r"(u2), "r"(v0), "r"(v1), "r"(v2));
+        asm("sub.cc.u32 %0, %3, %6;\n\tsubc.cc.u32 %1, %4, %7;\n\tsubc.u32 %2, %5, %8;"
+            : "=&r"(b0), "=&r"(b1), "=&r"(b2) : "r"(v0), "r"(v1), "r"(v2), "r"(u0), "r"(u1), "r"(u2));
+        const bool lt = bw != 0u;
+        const u32 d0 = lt ? b0 : a0, d1 = lt ? b1 : a1, d2 = lt ? b2 : a2;
+        u32 m0, m1, m2;
+        asm("add.cc.u32 %0, %3, %6;\n\taddc.cc.u32 %1, %4, %7;\n\taddc.u32 %2, %5, %8;"
+            : "=&r"(m0), "=&r"(m1), "=&r"(m2) : "r"(r0), "r"(r1), "r"(r2), "r"(s0), "r"(s1), "r"(s2));
+        const u32 h0 = lt ? r0 : s0, h1 = lt ? r1 : s1, h2 = lt ? r2 : s2;
+        v0 = lt ? u0 : v0; v1 = lt ? u1 : v1; v2 = lt ? u2 : v2;
+        flip ^= bw;
+        u0 = __funnelshift_r(d0, d1, tz); u1 = __funnelshift_r(d1, d2, tz); u2 = d2 >> tz;
+        s2 = __funnelshift_l(h1, h2, tz); s1 = __funnelshift_l(h0, h1, tz); s0 = h0 << tz;
+        r0 = m0; r1 = m1; r2 = m2;
+        k += tz;
+        lw = u0 - v0;
+      }
+    }
+    if (u1 == v1 && u2 == v2) break;
+    u32 a0, a1, a2, bw, b0, b1, b2;
+    asm("sub.cc.u32 %0, %4, %7;\n\tsubc.cc.u32 %1, %5, %8;\n\tsubc.cc.u32 %2, %6, %9;\n\tsubc.u32 %3, 0, 0;"
+        : "=&r"(a0), "=&r"(a1), "=&r"(a2), "=r"(bw) : "r"(u0), "r"(u1), "r"(u2), "r"(v0), "r"(v1), "r"(v2));
+    asm("sub.cc.u32 %0, %3, %6;\n\tsubc.cc.u32 %1, %4, %7;\n\tsubc.u32 %2, %5, %8;"
+        : "=&r"(b0), "=&r"(b1), "=&r"(b2) : "r"(v0), "r"(v1), "r"(v2), "r"(u0), "r"(u1), "r"(u2));
+    const bool lt = bw != 0u;
+    u32 d0 = lt ? b0 : a0, d1 = lt ? b1 : a1, d2 = lt ? b2 : a2;
+    u32 m0, m1, m2;
+    asm("add.cc.u32 %0, %3, %6;\n\taddc.cc.u32 %1, %4, %7;\n\taddc.u32 %2, %5, %8;"
+        : "=&r"(m0), "=&r"(m1), "=&r"(m2) : "r"(r0), "r"(r1), "r"(r2), "r"(s0), "r"(s1), "r"(s2));
+    u32 h0 = lt ? r0 : s0, h1 = lt ? r1 : s1, h2 = lt ? r2 : s2;
+    v0 = lt ? u0 : v0; v1 = lt ? u1 : v1; v2 = lt ? u2 : v2;
+    flip ^= bw;
+    int tz;
+    bn96_shr3v(d0, d1, d2, tz);
+    bn96_shl3(h0, h1, h2, tz);
+    u0 = d0; u1 = d1; u2 = d2; s0 = h0; s1 = h1; s2 = h2; r0 = m0; r1 = m1; r2 = m2;
+    k += tz;
+  }
+  if (flip) { r0 = s0; r1 = s1; r2 = s2; }
+  const u32 rc = r2 >> 31;
+  r2 = __funnelshift_l(r1, r2, 1); r1 = __funnelshift_l(r0, r1, 1); r0 <<= 1; k += 1;
+  const fe r = d_mred3(r0, r1, r2, rc, P);
+  const fe pr = d_mneg(r, P);
+  const u32 *kt = ktab + (k - 96) * 3;
+  return d_mm(pr, fe_make(kt[0], kt[1], kt[2], 0u), P, d_bn96_n0);
+}
+#endif
+
 /* x^(p-2) in the Montgomery domain; x < 2p; result fully reduced; 0 -> 0. */
 __device__ __forceinline__ fe d_finv(fe x, fe p, u32 n0, fe e, u32 npairs) {
+#ifdef W109_R96
+  if (ws_is_bn96(p)) return d_kal96_bn96_t(x, d_kal_T_bn96);
+#else
   if (p.l0 == 0x30caa07bu && p.l1 == 0x324abaadu && p.l2 == 0x800edc33u && p.l3 == 0u)
     return d_finv_bn96(x, p, n0);
+#endif
   const fe x1 = x;
   const fe x2 = d_msqr_lazy(x1, p, n0);
   const fe x3 = d_mm_lazy(x2, x1, p, n0);
@@ -862,6 +1048,297 @@ __global__ void k_pwalk(u32 *__restrict__ S, u32 *__restrict__ PRE,
   if (n_cyc) atomicAdd(&ctl->cyc, (unsigned long long)n_cyc);
   if (n_mxl) atomicAdd(&ctl->mxl, (unsigned long long)n_mxl);
 }
+
+#ifdef W109_R96
+__device__ __forceinline__ void d_bar96(u32 bar_id, u32 nthreads) {
+  asm volatile("barrier.sync %0, %1;" :: "r"(bar_id), "r"(nthreads) : "memory");
+}
+__global__ void k_restart_parked(u32 *__restrict__ S, u32 NW) {
+  const u32 w = blockIdx.x * blockDim.x + threadIdx.x;
+  if (w < NW && S[C_OFF * NW + w] == OFF_PARK) d_restart(S, NW, w);
+}
+/* 15+1 Double-Buffered WarpSpec kernel for bn-96 (W109_R96, deferred GLV6, 3x32 Kaliski, 12B SoA SMEM). */
+__global__ __launch_bounds__(WS96_THREADS, 1)
+void k_pwalk_ws_bn96(u32 *__restrict__ S, const u32 *__restrict__ MXY, const u32 *__restrict__ MC,
+                     Ctl *__restrict__ ctl, u32 *__restrict__ out) {
+  extern __shared__ u32 sm96[];
+  u32 *const s_p0 = sm96;
+  u32 *const s_p1 = s_p0 + WS96_PREF_ELEMS;
+  u32 *const s_p2 = s_p1 + WS96_PREF_ELEMS;
+  u32 *const s_g0 = s_p2 + WS96_PREF_ELEMS;
+  u32 *const s_g1 = s_g0 + WS96_GRP_ELEMS;
+  u32 *const s_g2 = s_g1 + WS96_GRP_ELEMS;
+  u32 *const s_c0 = s_g2 + WS96_GRP_ELEMS;
+  u32 *const s_c1 = s_c0 + WS96_COMM_ELEMS;
+  u32 *const s_c2 = s_c1 + WS96_COMM_ELEMS;
+  u32 *const s_kt = s_c2 + WS96_COMM_ELEMS;
+
+  const u32 tid  = threadIdx.x;
+  for (u32 idx = tid; idx < 101u * 3u; idx += WS96_THREADS) s_kt[idx] = d_kal_T_bn96[idx];
+  const u32 wid  = tid >> 5;
+  const u32 lane = tid & 31u;
+  const u32 grp  = wid / 3u;
+  const u32 gr   = wid % 3u;
+  const u32 T    = dC.T;
+  const u32 NW   = T * (2u * WS96_B_BANK);
+  const u32 wtid = blockIdx.x * WS96_WALK_T + tid;
+  const u32 steps = dC.iters * 2u;
+  const u32 cap  = dC.cap;
+  const fe P     = fe_make(0x30caa07bu, 0x324abaadu, 0x800edc33u, 0u);
+  const fe N     = dC.n;
+  const fe ONE   = dC.one;
+  const u32 N0   = d_bn96_n0;
+  const u32 mlo  = dC.dpm_lo, mhi = dC.dpm_hi, llo = dC.lim_lo, lhi = dC.lim_hi;
+  if (steps == 0u) return;
+  __syncthreads();
+
+  auto ld_pref = [&](u32 bank, u32 slot) -> fe {
+    const u32 o = ((bank * WS96_SH_PREF + slot) * WS96_W_WALK + wid) * 32u + lane;
+    return fe_make(s_p0[o], s_p1[o], s_p2[o], 0u);
+  };
+  auto st_pref = [&](u32 bank, u32 slot, fe v) {
+    const u32 o = ((bank * WS96_SH_PREF + slot) * WS96_W_WALK + wid) * 32u + lane;
+    s_p0[o] = v.l0; s_p1[o] = v.l1; s_p2[o] = v.l2;
+  };
+  auto ld_grp = [&](u32 bank, u32 g) -> fe {
+    const u32 o = (bank * WS96_N_GRP + g) * 32u + lane;
+    return fe_make(s_g0[o], s_g1[o], s_g2[o], 0u);
+  };
+  auto st_grp = [&](u32 bank, u32 g, fe v) {
+    const u32 o = (bank * WS96_N_GRP + g) * 32u + lane;
+    s_g0[o] = v.l0; s_g1[o] = v.l1; s_g2[o] = v.l2;
+  };
+  auto ld_comm = [&](u32 slot) -> fe {
+    const u32 o = slot * 32u + lane;
+    return fe_make(s_c0[o], s_c1[o], s_c2[o], 0u);
+  };
+  auto st_comm = [&](u32 slot, fe v) {
+    const u32 o = slot * 32u + lane;
+    s_c0[o] = v.l0; s_c1[o] = v.l1; s_c2[o] = v.l2;
+  };
+
+  fe pp0 = ONE, pp1 = ONE;
+  auto publish_acc = [&](u32 bank, fe acc) {
+    const u32 c0 = grp * 2u;
+    if (gr == 0u)      st_grp(bank, grp, acc);
+    else if (gr == 1u) st_comm(c0, acc);
+    else               st_comm(c0 + 1u, acc);
+    d_bar96(grp + 1u, 96u);
+    const fe o1 = (gr == 0u) ? ld_comm(c0) : ld_grp(bank, grp);
+    const fe o2 = (gr == 2u) ? ld_comm(c0) : ld_comm(c0 + 1u);
+    const fe pp = d_mm_lazy(o1, o2, P, N0);
+    d_bar96(grp + 1u, 96u);
+    if (gr == 0u) st_grp(bank, grp, d_mm_lazy(acc, pp, P, N0));
+    if (bank) pp1 = pp; else pp0 = pp;
+  };
+  auto acquire_inv = [&](u32 bank) -> fe {
+    const fe ginv = ld_grp(bank, grp);
+    d_bar96(grp + 1u, 96u);
+    return d_mm_lazy(ginv, bank ? pp1 : pp0, P, N0);
+  };
+  auto invert_bank = [&](u32 bank) {
+    const fe a0 = ld_grp(bank, 0u), a1 = ld_grp(bank, 1u), a2 = ld_grp(bank, 2u),
+             a3 = ld_grp(bank, 3u), a4 = ld_grp(bank, 4u);
+    const fe p1 = d_mm_lazy(a0, a1, P, N0);
+    const fe p2 = d_mm_lazy(p1, a2, P, N0);
+    const fe p3 = d_mm_lazy(p2, a3, P, N0);
+    fe rinv = d_kal96_bn96_t(d_mm_lazy(p3, a4, P, N0), s_kt);
+    st_grp(bank, 4u, d_mm_lazy(rinv, p3, P, N0)); rinv = d_mm_lazy(rinv, a4, P, N0);
+    st_grp(bank, 3u, d_mm_lazy(rinv, p2, P, N0)); rinv = d_mm_lazy(rinv, a3, P, N0);
+    st_grp(bank, 2u, d_mm_lazy(rinv, p1, P, N0)); rinv = d_mm_lazy(rinv, a2, P, N0);
+    st_grp(bank, 1u, d_mm_lazy(rinv, a0, P, N0)); rinv = d_mm_lazy(rinv, a1, P, N0);
+    st_grp(bank, 0u, rinv);
+  };
+
+  u32 meta_pair[WS96_B_BANK];
+  #pragma unroll
+  for (u32 i = 0u; i < WS96_B_BANK; ++i) meta_pair[i] = 0u;
+  auto meta_get = [&](u32 bank, u32 slot) -> u32 {
+    return bank ? (meta_pair[slot] >> 16) : (meta_pair[slot] & 0xFFFFu);
+  };
+  auto meta_set = [&](u32 bank, u32 slot, u32 val) {
+    if (bank) meta_pair[slot] = (meta_pair[slot] & 0xFFFFu) | ((val & 0xFFFFu) << 16);
+    else      meta_pair[slot] = (meta_pair[slot] & 0xFFFF0000u) | (val & 0xFFFFu);
+  };
+
+  u32 n_acc = 0u, n_rst = 0u, n_rej = 0u, n_def = 0u, n_cyc = 0u, n_mxl = 0u;
+  if (wid < WS96_W_WALK) {
+    for (u32 bank = 0u; bank < 2u; ++bank) {
+      fe acc = ONE;
+      for (u32 i = 0u; i < WS96_B_BANK; ++i) {
+        const u32 w = (bank * WS96_B_BANK + i) * T + wtid;
+        const u32 off = S[C_OFF * NW + w];
+        u32 meta = 0x4000u;
+        fe dd = ONE;
+        if (__builtin_expect(off >= OFF_PARK, 0)) {
+          if (off == OFF_PEND) {
+            const fe px = d_ld3(S, NW, w, C_X);
+            const fe pa = d_materialize_a(S, NW, w);
+            if (d_emit(ctl, out, cap, px, pa, w, S[C_JF * NW + w] & 0xFFFFu)) {
+              S[C_OFF * NW + w] = OFF_PARK; n_rst++;
+            }
+          }
+        } else {
+          const fe x = d_ld3(S, NW, w, C_X);
+          const u32 k = (d_branchk(x) + off) & W109_STEPMASK;
+          const fe mx = d_ldm3(MXY, k * MXY_STRIDE);
+          dd = d_msub(mx, x, P);
+          if (__builtin_expect(d_iszero(dd), 0)) {
+            S[C_OFF * NW + w] = OFF_PARK; n_rst++; dd = ONE;
+          } else {
+            meta = k | (off ? 0x2000u : 0u);
+          }
+        }
+        meta_set(bank, i, meta);
+        if (i > 0u) st_pref(bank, i - 1u, acc);
+        acc = (i == 0u) ? dd : d_mm_lazy(acc, dd, P, N0);
+      }
+      publish_acc(bank, acc);
+      if (bank == 0u) d_bar96(grp + 1u, 96u);
+    }
+  }
+  __syncthreads();
+  if (wid == WS96_W_WALK) invert_bank(0u);
+  __syncthreads();
+
+  for (u32 s = 0u; s < steps; ++s) {
+    const u32 cur = s & 1u;
+    const u32 nxt = cur ^ 1u;
+    if (wid < WS96_W_WALK) {
+      fe inv = acquire_inv(cur);
+      fe next_acc = ONE;
+      const bool need_fwd = (s + 2u < steps);
+      #pragma unroll
+      for (int i = (int)WS96_B_BANK - 1; i >= 0; --i) {
+        const u32 w = (cur * WS96_B_BANK + (u32)i) * T + wtid;
+        const u32 m = meta_get(cur, (u32)i);
+        const fe pref_i = (i == 0) ? ONE : ld_pref(cur, (u32)(i - 1));
+        fe ndx = ONE;
+        if (__builtin_expect((m & 0x4000u) == 0u, 1)) {
+          const u32 k = m & W109_STEPMASK;
+          const fe x = d_ld3(S, NW, w, C_X);
+          const fe y = d_ld3(S, NW, w, C_Y);
+          const fe mx = d_ldm3(MXY, k * MXY_STRIDE), my = d_ldm3(MXY, k * MXY_STRIDE + MXY_YOFF);
+          const fe dd = d_msub(mx, x, P);
+          fe di;
+          if (i > 0) {
+            di = d_mm_lazy(inv, pref_i, P, N0);
+            inv = d_mm_lazy(inv, dd, P, N0);
+          } else {
+            di = inv;
+          }
+          fe lam, x3, x3c;
+          d_step_x3(x, y, mx, my, di, P, N0, lam, x3);
+          const u32 r_add = d_canon_x(x3, x3c, dC);
+          if (__builtin_expect(d_branchk(x3c) == k, 0)) {
+            n_rej++;
+            const u32 noff = S[C_OFF * NW + w] + 1u;
+            if (noff >= W109_NSTEPS) {
+              S[C_OFF * NW + w] = OFF_PARK; meta_set(cur, (u32)i, 0x4000u); n_rst++;
+            } else {
+              S[C_OFF * NW + w] = noff;
+              if (need_fwd) {
+                const u32 ko = (d_branchk(x) + noff) & W109_STEPMASK;
+                const fe mxo = d_ldm3(MXY, ko * MXY_STRIDE);
+                ndx = d_msub(mxo, x, P);
+                if (__builtin_expect(d_iszero(ndx), 0)) {
+                  meta_set(cur, (u32)i, 0x4000u); S[C_OFF * NW + w] = OFF_PARK; n_rst++; ndx = ONE;
+                } else {
+                  meta_set(cur, (u32)i, 0x2000u | ko);
+                }
+              }
+            }
+          } else {
+            fe y3 = d_msub(d_mm(lam, d_msub(x, x3, P), P, N0), y, P);
+            u32 y_neg = 0u;
+            if (d_lt4(dC.p_half, y3)) { fe ny; d_sub4(P, y3, ny); y3 = ny; y_neg = 1u; }
+            const fe ck = d_ldm3(MC, k * MC_STRIDE);
+            const u32 jf = S[C_JF * NW + w];
+            const u32 sym = (jf >> 17) & 7u;
+            const u32 rot = (sym >> 1) & 3u, neg = sym & 1u;
+            if (rot == 0u) {
+              fe a0 = d_ld3(S, NW, w, C_A);
+              a0 = neg ? d_msub(a0, ck, N) : d_madd(a0, ck, N);
+              d_st3(S, NW, w, C_A, a0);
+            } else if (rot == 1u) {
+              fe a0 = d_ld3(S, NW, w, C_A), a1 = d_ld3(S, NW, w, C_A1);
+              a0 = neg ? d_madd(a0, ck, N) : d_msub(a0, ck, N);
+              a1 = neg ? d_madd(a1, ck, N) : d_msub(a1, ck, N);
+              d_st3(S, NW, w, C_A, a0); d_st3(S, NW, w, C_A1, a1);
+            } else {
+              fe a1 = d_ld3(S, NW, w, C_A1);
+              a1 = neg ? d_msub(a1, ck, N) : d_madd(a1, ck, N);
+              d_st3(S, NW, w, C_A1, a1);
+            }
+            u32 nrot = rot + r_add;
+            if (nrot >= 3u) nrot -= 3u;
+            const u32 nsym = (nrot << 1) | (neg ^ y_neg);
+            S[C_JF * NW + w] = (jf & 0x1FFFFu) | (nsym << 17);
+            d_st3(S, NW, w, C_X, x3c); d_st3(S, NW, w, C_Y, y3);
+            if (__builtin_expect((m & 0x2000u) != 0u, 0)) S[C_OFF * NW + w] = 0u;
+            n_acc++;
+            if (__builtin_expect(((x3c.l0 & mlo) | (x3c.l1 & mhi)) == 0u, 0)) {
+              const fe a = d_materialize_a(S, NW, w);
+              meta_set(cur, (u32)i, 0x4000u);
+              if (d_emit(ctl, out, cap, x3c, a, w, jf & 0xFFFFu)) {
+                S[C_OFF * NW + w] = OFF_PARK; n_rst++;
+              } else {
+                S[C_OFF * NW + w] = OFF_PEND; n_def++;
+              }
+            } else {
+              u32 meta = d_branchk(x3c);
+              const u32 len = S[C_LLO * NW + w] + 1u;
+              S[C_LLO * NW + w] = len;
+              if (__builtin_expect(len == 0u, 0)) S[C_LHI * NW + w] += 1u;
+              const u32 tag = d_cyc_tag(x3c), ph = len & (W109_CYC_PERIOD - 1u);
+              if (__builtin_expect(len == llo && S[C_LHI * NW + w] == lhi, 0)) {
+                S[C_OFF * NW + w] = OFF_PARK; meta = 0x4000u; n_mxl++;
+              } else if (__builtin_expect(ph == 0u, 0)) {
+                S[C_CYC * NW + w] = tag;
+              } else if (__builtin_expect(ph == W109_CYC_LAG && S[C_CYC * NW + w] == tag, 0)) {
+                S[C_OFF * NW + w] = OFF_PARK; meta = 0x4000u; n_cyc++;
+              }
+              if (need_fwd && __builtin_expect(meta != 0x4000u, 1)) {
+                const fe nmx = d_ldm3(MXY, meta * MXY_STRIDE);
+                ndx = d_msub(nmx, x3c, P);
+                if (__builtin_expect(d_iszero(ndx), 0)) {
+                  meta = 0x4000u; S[C_OFF * NW + w] = OFF_PARK; n_rst++; ndx = ONE;
+                }
+              }
+              meta_set(cur, (u32)i, meta);
+            }
+          }
+        }
+        if (need_fwd) {
+          if (i > 0) st_pref(cur, (u32)(i - 1), ndx);
+          else next_acc = ndx;
+        }
+      }
+      if (need_fwd) {
+        fe acc = next_acc;
+        #pragma unroll
+        for (u32 i = 1u; i < WS96_B_BANK; ++i) {
+          const fe ndx = ld_pref(cur, i - 1u);
+          st_pref(cur, i - 1u, acc);
+          acc = d_mm_lazy(acc, ndx, P, N0);
+        }
+        publish_acc(cur, acc);
+      }
+    } else {
+      if (s + 1u < steps) invert_bank(nxt);
+    }
+    __syncthreads();
+  }
+  if (wid < WS96_W_WALK) {
+    atomicAdd(&ctl->acc, (unsigned long long)n_acc);
+    if (n_rst) atomicAdd(&ctl->rst, (unsigned long long)n_rst);
+    if (n_rej) atomicAdd(&ctl->rej, (unsigned long long)n_rej);
+    if (n_def) atomicAdd(&ctl->def, (unsigned long long)n_def);
+    if (n_cyc) atomicAdd(&ctl->cyc, (unsigned long long)n_cyc);
+    if (n_mxl) atomicAdd(&ctl->mxl, (unsigned long long)n_mxl);
+  }
+}
+#endif
 
 /* ------------------------- test kernels ------------------------------ */
 #define FT_IN 16
@@ -1242,11 +1719,39 @@ static void gpu_download_state(Gpu *g) {
 /* one launch; returns the number of records now in g->hO */
 static u32 gpu_run(Gpu *g, Ctl *h) {
   CK(cudaMemset(g->dCtl, 0, sizeof(Ctl)));
-  const u32 grid = (g->T + g->blk - 1) / g->blk;
-  k_pwalk<<<grid, g->blk>>>(g->dS, g->dP, g->dMXY, g->dMC, g->dCtl, g->dO);
+#ifdef W109_R96
+  static int use_ws_env = -1;
+  if (use_ws_env < 0) use_ws_env = getenv("PRE_WS") ? atoi(getenv("PRE_WS")) : 1;
+  const bool use_ws = (use_ws_env != 0) && ws_is_bn96(g->C.p) &&
+                      (g->W == 2u * WS96_B_BANK) && ((g->T % WS96_WALK_T) == 0u);
+  if (use_ws) {
+    static std::mutex attr_mu;
+    static bool attr_done[64] = {};
+    int dev = 0; CK(cudaGetDevice(&dev));
+    {
+      std::lock_guard<std::mutex> lk(attr_mu);
+      if (dev < 0 || dev >= 64 || !attr_done[dev]) {
+        CK(cudaFuncSetAttribute(k_pwalk_ws_bn96, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)WS96_SMEM_BYTES));
+        if (dev >= 0 && dev < 64) attr_done[dev] = true;
+      }
+    }
+    k_pwalk_ws_bn96<<<g->T / WS96_WALK_T, WS96_THREADS, WS96_SMEM_BYTES>>>(g->dS, g->dMXY, g->dMC, g->dCtl, g->dO);
+  } else
+#endif
+  {
+    const u32 grid = (g->T + g->blk - 1) / g->blk;
+    k_pwalk<<<grid, g->blk>>>(g->dS, g->dP, g->dMXY, g->dMC, g->dCtl, g->dO);
+  }
   CK(cudaGetLastError());
   CK(cudaDeviceSynchronize());
   CK(cudaMemcpy(h, g->dCtl, sizeof(Ctl), cudaMemcpyDeviceToHost));
+#ifdef W109_R96
+  if (use_ws && (h->rst || h->cyc || h->mxl)) {
+    k_restart_parked<<<(g->NW + 127u) / 128u, 128u>>>(g->dS, g->NW);
+    CK(cudaGetLastError());
+    CK(cudaDeviceSynchronize());
+  }
+#endif
   const u32 n = h->cnt < g->C.cap ? h->cnt : g->C.cap;
   if (n) CK(cudaMemcpy(g->hO, g->dO, (size_t)n * REC_WORDS * 4, cudaMemcpyDeviceToHost));
   return n;

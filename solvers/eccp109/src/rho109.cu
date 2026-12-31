@@ -84,6 +84,7 @@
 #include <vector>
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -1854,11 +1855,18 @@ __global__ __launch_bounds__(B, MIN_BLK) void k_pwalk_coop_noa_109(u32 *__restri
 static constexpr u32 WS109_W_WALK  = 15u;
 static constexpr u32 WS109_N_GRP   = 5u;
 static constexpr u32 WS109_THREADS = 512u;
-static constexpr u32 WS109_B_BANK  = 7u;
+#ifndef WS109_B_BANK
+#define WS109_B_BANK 7u
+#endif
+#ifndef WS109_REG_META
+#define WS109_REG_META 1
+#endif
 static constexpr u32 WS109_SH_PREF = WS109_B_BANK - 1u;
+static constexpr u32 WS109_COMM_SLOTS = (WS109_B_BANK <= 6u) ? (2u * WS109_N_GRP) : WS109_N_GRP;
 static constexpr u32 WS109_WALK_T  = WS109_W_WALK * 32u; /* 480 walker threads/CTA */
 static constexpr size_t WS109_SMEM_BYTES =
-    (size_t)(2u * WS109_SH_PREF * WS109_W_WALK * 32u + 2u * WS109_N_GRP * 32u + WS109_N_GRP * 32u) * sizeof(uint4);
+    (size_t)(2u * WS109_SH_PREF * WS109_W_WALK * 32u + 2u * WS109_N_GRP * 32u + WS109_COMM_SLOTS * 32u) * sizeof(uint4);
+static_assert(WS109_B_BANK >= 2u && WS109_SMEM_BYTES <= 99u * 1024u, "WS109_B_BANK out of valid 99 KiB SMEM range");
 
 __device__ __forceinline__ uint4 d_fe_to_u4(fe x) { return make_uint4(x.l0, x.l1, x.l2, x.l3); }
 __device__ __forceinline__ fe d_u4_to_fe(uint4 v) { return fe_make(v.x, v.y, v.z, v.w); }
@@ -1956,9 +1964,9 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
   constexpr u32 LEN_WRAP = LEN_MASK + 1u;
 
   extern __shared__ uint4 smem_ws[];
-  uint4 *sh_pref = smem_ws;                                            /* 2 * 6 * 15 * 32 = 5760 */
-  uint4 *sh_grp  = sh_pref + (2u * WS109_SH_PREF * WS109_W_WALK * 32u);/* 2 * 5 * 32      =  320 */
-  uint4 *sh_comm = sh_grp  + (2u * WS109_N_GRP * 32u);                 /* 5 * 32          =  160 */
+  uint4 *sh_pref = smem_ws;                                            /* 2 * WS109_SH_PREF * 15 * 32 */
+  uint4 *sh_grp  = sh_pref + (2u * WS109_SH_PREF * WS109_W_WALK * 32u);/* 2 * 5 * 32 = 320 */
+  uint4 *sh_comm = sh_grp  + (2u * WS109_N_GRP * 32u);                 /* WS109_COMM_SLOTS * 32 */
 
   const u32 tid  = threadIdx.x;
   const u32 wid  = tid >> 5;
@@ -1999,20 +2007,34 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
   };
 
   auto publish_acc = [&](u32 bank, fe acc) {
-    if (gr == 0u)      grp_at(bank, grp) = d_fe_to_u4(acc);
-    else if (gr == 1u) comm_at(grp)      = d_fe_to_u4(acc);
-    d_bar_sync_named(grp + 1u, 96u);
-    const fe a0_r = (gr != 0u) ? d_u4_to_fe(grp_at(bank, grp)) : acc;
-    const fe a1_r = (gr != 1u) ? d_u4_to_fe(comm_at(grp))      : acc;
-    d_bar_sync_named(grp + 1u, 96u);
-    if (gr == 2u) comm_at(grp) = d_fe_to_u4(acc);
-    d_bar_sync_named(grp + 1u, 96u);
-    const fe a2_r = (gr != 2u) ? d_u4_to_fe(comm_at(grp))      : acc;
-    const fe o1 = (gr == 0u) ? a1_r : a0_r;
-    const fe o2 = (gr == 2u) ? a1_r : a2_r;
-    const fe pp = d_mm_lazy(o1, o2, P, N0);
-    if (gr == 0u) grp_at(bank, grp) = d_fe_to_u4(d_mm_lazy(acc, pp, P, N0));
-    if (bank) pp1 = pp; else pp0 = pp;
+    if constexpr (WS109_COMM_SLOTS == 2u * WS109_N_GRP) {
+      const u32 c0 = grp * 2u;
+      if (gr == 0u)      grp_at(bank, grp) = d_fe_to_u4(acc);
+      else if (gr == 1u) comm_at(c0)       = d_fe_to_u4(acc);
+      else               comm_at(c0 + 1u)  = d_fe_to_u4(acc);
+      d_bar_sync_named(grp + 1u, 96u);
+      const fe o1 = d_u4_to_fe((gr == 0u) ? comm_at(c0) : grp_at(bank, grp));
+      const fe o2 = d_u4_to_fe((gr == 2u) ? comm_at(c0) : comm_at(c0 + 1u));
+      const fe pp = d_mm_lazy(o1, o2, P, N0);
+      d_bar_sync_named(grp + 1u, 96u);
+      if (gr == 0u) grp_at(bank, grp) = d_fe_to_u4(d_mm_lazy(acc, pp, P, N0));
+      if (bank) pp1 = pp; else pp0 = pp;
+    } else {
+      if (gr == 0u)      grp_at(bank, grp) = d_fe_to_u4(acc);
+      else if (gr == 1u) comm_at(grp)      = d_fe_to_u4(acc);
+      d_bar_sync_named(grp + 1u, 96u);
+      const fe a0_r = (gr != 0u) ? d_u4_to_fe(grp_at(bank, grp)) : acc;
+      const fe a1_r = (gr != 1u) ? d_u4_to_fe(comm_at(grp))      : acc;
+      d_bar_sync_named(grp + 1u, 96u);
+      if (gr == 2u) comm_at(grp) = d_fe_to_u4(acc);
+      d_bar_sync_named(grp + 1u, 96u);
+      const fe a2_r = (gr != 2u) ? d_u4_to_fe(comm_at(grp))      : acc;
+      const fe o1 = (gr == 0u) ? a1_r : a0_r;
+      const fe o2 = (gr == 2u) ? a1_r : a2_r;
+      const fe pp = d_mm_lazy(o1, o2, P, N0);
+      if (gr == 0u) grp_at(bank, grp) = d_fe_to_u4(d_mm_lazy(acc, pp, P, N0));
+      if (bank) pp1 = pp; else pp0 = pp;
+    }
   };
 
   auto acquire_inv = [&](u32 bank) -> fe {
@@ -2041,6 +2063,29 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
     grp_at(bank, 2u) = d_fe_to_u4(d_mm_lazy(rinv, p1, P, N0)); rinv = d_mm_lazy(rinv, a2, P, N0);
     grp_at(bank, 1u) = d_fe_to_u4(d_mm_lazy(rinv, a0, P, N0)); rinv = d_mm_lazy(rinv, a1, P, N0);
     grp_at(bank, 0u) = d_fe_to_u4(rinv);
+  };
+
+  u32 meta_pair[WS109_B_BANK];
+  #pragma unroll
+  for (u32 i = 0u; i < WS109_B_BANK; ++i) meta_pair[i] = 0u;
+  auto meta_get = [&](u32 bank, u32 slot, u32 w) -> u32 {
+#if WS109_REG_META
+    (void)w;
+    return bank ? (meta_pair[slot] >> 16) : (meta_pair[slot] & 0xFFFFu);
+#else
+    (void)bank; (void)slot;
+    return (u32)META[w];
+#endif
+  };
+  auto meta_set = [&](u32 bank, u32 slot, u32 w, u32 val) {
+#if WS109_REG_META
+    (void)w;
+    if (bank) meta_pair[slot] = (meta_pair[slot] & 0xFFFFu) | ((val & 0xFFFFu) << 16);
+    else      meta_pair[slot] = (meta_pair[slot] & 0xFFFF0000u) | (val & 0xFFFFu);
+#else
+    (void)bank; (void)slot;
+    META[w] = (uint16_t)val;
+#endif
   };
 
   /* Prologue: unpack low len bits, retry any OFF_PEND from a prior overflow, build forward
@@ -2089,7 +2134,7 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
         }
         x.l3 |= (len0 & LEN_MASK) << LEN_SH;
         d_st_ws(S, NW, w, C_X, x);
-        META[w] = (uint16_t)meta;
+        meta_set(bank, i, w, meta);
         if (i > 0u) pref_at(bank, i - 1u) = d_fe_to_u4(acc);
         acc = (i == 0u) ? dd : d_mm_lazy(acc, dd, P, N0);
       }
@@ -2116,7 +2161,7 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
       #pragma unroll
       for (int i = (int)WS109_B_BANK - 1; i >= 0; --i) {
         const u32 w = (cur * WS109_B_BANK + (u32)i) * T + wtid;
-        const u32 m = (u32)META[w];
+        const u32 m = meta_get(cur, (u32)i, w);
         const fe pref_i = (i == 0) ? ONE : d_u4_to_fe(pref_at(cur, (u32)(i - 1)));
         fe ndx = ONE;
 
@@ -2143,7 +2188,7 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
             const u32 noff = S[C_OFF * NW + w] + 1u;
             if (noff >= W109_NSTEPS) {
               S[C_OFF * NW + w] = OFF_PARK;
-              META[w] = 0x4000u;
+              meta_set(cur, (u32)i, w, 0x4000u);
               atomicAdd(&ctl->rst, 1ULL);
             } else {
               S[C_OFF * NW + w] = noff;
@@ -2151,11 +2196,11 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
                 const u32 ko = (d_branchk(x) + noff) & W109_STEPMASK;
                 const fe mxo = d_ldm_evlast(MXY, ko * 8u, ws_pol);
                 if (__builtin_expect(d_eq(mxo, x), 0)) {
-                  META[w] = 0x4000u;
+                  meta_set(cur, (u32)i, w, 0x4000u);
                   S[C_OFF * NW + w] = OFF_PARK;
                   atomicAdd(&ctl->rst, 1ULL);
                 } else {
-                  META[w] = (uint16_t)(0x2000u | ko);
+                  meta_set(cur, (u32)i, w, 0x2000u | ko);
                   ndx = d_f_sub_lazy(mxo, x, P);
                 }
               }
@@ -2168,7 +2213,7 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
             if (__builtin_expect((((u32)x3lo & dC.dpm_lo) == 0u) && (((u32)(x3lo >> 32) & dC.dpm_hi) == 0u), 0)) {
               d_st_ws_pol(S, NW, w, C_X, x3, ws_pol);
               d_st_ws_pol(S, NW, w, C_Y, y3, ws_pol);
-              META[w] = 0x4000u;
+              meta_set(cur, (u32)i, w, 0x4000u);
               if (d_emit_noa(ctl, out, cap, x3, w, S[C_JF * NW + w] & 0xFFFFu)) {
                 S[C_OFF * NW + w] = OFF_PARK; atomicAdd(&ctl->rst, 1ULL);
               } else {
@@ -2209,7 +2254,7 @@ __global__ __launch_bounds__(WS109_THREADS, 1) void k_pwalk_ws_noa_109(
               x3.l3 |= (lo10 << LEN_SH);
               d_st_ws_pol(S, NW, w, C_X, x3, ws_pol);
               d_st_ws_pol(S, NW, w, C_Y, y3, ws_pol);
-              META[w] = (uint16_t)meta;
+              meta_set(cur, (u32)i, w, meta);
             }
           }
         }
@@ -2397,7 +2442,21 @@ static inline fe fe_of_field(u128 v) { return fe_of(v); }
 static inline void put_fcol(u32 *hS, u32 NW, u32 w, u32 col, u128 v) { put_col(hS, NW, w, col, v); }
 static inline u128 get_fcol(const u32 *hS, u32 NW, u32 w, u32 col) { return get_col(hS, NW, w, col); }
 #endif
-static void sync_dC(const DevConst &C) { CK(cudaMemcpyToSymbol(dC, &C, sizeof(DevConst))); }
+static void sync_dC(const DevConst &C) {
+  static std::mutex mu;
+  static DevConst last_C[64];
+  static bool valid[64] = {};
+  int dev = 0;
+  CK(cudaGetDevice(&dev));
+  std::lock_guard<std::mutex> lk(mu);
+  if (dev < 0 || dev >= 64 || !valid[dev] || memcmp(&last_C[dev], &C, sizeof(DevConst)) != 0) {
+    CK(cudaMemcpyToSymbol(dC, &C, sizeof(DevConst)));
+    if (dev >= 0 && dev < 64) {
+      last_C[dev] = C;
+      valid[dev] = true;
+    }
+  }
+}
 static const u128 BIT127 = (u128)1 << 127;
 
 static u128 rnd128(u64 *st) { return w109_draw128(st); }
@@ -2418,7 +2477,7 @@ static u32 env_u32(const char *name, u32 def) {
 static void get_geometry(u32 *T, u32 *W, u32 *it, int ws = 0) {
 #ifdef W109_R116
   if (ws) {
-    *T = env_u32("PRE_T", 81600); *W = env_u32("PRE_W", 14); *it = env_u32("PRE_IT", 1024);
+    *T = env_u32("PRE_T", 81600); *W = env_u32("PRE_W", 2u * WS109_B_BANK); *it = env_u32("PRE_IT", 1024);
   } else {
     *T = env_u32("PRE_T", 130560); *W = env_u32("PRE_W", 6); *it = env_u32("PRE_IT", 1024);
   }
@@ -2539,9 +2598,9 @@ static void validate_ws_early(const w109_ctx *c, int ws, int no_a, unsigned dpb,
 #else
   if (!no_a) { fprintf(stderr, "rho109: --ws / PRE_WS=1 requires --no-a\n"); exit(2); }
   if (dpb < 16u) { fprintf(stderr, "rho109: --ws / PRE_WS=1 requires dpb >= 16\n"); exit(2); }
-  if (W != 14u || (T % WS109_WALK_T) != 0u) {
-    fprintf(stderr, "rho109: --ws / PRE_WS=1 requires PRE_W=14 and PRE_T a multiple of %u (got T=%u W=%u)\n",
-            WS109_WALK_T, T, W);
+  if (W != 2u * WS109_B_BANK || (T % WS109_WALK_T) != 0u) {
+    fprintf(stderr, "rho109: --ws / PRE_WS=1 requires PRE_W=%u and PRE_T a multiple of %u (got T=%u W=%u)\n",
+            2u * WS109_B_BANK, WS109_WALK_T, T, W);
     exit(2);
   }
   const fe fp = fe_of_field(c->p);
@@ -2629,9 +2688,9 @@ static u32 gpu_run(Gpu *g, Ctl *h) {
   if (g->ws) {
     if (!g->no_a) { fprintf(stderr, "rho109: --ws requires --no-a\n"); exit(2); }
     if (g->dpb < 16u) { fprintf(stderr, "rho109: --ws requires dpb >= 16\n"); exit(2); }
-    if (g->W != 14u || (g->T % WS109_WALK_T) != 0u) {
-      fprintf(stderr, "rho109: --ws requires PRE_W=14 and PRE_T a multiple of %u (got T=%u W=%u)\n",
-              WS109_WALK_T, g->T, g->W);
+    if (g->W != 2u * WS109_B_BANK || (g->T % WS109_WALK_T) != 0u) {
+      fprintf(stderr, "rho109: --ws requires PRE_W=%u and PRE_T a multiple of %u (got T=%u W=%u)\n",
+              2u * WS109_B_BANK, WS109_WALK_T, g->T, g->W);
       exit(2);
     }
     const u32 ws_grid = g->T / WS109_WALK_T;
