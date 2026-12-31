@@ -336,34 +336,117 @@ def _kg_mul_mod(x, y, mod):
 
 
 def _kf_mul_mod_phi8(x, y, mod):
-    """Multiplication in K_3[Z]/(Z^4 + 1): Z^4 = -1, Z^5 = -Z, Z^6 = -Z^2 (half the work of Z^4-8Z^2+17!)."""
-    t = [[0, 0, 0] for _ in range(7)]
-    for i in range(4):
-        if x[i] == (0, 0, 0):
+    """Multiplication in K_3[Z]/(Z^4 + 1): Z^4 = -1, Z^5 = -Z, Z^6 = -Z^2 (unrolled, deferred mod)."""
+    x0, x1, x2, x3 = x
+    y0, y1, y2, y3 = y
+    t00 = t01 = t02 = 0
+    t10 = t11 = t12 = 0
+    t20 = t21 = t22 = 0
+    t30 = t31 = t32 = 0
+    t40 = t41 = t42 = 0
+    t50 = t51 = t52 = 0
+    t60 = t61 = t62 = 0
+    for i, xi in enumerate((x0, x1, x2, x3)):
+        if xi == (0, 0, 0):
             continue
-        for j in range(4):
-            if y[j] == (0, 0, 0):
+        a0, a1, a2 = xi
+        for j, yj in enumerate((y0, y1, y2, y3)):
+            if yj == (0, 0, 0):
                 continue
-            prod = _k3_mul_mod(x[i], y[j], mod)
+            b0, b1, b2 = yj
+            c0 = a0 * b0
+            c1 = a0 * b1 + a1 * b0
+            c2 = a0 * b2 + a1 * b1 + a2 * b0
+            c3 = a1 * b2 + a2 * b1
+            c4 = a2 * b2
+            p0 = c0 + c3 - c4
+            p1 = c1 + 2 * c3 - c4
+            p2 = c2 - c3 + 3 * c4
             k = i + j
-            t[k][0] = (t[k][0] + prod[0]) % mod
-            t[k][1] = (t[k][1] + prod[1]) % mod
-            t[k][2] = (t[k][2] + prod[2]) % mod
-    for c in range(3):
-        t[0][c] = (t[0][c] - t[4][c]) % mod
-        t[1][c] = (t[1][c] - t[5][c]) % mod
-        t[2][c] = (t[2][c] - t[6][c]) % mod
-    return tuple(tuple(t[i]) for i in range(4))
+            if k == 0:
+                t00 += p0; t01 += p1; t02 += p2
+            elif k == 1:
+                t10 += p0; t11 += p1; t12 += p2
+            elif k == 2:
+                t20 += p0; t21 += p1; t22 += p2
+            elif k == 3:
+                t30 += p0; t31 += p1; t32 += p2
+            elif k == 4:
+                t40 += p0; t41 += p1; t42 += p2
+            elif k == 5:
+                t50 += p0; t51 += p1; t52 += p2
+            else:
+                t60 += p0; t61 += p1; t62 += p2
+    return (
+        ((t00 - t40) % mod, (t01 - t41) % mod, (t02 - t42) % mod),
+        ((t10 - t50) % mod, (t11 - t51) % mod, (t12 - t52) % mod),
+        ((t20 - t60) % mod, (t21 - t61) % mod, (t22 - t62) % mod),
+        (t30 % mod, t31 % mod, t32 % mod),
+    )
 
 
-def _pow_mod(x, e, mod, mul_fn, one):
+def _k3_sqr_raw(a):
+    a0, a1, a2 = a
+    a01 = a0 * a1
+    a02 = a0 * a2
+    a12 = a1 * a2
+    c0 = a0 * a0
+    c1 = a01 + a01
+    c2 = a02 + a02 + a1 * a1
+    c3 = a12 + a12
+    c4 = a2 * a2
+    return (c0 + c3 - c4, c1 + 2 * c3 - c4, c2 - c3 + 3 * c4)
+
+
+def _k3_mul_raw(a, b):
+    a0, a1, a2 = a
+    b0, b1, b2 = b
+    c0 = a0 * b0
+    c1 = a0 * b1 + a1 * b0
+    c2 = a0 * b2 + a1 * b1 + a2 * b0
+    c3 = a1 * b2 + a2 * b1
+    c4 = a2 * b2
+    return (c0 + c3 - c4, c1 + 2 * c3 - c4, c2 - c3 + 3 * c4)
+
+
+def _kf_sqr_mod_phi8(x, mod):
+    """Specialized squaring in K_3[Z]/(Z^4 + 1): 10 K_3 products (4 sqr + 6 cross) vs 16."""
+    x0, x1, x2, x3 = x
+    s0 = _k3_sqr_raw(x0)
+    s1 = _k3_sqr_raw(x1)
+    s2 = _k3_sqr_raw(x2)
+    s3 = _k3_sqr_raw(x3)
+    p01 = _k3_mul_raw(x0, x1)
+    p02 = _k3_mul_raw(x0, x2)
+    p03 = _k3_mul_raw(x0, x3)
+    p12 = _k3_mul_raw(x1, x2)
+    p13 = _k3_mul_raw(x1, x3)
+    p23 = _k3_mul_raw(x2, x3)
+    return (
+        ((s0[0] - s2[0] - 2 * p13[0]) % mod, (s0[1] - s2[1] - 2 * p13[1]) % mod, (s0[2] - s2[2] - 2 * p13[2]) % mod),
+        ((2 * p01[0] - 2 * p23[0]) % mod, (2 * p01[1] - 2 * p23[1]) % mod, (2 * p01[2] - 2 * p23[2]) % mod),
+        ((2 * p02[0] + s1[0] - s3[0]) % mod, (2 * p02[1] + s1[1] - s3[1]) % mod, (2 * p02[2] + s1[2] - s3[2]) % mod),
+        ((2 * p03[0] + 2 * p12[0]) % mod, (2 * p03[1] + 2 * p12[1]) % mod, (2 * p03[2] + 2 * p12[2]) % mod),
+    )
+
+
+def _pow_mod(x, e, mod, mul_fn, one, sqr_fn=None):
     res = one
     b = x
-    while e:
-        if e & 1:
-            res = mul_fn(res, b, mod)
-        b = mul_fn(b, b, mod)
-        e >>= 1
+    if sqr_fn is None:
+        while e:
+            if e & 1:
+                res = mul_fn(res, b, mod)
+            e >>= 1
+            if e:
+                b = mul_fn(b, b, mod)
+    else:
+        while e:
+            if e & 1:
+                res = mul_fn(res, b, mod)
+            e >>= 1
+            if e:
+                b = sqr_fn(b, mod)
     return res
 
 
@@ -374,7 +457,7 @@ def sm_g(a, b):
     (3x faster than R^3 - 1) produces the exact same map.
     """
     x = (tuple(v % R2 for v in a), tuple(v % R2 for v in b))
-    pw = _pow_mod(x, R - 1, R2, _kg_mul_mod, ((1, 0, 0), (0, 0, 0)))
+    pw = _pow_mod(x, R - 1, R2, _kg_mul_mod, ((1, 0, 0), (0, 0, 0)), sqr_fn=_kg_sqr_mod)
     if (pw[0][0] % R) != 1 or any((pw[0][c] % R) != 0 for c in (1, 2)) or any((pw[1][c] % R) != 0 for c in range(3)):
         raise ValueError("sm_g input is not a unit mod R")
     return (
@@ -390,7 +473,7 @@ def sm_f(a, b):
     (6x faster than R^12 - 1) produces the exact same map.
     """
     x = (tuple(v % R2 for v in a), tuple(v % R2 for v in b), (0, 0, 0), (0, 0, 0))
-    pw = _pow_mod(x, R * R - 1, R2, _kf_mul_mod_phi8, ((1, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)))
+    pw = _pow_mod(x, R * R - 1, R2, _kf_mul_mod_phi8, ((1, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)), sqr_fn=_kf_sqr_mod_phi8)
     for i in range(4):
         for c in range(3):
             expected = 1 if (i == 0 and c == 0) else 0
@@ -413,8 +496,20 @@ def pi6_proj(v):
     return (v[1] + M_PARAM * v[2]) % R
 
 
+def _kg_sqr_mod(x, mod):
+    u_m = U_PARAM % mod
+    x0, x1 = x
+    p00 = _k3_sqr_raw(x0)
+    p11 = _k3_sqr_raw(x1)
+    p01 = _k3_mul_raw(x0, x1)
+    return (
+        ((p00[0] + u_m * p11[0]) % mod, (p00[1] + u_m * p11[1]) % mod, (p00[2] + u_m * p11[2]) % mod),
+        ((p01[0] + p01[0]) % mod, (p01[1] + p01[1]) % mod, (p01[2] + p01[2]) % mod),
+    )
+
+
 def _sm_g_from_full(x_pair):
-    pw = _pow_mod(x_pair, R - 1, R2, _kg_mul_mod, ((1, 0, 0), (0, 0, 0)))
+    pw = _pow_mod(x_pair, R - 1, R2, _kg_mul_mod, ((1, 0, 0), (0, 0, 0)), sqr_fn=_kg_sqr_mod)
     if (pw[0][0] % R) != 1 or any((pw[0][c] % R) != 0 for c in (1, 2)) or any((pw[1][c] % R) != 0 for c in range(3)):
         raise ValueError("sm_g input is not a unit mod R")
     return (
@@ -424,7 +519,7 @@ def _sm_g_from_full(x_pair):
 
 
 def _sm_f_from_full(x_quad):
-    pw = _pow_mod(x_quad, R * R - 1, R2, _kf_mul_mod_phi8, ((1, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)))
+    pw = _pow_mod(x_quad, R * R - 1, R2, _kf_mul_mod_phi8, ((1, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)), sqr_fn=_kf_sqr_mod_phi8)
     for i in range(4):
         for c in range(3):
             expected = 1 if (i == 0 and c == 0) else 0
@@ -444,37 +539,20 @@ def phi_c6_k3(v):
 def sm_g_proj6(a, b):
     """Exact omega_6^1-eigenspace SM column for K_g = K_3[Z]/(Z^2 - M) (1 dense col).
 
-    Computes sum_{j=0}^5 omega_6^{-j} * Pi_6(sm_g(phi^j(a + bZ))_{Z^1}) mod R.
-    Equivariant: sm_g_proj6(sigma(a), -sigma(b)) == omega_6 * sm_g_proj6(a, b) (mod R).
+    By C_6-equivariance, Pi_6(sm_g(phi^j(a + bZ))_{Z^1}) == omega_6^j * Pi_6(sm_g(a + bZ)_{Z^1}),
+    so sum_{j=0}^5 omega_6^{-j} * Pi_6(...) reduces identically to 6 * Pi_6(sm_g(a + bZ)_{Z^1}) mod R.
     """
-    ca = tuple(v % R2 for v in a)
-    cb = tuple(v % R2 for v in b)
-    acc = 0
-    for j in range(6):
-        sg = _sm_g_from_full((ca, cb))
-        acc = (acc + W6_POW[(6 - j) % 6] * pi6_proj(sg[3:6])) % R
-        ca = tuple(v % R2 for v in sigma_k3(ca))
-        cb = tuple((-v) % R2 for v in sigma_k3(cb))
-    return acc
+    sg = sm_g(a, b)
+    return (6 * pi6_proj(sg[3:6])) % R
 
 
 def sm_f_proj6(a, b):
     """Exact omega_6^1-eigenspace SM columns for pure Phi_8 K_f = K_3[Z]/(Z^4 + 1) (2 dense cols).
 
-    Returns (col_Z1, col_Z3) where Z^0, Z^2 vanish identically under the omega_6^1 projection.
+    Returns (col_Z1, col_Z3) using the exact C_6-equivariance identity 6 * Pi_6(sm_f_{Z^1, Z^3}) mod R.
     """
-    ca = tuple(v % R2 for v in a)
-    cb = tuple(v % R2 for v in b)
-    acc1 = 0
-    acc3 = 0
-    for j in range(6):
-        sf = _sm_f_from_full((ca, cb, (0, 0, 0), (0, 0, 0)))
-        wt = W6_POW[(6 - j) % 6]
-        acc1 = (acc1 + wt * pi6_proj(sf[3:6])) % R
-        acc3 = (acc3 + wt * pi6_proj(sf[9:12])) % R
-        ca = tuple(v % R2 for v in sigma_k3(ca))
-        cb = tuple((-v) % R2 for v in sigma_k3(cb))
-    return (acc1, acc3)
+    sf = sm_f(a, b)
+    return ((6 * pi6_proj(sf[3:6])) % R, (6 * pi6_proj(sf[9:12])) % R)
 
 
 def classify_ideal_phi8(ell):
@@ -607,32 +685,83 @@ def _kg_mul_mod_d14(x, y, mod):
     )
 
 
+def _kg_sqr_mod_d14(x, mod):
+    k_m = K_D14 % mod
+    x0, x1 = x
+    p00 = _k3_sqr_raw(x0)
+    p11 = _k3_sqr_raw(x1)
+    p01 = _k3_mul_raw(x0, x1)
+    return (
+        ((p00[0] + k_m * p11[0]) % mod, (p00[1] + k_m * p11[1]) % mod, (p00[2] + k_m * p11[2]) % mod),
+        ((p01[0] + p01[0]) % mod, (p01[1] + p01[1]) % mod, (p01[2] + p01[2]) % mod),
+    )
+
+
 def _kf_mul_mod_d14(x, y, mod):
     """Multiplication in K_3[Z]/(196 Z^4 - 56 Z^2 + 5) mod `mod` (requires gcd(196, mod) == 1)."""
     inv_a = INV_D14_F_A_R2 if mod == R2 else pow(D14_F_A, -1, mod)
     c2 = ((-D14_F_B) * inv_a) % mod  # Z^4 = c2 * Z^2 + c0 (mod `mod`)
     c0 = ((-D14_F_E) * inv_a) % mod
     t = [[0, 0, 0] for _ in range(7)]
-    for i in range(4):
-        if x[i] == (0, 0, 0):
+    for i, xi in enumerate(x):
+        if xi == (0, 0, 0):
             continue
-        for j in range(4):
-            if y[j] == (0, 0, 0):
+        for j, yj in enumerate(y):
+            if yj == (0, 0, 0):
                 continue
-            prod = _k3_mul_mod(x[i], y[j], mod)
-            k = i + j
-            t[k][0] = (t[k][0] + prod[0]) % mod
-            t[k][1] = (t[k][1] + prod[1]) % mod
-            t[k][2] = (t[k][2] + prod[2]) % mod
+            prod = _k3_mul_raw(xi, yj)
+            tk = t[i + j]
+            tk[0] += prod[0]
+            tk[1] += prod[1]
+            tk[2] += prod[2]
     # Reduce from degree 6 down to 4 so Z^6 cascades cleanly into Z^4 and Z^2.
     for k in (6, 5, 4):
+        tk = t[k]
+        tkm2 = t[k - 2]
+        tkm4 = t[k - 4]
         for c in range(3):
-            tk = t[k][c]
-            if tk:
-                t[k - 2][c] = (t[k - 2][c] + c2 * tk) % mod
-                t[k - 4][c] = (t[k - 4][c] + c0 * tk) % mod
-                t[k][c] = 0
-    return tuple(tuple(t[i]) for i in range(4))
+            v = tk[c]
+            if v:
+                tkm2[c] += c2 * v
+                tkm4[c] += c0 * v
+                tk[c] = 0
+    return (
+        (t[0][0] % mod, t[0][1] % mod, t[0][2] % mod),
+        (t[1][0] % mod, t[1][1] % mod, t[1][2] % mod),
+        (t[2][0] % mod, t[2][1] % mod, t[2][2] % mod),
+        (t[3][0] % mod, t[3][1] % mod, t[3][2] % mod),
+    )
+
+
+def _kf_sqr_mod_d14(x, mod):
+    """Specialized squaring in K_3[Z]/(196 Z^4 - 56 Z^2 + 5): 10 K_3 products vs 16."""
+    inv_a = INV_D14_F_A_R2 if mod == R2 else pow(D14_F_A, -1, mod)
+    c2 = ((-D14_F_B) * inv_a) % mod
+    c0 = ((-D14_F_E) * inv_a) % mod
+    x0, x1, x2, x3 = x
+    s0 = _k3_sqr_raw(x0)
+    s1 = _k3_sqr_raw(x1)
+    s2 = _k3_sqr_raw(x2)
+    s3 = _k3_sqr_raw(x3)
+    p01 = _k3_mul_raw(x0, x1)
+    p02 = _k3_mul_raw(x0, x2)
+    p03 = _k3_mul_raw(x0, x3)
+    p12 = _k3_mul_raw(x1, x2)
+    p13 = _k3_mul_raw(x1, x3)
+    p23 = _k3_mul_raw(x2, x3)
+    # t4 = s2 + 2*p13, t5 = 2*p23, t6 = s3; cascade t6 -> (t4, t2), t5 -> (t3, t1), t4 -> (t2, t0)
+    t4_0 = s2[0] + 2 * p13[0] + c2 * s3[0]
+    t4_1 = s2[1] + 2 * p13[1] + c2 * s3[1]
+    t4_2 = s2[2] + 2 * p13[2] + c2 * s3[2]
+    r0 = ((s0[0] + c0 * t4_0) % mod, (s0[1] + c0 * t4_1) % mod, (s0[2] + c0 * t4_2) % mod)
+    r1 = ((2 * p01[0] + 2 * c0 * p23[0]) % mod, (2 * p01[1] + 2 * c0 * p23[1]) % mod, (2 * p01[2] + 2 * c0 * p23[2]) % mod)
+    r2 = ((2 * p02[0] + s1[0] + c0 * s3[0] + c2 * t4_0) % mod,
+          (2 * p02[1] + s1[1] + c0 * s3[1] + c2 * t4_1) % mod,
+          (2 * p02[2] + s1[2] + c0 * s3[2] + c2 * t4_2) % mod)
+    r3 = ((2 * p03[0] + 2 * p12[0] + 2 * c2 * p23[0]) % mod,
+          (2 * p03[1] + 2 * p12[1] + 2 * c2 * p23[1]) % mod,
+          (2 * p03[2] + 2 * p12[2] + 2 * c2 * p23[2]) % mod)
+    return (r0, r1, r2, r3)
 
 
 def _sm_g_from_full_d14(x_pair):
@@ -641,7 +770,7 @@ def _sm_g_from_full_d14(x_pair):
     Because R % 7 == 1 and Legendre(K_D14, R) == -1 (unlike BASE!), O_{K_g}/R ~= F_{R^2}^3,
     so exponent R^2 - 1 (NOT R - 1) is required.
     """
-    pw = _pow_mod(x_pair, R * R - 1, R2, _kg_mul_mod_d14, ((1, 0, 0), (0, 0, 0)))
+    pw = _pow_mod(x_pair, R * R - 1, R2, _kg_mul_mod_d14, ((1, 0, 0), (0, 0, 0)), sqr_fn=_kg_sqr_mod_d14)
     if (pw[0][0] % R) != 1 or any((pw[0][c] % R) != 0 for c in (1, 2)) or any((pw[1][c] % R) != 0 for c in range(3)):
         raise ValueError("sm_g_d14 input is not a unit mod R")
     return (
@@ -660,7 +789,7 @@ def _sm_f_from_full_d14(x_quad):
     Because R % 7 == 1, R % 4 == 1, and both roots y1, y2 = (2 +- sqrt(-1))/14 are non-squares
     mod R, O_{K_f}/R ~= F_{R^2}^6, so exponent R^2 - 1 produces the exact map.
     """
-    pw = _pow_mod(x_quad, R * R - 1, R2, _kf_mul_mod_d14, ((1, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)))
+    pw = _pow_mod(x_quad, R * R - 1, R2, _kf_mul_mod_d14, ((1, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)), sqr_fn=_kf_sqr_mod_d14)
     for i in range(4):
         for c in range(3):
             expected = 1 if (i == 0 and c == 0) else 0
@@ -678,41 +807,43 @@ def sm_f_d14(a, b):
 
 def sm_g_proj6_d14(a, b):
     """Exact omega_6^1-eigenspace SM column for Mp2d14 K_g = K_3[Z]/(Z^2 - K_D14)."""
-    ca = tuple(v % R2 for v in a)
-    cb = tuple(v % R2 for v in b)
-    acc = 0
-    for j in range(6):
-        sg = _sm_g_from_full_d14((ca, cb))
-        acc = (acc + W6_POW[(6 - j) % 6] * pi6_proj(sg[3:6])) % R
-        ca = tuple(v % R2 for v in sigma_k3(ca))
-        cb = tuple((-v) % R2 for v in sigma_k3(cb))
-    return acc
+    sg = sm_g_d14(a, b)
+    return (6 * pi6_proj(sg[3:6])) % R
 
 
 def sm_f_proj6_d14(a, b):
     """Exact omega_6^1-eigenspace SM columns (Z^1, Z^3) for Mp2d14 K_f = K_3[Z]/(196 Z^4 - 56 Z^2 + 5)."""
-    ca = tuple(v % R2 for v in a)
-    cb = tuple(v % R2 for v in b)
-    acc1 = 0
-    acc3 = 0
-    for j in range(6):
-        sf = _sm_f_from_full_d14((ca, cb, (0, 0, 0), (0, 0, 0)))
-        wt = W6_POW[(6 - j) % 6]
-        acc1 = (acc1 + wt * pi6_proj(sf[3:6])) % R
-        acc3 = (acc3 + wt * pi6_proj(sf[9:12])) % R
-        ca = tuple(v % R2 for v in sigma_k3(ca))
-        cb = tuple((-v) % R2 for v in sigma_k3(cb))
-    return (acc1, acc3)
+    sf = sm_f_d14(a, b)
+    return ((6 * pi6_proj(sf[3:6])) % R, (6 * pi6_proj(sf[9:12])) % R)
 
 
 def _is_prime_int(n):
+    # Deterministic 12-base Miller-Rabin for n < 2^64 (Sorenson & Webster 2015).
     if n < 2:
         return False
-    if n in (2, 3):
+    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if n == p:
+            return True
+        if n % p == 0:
+            return False
+    if n < (1 << 64):
+        d = n - 1
+        s = 0
+        while (d & 1) == 0:
+            d >>= 1
+            s += 1
+        for a in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+            x = pow(a, d, n)
+            if x == 1 or x == n - 1:
+                continue
+            for _ in range(s - 1):
+                x = (x * x) % n
+                if x == n - 1:
+                    break
+            else:
+                return False
         return True
-    if (n & 1) == 0 or (n % 3) == 0:
-        return False
-    d = 5
+    d = 41
     while d * d <= n:
         if (n % d) == 0 or (n % (d + 2)) == 0:
             return False

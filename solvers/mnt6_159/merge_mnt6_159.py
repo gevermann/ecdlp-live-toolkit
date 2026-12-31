@@ -14,6 +14,7 @@ nrows == ncols + 3, and exports .phi6 + .sm + optional .colmap for solvers/bwc_g
 Zero external dependencies (pure Python 3.9+ stdlib).
 """
 import argparse
+from collections import deque
 import gzip
 import math
 import os
@@ -131,7 +132,7 @@ def canon_ab6(ab):
     return ab
 
 
-def fold_relation_phi6(ab, pg_list, pf_list, poly="mp2d14", strict=True, root_cache=None, ideal_cache=None):
+def fold_relation_phi6(ab, pg_list, pf_list, poly="mp2d14", strict=True, root_cache=None, ideal_cache=None, free_cache=None):
     """Fold a single 6D relation into a sparse Z[omega_6] dict {col_key: (a0, a1)}."""
     if poly not in ("phi8", "mp2d14"):
         raise ValueError(f"unsupported poly: {poly}")
@@ -145,10 +146,19 @@ def fold_relation_phi6(ab, pg_list, pf_list, poly="mp2d14", strict=True, root_ca
         for p in plist:
             counts[p] = counts.get(p, 0) + 1
         for ell, exp_e in counts.items():
+            # Check provably free primes BEFORE Cantor-Zassenhaus root finding.
+            if free_cache is not None:
+                fk = (poly, side, ell)
+                fl = free_cache.get(fk)
+                if fl is None:
+                    fl = is_free_lin(side, ell)
+                    free_cache[fk] = fl
+            else:
+                fl = is_free_lin(side, ell)
+            if fl:
+                continue
             matched = col_mod._match_dividing_ideal(side, ell, a, b, exp_e, poly=poly, root_cache=root_cache)
             if matched is None:
-                if is_free_lin(side, ell):
-                    continue
                 if strict:
                     raise ValueError(f"unmatched non-free prime {ell} on side {side} for ab={ab}")
                 continue
@@ -240,9 +250,15 @@ def merge_deg2_phi6(rows, sms, max_weight=120, max_coeff=1000, max_passes=64):
             for c in r:
                 col_rows.setdefault(c, set()).add(i)
     merges = 0
+    q = deque(sorted(k for k, s in col_rows.items() if len(s) == 2))
     for _ in range(max_passes):
+        if not q:
+            break
         pass_merges = 0
-        for k in sorted(col_rows.keys()):
+        next_q = deque()
+        next_in_q = set()
+        while q:
+            k = q.popleft()
             s_set = col_rows.get(k)
             if not s_set or len(s_set) != 2:
                 continue
@@ -273,29 +289,52 @@ def merge_deg2_phi6(rows, sms, max_weight=120, max_coeff=1000, max_passes=64):
                     cand[c] = nv
             if not ok or len(cand) > max_weight:
                 continue
+            old_i0 = rows[i0]
+            old_i1 = rows[i1]
             # Empty cancellation (cand == {}) retires both linearly dependent rows cleanly.
             if not cand:
-                for c in rows[i1]:
+                for c in old_i1:
                     col_rows[c].discard(i1)
-                for c in rows[i0]:
+                for c in old_i0:
                     col_rows[c].discard(i0)
                 rows[i1] = {}
                 rows[i0] = {}
                 alive[i1] = False
                 alive[i0] = False
+                for c in old_i0:
+                    if len(col_rows[c]) == 2 and c not in next_in_q:
+                        next_q.append(c)
+                        next_in_q.add(c)
+                for c in old_i1:
+                    if len(col_rows[c]) == 2 and c not in next_in_q:
+                        next_q.append(c)
+                        next_in_q.add(c)
                 merges += 1
                 pass_merges += 1
                 continue
             # Update SM vector identically mod R
             fac = (s * OMEGA6_POWS[dj]) % alg.R
             sms[i1] = tuple((sms[i1][t] - fac * sms[i0][t]) % alg.R for t in range(3))
-            # Update incidence lists and retire i0
-            for c in rows[i1]:
-                col_rows[c].discard(i1)
-            for c in rows[i0]:
-                col_rows[c].discard(i0)
+            # Update incidence lists in-place and retire i0
+            for c in old_i1:
+                if c not in cand:
+                    s_c = col_rows[c]
+                    s_c.discard(i1)
+                    if len(s_c) == 2 and c not in next_in_q:
+                        next_q.append(c)
+                        next_in_q.add(c)
+            for c in old_i0:
+                s_c = col_rows[c]
+                s_c.discard(i0)
+                if len(s_c) == 2 and c not in next_in_q:
+                    next_q.append(c)
+                    next_in_q.add(c)
             for c in cand:
-                col_rows.setdefault(c, set()).add(i1)
+                if c not in old_i1:
+                    col_rows.setdefault(c, set()).add(i1)
+                if len(col_rows[c]) == 2 and c not in next_in_q:
+                    next_q.append(c)
+                    next_in_q.add(c)
             rows[i1] = cand
             rows[i0] = {}
             alive[i0] = False
@@ -303,6 +342,7 @@ def merge_deg2_phi6(rows, sms, max_weight=120, max_coeff=1000, max_passes=64):
             pass_merges += 1
         if pass_merges == 0:
             break
+        q = next_q
     return [i for i, a in enumerate(alive) if a], merges
 
 
@@ -349,11 +389,12 @@ def build_and_export(inputs, phi6_out, sm_out, col_map_out=None, poly="mp2d14",
     col_id = {}
     col_keys = []
     rows = []
-    sms = []
+    row_abs = []
     raw_cnt = 0
     dup_cnt = 0
     root_cache = {}
     ideal_cache = {}
+    free_cache = {}
 
     for path in inputs:
         with _open_maybe_gz(path) as fp:
@@ -374,11 +415,10 @@ def build_and_export(inputs, phi6_out, sm_out, col_map_out=None, poly="mp2d14",
                 seen_ab.add(cab)
                 folded = fold_relation_phi6(
                     ab, pg, pf, poly=poly, strict=strict,
-                    root_cache=root_cache, ideal_cache=ideal_cache,
+                    root_cache=root_cache, ideal_cache=ideal_cache, free_cache=free_cache,
                 )
                 if not folded:
                     continue
-                sm_triple = compute_sm_triple(ab, poly=poly)
                 row_int = {}
                 for ck, val in folded.items():
                     if ck not in col_id:
@@ -386,15 +426,18 @@ def build_and_export(inputs, phi6_out, sm_out, col_map_out=None, poly="mp2d14",
                         col_keys.append(ck)
                     row_int[col_id[ck]] = val
                 rows.append(row_int)
-                sms.append(sm_triple)
+                row_abs.append(ab)
 
     if do_purge:
         keep = purge_singletons(rows)
         rows = [rows[i] for i in keep]
-        sms = [sms[i] for i in keep]
+        row_abs = [row_abs[i] for i in keep]
     after_purge = len(rows)
     if not rows:
         raise RuntimeError(f"after_purge=0 (raw={raw_cnt}, dups={dup_cnt})")
+
+    # Compute expensive Pi_6 SM projections ONLY for rows surviving initial singleton purge.
+    sms = [compute_sm_triple(ab, poly=poly) for ab in row_abs]
 
     merges = 0
     if do_merge:
@@ -557,6 +600,18 @@ def selftest():
     for i in mp_keep:
         lhs = sum(zphi6_to_mod_r(v) * mp_vlogs[c] for c, v in mp_rows[i].items()) % alg.R
         assert mp_sms[i] == (lhs, (2 * lhs) % alg.R, (3 * lhs) % alg.R), "multi-pass SM conservation violated!"
+
+    # Regression checks for dirty-queue re-enqueueing when weight shrinks (Case C),
+    # membership transitions 2->1->2 (Case A), or coeff cancels (Case E2).
+    cc_rows = [{0: (1, 0), 3: (1, 0)}, {2: (1, 0), 6: (1, 0), 7: (1, 0)}, {0: (1, 0), 2: (1, 0), 6: (1, 0), 7: (1, 0)}]
+    cc_sms = [(0, 0, 0)] * 3
+    cc_keep, cc_merges = merge_deg2_phi6(cc_rows, cc_sms, max_weight=3)
+    assert cc_merges == 2 and len(cc_keep) == 1, f"Case C dirty-queue miss: merges={cc_merges} keep={cc_keep}"
+
+    ce_rows = [{0: (1, 0), 3: (-2, 0)}, {2: (1, 0), 3: (1, 0)}, {0: (1, 0), 2: (1, 0), 3: (1, 0), 4: (1, 0)}]
+    ce_sms = [(0, 0, 0)] * 3
+    ce_keep, ce_merges = merge_deg2_phi6(ce_rows, ce_sms, max_weight=10, max_coeff=2)
+    assert ce_merges == 2 and len(ce_keep) == 1, f"Case E2 dirty-queue miss: merges={ce_merges} keep={ce_keep}"
 
     # 4. Real mp2d14 ideal folding + export round-trip smoke test
     with tempfile.TemporaryDirectory() as td:

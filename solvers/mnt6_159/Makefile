@@ -39,7 +39,7 @@ test_bucket6d_159: test_bucket6d_159.cpp mnt6_159_bucket6d.h mnt6_159_sieve6d.h
 	$(CXX) $(CXXFLAGS) test_bucket6d_159.cpp -o test_bucket6d_159
 
 cofac_ipc_159: cofac_ipc_159.cpp mnt6_159_cand_ipc.hpp
-	$(CXX) $(CXXFLAGS) cofac_ipc_159.cpp $(GMP_FLAGS) -o cofac_ipc_159
+	$(CXX) $(CXXFLAGS) -pthread cofac_ipc_159.cpp $(GMP_FLAGS) -o cofac_ipc_159
 
 sieve6d_sq_159.o: sieve6d_sq_159.cu mnt6_159_sieve6d.h
 	$(NVCC) $(NVCCFLAGS) -c sieve6d_sq_159.cu -o sieve6d_sq_159.o
@@ -48,7 +48,7 @@ sieve6d_bucket_159.o: sieve6d_bucket_159.cu mnt6_159_bucket6d.h mnt6_159_sieve6d
 	$(NVCC) $(NVCCFLAGS) -c sieve6d_bucket_159.cu -o sieve6d_bucket_159.o
 
 sieve6d_h32_159: sieve6d_h32_159.cu mnt6_159_cand_ipc.hpp
-	$(NVCC) $(NVCCFLAGS) -maxrregcount=72 sieve6d_h32_159.cu $(GMP_FLAGS) -o sieve6d_h32_159
+	$(NVCC) $(NVCCFLAGS) sieve6d_h32_159.cu $(GMP_FLAGS) -o sieve6d_h32_159
 
 cofac128_159: cofac128_159.cu
 	$(NVCC) $(NVCCFLAGS) cofac128_159.cu -o cofac128_159
