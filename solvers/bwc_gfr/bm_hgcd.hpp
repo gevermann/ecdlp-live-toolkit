@@ -3,9 +3,10 @@
 //
 // Polynomial multiplication uses:
 //   - Schoolbook basecase (min(na, nb) <= 32)
-//   - Karatsuba (min(na, nb) < 128, or N > 6 / length > 2^24)
+//   - Karatsuba (min(na, nb) < 128, or N > 6 / length > 2^26)
 //   - Exact multi-prime 60-bit NTT + Garner CRT (O(n log n), 14 primes = 840 bits
-//     for U384 up to 2^24 terms, 2^24-smooth roots, zero external libs!)
+//     for U384 up to 2^26 terms, 2^26-smooth roots, zero external libs!)
+//   - Harvey/Shoup lazy [0, 2p) NTT butterflies (D. Harvey, 2014) + parallel prime passes
 //   - Domain-resident RNS/NTT Mat2x2 multiplication & application + precomputed
 //     twiddle cache + half-size middle-product Newton polynomial inversion.
 //
@@ -23,6 +24,7 @@
 #include <cstdint>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace bwc_gfr {
@@ -34,24 +36,24 @@ struct NttPrime {
     uint64_t g;
 };
 
-// 14 distinct 60-bit primes p = k * 2^24 + 1 (total product = 840.00 bits > 2*384 + 24 = 792 bits).
+// 14 distinct 60-bit primes p = k * 2^26 + 1 (total product = 840.00 bits > 2*384 + 26 + 3 = 797 bits).
 // Sorted descending with p_0 < 2 * p_13 for branchless Garner reduction.
 static constexpr size_t MAX_NTT_PRIMES = 14u;
 static constexpr NttPrime NTT_PRIMES[MAX_NTT_PRIMES] = {
-    {1152921504556515329ULL, 3ULL},
     {1152921504204193793ULL, 3ULL},
-    {1152921503952535553ULL, 3ULL},
-    {1152921503432441857ULL, 5ULL},
-    {1152921503080120321ULL, 17ULL},
-    {1152921502744576001ULL, 3ULL},
-    {1152921501620502529ULL, 7ULL},
-    {1152921501268180993ULL, 10ULL},
-    {1152921501234626561ULL, 6ULL},
-    {1152921501033299969ULL, 3ULL},
-    {1152921500680978433ULL, 3ULL},
     {1152921499909226497ULL, 5ULL},
-    {1152921499724677121ULL, 3ULL},
-    {1152921499271692289ULL, 3ULL},
+    {1152921493869428737ULL, 15ULL},
+    {1152921492728578049ULL, 3ULL},
+    {1152921490111332353ULL, 3ULL},
+    {1152921488702046209ULL, 3ULL},
+    {1152921488098066433ULL, 3ULL},
+    {1152921487225651201ULL, 19ULL},
+    {1152921486822998017ULL, 5ULL},
+    {1152921485682147329ULL, 3ULL},
+    {1152921484205752321ULL, 19ULL},
+    {1152921482393812993ULL, 5ULL},
+    {1152921478165954561ULL, 19ULL},
+    {1152921477763301377ULL, 5ULL},
 };
 
 static_assert(NTT_PRIMES[0].p < (1ULL << 60), "NTT primes must be < 2^60");
@@ -102,20 +104,40 @@ struct NttMont64 {
     inline uint64_t to_mont(uint64_t a) const { return mont_mul(a, r2); }
 };
 
+// Compute Shoup reciprocal floor(w * 2^64 / p) for w < p < 2^60.
+inline uint64_t shoup_prep(uint64_t w, uint64_t p) {
+    return static_cast<uint64_t>((static_cast<unsigned __int128>(w) << 64) / p);
+}
+
+// David Harvey / Victor Shoup lazy modular multiply: for ANY x in [0, 2^64) and w < p < 2^60,
+// returns exact x * w (mod p) in [0, 2p) with zero division and zero carry-chain stall.
+inline uint64_t shoup_mul_lazy(uint64_t x, uint64_t w, uint64_t ws, uint64_t p) {
+    const uint64_t q = static_cast<uint64_t>((static_cast<unsigned __int128>(x) * ws) >> 64);
+    return x * w - q * p;
+}
+
 struct TwiddleView {
-    const uint64_t* fwd[24]{};
-    const uint64_t* inv[24]{};
-    uint64_t inv_n_std = 1ULL;
+    const uint64_t* fwd[26]{};
+    const uint64_t* fwd_s[26]{};
+    const uint64_t* inv[26]{};
+    const uint64_t* inv_s[26]{};
+    uint64_t inv_n_r1 = 1ULL;       // (n^{-1} * 2^64) mod p (cancels Mont R^{-1} from pointwise mul!)
+    uint64_t inv_n_r1_shoup = 0ULL;
 };
 
 struct NttGlobalCache {
-    static constexpr size_t MAX_LOG_N = 24u;
+    static constexpr size_t MAX_LOG_N = 26u;
     NttMont64 mctx[MAX_NTT_PRIMES]{};
     uint64_t inv_p_mont[MAX_NTT_PRIMES][MAX_NTT_PRIMES]{};
-    uint64_t inv_n_std[MAX_NTT_PRIMES][MAX_LOG_N + 1]{};
+    uint64_t inv_n_r1[MAX_NTT_PRIMES][MAX_LOG_N + 1]{};
+    uint64_t inv_n_r1_shoup[MAX_NTT_PRIMES][MAX_LOG_N + 1]{};
+    uint64_t pow64_std[MAX_NTT_PRIMES][8]{};
+    uint64_t pow64_shoup[MAX_NTT_PRIMES][8]{};
     std::mutex mu;
     std::array<std::vector<uint64_t>, MAX_LOG_N> stage_fwd[MAX_NTT_PRIMES];
+    std::array<std::vector<uint64_t>, MAX_LOG_N> stage_fwd_s[MAX_NTT_PRIMES];
     std::array<std::vector<uint64_t>, MAX_LOG_N> stage_inv[MAX_NTT_PRIMES];
+    std::array<std::vector<uint64_t>, MAX_LOG_N> stage_inv_s[MAX_NTT_PRIMES];
 
     NttGlobalCache() {
         for (size_t k = 0; k < MAX_NTT_PRIMES; ++k) {
@@ -125,7 +147,16 @@ struct NttGlobalCache {
                 inv_p_mont[k][j] = mctx[k].to_mont(powmod64(NTT_PRIMES[j].p % pk, pk - 2ULL, pk));
             }
             for (size_t lg = 0; lg <= MAX_LOG_N; ++lg) {
-                inv_n_std[k][lg] = powmod64(size_t{1} << lg, pk - 2ULL, pk);
+                const uint64_t in_std = powmod64(size_t{1} << lg, pk - 2ULL, pk);
+                const uint64_t in_r1 = mulmod64(in_std, mctx[k].r1, pk);
+                inv_n_r1[k][lg] = in_r1;
+                inv_n_r1_shoup[k][lg] = shoup_prep(in_r1, pk);
+            }
+            uint64_t cp = 1ULL;
+            for (size_t l = 0; l < 8u; ++l) {
+                pow64_std[k][l] = cp;
+                pow64_shoup[k][l] = shoup_prep(cp, pk);
+                cp = mulmod64(cp, mctx[k].r1, pk);
             }
         }
     }
@@ -134,29 +165,39 @@ struct NttGlobalCache {
         std::lock_guard<std::mutex> lk(mu);
         const uint64_t p = NTT_PRIMES[k].p;
         const uint64_t g = NTT_PRIMES[k].g;
-        const NttMont64& m = mctx[k];
         TwiddleView tv{};
-        tv.inv_n_std = inv_n_std[k][log_n];
+        tv.inv_n_r1 = inv_n_r1[k][log_n];
+        tv.inv_n_r1_shoup = inv_n_r1_shoup[k][log_n];
         for (size_t s = 0; s < log_n; ++s) {
             if (stage_fwd[k][s].empty()) {
                 const size_t mh = size_t{1} << s;
                 const uint64_t wf = powmod64(g, (p - 1ULL) / (2ULL * mh), p);
                 const uint64_t wi = powmod64(wf, p - 2ULL, p);
-                const uint64_t wf_m = m.to_mont(wf);
-                const uint64_t wi_m = m.to_mont(wi);
-                std::vector<uint64_t> tf(mh), ti(mh);
-                uint64_t cf = m.r1, ci = m.r1;
+                std::vector<uint64_t> tf(mh), tfs(mh), ti(mh), tis(mh);
+                uint64_t cf = 1ULL, ci = 1ULL;
+                const uint64_t wf_s = shoup_prep(wf, p);
+                const uint64_t wi_s = shoup_prep(wi, p);
                 for (size_t j = 0; j < mh; ++j) {
                     tf[j] = cf;
+                    tfs[j] = shoup_prep(cf, p);
                     ti[j] = ci;
-                    cf = m.mont_mul(cf, wf_m);
-                    ci = m.mont_mul(ci, wi_m);
+                    tis[j] = shoup_prep(ci, p);
+                    uint64_t nf = shoup_mul_lazy(cf, wf, wf_s, p);
+                    if (nf >= p) nf -= p;
+                    uint64_t ni = shoup_mul_lazy(ci, wi, wi_s, p);
+                    if (ni >= p) ni -= p;
+                    cf = nf;
+                    ci = ni;
                 }
                 stage_fwd[k][s] = std::move(tf);
+                stage_fwd_s[k][s] = std::move(tfs);
                 stage_inv[k][s] = std::move(ti);
+                stage_inv_s[k][s] = std::move(tis);
             }
             tv.fwd[s] = stage_fwd[k][s].data();
+            tv.fwd_s[s] = stage_fwd_s[k][s].data();
             tv.inv[s] = stage_inv[k][s].data();
+            tv.inv_s[s] = stage_inv_s[k][s].data();
         }
         return tv;
     }
@@ -173,60 +214,73 @@ inline size_t log2_pow2_ntt(size_t n) {
     return lg;
 }
 
-// Forward DIF NTT (natural -> bit-reversed, Mont-form elements).
-inline void ntt_dif_mont(uint64_t* a, size_t log_n, const NttMont64& m, const TwiddleView& tv) {
+// Forward DIF NTT using Harvey/Shoup lazy [0, 2p) butterflies (natural -> bit-reversed, std form).
+inline void ntt_dif_shoup(uint64_t* a, size_t log_n, const NttMont64& m, const TwiddleView& tv) {
     const size_t n = size_t{1} << log_n;
     const uint64_t p = m.p;
+    const uint64_t p2 = p << 1;
     for (int s = static_cast<int>(log_n) - 1; s >= 0; --s) {
         const size_t mh = size_t{1} << s;
         const size_t len = mh << 1;
         const uint64_t* w = tv.fwd[s];
+        const uint64_t* ws = tv.fwd_s[s];
         for (size_t i = 0; i < n; i += len) {
             for (size_t j = 0; j < mh; ++j) {
                 const uint64_t u = a[i + j];
                 const uint64_t v = a[i + j + mh];
                 const uint64_t sum = u + v;
-                a[i + j] = (sum >= p) ? (sum - p) : sum;
-                const uint64_t diff = (u >= v) ? (u - v) : (u + p - v);
-                a[i + j + mh] = m.mont_mul(diff, w[j]);
+                a[i + j] = (sum >= p2) ? (sum - p2) : sum;
+                a[i + j + mh] = shoup_mul_lazy(u + p2 - v, w[j], ws[j], p);
             }
         }
     }
 }
 
-// Inverse DIT NTT (bit-reversed -> natural, exits Mont form via standard inv_n_std!).
-inline void ntt_dit_mont(uint64_t* a, size_t log_n, const NttMont64& m, const TwiddleView& tv) {
+// Inverse DIT NTT using Harvey/Shoup lazy [0, 2p) butterflies (bit-reversed -> natural).
+// Scales by inv_n_r1 = (n^{-1} * 2^64) mod p to cancel Mont R^{-1} from pointwise multiply,
+// returning exact standard-form residues strictly in [0, p).
+inline void ntt_dit_shoup(uint64_t* a, size_t log_n, const NttMont64& m, const TwiddleView& tv) {
     const size_t n = size_t{1} << log_n;
     const uint64_t p = m.p;
+    const uint64_t p2 = p << 1;
     for (size_t s = 0; s < log_n; ++s) {
         const size_t mh = size_t{1} << s;
         const size_t len = mh << 1;
         const uint64_t* w = tv.inv[s];
+        const uint64_t* ws = tv.inv_s[s];
         for (size_t i = 0; i < n; i += len) {
             for (size_t j = 0; j < mh; ++j) {
                 const uint64_t u = a[i + j];
-                const uint64_t v = m.mont_mul(a[i + j + mh], w[j]);
+                const uint64_t v = shoup_mul_lazy(a[i + j + mh], w[j], ws[j], p);
                 const uint64_t sum = u + v;
-                a[i + j] = (sum >= p) ? (sum - p) : sum;
-                a[i + j + mh] = (u >= v) ? (u - v) : (u + p - v);
+                a[i + j] = (sum >= p2) ? (sum - p2) : sum;
+                const uint64_t diff = u + p2 - v;
+                a[i + j + mh] = (diff >= p2) ? (diff - p2) : diff;
             }
         }
     }
-    const uint64_t inv_n = tv.inv_n_std;
-    for (size_t i = 0; i < n; ++i) a[i] = m.mont_mul(a[i], inv_n);
+    const uint64_t in_r1 = tv.inv_n_r1;
+    const uint64_t in_r1_s = tv.inv_n_r1_shoup;
+    for (size_t i = 0; i < n; ++i) {
+        uint64_t r = shoup_mul_lazy(a[i], in_r1, in_r1_s, p);
+        if (r >= p) r -= p;
+        a[i] = r;
+    }
 }
 
 template <size_t N>
-inline uint64_t uintn_to_mont_p(const UIntN<N>& x, const NttMont64& m, const uint64_t* pow64_r2) {
+inline uint64_t uintn_mod_p(const UIntN<N>& x, uint64_t p,
+                            const uint64_t* pow64_std, const uint64_t* pow64_shoup) {
+    static_assert(N <= 8u, "uintn_mod_p requires N <= 8 (pow64_std/pow64_shoup table size)");
     uint64_t acc = 0ULL;
+    const uint64_t p2 = p << 1;
     for (size_t i = 0; i < N; ++i) {
         if (x.w[i] != 0ULL) {
-            const uint64_t term = m.mont_mul(x.w[i], pow64_r2[i]);
-            acc += term;
-            if (acc >= m.p) acc -= m.p;
+            acc += shoup_mul_lazy(x.w[i], pow64_std[i], pow64_shoup[i], p);
+            if (acc >= p2) acc -= p2;
         }
     }
-    return acc;
+    return (acc >= p) ? (acc - p) : acc;
 }
 
 template <size_t N>
@@ -322,6 +376,39 @@ inline void garner_crt_reconstruct(
     }
 }
 
+// Parallelize independent prime NTT passes (K <= 14) across hardware threads when large enough.
+template <typename Fn>
+inline void parallel_for_ntt_primes(size_t K, size_t ntt_n, Fn&& fn) {
+    unsigned hw = std::thread::hardware_concurrency();
+    const size_t nthr = (ntt_n >= 4096u && K >= 2u && hw > 1u)
+        ? std::min<size_t>(K, static_cast<size_t>(hw))
+        : 1u;
+    if (nthr <= 1u) {
+        for (size_t k = 0; k < K; ++k) fn(k);
+        return;
+    }
+    std::exception_ptr first_exc;
+    std::mutex exc_mu;
+    std::vector<std::thread> workers;
+    workers.reserve(nthr);
+    struct JoinGuard {
+        std::vector<std::thread>& ws;
+        ~JoinGuard() { for (auto& th : ws) if (th.joinable()) th.join(); }
+    } guard{workers};
+    for (size_t t = 0; t < nthr; ++t) {
+        workers.emplace_back([&, t]() {
+            try {
+                for (size_t k = t; k < K; k += nthr) fn(k);
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(exc_mu);
+                if (!first_exc) first_exc = std::current_exception();
+            }
+        });
+    }
+    for (auto& th : workers) if (th.joinable()) th.join();
+    if (first_exc) std::rethrow_exception(first_exc);
+}
+
 template <size_t N>
 inline std::vector<UIntN<N>> poly_mul_ntt_crt(
     const MontCtxN<N>& f,
@@ -329,9 +416,9 @@ inline std::vector<UIntN<N>> poly_mul_ntt_crt(
     const UIntN<N>* b, size_t nb)
 {
     if (na == 0 || nb == 0) return {};
-    constexpr size_t MAX_NTT_LEN = size_t{1} << 24;
+    constexpr size_t MAX_NTT_LEN = size_t{1} << 26;
     if (na > MAX_NTT_LEN || nb > MAX_NTT_LEN || na - 1u > MAX_NTT_LEN - nb) {
-        throw std::invalid_argument("poly_mul_ntt_crt: output length exceeds 2^24 NTT limit");
+        throw std::invalid_argument("poly_mul_ntt_crt: output length exceeds 2^26 NTT limit");
     }
     const size_t out_len = na + nb - 1u;
     size_t ntt_n = 1;
@@ -347,22 +434,24 @@ inline std::vector<UIntN<N>> poly_mul_ntt_crt(
 
     NttGlobalCache& cache = global_ntt_cache();
     std::vector<std::vector<uint64_t>> res_mod(K);
-    std::vector<uint64_t> fa(ntt_n), fb(ntt_n);
-    for (size_t k = 0; k < K; ++k) {
+    parallel_for_ntt_primes(K, ntt_n, [&](size_t k) {
+        std::vector<uint64_t> fa(ntt_n), fb(ntt_n);
         const NttMont64& mk = cache.mctx[k];
+        const uint64_t pk = mk.p;
         const TwiddleView tv = cache.get_twiddles(k, log_n);
-        uint64_t pow64_r2[N];
-        build_pow64_r2<N>(mk, pow64_r2);
-        std::fill(fa.begin(), fa.end(), 0ULL);
-        std::fill(fb.begin(), fb.end(), 0ULL);
-        for (size_t i = 0; i < na; ++i) fa[i] = uintn_to_mont_p(a_std[i], mk, pow64_r2);
-        for (size_t i = 0; i < nb; ++i) fb[i] = uintn_to_mont_p(b_std[i], mk, pow64_r2);
-        ntt_dif_mont(fa.data(), log_n, mk, tv);
-        ntt_dif_mont(fb.data(), log_n, mk, tv);
-        for (size_t i = 0; i < ntt_n; ++i) fa[i] = mk.mont_mul(fa[i], fb[i]);
-        ntt_dit_mont(fa.data(), log_n, mk, tv);
+        const uint64_t* p64 = cache.pow64_std[k];
+        const uint64_t* p64s = cache.pow64_shoup[k];
+        for (size_t i = 0; i < na; ++i) fa[i] = uintn_mod_p(a_std[i], pk, p64, p64s);
+        for (size_t i = 0; i < nb; ++i) fb[i] = uintn_mod_p(b_std[i], pk, p64, p64s);
+        ntt_dif_shoup(fa.data(), log_n, mk, tv);
+        ntt_dif_shoup(fb.data(), log_n, mk, tv);
+        for (size_t i = 0; i < ntt_n; ++i) {
+            const uint64_t bv = (fb[i] >= pk) ? (fb[i] - pk) : fb[i];
+            fa[i] = mk.mont_mul(fa[i], bv);
+        }
+        ntt_dit_shoup(fa.data(), log_n, mk, tv);
         res_mod[k].assign(fa.begin(), fa.begin() + static_cast<std::ptrdiff_t>(out_len));
-    }
+    });
 
     std::vector<UIntN<N>> out;
     garner_crt_reconstruct(f, K, res_mod, out_len, out);
@@ -370,7 +459,7 @@ inline std::vector<UIntN<N>> poly_mul_ntt_crt(
 }
 
 // Computes ((a * b) mod (X^{ntt_n} - 1))[slice_off .. slice_off + slice_len - 1]
-// where ntt_n is a power of 2 <= 2^24 (used by half-size middle-product Newton inversion).
+// where ntt_n is a power of 2 <= 2^26 (used by half-size middle-product Newton inversion).
 template <size_t N>
 inline std::vector<UIntN<N>> poly_mul_ntt_crt_cyclic_slice(
     const MontCtxN<N>& f,
@@ -391,23 +480,25 @@ inline std::vector<UIntN<N>> poly_mul_ntt_crt_cyclic_slice(
 
     NttGlobalCache& cache = global_ntt_cache();
     std::vector<std::vector<uint64_t>> res_mod(K);
-    std::vector<uint64_t> fa(ntt_n), fb(ntt_n);
-    for (size_t k = 0; k < K; ++k) {
+    parallel_for_ntt_primes(K, ntt_n, [&](size_t k) {
+        std::vector<uint64_t> fa(ntt_n), fb(ntt_n);
         const NttMont64& mk = cache.mctx[k];
+        const uint64_t pk = mk.p;
         const TwiddleView tv = cache.get_twiddles(k, log_n);
-        uint64_t pow64_r2[N];
-        build_pow64_r2<N>(mk, pow64_r2);
-        std::fill(fa.begin(), fa.end(), 0ULL);
-        std::fill(fb.begin(), fb.end(), 0ULL);
-        for (size_t i = 0; i < na_eff; ++i) fa[i] = uintn_to_mont_p(a_std[i], mk, pow64_r2);
-        for (size_t i = 0; i < nb_eff; ++i) fb[i] = uintn_to_mont_p(b_std[i], mk, pow64_r2);
-        ntt_dif_mont(fa.data(), log_n, mk, tv);
-        ntt_dif_mont(fb.data(), log_n, mk, tv);
-        for (size_t i = 0; i < ntt_n; ++i) fa[i] = mk.mont_mul(fa[i], fb[i]);
-        ntt_dit_mont(fa.data(), log_n, mk, tv);
+        const uint64_t* p64 = cache.pow64_std[k];
+        const uint64_t* p64s = cache.pow64_shoup[k];
+        for (size_t i = 0; i < na_eff; ++i) fa[i] = uintn_mod_p(a_std[i], pk, p64, p64s);
+        for (size_t i = 0; i < nb_eff; ++i) fb[i] = uintn_mod_p(b_std[i], pk, p64, p64s);
+        ntt_dif_shoup(fa.data(), log_n, mk, tv);
+        ntt_dif_shoup(fb.data(), log_n, mk, tv);
+        for (size_t i = 0; i < ntt_n; ++i) {
+            const uint64_t bv = (fb[i] >= pk) ? (fb[i] - pk) : fb[i];
+            fa[i] = mk.mont_mul(fa[i], bv);
+        }
+        ntt_dit_shoup(fa.data(), log_n, mk, tv);
         res_mod[k].assign(fa.begin() + static_cast<std::ptrdiff_t>(slice_off),
                           fa.begin() + static_cast<std::ptrdiff_t>(slice_off + slice_len));
-    }
+    });
 
     std::vector<UIntN<N>> out;
     garner_crt_reconstruct(f, K, res_mod, slice_len, out);
@@ -483,8 +574,8 @@ inline PolyN<N> poly_mul_raw(const MontCtxN<N>& f, const UIntN<N>* a, size_t na,
         r.trim();
         return r;
     }
-    // Use exact O(n log n) multi-prime NTT + Garner CRT when large enough and within 2^24 limit.
-    if (N <= 6u && min_n >= 128u && (na + nb - 1u) <= (size_t{1} << 24)) {
+    // Use exact O(n log n) multi-prime NTT + Garner CRT when large enough and within 2^26 limit.
+    if (N <= 6u && min_n >= 128u && (na + nb - 1u) <= (size_t{1} << 26)) {
         r.c = detail_ntt::poly_mul_ntt_crt(f, a, na, b, nb);
         r.trim();
         return r;
@@ -577,7 +668,7 @@ inline PolyN<N> poly_inv_mod_xn(const MontCtxN<N>& f, const PolyN<N>& a, size_t 
                 }
                 g.c[k + j] = f.neg(acc);
             }
-        } else if (N <= 6u && 2u * k <= (size_t{1} << 24)) {
+        } else if (N <= 6u && 2u * k <= (size_t{1} << 26)) {
             // Half-size 2k-NTT middle-product Newton step (vs 4k NTT in naive Newton):
             // (a_{k2} * g_k) mod (X^{2k} - 1) has wrap-around only in [0 .. m - 2] (< k),
             // so indices [k .. k2 - 1] are 100% unaliased!
@@ -685,7 +776,7 @@ inline Mat2x2<N> mat_mul(const MontCtxN<N>& f, const Mat2x2<N>& A, const Mat2x2<
         std::max(std::max(min_len(A.m10, B.m00), min_len(A.m11, B.m10)),
                  std::max(min_len(A.m10, B.m01), min_len(A.m11, B.m11))));
 
-    if (N <= 6u && max_min_ab >= 128u && max_out >= 256u && max_out <= (size_t{1} << 24)) {
+    if (N <= 6u && max_min_ab >= 128u && max_out >= 256u && max_out <= (size_t{1} << 26)) {
         // Domain-resident RNS/NTT Mat2x2 multiplication:
         // <= 8 forward NTTs + pointwise 2x2 matmul + <= 4 inverse NTTs + <= 4 Garner CRTs
         // (cuts inverse NTTs and Garner CRTs by 2x vs 8 independent poly_mul calls!).
@@ -710,34 +801,34 @@ inline Mat2x2<N> mat_mul(const MontCtxN<N>& f, const Mat2x2<N>& A, const Mat2x2<
         std::vector<std::vector<uint64_t>> res_mod[4];
         for (int c = 0; c < 4; ++c) res_mod[c].resize(K);
 
-        std::vector<uint64_t> fa[4], fb[4], fc[4];
-        for (int idx = 0; idx < 4; ++idx) {
-            if (!a_std[idx].empty()) fa[idx].resize(ntt_n);
-            if (!b_std[idx].empty()) fb[idx].resize(ntt_n);
-            if (clens[idx] > 0u) fc[idx].resize(ntt_n);
-        }
-
-        for (size_t k = 0; k < K; ++k) {
+        detail_ntt::parallel_for_ntt_primes(K, ntt_n, [&](size_t k) {
+            std::vector<uint64_t> fa[4], fb[4], fc[4];
+            for (int idx = 0; idx < 4; ++idx) {
+                if (!a_std[idx].empty()) fa[idx].resize(ntt_n);
+                if (!b_std[idx].empty()) fb[idx].resize(ntt_n);
+                if (clens[idx] > 0u) fc[idx].resize(ntt_n);
+            }
             const detail_ntt::NttMont64& mk = cache.mctx[k];
             const detail_ntt::TwiddleView tv = cache.get_twiddles(k, log_n);
             const uint64_t pk = mk.p;
-            uint64_t pow64_r2[N];
-            detail_ntt::build_pow64_r2<N>(mk, pow64_r2);
+            const uint64_t* p64 = cache.pow64_std[k];
+            const uint64_t* p64s = cache.pow64_shoup[k];
 
             for (int idx = 0; idx < 4; ++idx) {
                 if (!a_std[idx].empty()) {
-                    std::fill(fa[idx].begin(), fa[idx].end(), 0ULL);
                     for (size_t i = 0; i < a_std[idx].size(); ++i) {
-                        fa[idx][i] = detail_ntt::uintn_to_mont_p(a_std[idx][i], mk, pow64_r2);
+                        fa[idx][i] = detail_ntt::uintn_mod_p(a_std[idx][i], pk, p64, p64s);
                     }
-                    detail_ntt::ntt_dif_mont(fa[idx].data(), log_n, mk, tv);
+                    detail_ntt::ntt_dif_shoup(fa[idx].data(), log_n, mk, tv);
                 }
                 if (!b_std[idx].empty()) {
-                    std::fill(fb[idx].begin(), fb[idx].end(), 0ULL);
                     for (size_t i = 0; i < b_std[idx].size(); ++i) {
-                        fb[idx][i] = detail_ntt::uintn_to_mont_p(b_std[idx][i], mk, pow64_r2);
+                        fb[idx][i] = detail_ntt::uintn_mod_p(b_std[idx][i], pk, p64, p64s);
                     }
-                    detail_ntt::ntt_dif_mont(fb[idx].data(), log_n, mk, tv);
+                    detail_ntt::ntt_dif_shoup(fb[idx].data(), log_n, mk, tv);
+                    for (size_t i = 0; i < ntt_n; ++i) {
+                        if (fb[idx][i] >= pk) fb[idx][i] -= pk;
+                    }
                 }
             }
 
@@ -752,8 +843,7 @@ inline Mat2x2<N> mat_mul(const MontCtxN<N>& f, const Mat2x2<N>& A, const Mat2x2<
                     for (size_t i = 0; i < ntt_n; ++i) {
                         const uint64_t t0 = mk.mont_mul(p0[i], q0[i]);
                         const uint64_t t1 = mk.mont_mul(p1[i], q1[i]);
-                        const uint64_t s = t0 + t1;
-                        dst[i] = (s >= pk) ? (s - pk) : s;
+                        dst[i] = t0 + t1;
                     }
                 } else if (has0) {
                     const uint64_t *p0 = fa[a0].data(), *q0 = fb[b0].data();
@@ -762,14 +852,14 @@ inline Mat2x2<N> mat_mul(const MontCtxN<N>& f, const Mat2x2<N>& A, const Mat2x2<
                     const uint64_t *p1 = fa[a1].data(), *q1 = fb[b1].data();
                     for (size_t i = 0; i < ntt_n; ++i) dst[i] = mk.mont_mul(p1[i], q1[i]);
                 }
-                detail_ntt::ntt_dit_mont(dst, log_n, mk, tv);
+                detail_ntt::ntt_dit_shoup(dst, log_n, mk, tv);
                 res_mod[c_idx][k].assign(dst, dst + static_cast<std::ptrdiff_t>(clens[c_idx]));
             };
             pw_mac2(0, 0, 1, 2, 0);
             pw_mac2(0, 1, 1, 3, 1);
             pw_mac2(2, 0, 3, 2, 2);
             pw_mac2(2, 1, 3, 3, 3);
-        }
+        });
 
         Mat2x2<N> C;
         PolyN<N>* cp[4] = {&C.m00, &C.m01, &C.m10, &C.m11};
@@ -806,7 +896,7 @@ inline void mat_apply(const MontCtxN<N>& f, const Mat2x2<N>& M,
         std::max(min_len(M.m00, a), min_len(M.m01, b)),
         std::max(min_len(M.m10, a), min_len(M.m11, b)));
 
-    if (N <= 6u && max_min_ab >= 128u && max_out >= 256u && max_out <= (size_t{1} << 24)) {
+    if (N <= 6u && max_min_ab >= 128u && max_out >= 256u && max_out <= (size_t{1} << 26)) {
         size_t ntt_n = 1u;
         while (ntt_n < max_out) ntt_n <<= 1;
         const size_t log_n = detail_ntt::log2_pow2_ntt(ntt_n);
@@ -830,36 +920,36 @@ inline void mat_apply(const MontCtxN<N>& f, const Mat2x2<N>& M,
         res_mod[0].resize(K);
         res_mod[1].resize(K);
 
-        std::vector<uint64_t> fm[4], fv[2], fo[2];
-        for (int idx = 0; idx < 4; ++idx) if (!m_std[idx].empty()) fm[idx].resize(ntt_n);
-        for (int idx = 0; idx < 2; ++idx) {
-            if (!v_std[idx].empty()) fv[idx].resize(ntt_n);
-            if (olens[idx] > 0u) fo[idx].resize(ntt_n);
-        }
-
-        for (size_t k = 0; k < K; ++k) {
+        detail_ntt::parallel_for_ntt_primes(K, ntt_n, [&](size_t k) {
+            std::vector<uint64_t> fm[4], fv[2], fo[2];
+            for (int idx = 0; idx < 4; ++idx) if (!m_std[idx].empty()) fm[idx].resize(ntt_n);
+            for (int idx = 0; idx < 2; ++idx) {
+                if (!v_std[idx].empty()) fv[idx].resize(ntt_n);
+                if (olens[idx] > 0u) fo[idx].resize(ntt_n);
+            }
             const detail_ntt::NttMont64& mk = cache.mctx[k];
             const detail_ntt::TwiddleView tv = cache.get_twiddles(k, log_n);
             const uint64_t pk = mk.p;
-            uint64_t pow64_r2[N];
-            detail_ntt::build_pow64_r2<N>(mk, pow64_r2);
+            const uint64_t* p64 = cache.pow64_std[k];
+            const uint64_t* p64s = cache.pow64_shoup[k];
 
             for (int idx = 0; idx < 4; ++idx) {
                 if (!m_std[idx].empty()) {
-                    std::fill(fm[idx].begin(), fm[idx].end(), 0ULL);
                     for (size_t i = 0; i < m_std[idx].size(); ++i) {
-                        fm[idx][i] = detail_ntt::uintn_to_mont_p(m_std[idx][i], mk, pow64_r2);
+                        fm[idx][i] = detail_ntt::uintn_mod_p(m_std[idx][i], pk, p64, p64s);
                     }
-                    detail_ntt::ntt_dif_mont(fm[idx].data(), log_n, mk, tv);
+                    detail_ntt::ntt_dif_shoup(fm[idx].data(), log_n, mk, tv);
                 }
             }
             for (int idx = 0; idx < 2; ++idx) {
                 if (!v_std[idx].empty()) {
-                    std::fill(fv[idx].begin(), fv[idx].end(), 0ULL);
                     for (size_t i = 0; i < v_std[idx].size(); ++i) {
-                        fv[idx][i] = detail_ntt::uintn_to_mont_p(v_std[idx][i], mk, pow64_r2);
+                        fv[idx][i] = detail_ntt::uintn_mod_p(v_std[idx][i], pk, p64, p64s);
                     }
-                    detail_ntt::ntt_dif_mont(fv[idx].data(), log_n, mk, tv);
+                    detail_ntt::ntt_dif_shoup(fv[idx].data(), log_n, mk, tv);
+                    for (size_t i = 0; i < ntt_n; ++i) {
+                        if (fv[idx][i] >= pk) fv[idx][i] -= pk;
+                    }
                 }
             }
 
@@ -874,8 +964,7 @@ inline void mat_apply(const MontCtxN<N>& f, const Mat2x2<N>& M,
                     for (size_t i = 0; i < ntt_n; ++i) {
                         const uint64_t t0 = mk.mont_mul(p0[i], q0[i]);
                         const uint64_t t1 = mk.mont_mul(p1[i], q1[i]);
-                        const uint64_t s = t0 + t1;
-                        dst[i] = (s >= pk) ? (s - pk) : s;
+                        dst[i] = t0 + t1;
                     }
                 } else if (has0) {
                     const uint64_t *p0 = fm[m0].data(), *q0 = fv[0].data();
@@ -884,12 +973,12 @@ inline void mat_apply(const MontCtxN<N>& f, const Mat2x2<N>& M,
                     const uint64_t *p1 = fm[m1].data(), *q1 = fv[1].data();
                     for (size_t i = 0; i < ntt_n; ++i) dst[i] = mk.mont_mul(p1[i], q1[i]);
                 }
-                detail_ntt::ntt_dit_mont(dst, log_n, mk, tv);
+                detail_ntt::ntt_dit_shoup(dst, log_n, mk, tv);
                 res_mod[o_idx][k].assign(dst, dst + static_cast<std::ptrdiff_t>(olens[o_idx]));
             };
             pw_row(0, 1, 0);
             pw_row(2, 3, 1);
-        }
+        });
 
         PolyN<N> na, nb;
         if (olens[0] > 0u) {
