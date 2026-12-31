@@ -698,8 +698,61 @@ class Side1DescentCtx:
         self.s2 = (-m_root[1] * m_root[1]) % self.P
         self.inv_m1 = pow(m_root[1], -1, self.P)
         skip = sm_ctx.skip_side1_primes | {sm_ctx.C4}
-        p_ok = [p for p in range(3, self.strip_lim, 2) if p not in skip and _is_prime(p)]
-        self.p_prod = _product_tree(p_ok)[-1][0]
+        c4, c2, c0 = sm_ctx.C4, sm_ctx.C2, sm_ctx.C0
+        disc_c = c2 * c2 - 4 * c4 * c0
+
+        def _has_lin_root_even42(pv: int) -> bool:
+            # Handle pv | c4 (e.g. ss-192 C4=9, pv=3): equation degenerates to c2*u + c0 == 0 (mod pv).
+            c4m = c4 % pv
+            if c4m == 0:
+                c2m = c2 % pv
+                if c2m == 0:
+                    return (c0 % pv) == 0
+                u0 = ((-c0 % pv) * pow(c2m, -1, pv)) % pv
+                return u0 == 0 or pow(u0, (pv - 1) >> 1, pv) == 1
+            # c4*u^2 + c2*u + c0 == 0 has a root u that is a square (or 0) mod pv.
+            d = disc_c % pv
+            if d == 0:
+                u0 = (-c2 * pow(2 * c4m, -1, pv)) % pv
+                return u0 == 0 or pow(u0, (pv - 1) >> 1, pv) == 1
+            if pow(d, (pv - 1) >> 1, pv) != 1:
+                return False
+            # Tonelli-Shanks for sqrt(d) mod pv
+            if (pv & 3) == 3:
+                sq = pow(d, (pv + 1) >> 2, pv)
+            else:
+                q_ts, s_ts = pv - 1, 0
+                while (q_ts & 1) == 0:
+                    q_ts >>= 1
+                    s_ts += 1
+                z_ts = 2
+                while pow(z_ts, (pv - 1) >> 1, pv) != pv - 1:
+                    z_ts += 1
+                c_ts = pow(z_ts, q_ts, pv)
+                r_ts = pow(d, (q_ts + 1) >> 1, pv)
+                t_ts = pow(d, q_ts, pv)
+                m_ts = s_ts
+                while t_ts != 1:
+                    t2, i_ts = t_ts, 0
+                    while t2 != 1:
+                        t2 = (t2 * t2) % pv
+                        i_ts += 1
+                    b_ts = pow(c_ts, 1 << (m_ts - i_ts - 1), pv)
+                    r_ts = (r_ts * b_ts) % pv
+                    c_ts = (b_ts * b_ts) % pv
+                    t_ts = (t_ts * c_ts) % pv
+                    m_ts = i_ts
+                sq = r_ts
+            inv2c4 = pow(2 * c4m, -1, pv)
+            u1 = ((-c2 + sq) * inv2c4) % pv
+            if u1 == 0 or pow(u1, (pv - 1) >> 1, pv) == 1:
+                return True
+            u2 = ((-c2 - sq) * inv2c4) % pv
+            return u2 == 0 or pow(u2, (pv - 1) >> 1, pv) == 1
+
+        # Prune inert/non-linear primes (~62% on ss-128 Even(4,2)): exact_side1_ideal_weights only uses linear roots.
+        p_ok = [p for p in range(3, self.strip_lim, 2) if p not in skip and _is_prime(p) and _has_lin_root_even42(p)]
+        self.p_prod = _product_tree(p_ok)[-1][0] if p_ok else 1
 
     def descend_ideal(self, key: Tuple[int, int, int], depth: int = 0) -> Optional[int]:
         if key in self.vlogs:

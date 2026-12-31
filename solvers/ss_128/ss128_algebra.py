@@ -98,16 +98,69 @@ def ec_add(p1, p2):
     return (x3, (lam * (x1 - x3) - y1) % P)
 
 
+def _ec_jdouble(pt):
+    if pt is None:
+        return None
+    x, y, z = pt
+    if y == 0 or z == 0:
+        return None
+    yy = (y * y) % P
+    zz = (z * z) % P
+    s = (4 * x * yy) % P
+    m = (3 * x * x + A * zz * zz) % P
+    x3 = (m * m - 2 * s) % P
+    y3 = (m * (s - x3) - 8 * yy * yy) % P
+    z3 = (2 * y * z) % P
+    return (x3, y3, z3)
+
+
+def _ec_jadd(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1, z1 = p1
+    x2, y2, z2 = p2
+    z1z1 = (z1 * z1) % P
+    z2z2 = (z2 * z2) % P
+    u1 = (x1 * z2z2) % P
+    u2 = (x2 * z1z1) % P
+    s1 = (y1 * z2 * z2z2) % P
+    s2 = (y2 * z1 * z1z1) % P
+    if u1 == u2:
+        if s1 != s2:
+            return None
+        return _ec_jdouble(p1)
+    h = (u2 - u1) % P
+    r = (s2 - s1) % P
+    hh = (h * h) % P
+    hhh = (h * hh) % P
+    v = (u1 * hh) % P
+    x3 = (r * r - hhh - 2 * v) % P
+    y3 = (r * (v - x3) - s1 * hhh) % P
+    z3 = (h * z1 * z2) % P
+    return (x3, y3, z3)
+
+
 def ec_mul(k, pt):
-    acc = None
-    cur = pt
+    if pt is None:
+        return None
     k %= N
+    if k == 0:
+        return None
+    acc = None
+    cur = (pt[0] % P, pt[1] % P, 1)
     while k > 0:
         if k & 1:
-            acc = ec_add(acc, cur)
-        cur = ec_add(cur, cur)
+            acc = _ec_jadd(acc, cur)
         k >>= 1
-    return acc
+        if k:
+            cur = _ec_jdouble(cur)
+    if acc is None:
+        return None
+    zi = pow(acc[2], -1, P)
+    zi2 = (zi * zi) % P
+    return ((acc[0] * zi2) % P, (acc[1] * zi2 * zi) % P)
 
 
 def ec_in_subgroup(pt):
@@ -132,19 +185,104 @@ def _line_eval_fp2(x1, y1, lam, qx2, qy2):
     return ((qy2[0] - y1 - t[0]) % P, (qy2[1] - t[1]) % P)
 
 
+def _final_exp_frobenius(f):
+    """Compute f^(4*(P-1)) = (conj(f)/f)^4 in F_{p^2}^* using 1 F_p inversion."""
+    f0, f1 = f
+    f0_2 = (f0 * f0) % P
+    f1_2 = (f1 * f1) % P
+    norm = (f0_2 + f1_2) % P
+    if norm == 0:
+        return FP2_ONE
+    inv_n = pow(norm, -1, P)
+    u = (((f0_2 - f1_2) * inv_n) % P, ((-2 * f0 * f1) * inv_n) % P)
+    u = fp2_sqr(u)
+    return fp2_sqr(u)
+
+
 def tate_pairing(p_pt, q_pt2=None):
-    """Compute reduced Tate pairing e_N(P, phi(G)) in T_2(F_p) <= F_{p^2}^*."""
+    """Compute reduced Tate pairing e_N(P, phi(G)) in T_2(F_p) <= F_{p^2}^*.
+
+    Uses Jacobian coordinates with denominator elimination and Frobenius final exp
+    whenever qx2 lies in F_p (true for all distorted points phi(G) = (-Gx, i*Gy)).
+    """
     if p_pt is None:
         return FP2_ONE
     if q_pt2 is None:
         q_pt2 = distort((GX, GY))
     qx2, qy2 = q_pt2
+    if qx2[1] == 0:
+        px, py = p_pt[0] % P, p_pt[1] % P
+        qx0 = qx2[0] % P
+        qy0, qy1 = qy2[0] % P, qy2[1] % P
+        tx, ty, tz = px, py, 1
+        t_inf = False
+        f = FP2_ONE
+        for bit in bin(N)[3:]:
+            f = fp2_sqr(f)
+            if not t_inf:
+                if ty == 0:
+                    t_inf = True
+                else:
+                    yy = (ty * ty) % P
+                    zz = (tz * tz) % P
+                    s = (4 * tx * yy) % P
+                    m = (3 * tx * tx + A * zz * zz) % P
+                    x3 = (m * m - 2 * s) % P
+                    y3 = (m * (s - x3) - 8 * yy * yy) % P
+                    z3 = (2 * ty * tz) % P
+                    z3_zz = (z3 * zz) % P
+                    lr = (z3_zz * qy0 - 2 * yy - m * (zz * qx0 - tx)) % P
+                    li = (z3_zz * qy1) % P
+                    f = fp2_mul(f, (lr, li))
+                    tx, ty, tz = x3, y3, z3
+            if bit == "1":
+                if t_inf:
+                    tx, ty, tz = px, py, 1
+                    t_inf = False
+                    continue
+                zz = (tz * tz) % P
+                zzz = (zz * tz) % P
+                u2 = (px * zz) % P
+                s2 = (py * zzz) % P
+                h = (u2 - tx) % P
+                r = (s2 - ty) % P
+                if h == 0:
+                    if r == 0:
+                        if ty == 0:
+                            t_inf = True
+                        else:
+                            yy = (ty * ty) % P
+                            s = (4 * tx * yy) % P
+                            m = (3 * tx * tx + A * zz * zz) % P
+                            x3 = (m * m - 2 * s) % P
+                            y3 = (m * (s - x3) - 8 * yy * yy) % P
+                            z3 = (2 * ty * tz) % P
+                            z3_zz = (z3 * zz) % P
+                            lr = (z3_zz * qy0 - 2 * yy - m * (zz * qx0 - tx)) % P
+                            li = (z3_zz * qy1) % P
+                            f = fp2_mul(f, (lr, li))
+                            tx, ty, tz = x3, y3, z3
+                    else:
+                        t_inf = True
+                else:
+                    hh = (h * h) % P
+                    hhh = (h * hh) % P
+                    v = (tx * hh) % P
+                    x3 = (r * r - hhh - 2 * v) % P
+                    y3 = (r * (v - x3) - ty * hhh) % P
+                    z3 = (tz * h) % P
+                    lr = (z3 * (qy0 - py) - r * (qx0 - px)) % P
+                    li = (z3 * qy1) % P
+                    f = fp2_mul(f, (lr, li))
+                    tx, ty, tz = x3, y3, z3
+        return _final_exp_frobenius(f)
+
+    # General fallback when qx2 not in F_p
     t_pt = p_pt
     f_num = FP2_ONE
     f_den = FP2_ONE
-    bits = bin(N)[3:]  # skip '0b1'
+    bits = bin(N)[3:]
     for bit in bits:
-        # Doubling step at T
         if t_pt is None:
             f_num = fp2_sqr(f_num)
             f_den = fp2_sqr(f_den)
@@ -162,7 +300,6 @@ def tate_pairing(p_pt, q_pt2=None):
                 f_den = fp2_mul(fp2_sqr(f_den), ((qx2[0] - x3) % P, qx2[1]))
                 t_pt = (x3, y3)
         if bit == "1":
-            # Addition step T + P
             if t_pt is None:
                 t_pt = p_pt
                 continue
@@ -181,7 +318,7 @@ def tate_pairing(p_pt, q_pt2=None):
             f_den = fp2_mul(f_den, ((qx2[0] - x3) % P, qx2[1]))
             t_pt = (x3, y3)
     raw = fp2_mul(f_num, fp2_inv(f_den))
-    return fp2_pow(raw, FINAL_EXP)
+    return _final_exp_frobenius(raw)
 
 
 # ---------------- T_2(F_p) compression & 2D Lagrange-Gauss lift ----------------
@@ -194,21 +331,54 @@ def t2_compress(z):
     return ((u + 1) * pow(v, -1, P)) % P
 
 
-def gauss_lift_t2(c: int):
-    """2D Lagrange-Gauss reduction of the lattice {(a, b) in Z^2 : a == b*c (mod P)}.
+def t2_compress_batch(zs):
+    """Montgomery batch-inverted t2_compress over a sequence of T_2(F_p) elements."""
+    n = len(zs)
+    out = [None] * n
+    nz_idx = []
+    prefs = []
+    acc = 1
+    for i, z in enumerate(zs):
+        v = z[1] % P
+        if v == 0:
+            continue
+        nz_idx.append(i)
+        prefs.append(acc)
+        acc = (acc * v) % P
+    if not nz_idx:
+        return out
+    inv = pow(acc, -1, P)
+    for k in range(len(nz_idx) - 1, -1, -1):
+        idx = nz_idx[k]
+        u, v = zs[idx][0] % P, zs[idx][1] % P
+        vi = (inv * prefs[k]) % P
+        inv = (inv * v) % P
+        out[idx] = ((u + 1) * vi) % P
+    return out
 
-    Returns shortest nonzero (a, b) with a == b*c (mod P) and |a|, |b| ~ sqrt(P) (~2^64).
-    """
-    u = (P, 0)
-    v = (c % P, 1)
+
+_HALF_EEA_LIM = 1 << ((P.bit_length() + 1) >> 1)
+
+
+def gauss_lift_t2_basis(c: int):
+    """Half-EEA + 0-2 Gauss polish returning reduced basis (v, u) with ||v|| <= ||u||
+    of {(a, b) in Z^2 : a == b*c (mod P)}."""
+    r0, r1 = P, c % P
+    t0, t1 = 0, 1
+    lim = _HALF_EEA_LIM
+    while r1 > lim:
+        q = r0 // r1
+        r0, r1 = r1, r0 - q * r1
+        t0, t1 = t1, t0 - q * t1
+    u = (r0, t0)
+    v = (r1, t1)
     nu = u[0] * u[0] + u[1] * u[1]
     nv = v[0] * v[0] + v[1] * v[1]
-    while nv > nu:
+    if nv > nu:
         u, v = v, u
         nu, nv = nv, nu
     while True:
         dot = u[0] * v[0] + u[1] * v[1]
-        # Nearest integer round(dot / nv)
         q = (2 * dot + nv) // (2 * nv) if dot >= 0 else -((2 * (-dot) + nv) // (2 * nv))
         if q == 0:
             break
@@ -218,6 +388,12 @@ def gauss_lift_t2(c: int):
             break
         u, v = v, u
         nu, nv = nv, nu
+    return v, u
+
+
+def gauss_lift_t2(c: int):
+    """Return shortest nonzero (a, b) with a == b*c (mod P) and |a|, |b| ~ sqrt(P) (~2^64)."""
+    v, _u = gauss_lift_t2_basis(c)
     return v
 
 

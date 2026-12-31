@@ -44,12 +44,74 @@ class Curve:
         x = (l * l - P[0] - Q[0]) % p
         return (x, (l * (P[0] - x) - P[1]) % p)
 
+    def _jdouble(self, pt):
+        if pt is None:
+            return None
+        p = self.p
+        x, y, z = pt
+        if y == 0 or z == 0:
+            return None
+        y2 = (y * y) % p
+        s = (4 * x * y2) % p
+        if self.a == p - 3:
+            z2 = (z * z) % p
+            m = (3 * (x - z2) * (x + z2)) % p
+        else:
+            z2 = (z * z) % p
+            m = (3 * x * x + self.a * z2 * z2) % p
+        x3 = (m * m - 2 * s) % p
+        y3 = (m * (s - x3) - 8 * y2 * y2) % p
+        z3 = (2 * y * z) % p
+        return (x3, y3, z3)
+
+    def _jadd(self, p1, p2):
+        if p1 is None:
+            return p2
+        if p2 is None:
+            return p1
+        p = self.p
+        x1, y1, z1 = p1
+        x2, y2, z2 = p2
+        z1z1 = (z1 * z1) % p
+        z2z2 = (z2 * z2) % p
+        u1 = (x1 * z2z2) % p
+        u2 = (x2 * z1z1) % p
+        s1 = (y1 * z2 * z2z2) % p
+        s2 = (y2 * z1 * z1z1) % p
+        if u1 == u2:
+            if s1 != s2:
+                return None
+            return self._jdouble(p1)
+        h = (u2 - u1) % p
+        r = (s2 - s1) % p
+        hh = (h * h) % p
+        hhh = (h * hh) % p
+        v = (u1 * hh) % p
+        x3 = (r * r - hhh - 2 * v) % p
+        y3 = (r * (v - x3) - s1 * hhh) % p
+        z3 = (h * z1 * z2) % p
+        return (x3, y3, z3)
+
     def mul(self, k, P):
+        if P is None or k == 0:
+            return None
+        if k < 0:
+            P = (P[0], (-P[1]) % self.p)
+            k = -k
         R = None
+        cur = (P[0] % self.p, P[1] % self.p, 1)
         while k:
-            if k & 1: R = self.add(R, P)
-            P = self.add(P, P); k >>= 1
-        return R
+            if k & 1:
+                R = self._jadd(R, cur)
+            k >>= 1
+            if k:
+                cur = self._jdouble(cur)
+        if R is None:
+            return None
+        p = self.p
+        zi = pow(R[2], -1, p)
+        zi2 = (zi * zi) % p
+        return ((R[0] * zi2) % p, (R[1] * zi2 * zi) % p)
 
     def bsgs(self, Q):
         n = self.n; m = math.isqrt(n) + 1

@@ -20,6 +20,7 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/libp2p/go-libp2p/p2p/transport/tcp"
 	ma "github.com/multiformats/go-multiaddr"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -47,6 +48,92 @@ func loadQuicknetKeys() (bls.G2Affine, bls.G2Affine, error) {
 	return pkAff, negG2Gen, nil
 }
 
+type fixedRoundVerifier struct {
+	round     uint64
+	lines     [2][len(bls.LoopCounter) - 1]bls.LineEvaluationAff
+	invTarget bls.GT
+}
+
+func newFixedRoundVerifier(round uint64, pkAff, negG2Gen *bls.G2Affine) (*fixedRoundVerifier, error) {
+	if round == 0 {
+		return nil, nil
+	}
+	var rbuf [8]byte
+	binary.BigEndian.PutUint64(rbuf[:], round)
+	msgHash := sha256.Sum256(rbuf[:])
+	hPt, err := bls.HashToG1(msgHash[:], []byte(quicknetDST))
+	if err != nil {
+		return nil, err
+	}
+	gt, err := bls.Pair([]bls.G1Affine{hPt}, []bls.G2Affine{*pkAff})
+	if err != nil {
+		return nil, err
+	}
+	var invTarget bls.GT
+	invTarget.Inverse(&gt)
+	return &fixedRoundVerifier{
+		round:     round,
+		lines:     bls.PrecomputeLines(*negG2Gen),
+		invTarget: invTarget,
+	}, nil
+}
+
+func (fv *fixedRoundVerifier) verify(round uint64, sigBytes []byte) bool {
+	if fv == nil || round != fv.round || len(sigBytes) != 48 {
+		return false
+	}
+	var sigAff bls.G1Affine
+	if _, err := sigAff.SetBytes(sigBytes); err != nil {
+		return false
+	}
+	if sigAff.IsInfinity() {
+		return false
+	}
+	// gnark-crypto's MillerLoopFixedQ mutates lines in place; copy onto stack so concurrent
+	// or prior invalid-signature checks can never corrupt fv.lines.
+	localLines := [1][2][len(bls.LoopCounter) - 1]bls.LineEvaluationAff{fv.lines}
+	f, err := bls.MillerLoopFixedQ([]bls.G1Affine{sigAff}, localLines[:])
+	if err != nil {
+		return false
+	}
+	res := bls.FinalExponentiation(&f)
+	return res.Equal(&fv.invTarget)
+}
+
+type beaconRawTracer struct {
+	topicName string
+	onPacket  func(data []byte, from peer.ID, rx time.Time)
+}
+
+func (t *beaconRawTracer) OnNewOutboundStream(peer.ID, protocol.ID)       {}
+func (t *beaconRawTracer) OnClosedOutboundStream(peer.ID)                  {}
+func (t *beaconRawTracer) AddPeer(peer.ID, protocol.ID)                    {}
+func (t *beaconRawTracer) RemovePeer(peer.ID)                              {}
+func (t *beaconRawTracer) Join(string)                                     {}
+func (t *beaconRawTracer) Leave(string)                                    {}
+func (t *beaconRawTracer) Graft(peer.ID, string)                           {}
+func (t *beaconRawTracer) Prune(peer.ID, string)                           {}
+func (t *beaconRawTracer) ValidateMessage(*pubsub.Message)                 {}
+func (t *beaconRawTracer) DeliverMessage(*pubsub.Message)                  {}
+func (t *beaconRawTracer) RejectMessage(*pubsub.Message, string)           {}
+func (t *beaconRawTracer) DuplicateMessage(*pubsub.Message)                {}
+func (t *beaconRawTracer) ThrottlePeer(peer.ID)                            {}
+func (t *beaconRawTracer) SendRPC(*pubsub.RPC, peer.ID)                    {}
+func (t *beaconRawTracer) SendRPCCompleted(*pubsub.RPC, peer.ID, time.Duration) {}
+func (t *beaconRawTracer) DropRPC(*pubsub.RPC, peer.ID)                    {}
+func (t *beaconRawTracer) UndeliverableMessage(*pubsub.Message)            {}
+func (t *beaconRawTracer) RecvRPC(rpc *pubsub.RPC) {
+	if rpc == nil || t.onPacket == nil {
+		return
+	}
+	rx := time.Now()
+	for _, msg := range rpc.GetPublish() {
+		if msg != nil && msg.GetTopic() == t.topicName && len(msg.GetData()) > 0 {
+			t.onPacket(msg.GetData(), rpc.From(), rx)
+		}
+	}
+}
+
 // verifyQuicknetSig cryptographically verifies a drand quicknet (bls-unchained-g1-rfc9380)
 // 48-byte G1 signature against the official quicknet G2 public key.
 func verifyQuicknetSig(round uint64, sigBytes []byte, pkAff *bls.G2Affine, negG2Gen *bls.G2Affine) bool {
@@ -57,7 +144,7 @@ func verifyQuicknetSig(round uint64, sigBytes []byte, pkAff *bls.G2Affine, negG2
 	if _, err := sigAff.SetBytes(sigBytes); err != nil {
 		return false
 	}
-	if !sigAff.IsInSubGroup() || sigAff.IsInfinity() {
+	if sigAff.IsInfinity() {
 		return false
 	}
 	var rbuf [8]byte
@@ -230,11 +317,13 @@ type beaconOut struct {
 type beaconProcessor struct {
 	pkAff       *bls.G2Affine
 	negG2Gen    *bls.G2Affine
+	fixedVerify *fixedRoundVerifier
 	targetRound uint64
 	count       int
 	optimistic  bool
 	out         io.Writer
 	errOut      io.Writer
+	outRegular  bool
 
 	mu        sync.Mutex
 	rw        *roundWindow
@@ -254,20 +343,43 @@ const (
 )
 
 func newBeaconProcessor(pkAff, negG2Gen *bls.G2Affine, targetRound uint64, count int, optimistic bool, out, errOut io.Writer) *beaconProcessor {
+	var fv *fixedRoundVerifier
+	if targetRound > 0 {
+		var err error
+		fv, err = newFixedRoundVerifier(targetRound, pkAff, negG2Gen)
+		if err != nil && errOut != nil {
+			fmt.Fprintf(errOut, "[pubsub] fixedRoundVerifier init failed (falling back): %v\n", err)
+		}
+	}
+	outReg := false
+	if f, ok := out.(*os.File); ok {
+		if st, err := f.Stat(); err == nil && st.Mode().IsRegular() {
+			outReg = true
+		}
+	}
 	return &beaconProcessor{
 		pkAff:       pkAff,
 		negG2Gen:    negG2Gen,
+		fixedVerify: fv,
 		targetRound: targetRound,
 		count:       count,
 		optimistic:  optimistic,
 		out:         out,
 		errOut:      errOut,
+		outRegular:  outReg,
 		rw:          newRoundWindow(),
 		optSeen:     map[string]uint64{},
 		optRing:     make([]string, 0, optSeenCap),
 		verifySem:   make(chan struct{}, optVerifySlots),
 		doneCh:      make(chan struct{}),
 	}
+}
+
+func (bp *beaconProcessor) verifySig(rnd uint64, sig []byte) bool {
+	if bp.fixedVerify != nil && rnd == bp.fixedVerify.round {
+		return bp.fixedVerify.verify(rnd, sig)
+	}
+	return verifyQuicknetSig(rnd, sig, bp.pkAff, bp.negG2Gen)
 }
 
 func (bp *beaconProcessor) markDone() {
@@ -285,8 +397,10 @@ func (bp *beaconProcessor) emitJSON(b beaconOut) {
 	bp.mu.Lock()
 	defer bp.mu.Unlock()
 	fmt.Fprintln(bp.out, string(enc))
-	if f, ok := bp.out.(*os.File); ok {
-		_ = f.Sync()
+	if bp.outRegular {
+		if f, ok := bp.out.(*os.File); ok {
+			_ = f.Sync()
+		}
 	}
 }
 
@@ -359,7 +473,7 @@ func (bp *beaconProcessor) handlePacket(data []byte, source string, rx time.Time
 		go func() {
 			defer bp.verifyWG.Done()
 			defer func() { <-bp.verifySem }()
-			if !verifyQuicknetSig(rnd, sig, bp.pkAff, bp.negG2Gen) {
+			if !bp.verifySig(rnd, sig) {
 				if bp.errOut != nil {
 					fmt.Fprintf(bp.errOut, "[pubsub] REJECTED invalid BLS signature (async) for round %d from %s\n", rnd, source)
 				}
@@ -394,7 +508,7 @@ func (bp *beaconProcessor) handlePacket(data []byte, source string, rx time.Time
 	}
 	bp.mu.Unlock()
 
-	if !verifyQuicknetSig(rnd, sig, bp.pkAff, bp.negG2Gen) {
+	if !bp.verifySig(rnd, sig) {
 		if bp.errOut != nil {
 			fmt.Fprintf(bp.errOut, "[pubsub] REJECTED invalid BLS signature for round %d from %s\n", rnd, source)
 		}
@@ -464,18 +578,46 @@ func run() int {
 	}
 	defer h.Close()
 
+	topicName := "/drand/pubsub/v0.0.0/" + quicknetChain
+	bp := newBeaconProcessor(&pkAff, &negG2Gen, *targetRound, *count, *optimistic, os.Stdout, os.Stderr)
+	defer bp.waitAsync()
+
 	gsParams := pubsub.DefaultGossipSubParams()
 	gsParams.D = 14
 	gsParams.Dlo = 8
 	gsParams.Dhi = 20
 	gsParams.Dlazy = 12
-	ps, err := pubsub.NewGossipSub(ctx, h, pubsub.WithGossipSubParams(gsParams))
+	gsParams.HeartbeatInterval = 150 * time.Millisecond
+	tracer := &beaconRawTracer{
+		topicName: topicName,
+		onPacket: func(data []byte, from peer.ID, rx time.Time) {
+			// Never block GossipSub processLoop on pairing verification: decode cheaply here and
+			// dispatch bounded verification asynchronously so forged packets cannot stall heartbeats.
+			rnd, _, err := decodeBeaconPacket(data)
+			if err != nil || (*targetRound > 0 && rnd != *targetRound) {
+				return
+			}
+			select {
+			case bp.verifySem <- struct{}{}:
+				cp := append([]byte(nil), data...)
+				bp.verifyWG.Add(1)
+				go func() {
+					defer bp.verifyWG.Done()
+					defer func() { <-bp.verifySem }()
+					if bp.handlePacket(cp, "pubsub-rpc/"+from.ShortString(), rx) {
+						bp.markDone()
+					}
+				}()
+			default:
+			}
+		},
+	}
+	ps, err := pubsub.NewGossipSub(ctx, h, pubsub.WithGossipSubParams(gsParams), pubsub.WithRawTracer(tracer))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[pubsub] NewGossipSub: %v\n", err)
 		return 1
 	}
 
-	topicName := "/drand/pubsub/v0.0.0/" + quicknetChain
 	topic, err := ps.Join(topicName)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[pubsub] Join: %v\n", err)
@@ -517,9 +659,13 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "[pubsub] ready: %d/%d relays connected, topic=%s\n", connected, len(peers), topicName)
 	}()
 
-	bp := newBeaconProcessor(&pkAff, &negG2Gen, *targetRound, *count, *optimistic, os.Stdout, os.Stderr)
-	defer bp.waitAsync()
-	// Wake sub.Next when async optimistic verification satisfies target/count.
+	// Warm up pairing path with a valid compressed G1 point (no unbounded GC disable).
+	if *targetRound > 0 {
+		_, _, g1Gen, _ := bls.Generators()
+		gb := g1Gen.Bytes()
+		_ = bp.verifySig(*targetRound, gb[:])
+	}
+	// Wake sub.Next when raw tracer or async optimistic verification satisfies target/count.
 	go func() {
 		select {
 		case <-bp.doneCh:

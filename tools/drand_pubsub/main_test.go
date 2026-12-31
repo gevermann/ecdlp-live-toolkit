@@ -209,14 +209,31 @@ func TestVerifyQuicknetSigAndDecode(t *testing.T) {
 	if !verifyQuicknetSig(testQuicknetRound, sigBytes, &pkAff, &negG2Gen) {
 		t.Fatalf("expected valid quicknet signature for round %d", testQuicknetRound)
 	}
+	fv, err := newFixedRoundVerifier(testQuicknetRound, &pkAff, &negG2Gen)
+	if err != nil || fv == nil {
+		t.Fatalf("newFixedRoundVerifier failed: %v", err)
+	}
+	if !fv.verify(testQuicknetRound, sigBytes) {
+		t.Fatalf("expected fixedRoundVerifier to accept valid signature")
+	}
 
 	badSig := append([]byte(nil), sigBytes...)
 	badSig[0] ^= 0xff
 	if verifyQuicknetSig(testQuicknetRound, badSig, &pkAff, &negG2Gen) {
 		t.Fatalf("expected tampered signature rejected")
 	}
+	if fv.verify(testQuicknetRound, badSig) {
+		t.Fatalf("expected fixedRoundVerifier to reject tampered signature")
+	}
 	if verifyQuicknetSig(testQuicknetRound+1, sigBytes, &pkAff, &negG2Gen) {
 		t.Fatalf("expected wrong round rejected")
+	}
+	if fv.verify(testQuicknetRound+1, sigBytes) {
+		t.Fatalf("expected fixedRoundVerifier to reject wrong round")
+	}
+	// Regression: prior invalid/tampered calls must not mutate fv.lines and poison a valid retry.
+	if !fv.verify(testQuicknetRound, sigBytes) {
+		t.Fatalf("expected fixedRoundVerifier to remain valid after rejected signatures")
 	}
 
 	pkt := encodeBeaconPacket(testQuicknetRound, sigBytes)
@@ -332,6 +349,24 @@ func TestBeaconProcessorSyncAndOptimistic(t *testing.T) {
 	}
 	if hasFirst || !hasLast {
 		t.Fatalf("FIFO eviction mismatch: hasFirst=%v hasLast=%v", hasFirst, hasLast)
+	}
+}
+
+func BenchmarkVerifyQuicknetSigFixed(b *testing.B) {
+	pkAff, negG2Gen, err := loadQuicknetKeys()
+	if err != nil {
+		b.Fatalf("loadQuicknetKeys: %v", err)
+	}
+	fv, err := newFixedRoundVerifier(testQuicknetRound, &pkAff, &negG2Gen)
+	if err != nil {
+		b.Fatalf("newFixedRoundVerifier: %v", err)
+	}
+	sigBytes, _ := hex.DecodeString(testQuicknetSig)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if !fv.verify(testQuicknetRound, sigBytes) {
+			b.Fatal("fixed verify failed")
+		}
 	}
 }
 
