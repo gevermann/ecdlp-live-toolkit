@@ -1301,9 +1301,6 @@ class DescentSolver:
         if not path:
             return
         try:
-            parent = os.path.dirname(path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
             payload = []
             for entry in suspended:
                 payload.append({

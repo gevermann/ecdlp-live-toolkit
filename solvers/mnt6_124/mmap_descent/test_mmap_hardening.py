@@ -371,7 +371,6 @@ class TestPythonCoreHardening(unittest.TestCase):
         s4 = de.DescentSolver.__new__(de.DescentSolver)
         s4.verbose = False
         s4._pool5b = None
-        s4.get_vlog = lambda k: 7
         s4.stats = {"t_5c": 0.0}
         s4.tbl = mock.Mock(sm_vlogs=(0, 0, 0))
         calls = [0]
@@ -387,10 +386,12 @@ class TestPythonCoreHardening(unittest.TestCase):
         # STAGE5B_CLUSTER="" must fall back to MNT6_CLUSTER_5B="1"
         with tempfile.TemporaryDirectory(prefix="mnt6_c5b_env_") as td:
             cpath = str(Path(td) / "cache.json")
-            with mock.patch.dict(os.environ, {"STAGE5B_CLUSTER": "", "MNT6_CLUSTER_5B": "1"}, clear=False):
-                s5 = de.DescentSolver(mock.Mock(), mock.Mock(), n_threads=1, cache_path=cpath, cluster_stage5a=False)
-                self.assertTrue(s5.cluster_stage5b)
-                s5.close()
+            with mock.patch.dict(os.environ, {"STAGE5B_CLUSTER": "", "MNT6_CLUSTER_5B": "1", "MNT6_5B_WORKERS": ""}, clear=False):
+                s5 = de.DescentSolver(mock.Mock(), mock.Mock(has_cuda=False), n_threads=1, verbose=False, cache_path=cpath, cluster_stage5a=False)
+                try:
+                    self.assertTrue(s5.cluster_stage5b)
+                finally:
+                    s5.close()
 
     def test_cmd_serve_framing_and_cluster_5a_env(self):
         with tempfile.TemporaryDirectory(prefix="mnt6_serve_test_") as td:
