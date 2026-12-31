@@ -268,25 +268,14 @@ def factor_elem_ideals_exact(
                         out.append((key, j_pos, v))
                         tot_v += v
                     break
-        # If len(rs) == 2, f(Z) = (Z^2 - r^2)(Z^2 - (8 - r^2)) where the quadratic factor (Z^2 - q2)
-        # is irreducible mod p and fixed by Z -> -Z (norm p^2, vlog == 0 mod R!).
+        # Degree-1 element a+bZ: leftover norm valuation cannot sit on a higher-degree
+        # prime.  On side==1, len(r_roots)==2 means f(Z) has an irreducible quadratic
+        # factor fixed by Z -> -Z, but {1, Z} is a basis of that residue field, so
+        # a+bZ vanishes there only when P_i divides both a and b — already peeled as
+        # K_3 content.  On side==0, len(r_roots)==2 is the normal full split of Z^2-M.
+        # Either way, tot_v != exp is an incomplete factorization.
         if tot_v != exp:
-            if len(rs) == 2 and (exp - tot_v) > 0 and (exp - tot_v) % 2 == 0:
-                # Verify that the quadratic factor actually divides u(wl, Z) mod p for at least one wl
-                r0_sq = (rs[0] * rs[0]) % p
-                q2 = (8 - r0_sq) % p  # Z^2 == q2 mod (Z^2 - q2)
-                quad_hit = False
-                for wl in ws:
-                    w2 = (wl * wl) % p
-                    ev = [(u[k][0] + u[k][1] * wl + u[k][2] * w2) % p for k in range(4)]
-                    # u(wl, Z) mod (Z^2 - q2) = (ev[0] + ev[2]*q2) + (ev[1] + ev[3]*q2)*Z
-                    if (ev[0] + ev[2] * q2) % p == 0 and (ev[1] + ev[3] * q2) % p == 0:
-                        quad_hit = True
-                        break
-                if not quad_hit:
-                    return None
-            else:
-                return None
+            return None
     return out
 
 
