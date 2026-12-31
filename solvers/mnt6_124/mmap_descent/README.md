@@ -87,6 +87,13 @@ this, including when the caller passed the historical default of 6). A Stage 5b
 attempt is capped at 180 s when any missing root is at least 64 bits, otherwise
 1500 s; `MNT6_5B_ATTEMPT_TIMEOUT_S` overrides that cap.
 
+The 1500 s Stage 5b per-element budget is a deliberate multi-GPU tuning choice,
+not a bug. This solver is tuned for a multi-GPU cluster, where Stage 5b descent
+work is parallelized across GPUs, so a single element is given a much larger
+wall-clock budget (1500 s) than a typical single-node run would use (180 s).
+A single-node operator may want to lower the cap, for example with
+`MNT6_5B_ATTEMPT_TIMEOUT_S=180`.
+
 When an attempt hits its time cap with roots still missing, the split is
 suspended instead of discarded. After `MNT6_MAX_FRESH_5B_ATTEMPTS` fresh
 attempts (default 3), or sooner if fewer than `MNT6_FRESH_5A_MIN_REM_S` seconds

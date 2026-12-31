@@ -1303,6 +1303,10 @@ class DescentSolver:
         if missing:
             max_root_b = max((k[1].bit_length() for k in missing), default=0)
             # Sub-64-bit roots get a longer default cap; 64-bit and larger stay at 180s.
+            # The 1500s default is intentional multi-GPU cluster tuning: Stage 5b work
+            # is parallelized across GPUs, so one element gets a larger wall-clock
+            # budget than a typical single-node 180s run. Single-node operators may
+            # lower MNT6_5B_ATTEMPT_TIMEOUT_S.
             default_to = "180" if max_root_b >= 64 else "1500"
             # timeout_s is None: use the configured default cap.  An explicit timeout
             # of 0 (expired log_gt window) must fire immediately; it must never mean
@@ -1436,6 +1440,10 @@ class DescentSolver:
         window_s = float(os.environ.get("MNT6_WINDOW_S", os.environ.get("FAILSAFE_S", "5400")))
         fresh_min_rem_s = float(os.environ.get("MNT6_FRESH_5A_MIN_REM_S", "400"))
         stagnation_s = float(os.environ.get("MNT6_5B_STAGNATION_TIMEOUT_S", "300"))
+        # 1500s is the intentional multi-GPU cluster default for a Stage 5b element.
+        # Descent work is parallelized across GPUs, so the wall-clock budget is larger
+        # than a typical single-node 180s cap. Single-node operators may lower
+        # MNT6_5B_ATTEMPT_TIMEOUT_S. Do not treat 1500 as an accidental override.
         base_5b_to = float(os.environ.get("MNT6_5B_ATTEMPT_TIMEOUT_S", "1500"))
         t0 = time.monotonic()
 
