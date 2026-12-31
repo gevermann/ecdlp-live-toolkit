@@ -2,7 +2,9 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <mutex>
 
 namespace {
@@ -131,6 +133,7 @@ __global__ void stage5b_sieve_kernel(
 
 struct CudaBufs {
     std::mutex mu;
+    int dev = -1;
     ProjIdealGPU* d_pg = nullptr;
     size_t cap_pg = 0;
     ProjIdealGPU* d_pf = nullptr;
@@ -141,12 +144,45 @@ struct CudaBufs {
     size_t cap_out = 0;
     uint32_t* d_cnt = nullptr;
 
-    ~CudaBufs() {
-        if (d_pg) cudaFree(d_pg);
-        if (d_pf) cudaFree(d_pf);
-        if (d_outers) cudaFree(d_outers);
-        if (d_out) cudaFree(d_out);
-        if (d_cnt) cudaFree(d_cnt);
+    // Intentionally omit cudaFree from static destructor: CUDA runtime teardown order
+    // during process exit is unspecified and freeing there can crash or report errors.
+    ~CudaBufs() = default;
+
+    bool sync_device() {
+        int cur_dev = 0;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        if (dev == cur_dev) return true;
+        if (dev >= 0) {
+            if (cudaSetDevice(dev) == cudaSuccess) {
+                if (d_pg) cudaFree(d_pg);
+                if (d_pf) cudaFree(d_pf);
+                if (d_outers) cudaFree(d_outers);
+                if (d_out) cudaFree(d_out);
+                if (d_cnt) cudaFree(d_cnt);
+            } else {
+                (void)cudaGetLastError();
+            }
+            if (cudaSetDevice(cur_dev) != cudaSuccess) {
+                (void)cudaGetLastError();
+                d_pg = nullptr; cap_pg = 0;
+                d_pf = nullptr; cap_pf = 0;
+                d_outers = nullptr; cap_outers = 0;
+                d_out = nullptr; cap_out = 0;
+                d_cnt = nullptr;
+                dev = -1;
+                return false;
+            }
+        }
+        d_pg = nullptr; cap_pg = 0;
+        d_pf = nullptr; cap_pf = 0;
+        d_outers = nullptr; cap_outers = 0;
+        d_out = nullptr; cap_out = 0;
+        d_cnt = nullptr;
+        dev = cur_dev;
+        return true;
     }
 };
 
@@ -155,14 +191,27 @@ static CudaBufs g_bufs;
 template <typename T>
 static bool ensure_dev(T*& ptr, size_t& cap, size_t need) {
     if (need <= cap && ptr != nullptr) return true;
+    const size_t old_cap = cap;
     if (ptr) { cudaFree(ptr); ptr = nullptr; cap = 0; }
-    size_t alloc_n = std::max(need, cap * 2 + 1024);
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    const size_t grown = (old_cap <= (max_sz - 1024) / 2) ? (old_cap * 2 + 1024) : need;
+    const size_t alloc_n = std::max(need, grown);
     if (cudaMalloc(&ptr, alloc_n * sizeof(T)) != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
     }
     cap = alloc_n;
     return true;
+}
+
+static bool validate_sieve_dims(int n_pg, int n_pf, int n_outers, int H0, int H1, int pad, int max_out, size_t& shmem_out) {
+    if (n_pg < 0 || n_pf < 0 || n_outers < 0 || H0 < 0 || H1 < 0 || pad < 0 || max_out < 0) return false;
+    if (H0 > 6144 || H1 > 6144) return false;
+    const size_t L0 = (size_t)2 * (size_t)H0 + 1;
+    const size_t L1 = (size_t)2 * (size_t)H1 + 1;
+    if (L0 > (48 * 1024 / sizeof(uint32_t)) / L1) return false;
+    shmem_out = L0 * L1 * sizeof(uint32_t);
+    return shmem_out <= 48 * 1024;
 }
 
 } // namespace
@@ -185,13 +234,16 @@ extern "C" int mnt6_cuda_stage5b_sieve(
     Surv6DGPU* out_survs, int max_out,
     uint32_t* out_total_raw)
 {
+    if (out_total_raw) *out_total_raw = 0;
     if (n_outers <= 0 || max_out <= 0) return 0;
+    size_t shmem = 0;
+    if (!validate_sieve_dims(n_pg, n_pf, n_outers, H0, H1, pad, max_out, shmem)) return -3;
+    if (!outers || !out_survs || (n_pg > 0 && !pg) || (n_pf > 0 && !pf)) return -3;
     const int L0 = 2 * H0 + 1;
     const int L1 = 2 * H1 + 1;
-    const size_t shmem = (size_t)(L0 * L1) * sizeof(uint32_t);
-    if (shmem > 48 * 1024) return -3;
 
     std::lock_guard<std::mutex> lk(g_bufs.mu);
+    if (!g_bufs.sync_device()) return -1;
 
     if (!g_bufs.d_cnt) {
         if (cudaMalloc(&g_bufs.d_cnt, sizeof(uint32_t)) != cudaSuccess) {
@@ -271,12 +323,16 @@ extern "C" int mnt6_cuda_stage5b_sieve_and_filter(
     if (out_n_nf_pass) *out_n_nf_pass = 0;
     if (out_n_ng_pass) *out_n_ng_pass = 0;
     if (n_outers <= 0 || max_out <= 0) return 0;
+    size_t shmem = 0;
+    if (!validate_sieve_dims(n_pg, n_pf, n_outers, H0, H1, pad, max_out, shmem)) return -3;
+    if (q_side != 0 && q_side != 1) return -3;
+    if (max_p_g_bits < 0 || max_p_f_bits < 0 || max_p_g_bits > 1000 || max_p_f_bits > 1000) return -3;
+    if (!outers || !basis || !out_survs || (n_pg > 0 && !pg) || (n_pf > 0 && !pf)) return -3;
     const int L0 = 2 * H0 + 1;
     const int L1 = 2 * H1 + 1;
-    const size_t shmem = (size_t)(L0 * L1) * sizeof(uint32_t);
-    if (shmem > 48 * 1024) return -3;
 
     std::lock_guard<std::mutex> lk(g_bufs.mu);
+    if (!g_bufs.sync_device()) return -1;
 
     constexpr uint32_t MAX_RAW_GPU = 2000000U;
     if (!g_bufs.d_cnt) {

@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -12,35 +14,41 @@ static constexpr uint64_t M_PARAM_GPU = 4405882775696979190ULL;
 static constexpr int MAX_PRIMES_8192 = 1028;
 
 __constant__ uint32_t c_primes[MAX_PRIMES_8192];
-__constant__ uint64_t c_pinv[MAX_PRIMES_8192]; // ceil(2^64 / p) for fast 64-bit div/mod
+__constant__ uint64_t c_pinv[MAX_PRIMES_8192]; // floor((2^64 - 1) / p) == floor(2^64 / p) for odd p
 __constant__ int c_n_primes_2048;
 __constant__ int c_n_primes_8192;
 __constant__ int64_t c_basis[36];
 
-static std::once_flag g_primes_once;
+static std::mutex g_primes_mu;
+static std::unordered_set<int> g_primes_devs;
 
-static void init_primes_const() {
-    std::call_once(g_primes_once, []() {
-        uint32_t primes[MAX_PRIMES_8192];
-        uint64_t pinv[MAX_PRIMES_8192];
-        int n8192 = 0, n2048 = 0;
-        for (uint32_t p = 3; p <= 8192; p += 2) {
-            bool isp = true;
-            for (uint32_t d = 3; d * d <= p; d += 2) {
-                if (p % d == 0) { isp = false; break; }
-            }
-            if (isp) {
-                primes[n8192] = p;
-                pinv[n8192] = (uint64_t)((((unsigned __int128)1 << 64) - 1) / p);
-                ++n8192;
-                if (p <= 2048) n2048 = n8192;
-            }
+static bool init_primes_const(int cur_dev) {
+    std::lock_guard<std::mutex> lk(g_primes_mu);
+    if (g_primes_devs.count(cur_dev) != 0) return true;
+    uint32_t primes[MAX_PRIMES_8192];
+    uint64_t pinv[MAX_PRIMES_8192];
+    int n8192 = 0, n2048 = 0;
+    for (uint32_t p = 3; p <= 8192; p += 2) {
+        bool isp = true;
+        for (uint32_t d = 3; d * d <= p; d += 2) {
+            if (p % d == 0) { isp = false; break; }
         }
-        cudaMemcpyToSymbol(c_primes, primes, (size_t)n8192 * sizeof(uint32_t));
-        cudaMemcpyToSymbol(c_pinv, pinv, (size_t)n8192 * sizeof(uint64_t));
-        cudaMemcpyToSymbol(c_n_primes_2048, &n2048, sizeof(int));
-        cudaMemcpyToSymbol(c_n_primes_8192, &n8192, sizeof(int));
-    });
+        if (isp) {
+            primes[n8192] = p;
+            pinv[n8192] = (uint64_t)((((unsigned __int128)1 << 64) - 1) / p);
+            ++n8192;
+            if (p <= 2048) n2048 = n8192;
+        }
+    }
+    if (cudaMemcpyToSymbol(c_primes, primes, (size_t)n8192 * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMemcpyToSymbol(c_pinv, pinv, (size_t)n8192 * sizeof(uint64_t)) != cudaSuccess ||
+        cudaMemcpyToSymbol(c_n_primes_2048, &n2048, sizeof(int)) != cudaSuccess ||
+        cudaMemcpyToSymbol(c_n_primes_8192, &n8192, sizeof(int)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    g_primes_devs.insert(cur_dev);
+    return true;
 }
 
 // ---------------- Fixed-width multi-limb unsigned integers ----------------
@@ -488,15 +496,22 @@ __device__ __noinline__ bool is_prime_u64(uint64_t n) {
     return true;
 }
 
+__device__ __forceinline__ uint64_t rho_step_u64(uint64_t y, uint64_t c_mod, uint64_t n) {
+    uint64_t sq = mulmod64(y, y, n);
+    return (sq >= n - c_mod) ? (sq - (n - c_mod)) : (sq + c_mod);
+}
+
 __device__ __noinline__ uint64_t brent_rho_u64(uint64_t n, int max_steps) {
+    if (n <= 1) return 0;
     if ((n & 1ULL) == 0) return 2;
     for (uint64_t c = 1; c <= 5; ++c) {
+        uint64_t cm = c % n;
         uint64_t y = 2 % n, r = 1, q = 1, g = 1, ys = 0, x = 0;
         int steps = 0;
         while (g == 1 && steps < max_steps) {
             x = y;
             for (uint64_t i = 0; i < r && steps < max_steps; ++i) {
-                y = (mulmod64(y, y, n) + c) % n;
+                y = rho_step_u64(y, cm, n);
                 ++steps;
             }
             uint64_t k = 0;
@@ -504,7 +519,7 @@ __device__ __noinline__ uint64_t brent_rho_u64(uint64_t n, int max_steps) {
                 ys = y;
                 uint64_t lim = (r - k < 64ULL) ? (r - k) : 64ULL;
                 for (uint64_t i = 0; i < lim; ++i) {
-                    y = (mulmod64(y, y, n) + c) % n;
+                    y = rho_step_u64(y, cm, n);
                     uint64_t diff = (x > y) ? (x - y) : (y - x);
                     q = mulmod64(q, diff ? diff : 1, n);
                 }
@@ -516,7 +531,7 @@ __device__ __noinline__ uint64_t brent_rho_u64(uint64_t n, int max_steps) {
         }
         if (g == n) {
             do {
-                ys = (mulmod64(ys, ys, n) + c) % n;
+                ys = rho_step_u64(ys, cm, n);
                 uint64_t diff = (x > ys) ? (x - ys) : (ys - x);
                 g = gcd64(diff, n);
             } while (g == 1);
@@ -699,8 +714,9 @@ struct Mont {
 
             while (ul_is_one(g) && steps < max_steps) {
                 x = y;
-                for (int i = 0; i < r; ++i) {
+                for (int i = 0; i < r && steps < max_steps; ++i) {
                     y = add(mul(y, y), c);
+                    ++steps;
                 }
                 int k = 0;
                 while (k < r && ul_is_one(g) && steps < max_steps) {
@@ -806,7 +822,7 @@ __device__ __noinline__ int gpu_check_smooth(const ULimb<6>& n_in, int max_p_bit
     int nb0 = ul_bits(n_in);
     if (nb0 == 0) return 0;
     if (nb0 <= max_p_bits) return 1;
-    if (nb0 > 256) return 0;
+    if (nb0 > 256) return allow_cpu_fallback ? 2 : 0;
 
     ULimb<4> stk[12];
     int sp = 0;
@@ -898,7 +914,7 @@ __device__ __forceinline__ bool compute_ab_checked(const Surv6DGPU& sv, int64_t 
                   + (int64_t)sv.c4 * c_basis[24 + j]
                   + (int64_t)sv.c5 * c_basis[30 + j];
         ab[j] = v;
-        uint64_t av = (v < 0) ? (uint64_t)(-v) : (uint64_t)v;
+        uint64_t av = (v < 0) ? (0ULL - (uint64_t)v) : (uint64_t)v;
         if (av >= (1ULL << 26)) overflow_risk = true;
         g = gcd64(g, av);
     }
@@ -1012,20 +1028,53 @@ __global__ void stage2_ng_filter_kernel(
 
 struct Stage2Bufs {
     std::mutex mu;
+    int dev = -1;
     Surv6DGPU* d_nf_pass = nullptr;
     size_t cap_nf = 0;
     Surv6DGPU* d_final = nullptr;
     size_t cap_final = 0;
     uint32_t* d_cnts = nullptr; // [0]=nf_cnt, [1]=final_cnt
+
+    // Omit cudaFree in static destructor to avoid shutdown-order CUDA errors.
+    ~Stage2Bufs() = default;
+
+    bool sync_device(int cur_dev) {
+        if (dev == cur_dev) return true;
+        if (dev >= 0) {
+            if (cudaSetDevice(dev) == cudaSuccess) {
+                if (d_nf_pass) cudaFree(d_nf_pass);
+                if (d_final) cudaFree(d_final);
+                if (d_cnts) cudaFree(d_cnts);
+            } else {
+                (void)cudaGetLastError();
+            }
+            if (cudaSetDevice(cur_dev) != cudaSuccess) {
+                (void)cudaGetLastError();
+                d_nf_pass = nullptr; cap_nf = 0;
+                d_final = nullptr; cap_final = 0;
+                d_cnts = nullptr;
+                dev = -1;
+                return false;
+            }
+        }
+        d_nf_pass = nullptr; cap_nf = 0;
+        d_final = nullptr; cap_final = 0;
+        d_cnts = nullptr;
+        dev = cur_dev;
+        return true;
+    }
 };
 
 static Stage2Bufs g_s2;
 
 template <typename T>
 static bool ensure_dev_s2(T*& ptr, size_t& cap, size_t need) {
-    if (need <= cap) return true;
+    if (need <= cap && ptr != nullptr) return true;
+    const size_t old_cap = cap;
     if (ptr) { cudaFree(ptr); ptr = nullptr; cap = 0; }
-    size_t alloc_n = std::max(need, cap * 2);
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    const size_t grown = (old_cap <= max_sz / 2) ? (old_cap * 2) : need;
+    const size_t alloc_n = std::max(need, grown);
     if (cudaMalloc(&ptr, alloc_n * sizeof(T)) != cudaSuccess) {
         (void)cudaGetLastError();
         return false;
@@ -1047,9 +1096,18 @@ extern "C" int mnt6_cuda_stage2_filter_device(
     if (out_n_nf_pass) *out_n_nf_pass = 0;
     if (out_n_ng_pass) *out_n_ng_pass = 0;
     if (n_survs == 0 || max_out <= 0) return 0;
+    if (q_side != 0 && q_side != 1) return -3;
+    if (max_p_g_bits < 0 || max_p_f_bits < 0 || max_p_g_bits > 1000 || max_p_f_bits > 1000) return -3;
+    if (!d_survs || !basis || !h_out) return -3;
 
-    init_primes_const();
+    int cur_dev = 0;
+    if (cudaGetDevice(&cur_dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+    if (!init_primes_const(cur_dev)) return -1;
     std::lock_guard<std::mutex> lk(g_s2.mu);
+    if (!g_s2.sync_device(cur_dev)) return -1;
 
     const uint32_t MAX_NF_PASS = std::max<uint32_t>(n_survs, 65536U);
     if (!g_s2.d_cnts) {
@@ -1073,7 +1131,7 @@ extern "C" int mnt6_cuda_stage2_filter_device(
     const int cof_f_lim = max_p_f_bits * 5 + 32;
     const int cof_g_lim = max_p_g_bits * 5 + 32;
 
-    uint32_t blk_nf = (n_survs + 127U) / 128U;
+    uint32_t blk_nf = (uint32_t)(((uint64_t)n_survs + 127ULL) / 128ULL);
     stage2_nf_filter_kernel<<<blk_nf, 128>>>(
         d_survs, n_survs,
         q_lo, q_hi, q_side,
@@ -1095,7 +1153,7 @@ extern "C" int mnt6_cuda_stage2_filter_device(
     uint32_t n_nf_run = std::min<uint32_t>(n_nf, MAX_NF_PASS);
     if (n_nf_run == 0) return 0;
 
-    uint32_t blk_ng = (n_nf_run + 127U) / 128U;
+    uint32_t blk_ng = (uint32_t)(((uint64_t)n_nf_run + 127ULL) / 128ULL);
     stage2_ng_filter_kernel<<<blk_ng, 128>>>(
         g_s2.d_nf_pass, n_nf_run,
         q_lo, q_hi, q_side,
