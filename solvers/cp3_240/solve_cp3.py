@@ -1298,7 +1298,10 @@ class PersistentLasCpu:
                         proc.wait(timeout=3)
                     except subprocess.TimeoutExpired:
                         proc.kill()
-                        proc.wait(timeout=1)
+                        try:
+                            proc.wait(timeout=1)
+                        except subprocess.TimeoutExpired:
+                            pass
         finally:
             th = getattr(self, "_stderr_thread", None)
             if th is not None and th.is_alive():

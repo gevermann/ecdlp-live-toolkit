@@ -759,6 +759,9 @@ typedef struct tload_thr {
   int fd, ti, err, started;
   u64 lo, hi, inserted;
 } tload_thr;
+#if !defined(__x86_64__) && !defined(_M_X64) && !defined(__aarch64__)
+#include <sched.h>
+#endif
 static inline void cpu_pause(void) {
 #if defined(__x86_64__) || defined(_M_X64)
   __builtin_ia32_pause();
@@ -931,13 +934,17 @@ static int load_table(server *s, const char *path, unsigned nthreads) {
     s->tblfd[ti] = -1;
     return -1;
   }
-  while (idx < total) {
+  while (idx < total && !g_stop) {
     u64 want = total - idx;
     ssize_t got;
     size_t k, nent;
     if (want > CHUNK) want = CHUNK;
     got = pread_full(fd, buf, (size_t)want * W109_TBLENT_SIZE, idx * W109_TBLENT_SIZE);
-    if (got < 0) { perror(path); free(buf); close(fd); s->ntbl--; s->tblfd[ti] = -1; return -1; }
+    if (got < 0 || g_stop) {
+      if (g_stop) fprintf(stderr, "dpserver109: table %s: interrupted\n", path);
+      else perror(path);
+      free(buf); close(fd); s->ntbl--; s->tblfd[ti] = -1; return -1;
+    }
     nent = (size_t)got / W109_TBLENT_SIZE;
     if (nent == 0) break;
     for (k = 0; k < nent; k++) {

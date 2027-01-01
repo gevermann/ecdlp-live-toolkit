@@ -884,6 +884,11 @@ inline Phase4Result184 stream_phase4_fused_idft_crt_184(
         std::exception_ptr first_err;
         std::atomic<uint64_t> next_jj{0};
         const uint64_t kappa_n_orb = (plans[0].kappa * n_orb) % d_ord;
+        const uint64_t total_local_pairs = std::max<uint64_t>(1ULL, static_cast<uint64_t>(nt) * cfg.num_shards);
+        const uint64_t est_bytes_per_pair = (cur_cols * 12ULL * n1 * rec_bytes) / total_local_pairs;
+        const size_t budget_reserve = (total_local_pairs <= (4ULL << 30) / std::max<size_t>(1u, local_flush_threshold))
+            ? std::min<size_t>(local_flush_threshold, static_cast<size_t>(std::max<uint64_t>(rec_bytes * 64ULL, est_bytes_per_pair)))
+            : 0u;
         auto worker = [&](uint32_t th) {
             try {
                 auto& ws_n1 = tscratch[th].ws_n1;
@@ -966,7 +971,7 @@ inline Phase4Result184 stream_phase4_fused_idft_crt_184(
                                 const uint64_t h64 = hash_fp184_64(val);
                                 const uint32_t sh = fz10_shard_64(h64, cfg.num_shards);
                                 const Fz10StageRec12 sr = pack_fz10_stage12(h64, phi_idx);
-                                if (local_buf[sh].empty()) local_buf[sh].reserve(local_flush_threshold);
+                                if (budget_reserve > 0u && local_buf[sh].empty()) local_buf[sh].reserve(budget_reserve);
                                 local_buf[sh].insert(local_buf[sh].end(), sr.b, sr.b + sizeof(Fz10StageRec12));
                                 if (local_buf[sh].size() >= local_flush_threshold) {
                                     flush_local_shard(sh);
@@ -974,7 +979,7 @@ inline Phase4Result184 stream_phase4_fused_idft_crt_184(
                             } else {
                                 const bn128_cc::Hash87 h = hash_fp184_87(val);
                                 const uint32_t sh = bn128_cc::h87_shard(h, cfg.num_shards);
-                                if (local_buf[sh].empty()) local_buf[sh].reserve(local_flush_threshold);
+                                if (budget_reserve > 0u && local_buf[sh].empty()) local_buf[sh].reserve(budget_reserve);
                                 if (use_10b) {
                                     const bn128_cc::RawHash10 r10 = bn128_cc::pack_h87_10(h);
                                     local_buf[sh].insert(local_buf[sh].end(), r10.b, r10.b + sizeof(bn128_cc::RawHash10));

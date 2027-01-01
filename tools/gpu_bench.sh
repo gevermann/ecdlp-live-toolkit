@@ -75,7 +75,7 @@ run_pre80() {
   local rate
   rate="$(printf '%s\n' "$line" | grep -oE '[0-9]+\.[0-9]+ ?G ?(steps/)?s' | tail -n1 || echo "see log")"
   local variant="k_serve80 W=${w} T=${t}"
-  if (( t % 480 == 0 && (w == 4 || w == 6 || w == 8) )) && (( 10#${PRE80_WS:-1} == 1 )); then
+  if (( t % 480 == 0 && (w == 4 || w == 6 || w == 8) )) && [[ "${PRE80_WS:-1}" =~ ^[0-9]+$ ]] && (( 10#${PRE80_WS:-1} == 1 )); then
     variant="k_serve80_ws W=${w} T=${t}"
   fi
   echo "| \`ecdlp-80\` | \`${variant}\` | \`${rate}\` | \`fieldtest\` ok |"

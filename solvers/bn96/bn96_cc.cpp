@@ -2084,7 +2084,7 @@ struct SolverCtx {
         const bool cache_all_ntt = cache_all_hat &&
             (static_cast<double>(n_verts) * static_cast<double>(ntt_vtx_bytes) <= static_cast<double>(vtx_budget));
         // Gate packed-Fp streaming on total concurrent RAM: ht + acc_crt + Schan + va_hat_s/vb_hat_s + fp_a/fp_b + buf_am/bm + worker pa/pb.
-        const WorkspaceBytes ws = compute_workspace_bytes(pr, tp.cap, threads);
+        const WorkspaceBytes ws = compute_workspace_bytes(pr, tp.cap, pool.num_threads());
         const bool use_packed_fp_stream = !cache_all_hat &&
             (static_cast<double>(ws.table_bytes) + static_cast<double>(ws.packed_fp_ws_bytes()) <=
              static_cast<double>(mem_bytes));
