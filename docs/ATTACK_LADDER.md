@@ -51,7 +51,7 @@ flowchart TD
 |---|---:|---:|---:|---|---|
 | `ecdlp-96` | 96 | 96 | 48 | BL precomputed rho | No pairing or endomorphism beyond $\pm P$; cost splits between offline table and online walk. |
 | `bn-96` | 96 | 96 | 47 | 6-fold GLV rho | `a = 0`, $3 \mid (p-1)$, $3 \mid (n-1)$ cuts rho work by $\sqrt{3}$. |
-| `eccp-109` | 109 | 109 | 54 | `15+1` WarpSpec rho | Pure generic curve; `32× RTX 5090` + HF `110.82P` table projects **`40.5 min` mean (`~$10`)**. |
+| `eccp-109` | 109 | 109 | 54 | `15+1` WarpSpec rho | Pure generic curve; `32× RTX 5090` + HF `113.99P` table projects **`39.5 min` mean (`~$9.54`)**; won `2027-01-01` AT #1 in **`50m 09s`** ([proof #4367](https://ecdlp.live/proof/4367)). |
 | `ss-128` | 128 | 126 | 34 | `Even(4,2)` Conj. NFS | Embedding degree $k = 2$ drops DLP into $\mathbb{F}_{p^2}$ (`256b` target field, `~2 MB` table, `< 228 ms` online). |
 | `ss-384` | 384 | 382 | 60 | `Even(4,2)` Conj. NFS | `768b` $\mathbb{F}_{p^2}$ field; sharp empirical 3LP 2-core cliff at `~1.02B` unique rows. |
 | `mnt6-124` | 124 | 124 | 54 | SexTNFS (`k=6`) | `744b` $\mathbb{F}_{p^6}$ field needs only `29.8M` rels (sparse polynomial + $C_6$ tower). |

@@ -242,12 +242,12 @@ Expected `selftest` output on 8× RTX 5090 with the sidecar present: **`mean ~67
      ./solvers/eccp109/rho109 walk solvers/eccp109/params/eccp109.txt - - --node 0 --seed 0x1097ab1e --dpb 25 --epoch 1 --out dp_dir --table-mode
      ```
      *(Writes 32-byte `.dp` records + `.manifest`; add `--no-a` for 16-byte `.dp16` records.)*
-  3. Build and verify the 256-bit Blocked Bloom Filter (use `--log2-mb 13` for `8.0 GiB`, `0.033%` FPR on `3.303B` keys; add `--params solvers/eccp109/params/eccp109.txt --solved <QX:QY:D>` to include previously solved `table_mode=0` shards):
+  3. Build and verify the 256-bit Blocked Bloom Filter (use `--log2-mb 13` for `8.0 GiB`, `0.0386%` FPR on `3.397B` keys in `pre_eccp109_114p_8g.bf`; add `--params solvers/eccp109/params/eccp109.txt --solved <QX:QY:D>` to include previously solved `table_mode=0` shards):
      ```bash
-     ./solvers/eccp109/mkfilter109 build --dir dp_dir --log2-mb 13 --out table_110p_8g.bf
-     ./solvers/eccp109/mkfilter109 verify --filter table_110p_8g.bf --dir dp_dir
+     ./solvers/eccp109/mkfilter109 build --dir dp_dir --log2-mb 13 --out table_114p_8g.bf
+     ./solvers/eccp109/mkfilter109 verify --filter table_114p_8g.bf --dir dp_dir
      ```
-  4. Pass `--filter table_110p_8g.bf` to `rho109 walk` during online solving to emit `FILTER_HIT` lines on stdout for external DP shippers alongside local `.dp`/`.dp16` output. For `dpserver109 serve` over multi-seed shards plus solved `table_mode=0` shards, pass `--cap 32 --allow-table-mode --allow-multi-seed --solved <QX:QY:D>`.
+  4. Pass `--filter table_114p_8g.bf` to `rho109 walk` during online solving to emit `FILTER_HIT` lines on stdout (with `a_lo`/`a_hi_s` on non-`--no-a` runs) alongside local `.dp`/`.dp16` output. Pipe `FILTER_HIT` into `./solvers/eccp109/hitwatch109` for non-blocking parallel verification (`< 1 ms` on `.tbl`/`.dp`, `10.4×` faster Kaliski-CTZ replay on `.dp16`), or run `dpserver109 serve` over multi-seed shards plus solved `table_mode=0` shards with `--cap 32 --allow-table-mode --allow-multi-seed --solved <QX:QY:D>`.
 
 ---
 
