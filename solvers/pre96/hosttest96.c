@@ -176,6 +176,14 @@ static void test_pre96_kernel_guards(void){
     u128 dd_zero = subm(Dpt_x, Dpt_x);
     CHECK(dd_zero == 0, "Dx == nx produces zero difference (must park DEAD before inv)");
   }
+  /* Verify 24-bit limb round-trip and + carry propagation in fromlimbs() */
+  {
+    uint32_t limbs[4];
+    u128 sample = P - 1;
+    tolimbs(sample, limbs);
+    CHECK(fromlimbs(limbs[0], limbs[1], limbs[2], limbs[3]) == sample, "tolimbs/fromlimbs round-trip");
+    CHECK(fromlimbs(1u << 24, 0u, 0u, 0u) == ((u128)1 << 24), "fromlimbs propagates 25th bit carry");
+  }
 }
 
 int main(int argc, char**argv){

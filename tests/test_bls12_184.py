@@ -869,13 +869,84 @@ def _run_cpp_build_and_suites(full=False):
     else:
         print(f"[SKIP] Stage 4g: host RAM ({phys_ram / (1 << 30):.1f} GiB) >= 90% threshold for k=33")
 
-    # 8. Cyclic-correlation solver selftest (includes blind s=0 and s!=0 Frobenius orbit tests)
+    # 8. Cyclic-correlation solver selftest (includes blind s=0 and s!=0 Frobenius orbit tests,
+    #    empty-vector guard, cached-omega parity, CAND_730B_P20 Cooley-Tukey+Rader, and streaming)
+    cc_bin = str(SOLVER_DIR / "bls12_184_cc")
     cc_res = run_checked(
-        [str(SOLVER_DIR / "bls12_184_cc"), "selftest"],
+        [cc_bin, "selftest"],
         timeout=300,
         label="Stage 4h: bls12_184_cc selftest",
     )
-    assert "ALL BLS12-184 CYCLIC-CORRELATION TESTS PASSED!" in cc_res.stdout
+    for marker in (
+        "[PASS] 7. CAND_730B_P20",
+        "[PASS] 8. SignedComb184",
+        "[PASS] 9. CAND_730B_P20 PrimeCorrPlan",
+        "[PASS] 10a. Disk crash-resume E2E",
+        "[PASS] 10b. Fused Phase 1-4 out-of-core streaming",
+        "[PASS] 10c. Freeze-and-Stream eviction",
+        "ALL BLS12-184 CYCLIC-CORRELATION TESTS PASSED!",
+    ):
+        assert marker in cc_res.stdout, f"Missing marker {marker!r} in bls12_184_cc selftest"
+
+    # 9. Campaign plan, CAND_730B_P20 / PI6 --dry-run, io_bench, & resumable disk/streaming CLI
+    plan_res = run_checked(
+        [cc_bin, "plan"],
+        timeout=30,
+        label="Stage 4i: bls12_184_cc plan",
+    )
+    assert "BLS12_184_756G_P24" in plan_res.stdout and "CAND_730B_P20" in plan_res.stdout
+
+    dry_730 = run_checked(
+        [cc_bin, "run", "--preset", "CAND_730B_P20", "--mode", "opta-fz10", "--m0", "6", "--dry-run"],
+        timeout=30,
+        label="Stage 4j: bls12_184_cc run --preset CAND_730B_P20 --dry-run",
+    )
+    assert "CAND_730B_P20" in dry_730.stdout
+    assert "PrimeCorrPlan verified (8 primes, n1=124579" in dry_730.stdout
+    assert "P=1048576" in dry_730.stdout
+
+    dry_full = run_checked(
+        [cc_bin, "run", "--preset", "full", "--mode", "opta-gcs87", "--dry-run"],
+        timeout=30,
+        label="Stage 4k: bls12_184_cc run --preset full --dry-run",
+    )
+    assert "BLS12_184_756G_P24" in dry_full.stdout
+    assert "PrimeCorrPlan verified (9 primes, n1=9916" in dry_full.stdout
+
+    with tempfile.TemporaryDirectory(prefix="bls12_184_cc_cli_") as td:
+        tdir = Path(td)
+        io_dir = tdir / "io"
+        io_res = run_checked(
+            [cc_bin, "io_bench", str(io_dir), "8"],
+            timeout=60,
+            label="Stage 4l: bls12_184_cc io_bench",
+        )
+        assert "Sequential write: [ok]" in io_res.stdout and "Sequential read:  [ok]" in io_res.stdout
+
+        w_resume = tdir / "run_resume"
+        r1 = run_checked(
+            [cc_bin, "run", "--preset", "test", "--mode", "opta-gcs87", "--work-dir", str(w_resume),
+             "--threads", "4", "--max-tiles", "1", "--quiet"],
+            timeout=120,
+            label="Stage 4m1: bls12_184_cc run --preset test --max-tiles 1",
+        )
+        assert "Checkpointed after 1 tile(s)" in r1.stdout
+        r2 = run_checked(
+            [cc_bin, "run", "--preset", "test", "--mode", "opta-gcs87", "--work-dir", str(w_resume),
+             "--threads", "4", "--resume", "--quiet"],
+            timeout=120,
+            label="Stage 4m2: bls12_184_cc run --preset test --resume",
+        )
+        assert "Campaign disk E2E SOLVED!" in r2.stdout
+
+        w_stream = tdir / "run_stream_fz10"
+        r3 = run_checked(
+            [cc_bin, "run", "--preset", "test-stream", "--mode", "opta-fz10", "--work-dir", str(w_stream),
+             "--threads", "4", "--m0", "2", "--max-tiles", "2", "--shards", "16", "--stripe-cols", "16", "--quiet"],
+            timeout=120,
+            label="Stage 4n: bls12_184_cc run --preset test-stream --mode opta-fz10",
+        )
+        assert "test-stream (opta-fz10) finished 2 tile(s)" in r3.stdout
 
 
 def test_cpp_build_and_suites():
@@ -892,17 +963,20 @@ def run_sanitizers():
         cxx, "-O2", "-g", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-pthread",
         "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-fno-sanitize-recover=undefined",
     ]
+    bn128_cc_dir = ROOT / "solvers" / "bn128_cc"
     with tempfile.TemporaryDirectory(prefix="bls12_184_san_") as td:
         tmp = Path(td)
         targets = [
-            ("test_phase1", SOLVER_DIR / "test_phase1.cpp", []),
-            ("test_phase2", SOLVER_DIR / "test_phase2.cpp", []),
-            ("test_phase3_dlp", SOLVER_DIR / "test_phase3_dlp.cpp", ["--quick"]),
+            ("test_phase1", SOLVER_DIR / "test_phase1.cpp", [], []),
+            ("test_phase2", SOLVER_DIR / "test_phase2.cpp", [], []),
+            ("test_phase3_dlp", SOLVER_DIR / "test_phase3_dlp.cpp", ["--quick"], []),
+            ("test_phase4_bucket", SOLVER_DIR / "test_phase4_bucket.cpp", [], []),
+            ("bls12_184_cc", SOLVER_DIR / "bls12_184_cc.cpp", ["selftest"], [f"-I{bn128_cc_dir}"]),
         ]
-        for name, src, run_args in targets:
+        for name, src, run_args, extra_flags in targets:
             t0 = time.time()
             exe = tmp / f"{name}_san"
-            subprocess.run([*flags, str(src), "-o", str(exe)], check=True, env=env)
+            subprocess.run([*flags, *extra_flags, str(src), "-o", str(exe)], check=True, env=env)
             res = subprocess.run([str(exe), *run_args], capture_output=True, text=True, env=env, timeout=600)
             if res.returncode != 0:
                 raise AssertionError(

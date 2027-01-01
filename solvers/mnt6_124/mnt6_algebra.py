@@ -8,8 +8,14 @@ Tower construction (K_{3,7} + Phi_8, tau = 1, matching Raullen Chai / MachineFi 
   - Target:    F_{p^6} = F_{p^3}[Z] / (Z^2 - M), where F_{p^3} = F_p[w]/(w^3 + w^2 - 2w - 1)
   - Common automorphism group: C_6 = C_3 (sigma(w) = w^2 - 2) x C_2 (Z -> -Z).
 """
-import math
+
+from pathlib import Path
 import sys
+
+_COMMON_DIR = Path(__file__).resolve().parent.parent / "common"
+if str(_COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(_COMMON_DIR))
+import py_nt as _py_nt
 
 # MNT6-124 curve parameters (ecdlp.live)
 P = 0x0E9A93C834234C2431400A30C6EB34C5
@@ -130,32 +136,11 @@ def fp6_pow(x, e):
 
 # ---------------- E(F_p) & Tate Pairing e_R(P, T) in G_T <= F_{p^6}^* ----------------
 def ec_add(P1, P2):
-    if P1 is None:
-        return P2
-    if P2 is None:
-        return P1
-    x1, y1 = P1
-    x2, y2 = P2
-    if x1 == x2:
-        if (y1 + y2) % P == 0:
-            return None
-        lam = (3 * x1 * x1 + A) * pow(2 * y1, -1, P) % P
-    else:
-        lam = (y2 - y1) * pow(x2 - x1, -1, P) % P
-    x3 = (lam * lam - x1 - x2) % P
-    y3 = (lam * (x1 - x3) - y1) % P
-    return (x3, y3)
+    return _py_nt.ec_add(P1, P2, A, P)
 
 
 def ec_mul(k, Pt):
-    res = None
-    b = Pt
-    while k:
-        if k & 1:
-            res = ec_add(res, b)
-        b = ec_add(b, b)
-        k >>= 1
-    return res
+    return _py_nt.ec_mul(k, Pt, A, P)
 
 
 def fp3_is_sq(a):
@@ -491,6 +476,61 @@ def eval_norm_f_deg3(c0, c1, c2, c3):
 def sm_projected(a, b):
     """Return the 3 C_6-projected Schirokauer map coordinates (+L_g[3], -L_f[3], -L_f[9] mod R)."""
     return (sm_projected_g(a, b),) + sm_projected_f(a, b)
+
+
+# Raullen's 3 C_6-folded Schirokauer map border weights (published in vlogs.bin / README)
+SM_VLOGS = (
+    0xBA99288255062F53D7B8BB7FB68BA16,
+    0x53C517D6EA901CAE5DC3DF8D40E54E2,
+    0x3DF28D12D1683E574EB4CAA17D59F0D,
+)
+# Exact C_3 Frobenius-folding projection constants onto Raullen's 3-column SM basis:
+# SM_C1 = (4 - 6*OMEGA6) % R, SM_C2 = (6 - 2*OMEGA6) % R  (note SM_C1 / SM_C2 == 1 - OMEGA6 mod R)
+SM_C1 = (4 - 6 * OMEGA6) % R
+SM_C2 = (6 - 2 * OMEGA6) % R
+E_SM_G = R**3 - 1
+E_SM_F = R**12 - 1
+
+
+def sm_folded_3(a, b):
+    """Compute Raullen's exact 3 C_6-folded Schirokauer map coordinates (+L_g[3], -L_f[3], -L_f[9]) mod R."""
+    sg = sm_g(a, b)
+    sf = sm_f(a, b)
+    sm0 = (SM_C1 * sg[4] - SM_C2 * sg[5]) % R
+    sm1 = (-SM_C1 * sf[4] + SM_C2 * sf[5]) % R
+    sm2 = (-SM_C1 * sf[10] + SM_C2 * sf[11]) % R
+    return (sm0, sm1, sm2)
+
+
+def sm_f_deg3(u0, u1, u2, u3):
+    """Schirokauer map on K_f for a degree-3 element u0 + u1*Z + u2*Z^2 + u3*Z^3."""
+    elem = (
+        (u0[0] % R2, u0[1] % R2, u0[2] % R2),
+        (u1[0] % R2, u1[1] % R2, u1[2] % R2),
+        (u2[0] % R2, u2[1] % R2, u2[2] % R2),
+        (u3[0] % R2, u3[1] % R2, u3[2] % R2),
+    )
+    pw = _kf_pow_mod(elem, E_SM_F, R2)
+    out = []
+    for k in range(4):
+        for i in range(3):
+            v = pw[k][i] - (1 if (k == 0 and i == 0) else 0)
+            out.append((v // R) % R)
+    return tuple(out)
+
+
+def sm_f_deg3_contrib(u0, u1, u2, u3, sm_vlogs=SM_VLOGS):
+    """Folded f-side Schirokauer contribution (s1*SM[1] + s2*SM[2]) mod R for degree-3 u(Z)."""
+    sf = sm_f_deg3(u0, u1, u2, u3)
+    s1 = (-SM_C1 * sf[4] + SM_C2 * sf[5]) % R
+    s2 = (-SM_C1 * sf[10] + SM_C2 * sf[11]) % R
+    return (s1 * sm_vlogs[1] + s2 * sm_vlogs[2]) % R
+
+
+def sm_contrib(a, b, sm_vlogs=SM_VLOGS):
+    """Total Schirokauer map virtual-log contribution mod R for element a + bZ."""
+    s0, s1, s2 = sm_folded_3(a, b)
+    return (s0 * sm_vlogs[0] + s1 * sm_vlogs[1] + s2 * sm_vlogs[2]) % R
 
 
 def selftest():

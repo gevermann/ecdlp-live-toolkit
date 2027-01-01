@@ -467,6 +467,158 @@ class TestCP3240(unittest.TestCase):
         self.assertNotIn(" -his ", recon_block)
         self.assertNotIn(" -sm ", recon_block)
 
+    def test_cp3_6d_lll_cpp_python_parity(self):
+        poly_path = ROOT / "solvers" / "cp3_240" / "cp3_240.poly"
+        _, _, g_poly = s3.load_poly(poly_path)
+        g_m = s3.monic_mod_p(g_poly)
+        w0 = s3.find_field_isomorphism(g_m)
+        T = c3.find_fp3_point()
+        z = s3.apply_iso(c3.tate_pairing((c3.GX, c3.GY), T), w0, g_m)
+
+        # Stage-5A 6D basis
+        Mz = [list(s3.gfp3_mul(e, z, g_m)) for e in ((1, 0, 0), (0, 1, 0), (0, 0, 1))]
+        b_stage5a = [
+            [c3.P, 0, 0, 0, 0, 0],
+            [0, c3.P, 0, 0, 0, 0],
+            [0, 0, c3.P, 0, 0, 0],
+            [Mz[0][0], Mz[0][1], Mz[0][2], 1, 0, 0],
+            [Mz[1][0], Mz[1][1], Mz[1][2], 0, 1, 0],
+            [Mz[2][0], Mz[2][1], Mz[2][2], 0, 0, 1],
+        ]
+        py_5a = s3._lll_reduce(b_stage5a, use_fast=False)
+        auto_5a = s3._lll_reduce(b_stage5a, use_fast=True)
+        self.assertEqual(auto_5a, py_5a)
+        if s3._CP3_FAST_LIB is not None:
+            fast_5a = s3._lll_reduce_fast(b_stage5a)
+            self.assertEqual(fast_5a, py_5a)
+
+        # Guillevic projective degree-5 6D basis
+        xk = [(1, 0, 0)]
+        for _ in range(5):
+            xk.append(s3.gfp3_mul(xk[-1], (0, 1, 0), g_m))
+        piv = next(i for i in range(3) if z[i] % c3.P != 0)
+        inv_zp = pow(z[piv], -1, c3.P)
+        others = [i for i in range(3) if i != piv]
+        u1 = [0, 0, 0]
+        u1[piv] = (-z[others[0]] * inv_zp) % c3.P
+        u1[others[0]] = 1
+        u2 = [0, 0, 0]
+        u2[piv] = (-z[others[1]] * inv_zp) % c3.P
+        u2[others[1]] = 1
+        a = [sum(u1[j] * xk[k][j] for j in range(3)) % c3.P for k in range(6)]
+        b = [sum(u2[j] * xk[k][j] for j in range(3)) % c3.P for k in range(6)]
+        p0, p1, det = next(
+            (i, j, (a[i] * b[j] - a[j] * b[i]) % c3.P)
+            for i in range(6) for j in range(i + 1, 6)
+            if (a[i] * b[j] - a[j] * b[i]) % c3.P != 0
+        )
+        inv_det = pow(det, -1, c3.P)
+        b_guil = [[c3.P if c == p0 else 0 for c in range(6)], [c3.P if c == p1 else 0 for c in range(6)]]
+        for k in range(6):
+            if k in (p0, p1):
+                continue
+            rhs0, rhs1 = (-a[k]) % c3.P, (-b[k]) % c3.P
+            row = [0] * 6
+            row[p0] = (inv_det * (b[p1] * rhs0 - a[p1] * rhs1)) % c3.P
+            row[p1] = (inv_det * (-b[p0] * rhs0 + a[p0] * rhs1)) % c3.P
+            row[k] = 1
+            b_guil.append(row)
+        py_g = s3._lll_reduce(b_guil, use_fast=False)
+        self.assertEqual(s3._lll_reduce(b_guil, use_fast=True), py_g)
+        if s3._CP3_FAST_LIB is not None:
+            self.assertEqual(s3._lll_reduce_fast(b_guil), py_g)
+
+        # Rank-deficient basis safely falls back to pure-Python _lll_reduce without crashing
+        deg_b = [[1, 0, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0],
+                 [0, 0, 1, 0, 0, 0], [0, 0, 0, 1, 0, 0], [0, 0, 0, 0, 1, 0]]
+        self.assertEqual(s3._lll_reduce(deg_b, use_fast=True), s3._lll_reduce(deg_b, use_fast=False))
+
+    def test_las_cpu_persistent_serve_protocol(self):
+        las_bin = ROOT / "solvers" / "cp3_240" / "las_cpu"
+        if not las_bin.exists():
+            subprocess.run(["make", "-C", str(ROOT / "solvers" / "cp3_240"), "las_cpu"], check=True)
+        poly_path = ROOT / "solvers" / "cp3_240" / "cp3_240.poly"
+        _, f_poly, g_poly = s3.load_poly(poly_path)
+
+        # Raw stdin/stdout protocol test
+        proc = subprocess.Popen(
+            [
+                str(las_bin), "--poly", str(poly_path),
+                "--lim0", "2000000", "--lim1", "4000000",
+                "--galois", "autom3.2g", "-t", "2", "--quiet", "--serve",
+            ],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            self.assertEqual(proc.stdout.readline().strip(), "ready")
+            proc.stdin.write("PING\n")
+            proc.stdin.flush()
+            self.assertEqual(proc.stdout.readline().strip(), "PONG")
+
+            # Invalid queries return ERROR without terminating daemon (bounds parity with main())
+            for bad_cmd in (
+                "SQ 9 101",
+                "SQ 1 -1",
+                "SQ 1 1000037 rho=-5",
+                "SQ 1 1000037 exit_early=-1",
+                f"SQ 1 {1 << 52}",
+                "SQ 1 1000037 lambda0=nan",
+                "SQ 1 1000037 lambda1=0",
+                "SQ 1 1000037 lambda0=101",
+                "SQ 1 1000037 ncurves0=-1",
+                "SQ 1 101abc",
+            ):
+                proc.stdin.write(bad_cmd + "\n")
+                proc.stdin.flush()
+                err_ln = proc.stdout.readline().strip()
+                self.assertTrue(err_ln.startswith("ERROR "), f"{bad_cmd!r} -> {err_ln!r}")
+
+            # Valid special-q query returns relations + DONE <count>
+            proc.stdin.write("SQ 1 1000037 I=12 lpb0=31 lpb1=32 mfb0=90 mfb1=93 exit_early=2 --verify\n")
+            proc.stdin.flush()
+            lines = []
+            while True:
+                ln = proc.stdout.readline().strip()
+                if ln.startswith("DONE "):
+                    n_done = int(ln.split()[1])
+                    break
+                lines.append(ln)
+            self.assertEqual(len(lines), n_done)
+            self.assertGreater(n_done, 0)
+            for ln in lines:
+                parsed = s3.parse_cado_relation_line(ln)
+                self.assertIsNotNone(parsed)
+                a, b, p0, p1 = parsed
+                v0 = abs(s3.eval_poly_homog(f_poly, a, b))
+                v1 = abs(s3.eval_poly_homog(g_poly, a, b))
+                for p in p0:
+                    self.assertEqual(v0 % p, 0)
+                for p in p1:
+                    self.assertEqual(v1 % p, 0)
+
+            proc.stdin.write("QUIT\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=5), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            for st in (proc.stdin, proc.stdout, proc.stderr):
+                if st is not None:
+                    try:
+                        st.close()
+                    except OSError:
+                        pass
+
+        # PersistentLasCpu wrapper + make_adaptive_las_descent test
+        with s3.PersistentLasCpu(poly_path, las_bin, lim0=2000000, lim1=4000000, threads=2) as plc:
+            self.assertTrue(plc.ping())
+            rels = plc.query(1, 1000037, rho=417358, log_i=12, lpb0=31, lpb1=32, mfb0=90, mfb1=93, exit_early=2)
+            self.assertGreater(len(rels), 0)
+            df = s3.make_adaptive_las_descent(poly_path, None, None, las_bin, persistent_las=plc)
+            self.assertIsNotNone(df)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end CUDA compilation + fieldtest + selftest suite for all 5 GPU solvers.
+# End-to-end CUDA compilation + fieldtest + selftest suite for all 6 GPU solvers.
 # Run on any machine with an NVIDIA GPU + nvcc (~3-5 minutes total, zero submissions):
 #   SM=120 bash tests/test_cuda_e2e.sh   # RTX 5090 (Blackwell)
 #   SM=89  bash tests/test_cuda_e2e.sh   # RTX 4090 (Ada)
@@ -13,11 +13,11 @@ trap 'rm -rf "$TMP"' EXIT
 
 echo "=== CUDA E2E Suite (sm_${SM}, dev=${DEV}, tmp=${TMP}) ==="
 
-echo "[1/5] pre64.cu: compile + fieldtest"
+echo "[1/6] pre64.cu: compile + fieldtest"
 nvcc -O3 -std=c++17 -arch="sm_${SM}" "${ROOT}/solvers/small/pre64.cu" -o "${TMP}/pre64" -lpthread
 "${TMP}/pre64" fieldtest "${DEV}"
 
-echo "[2/5] pre80.cu: compile + fieldtest + bench + overwrite-guard"
+echo "[2/6] pre80.cu: compile + fieldtest + bench + overwrite-guard"
 nvcc -O3 -std=c++17 -arch="sm_${SM}" -I "${ROOT}/solvers/pre80" "${ROOT}/solvers/pre80/pre80.cu" -o "${TMP}/pre80" -lpthread
 "${TMP}/pre80" fieldtest "${DEV}"
 "${TMP}/pre80" bench "${DEV}"
@@ -28,18 +28,18 @@ if "${TMP}/pre80" build "${TMP}/existing.raw" 0 1 "${DEV}" 2>/dev/null; then
 fi
 echo "  pre80 build overwrite guard: OK"
 
-echo "[3/5] pre96.cu: compile + fieldtest + selftest"
+echo "[3/6] pre96.cu: compile + fieldtest + selftest"
 nvcc -O3 -std=c++17 -arch="sm_${SM}" -I "${ROOT}/solvers/pre96" "${ROOT}/solvers/pre96/pre96.cu" -o "${TMP}/pre96" -lpthread
 "${TMP}/pre96" fieldtest "${DEV}"
 "${TMP}/pre96" selftest "${DEV}"
 
-echo "[4/5] bn96/rho109.cu (-DW109_R96): compile + fieldtest + selftest"
+echo "[4/6] bn96/rho109.cu (-DW109_R96): compile + fieldtest + selftest"
 nvcc -O3 -std=c++17 -arch="sm_${SM}" -DW109_R96 -I "${ROOT}/solvers/bn96/src" \
   "${ROOT}/solvers/bn96/src/rho109.cu" -o "${TMP}/rho96" -lpthread
 "${TMP}/rho96" fieldtest "${ROOT}/solvers/bn96/params/bn96.txt" --dev "${DEV}"
 "${TMP}/rho96" selftest  "${ROOT}/solvers/bn96/params/bn96.txt" --dpb 16 --seconds 10 --dev "${DEV}"
 
-echo "[5/5] eccp109/rho109.cu (-DW109_R116): compile + fieldtest + selftest (32B & 16B --no-a) + Bloom filter"
+echo "[5/6] eccp109/rho109.cu (-DW109_R116): compile + fieldtest + selftest (32B & 16B --no-a) + Bloom filter"
 nvcc -O3 -std=c++17 -arch="sm_${SM}" -DW109_R116 -I "${ROOT}/solvers/eccp109/src" \
   "${ROOT}/solvers/eccp109/src/rho109.cu" -o "${TMP}/rho109" -lpthread
 cc -O3 -std=gnu11 -DW109_R116 -pthread -o "${TMP}/mkfilter109" "${ROOT}/solvers/eccp109/src/mkfilter109.c" -lm
@@ -66,4 +66,9 @@ if [ -s "${TMP}/bf_hits.out" ]; then
 fi
 echo "  GPU Bloom filter e2e: OK ($(wc -l < "${TMP}/bf_hits.out") FILTER_HIT lines)"
 
-echo "=== ALL 5 CUDA SOLVERS + BLOOM FILTER PASSED ==="
+echo "[6/6] prime_mid/prime_mid_rho.cu: compile + fieldtest + selftest"
+nvcc -O3 -std=c++17 -arch="sm_${SM}" "${ROOT}/solvers/prime_mid/prime_mid_rho.cu" -o "${TMP}/prime_mid_rho" -lpthread
+"${TMP}/prime_mid_rho" fieldtest
+"${TMP}/prime_mid_rho" selftest
+
+echo "=== ALL 6 CUDA SOLVERS + BLOOM FILTER PASSED ==="

@@ -17,10 +17,8 @@ side 1 = c4*x^4 + c2*x^2 + c0) and verifies:
 Zero external dependencies (pure Python 3.9+ stdlib).
 """
 import argparse
-from fractions import Fraction
 import math
 import os
-import sys
 
 CURVES = {
     "ss-512": {

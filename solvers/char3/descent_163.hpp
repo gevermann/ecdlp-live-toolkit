@@ -8,10 +8,12 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -303,11 +305,17 @@ struct Poly6_163 {
 
     template <size_t K>
     static bool fast_smooth_test(const Poly6_163& f_in, const std::array<int, K>& check_degs) {
+        static_assert(K > 0, "Poly6_163::fast_smooth_test: check_degs must be non-empty");
         Poly6_163 f = f_in.monic();
         int n = f.deg;
         if (n <= 1) return true;
         int max_k = 0;
-        for (int k : check_degs) if (k > max_k) max_k = k;
+        uint64_t check_mask = 0;
+        for (int k : check_degs) {
+            CHAR3_REQUIRE(k >= 1 && k <= 63, "Poly6_163::fast_smooth_test: degree out of [1, 63]");
+            if (k > max_k) max_k = k;
+            check_mask |= (uint64_t(1) << k);
+        }
 
         const auto& F = GF729::instance();
         uint16_t f_idx[MAX_CAP];
@@ -374,17 +382,114 @@ struct Poly6_163 {
 
         Poly6_163 acc = f.deriv();
         if (acc.is_zero()) return true;
+
+        std::array<Poly6_163, K> h_saved;
         Poly6_163 h = x();
         for (int k = 1; k <= max_k; ++k) {
             h = apply_frob(h);
-            for (int ck : check_degs) {
-                if (k == ck) {
-                    acc = mulmod(acc, sub(h, x()), f);
-                    if (acc.is_zero()) return true;
+            if (check_mask & (uint64_t(1) << k)) {
+                for (size_t idx = 0; idx < K; ++idx) {
+                    if (check_degs[idx] == k) h_saved[idx] = h;
                 }
             }
         }
+        // Multiply in caller-specified order (high-probability degrees first for early exit)
+        for (size_t idx = 0; idx < K; ++idx) {
+            Poly6_163 hx = h_saved[idx];
+            if (hx.deg < 0) {
+                hx.c[0] = GF729::ZERO;
+                hx.c[1] = GF729::TWO;
+                hx.deg = 1;
+            } else if (hx.deg == 0) {
+                hx.c[1] = GF729::TWO;
+                hx.deg = 1;
+            } else {
+                hx.c[1] = F.sub(hx.c[1], GF729::ONE);
+                hx.trim();
+            }
+            acc = mulmod(acc, hx, f);
+            if (acc.is_zero()) return true;
+        }
         return acc.is_zero();
+    }
+
+    struct HalfXgcdTrace {
+        static constexpr int MAX_STEPS = 96;
+        static constexpr int MAX_Q_COEFFS = 256;
+        uint16_t q_coeffs[MAX_Q_COEFFS];
+        uint16_t q_offs[MAX_STEPS];
+        uint16_t q_lens[MAX_STEPS];
+        int steps = 0;
+        int total_coeffs = 0;
+    };
+
+    static void divmod_in_place_trace(Poly6_163& rem, const Poly6_163& m, HalfXgcdTrace& tr) {
+        CHAR3_REQUIRE(m.deg >= 0 && m.deg < MAX_CAP,
+                      "Poly6_163::divmod_in_place_trace: division by zero or invalid degree");
+        const auto& F = GF729::instance();
+        int db = m.deg;
+        if (rem.deg < db) {
+            CHAR3_REQUIRE(tr.steps < HalfXgcdTrace::MAX_STEPS,
+                          "Poly6_163::divmod_in_place_trace: trace step overflow");
+            tr.q_offs[tr.steps] = static_cast<uint16_t>(tr.total_coeffs);
+            tr.q_lens[tr.steps] = 0;
+            tr.steps++;
+            return;
+        }
+        int qd = rem.deg - db;
+        int qlen = qd + 1;
+        CHAR3_REQUIRE(tr.steps < HalfXgcdTrace::MAX_STEPS &&
+                      tr.total_coeffs + qlen <= HalfXgcdTrace::MAX_Q_COEFFS,
+                      "Poly6_163::divmod_in_place_trace: trace buffer overflow");
+        uint16_t* qbuf = tr.q_coeffs + tr.total_coeffs;
+        for (int i = 0; i < qlen; ++i) qbuf[i] = GF729::ZERO;
+        uint16_t inv_lc = (m.c[db] == GF729::ONE) ? GF729::ONE : GF729::inv(m.c[db]);
+        while (rem.deg >= db) {
+            int sh = rem.deg - db;
+            uint16_t co = (inv_lc == GF729::ONE) ? rem.c[rem.deg] : GF729::mul(rem.c[rem.deg], inv_lc);
+            qbuf[sh] = co;
+            for (int i = 0; i <= db; ++i) {
+                uint16_t bi = m.c[i];
+                if (bi != GF729::ZERO) rem.c[sh + i] = F.sub(rem.c[sh + i], GF729::mul(co, bi));
+            }
+            rem.trim();
+        }
+        while (qd >= 0 && qbuf[qd] == GF729::ZERO) --qd;
+        tr.q_offs[tr.steps] = static_cast<uint16_t>(tr.total_coeffs);
+        tr.q_lens[tr.steps] = static_cast<uint16_t>(qd >= 0 ? (qd + 1) : 0);
+        tr.total_coeffs += (qd >= 0) ? (qd + 1) : 0;
+        tr.steps++;
+    }
+
+    static Poly6_163 half_xgcd_r1(const Poly6_163& m, const Poly6_163& cur, int target_deg, HalfXgcdTrace& tr) {
+        tr.steps = 0;
+        tr.total_coeffs = 0;
+        Poly6_163 r0 = m, r1 = cur;
+        while (r1.deg > target_deg) {
+            divmod_in_place_trace(r0, r1, tr);
+            std::swap(r0, r1);
+        }
+        return r1;
+    }
+
+    static Poly6_163 replay_t1_from_trace(const HalfXgcdTrace& tr) {
+        Poly6_163 t0 = zero();
+        Poly6_163 t1 = constant(GF729::ONE);
+        for (int s = 0; s < tr.steps; ++s) {
+            uint16_t len = tr.q_lens[s];
+            if (len == 0) {
+                std::swap(t0, t1);
+                continue;
+            }
+            Poly6_163 q;
+            q.deg = static_cast<int>(len) - 1;
+            const uint16_t* qp = tr.q_coeffs + tr.q_offs[s];
+            for (int i = 0; i <= q.deg; ++i) q.c[i] = qp[i];
+            Poly6_163 t2 = sub(t0, mul(q, t1));
+            t0 = t1;
+            t1 = t2;
+        }
+        return t1;
     }
 };
 
@@ -1555,13 +1660,13 @@ public:
         auto verify_allowed = [&](const Poly6_163& p) -> bool {
             if (p.deg <= 1) return true;
             if (mode == TargetMode::TO_A4) {
-                static constexpr std::array<int, 2> CHK = {6, 8};
+                static constexpr std::array<int, 2> CHK = {8, 6};
                 if (!Poly6_163::fast_smooth_test(p, CHK)) return false;
             } else if (mode == TargetMode::TO_8) {
-                static constexpr std::array<int, 4> CHK = {5, 6, 7, 8};
+                static constexpr std::array<int, 4> CHK = {8, 7, 6, 5};
                 if (!Poly6_163::fast_smooth_test(p, CHK)) return false;
             } else {
-                static constexpr std::array<int, 6> CHK = {7, 8, 9, 10, 11, 12};
+                static constexpr std::array<int, 6> CHK = {12, 10, 8, 9, 11, 7};
                 if (!Poly6_163::fast_smooth_test(p, CHK)) return false;
             }
             auto fac = Poly12::factor_over_subfield(p.to_poly12(), 6);
@@ -1821,7 +1926,8 @@ public:
     //   Layer 3: Galois-deduplicated batched Phase B1 (deg 4) + Phase B2 (deg 3 + deg 2)
     //            in a single zero-barrier dynamic work queue across all CPU cores!
     // ========================================================================
-    U320 individual_log(const Poly12& z_in, int nthreads = 0, bool verbose = true) const {
+    U320 individual_log(const Poly12& z_in, int nthreads = 0, bool verbose = true,
+                        int64_t l1_window_ms = 1200, int fast_accept_cost = 3500) const {
         if (nthreads <= 0) {
             nthreads = static_cast<int>(std::thread::hardware_concurrency());
             if (nthreads < 1) nthreads = 1;
@@ -1829,6 +1935,8 @@ public:
         } else if (nthreads > 256) {
             nthreads = 256;
         }
+        if (l1_window_ms < 0) l1_window_ms = 0;
+        if (fast_accept_cost < 0) fast_accept_cost = 0;
         Poly6_163 z0 = Poly6_163::from_poly12(Poly12::mod(z_in, rep.I_poly));
         CHAR3_REQUIRE(z0.deg >= 0, "Char3_163Descent::individual_log: zero input element");
         if (z0.deg == 0) return U320(0);
@@ -1845,8 +1953,10 @@ public:
         // 20-smooth check + empirical tree-cost estimate (in ~ms)
         auto score_layer1_poly = [&](const Poly6_163& f, int& out_cost,
                                      std::vector<std::pair<Poly12, int>>& out_fac) -> bool {
-            static constexpr std::array<int, 10> L1_CHECK = {11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
-            if (!Poly6_163::fast_smooth_test(f, L1_CHECK)) return false;
+            if (f.deg > 20) {
+                static constexpr std::array<int, 10> L1_CHECK = {20, 18, 16, 15, 14, 12, 19, 17, 13, 11};
+                if (!Poly6_163::fast_smooth_test(f, L1_CHECK)) return false;
+            }
             auto fac = Poly12::factor_over_subfield(f.to_poly12(), 6);
             static constexpr int DEG_COST[21] = {
                 0, 0, 0, 2, 1, 55, 2, 130, 40, 280, 320, 350, 400,
@@ -1873,8 +1983,6 @@ public:
         std::vector<std::pair<Poly12, int>> win_fac_r, win_fac_t;
         U320 win_shift_log(0);
         int best_cost = 1 << 30;
-        constexpr int FAST_ACCEPT_COST = 3500;
-        constexpr int64_t WINDOW_MS = 1200;
 
         // I163(X) = X^163 + X^82 - sigma => X^163 = 2*X^82 + sigma (trinomial reduction!)
         const uint16_t sigma6 = GF729::from12(SIGMA);
@@ -1896,6 +2004,7 @@ public:
                 U320 step_log = lin_logs[step_idx];
                 const auto& F6 = GF729::instance();
                 uint64_t local_iter = 0;
+                Poly6_163::HalfXgcdTrace xgcd_trace;
 
                 while (!stop_flag.load(std::memory_order_relaxed)) {
                     if ((++local_iter & 15u) == 0) {
@@ -1903,7 +2012,7 @@ public:
                         if (fh > 0) {
                             int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - t_l1).count();
-                            if (now_ms - fh >= WINDOW_MS) {
+                            if (now_ms - fh >= l1_window_ms) {
                                 stop_flag.store(true, std::memory_order_relaxed);
                                 break;
                             }
@@ -1929,23 +2038,13 @@ public:
 
                     if (cur.deg <= 0) continue;
 
-                    // Lazy half-XGCD: track only remainder r1 during search; replay t1 only on smooth r1 hits!
-                    Poly6_163 r0 = I6, r1 = cur;
-                    while (r1.deg > 81) {
-                        r0 = Poly6_163::mod(r0, r1);
-                        std::swap(r0, r1);
-                    }
+                    // Single-pass half-XGCD: record compact quotients while finding r1;
+                    // recover t1 from quotient trace on smooth r1 hits with zero re-division!
+                    Poly6_163 r1 = Poly6_163::half_xgcd_r1(I6, cur, 81, xgcd_trace);
                     int cr = 0, ct = 0;
                     std::vector<std::pair<Poly12, int>> fac_r_cand, fac_t_cand;
                     if (r1.deg > 0 && score_layer1_poly(r1, cr, fac_r_cand)) {
-                        Poly6_163 rr0 = I6, rr1 = cur;
-                        Poly6_163 t0 = Poly6_163::zero(), t1 = Poly6_163::constant(GF729::ONE);
-                        while (rr1.deg > 81) {
-                            auto [q, rr2] = Poly6_163::divmod(rr0, rr1);
-                            Poly6_163 t2 = Poly6_163::sub(t0, Poly6_163::mul(q, t1));
-                            rr0 = rr1; rr1 = rr2;
-                            t0 = t1; t1 = t2;
-                        }
+                        Poly6_163 t1 = Poly6_163::replay_t1_from_trace(xgcd_trace);
                         if (t1.deg >= 0 && score_layer1_poly(t1, ct, fac_t_cand)) {
                             int tot_cost = cr + ct;
                             int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1963,7 +2062,7 @@ public:
                                 win_fac_t = std::move(fac_t_cand);
                                 win_shift_log = cur_log;
                             }
-                            if (best_cost <= FAST_ACCEPT_COST) {
+                            if (l1_window_ms == 0 || best_cost <= fast_accept_cost) {
                                 stop_flag.store(true, std::memory_order_relaxed);
                                 break;
                             }
@@ -2332,5 +2431,93 @@ public:
         return log_z;
     }
 };
+
+struct Char3_163CliOptions {
+    std::string fb_path = "fb_char3_163.bin";
+    std::string qx_hex;
+    std::string qy_hex;
+    std::string sign_handle;
+    std::string sign_round;
+    bool self_test = false;
+    bool serve_mode = false;
+    int nthreads = 0;
+    int64_t l1_window_ms = 1200;
+    int fast_cost = 3500;
+};
+
+inline bool parse_char3_163_int_arg(const char* s, int64_t min_v, int64_t max_v, int64_t& out) {
+    if (!s || !*s) return false;
+    char* end = nullptr;
+    errno = 0;
+    long long v = std::strtoll(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || v < min_v || v > max_v) return false;
+    out = static_cast<int64_t>(v);
+    return true;
+}
+
+inline bool parse_char3_163_cli(
+    int argc, const char* const* argv, Char3_163CliOptions& opts, std::string& err_msg) {
+    opts = Char3_163CliOptions{};
+    err_msg.clear();
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--fb") {
+            if (i + 1 >= argc) { err_msg = "--fb requires a path"; return false; }
+            opts.fb_path = argv[++i];
+        } else if (arg == "--qx") {
+            if (i + 1 >= argc) { err_msg = "--qx requires a hex value"; return false; }
+            opts.qx_hex = argv[++i];
+        } else if (arg == "--qy") {
+            if (i + 1 >= argc) { err_msg = "--qy requires a hex value"; return false; }
+            opts.qy_hex = argv[++i];
+        } else if (arg == "--threads") {
+            int64_t v = 0;
+            if (i + 1 >= argc || !parse_char3_163_int_arg(argv[i + 1], 0, 256, v)) {
+                err_msg = "--threads requires an integer in [0, 256]";
+                return false;
+            }
+            opts.nthreads = static_cast<int>(v);
+            ++i;
+        } else if (arg == "--l1-window-ms") {
+            int64_t v = 0;
+            if (i + 1 >= argc || !parse_char3_163_int_arg(argv[i + 1], 0, 600000, v)) {
+                err_msg = "--l1-window-ms requires an integer in [0, 600000]";
+                return false;
+            }
+            opts.l1_window_ms = v;
+            ++i;
+        } else if (arg == "--fast-cost") {
+            int64_t v = 0;
+            if (i + 1 >= argc || !parse_char3_163_int_arg(argv[i + 1], 0, 1000000, v)) {
+                err_msg = "--fast-cost requires an integer in [0, 1000000]";
+                return false;
+            }
+            opts.fast_cost = static_cast<int>(v);
+            ++i;
+        } else if (arg == "--handle") {
+            if (i + 1 >= argc) { err_msg = "--handle requires a value"; return false; }
+            opts.sign_handle = argv[++i];
+        } else if (arg == "--round") {
+            if (i + 1 >= argc) { err_msg = "--round requires a value"; return false; }
+            opts.sign_round = argv[++i];
+        } else if (arg == "--self-test") {
+            opts.self_test = true;
+        } else if (arg == "--serve") {
+            opts.serve_mode = true;
+        } else {
+            err_msg = "Unknown argument '" + arg + "'";
+            return false;
+        }
+    }
+    if (opts.sign_round.empty() != opts.sign_handle.empty()) {
+        err_msg = "--round and --handle must either both be provided or both be omitted";
+        return false;
+    }
+    if (!opts.self_test && !opts.serve_mode && (opts.qx_hex.empty() || opts.qy_hex.empty())) {
+        err_msg = "missing mode (--self-test, --serve, or --qx/--qy)";
+        return false;
+    }
+    return true;
+}
 
 } // namespace char3

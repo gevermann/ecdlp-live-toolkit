@@ -22,7 +22,14 @@ Zero external dependencies (pure Python 3.9+ stdlib).
 """
 import argparse
 import math
+from pathlib import Path
 import random
+import sys
+
+_COMMON_DIR = Path(__file__).resolve().parent.parent / "common"
+if str(_COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(_COMMON_DIR))
+import py_nt as _py_nt
 
 # Exact ark-mnt4-298 / ecdlp.live parameters
 P = 0x3bcf7bcd473a266249da7b0548ecaeec9635d1330ea41a9e35e51200e12c90cd65a71660001
@@ -103,31 +110,11 @@ def fp4_pow(u, e, xi):
 
 # ---------------- E(F_p) ----------------
 def ec_add(P1, P2):
-    if P1 is None:
-        return P2
-    if P2 is None:
-        return P1
-    x1, y1 = P1
-    x2, y2 = P2
-    if x1 == x2:
-        if (y1 + y2) % P == 0:
-            return None
-        lam = (3 * x1 * x1 + A) * pow(2 * y1, -1, P) % P
-    else:
-        lam = (y2 - y1) * pow(x2 - x1, -1, P) % P
-    x3 = (lam * lam - x1 - x2) % P
-    return (x3, (lam * (x1 - x3) - y1) % P)
+    return _py_nt.ec_add(P1, P2, A, P)
 
 
 def ec_mul(k, Pt):
-    acc = None
-    b = Pt
-    while k:
-        if k & 1:
-            acc = ec_add(acc, b)
-        b = ec_add(b, b)
-        k >>= 1
-    return acc
+    return _py_nt.ec_mul(k, Pt, A, P)
 
 
 # ---------------- Exact STNFS norms over K_2 = Q[s]/(s^2 - 17) ----------------

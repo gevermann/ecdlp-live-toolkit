@@ -1,17 +1,27 @@
 #!/usr/bin/env python3
-"""Scoped formal/bit-exact verifier for high-risk PTX field arithmetic and solver algebra.
+"""Python specification model & bit-exact verifier for high-risk PTX arithmetic and solver algebra.
+
+NOTE: This script models the PTX/C++/CUDA algorithms below in Python; it does NOT parse,
+compile, or execute `.cu`, `.cuh`, or `.hpp` source files directly (except where noted:
+it directly imports and runs Python code from `solvers/ss_k2` and `solvers/ss_128`).
 
 Checks:
-  1. solvers/pre96/pre96_field32.cuh (p = 2^96 - 17):
-     - Bit-exact PTX instruction simulation of red1_32, crandall_fold96, fadd32, fsub32, fmul32
+  1. Model of solvers/pre96/pre96_field32.cuh (p = 2^96 - 17):
+     - Python PTX-carry model of red1_32, fused crandall_fold96 (ov2 | cy), fadd32, fsub32, fmul32
      - Explicit Fold-3 (ov2 == 1) & all-0xFFFFFFFF limb stress
-     - Optional universal Z3 BitVec proofs (runs automatically when z3-solver is installed)
-  2. solvers/eccp109/src/rho109.cu (4x29b, -DW109_R116):
-     - Exact fused excess-borrow simulation of d_mm_sub_p_29 and d_msqr_sub2_p2_29
+     - Optional Z3 BitVec universal proofs for red1_32, fadd32, and fsub32
+       (skipped automatically unless z3-solver is installed; pass --require-z3 to enforce)
+  2. Model of solvers/eccp109/src/rho109.cu (4x29b, -DW109_R116):
+     - Python excess-borrow model of fused d_mm_sub_p_29 and d_msqr_sub2_p2_29
        on the real eccp109 and secp112r1 primes
-  3. solvers/ss_128 & solvers/ss_k2:
-     - C_2-folded OneMissTable soundness
-     - Cohen Alg 2.6.7 incremental Bareiss int_lll_4d exactness vs full Gram-Schmidt
+  3. Direct Python imports from solvers/ss_128 & solvers/ss_k2:
+     - solve_ss128.OneMissTable (legacy 2-tuple & C_2-folded 3-tuple elimination soundness)
+     - solve_ss_k2.int_lll_4d (Cohen Alg 2.6.7 incremental Bareiss vs full Gram-Schmidt)
+  4. Model of solvers/prime_mid/prime_mid_field.hpp (32-bit limb engines):
+     - Crandall-144 (secp144k1, p = 2^144 - 1869): PTX add, sub, canon, fold + ov2==1 stress
+     - Solinas-160  (p160, p = 2^160 - 2^31 - 1)   : PTX add, sub, canon, fold + all-0xFFFFFFFF stress
+     - Mont-160     (bn-160)                       : 5x32b CIOS mul, u64 bounds + t[5]==1 final-sub stress
+     - Solinas-192  (p192, p = 2^192 - 2^64 - 1)   : PTX add, sub, canon, fold + ov==3 + all-0xFFFFFFFF stress
 """
 from __future__ import annotations
 
@@ -22,6 +32,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "solvers" / "ss_k2"))
+sys.path.insert(0, str(ROOT / "solvers" / "ss_128"))
 
 M32 = 0xFFFFFFFF
 M29 = (1 << 29) - 1
@@ -121,11 +132,12 @@ def verify_pre96_ptx(rng: random.Random) -> None:
         r2 = p.addc_cc(r2, 0)
         ov2 = p.addc(0, 0)
         assert ov2 in (0, 1)
-        add17 = 17 if ov2 else 0
-        r0 = p.add_cc(r0, add17)
-        r1 = p.addc_cc(r1, 0)
-        r2 = p.addc(r2, 0)
-        return red1_32(r0, r1, r2)
+        # Matches fused Fold-3 + red1_32 in solvers/pre96/pre96_field32.cuh:159-187
+        t0 = p.add_cc(r0, c17)
+        t1 = p.addc_cc(r1, 0)
+        t2 = p.addc_cc(r2, 0)
+        cy = p.addc(0, 0)
+        return (t0, t1, t2) if (ov2 | cy) else (r0, r1, r2)
 
     def fadd32(x: tuple[int, int, int], y: tuple[int, int, int]) -> tuple[int, int, int]:
         p = _PTX()
@@ -399,23 +411,413 @@ def verify_ss_algebra(rng: random.Random) -> None:
             L = [[p, 0, 0, 0], [w, 1, 0, 0], [(-s2) % p, 0, 1, 0], [(w * s2) % p, 0, 0, 1]]
             assert int_lll_4d(L) == ref_lll_4d(L)
 
-    # C_2-folded OneMissTable soundness check
-    N = 1000003
-    for _ in range(500):
-        z_true = rng.randrange(N)
-        q_pos = rng.randrange(N)
-        q_neg = rng.randrange(N)
-        v_anti = (q_pos - q_neg) % N
+    # Direct test of solvers/ss_128/solve_ss128.py OneMissTable
+    from solve_ss128 import N as SS128_N, OneMissTable  # type: ignore
+
+    for _ in range(250):
+        z_true = rng.randrange(SS128_N)
+        q_pos = rng.randrange(SS128_N)
+        q_neg = rng.randrange(SS128_N)
+        v_anti = (q_pos - q_neg) % SS128_N
         c1 = rng.choice([-2, -1, 1, 2])
         c2 = rng.choice([-2, -1, 1, 2])
-        if (c1 - c2) % N == 0:
+        if (c1 - c2) % SS128_N == 0:
             continue
-        b1 = (z_true - c1 * v_anti) % N
-        b2 = (z_true - c2 * v_anti) % N
-        v_rec = ((b2 - b1) * pow((c1 - c2) % N, -1, N)) % N
-        z_rec = (b1 + c1 * v_rec) % N
-        assert v_rec == v_anti and z_rec == z_true
-    print("[PASS] ss_k2 int_lll_4d (100 lattices, 64..256b) & C_2 OneMissTable soundness exact")
+        b1 = (z_true - c1 * v_anti) % SS128_N
+        b2 = (z_true - c2 * v_anti) % SS128_N
+        om = OneMissTable(max_bits=28)
+        assert om.add((17, 4), c1, b1) is None
+        assert om.add((17, 4), c2, b2) == (z_true, v_anti)
+        assert om.add(("anti", 17, 4), 1, (z_true - v_anti) % SS128_N) is None
+        assert om.add(("anti", 17, 4), -1, (z_true + v_anti) % SS128_N) == (z_true, v_anti)
+        assert om.add((17, 4), c1, b1) is None  # duplicate coeff dc == 0 rejected
+        assert om.add((1 << 29, 1), 1, b1) is None  # exceeds max_bits rejected
+    print("[PASS] ss_k2 int_lll_4d (100 lattices, 64..256b) & ss_128 OneMissTable soundness exact")
+
+
+def _to_limbs(x: int, nl: int) -> list[int]:
+    return [(x >> (32 * i)) & M32 for i in range(nl)]
+
+
+def _from_limbs(v: list[int]) -> int:
+    return sum((limb & M32) << (32 * i) for i, limb in enumerate(v))
+
+
+def _mul_limbs(a: list[int], b: list[int]) -> list[int]:
+    nl = len(a)
+    t = [0] * (2 * nl)
+    for i in range(nl):
+        c = 0
+        for j in range(nl):
+            c += a[i] * b[j] + t[i + j]
+            t[i + j] = c & M32
+            c >>= 32
+        t[i + nl] = c & M32
+    return t
+
+
+def verify_prime_mid_ptx(rng: random.Random) -> None:
+    ptx = _PTX()
+
+    # --- 1. Crandall-144 (secp144k1): p = 2^144 - 1869 ---
+    P144 = (1 << 144) - 1869
+    C144 = 1869
+
+    def c144_canon(v: list[int]) -> list[int]:
+        t0 = ptx.add_cc(v[0], C144)
+        t1 = ptx.addc_cc(v[1], 0)
+        t2 = ptx.addc_cc(v[2], 0)
+        t3 = ptx.addc_cc(v[3], 0)
+        t4 = ptx.addc(v[4], 0)
+        return [t0, t1, t2, t3, t4 & 0xFFFF] if (t4 >> 16) else list(v)
+
+    def c144_add(a: list[int], b: list[int]) -> list[int]:
+        s0 = ptx.add_cc(a[0], b[0])
+        s1 = ptx.addc_cc(a[1], b[1])
+        s2 = ptx.addc_cc(a[2], b[2])
+        s3 = ptx.addc_cc(a[3], b[3])
+        s4 = ptx.addc(a[4], b[4])
+        return c144_canon([s0, s1, s2, s3, s4])
+
+    def c144_sub(a: list[int], b: list[int]) -> list[int]:
+        d0 = ptx.sub_cc(a[0], b[0])
+        d1 = ptx.subc_cc(a[1], b[1])
+        d2 = ptx.subc_cc(a[2], b[2])
+        d3 = ptx.subc_cc(a[3], b[3])
+        d4 = ptx.subc_cc(a[4], b[4])
+        br = ptx.subc(0, 0)
+        subc = br & C144
+        d0 = ptx.sub_cc(d0, subc)
+        d1 = ptx.subc_cc(d1, 0)
+        d2 = ptx.subc_cc(d2, 0)
+        d3 = ptx.subc_cc(d3, 0)
+        d4 = ptx.subc(d4, 0)
+        return [d0, d1, d2, d3, d4 & 0xFFFF]
+
+    def c144_fold(t: list[int]) -> tuple[list[int], int, int]:
+        r0, r1, r2, r3, r4 = t[0], t[1], t[2], t[3], t[4] & 0xFFFF
+        h = [((t[4 + i] >> 16) | (t[5 + i] << 16)) & M32 for i in range(5)]
+        r0 = ptx.mad_lo_cc(h[0], C144, r0)
+        r1 = ptx.madc_lo_cc(h[1], C144, r1)
+        r2 = ptx.madc_lo_cc(h[2], C144, r2)
+        r3 = ptx.madc_lo_cc(h[3], C144, r3)
+        r4 = ptx.madc_lo_cc(h[4], C144, r4)
+        cy = ptx.addc(0, 0)
+        r1 = ptx.mad_hi_cc(h[0], C144, r1)
+        r2 = ptx.madc_hi_cc(h[1], C144, r2)
+        r3 = ptx.madc_hi_cc(h[2], C144, r3)
+        r4 = ptx.madc_hi_cc(h[3], C144, r4)
+        cy = ptx.madc_hi(h[4], C144, cy)
+        ov = ((cy << 16) | (r4 >> 16)) & M32
+        r4 &= 0xFFFF
+        r0 = ptx.mad_lo_cc(ov, C144, r0)
+        r1 = ptx.addc_cc(r1, 0)
+        r2 = ptx.addc_cc(r2, 0)
+        r3 = ptx.addc_cc(r3, 0)
+        r4 = ptx.addc(r4, 0)
+        ov2 = r4 >> 16
+        assert ov2 <= 1, f"Crandall-144 ov2={ov2} > 1"
+        r4 &= 0xFFFF
+        addc = C144 if ov2 else 0
+        r0 = ptx.add_cc(r0, addc)
+        r1 = ptx.addc_cc(r1, 0)
+        r2 = ptx.addc_cc(r2, 0)
+        r3 = ptx.addc_cc(r3, 0)
+        r4 = ptx.addc(r4, 0)
+        return [r0, r1, r2, r3, r4], ov, ov2
+
+    seen_ov2 = False
+    max9 = [M32] * 9 + [0]
+    got_max9, _, ov2_max9 = c144_fold(max9)
+    assert _from_limbs(c144_canon(got_max9)) == _from_limbs(max9) % P144
+    seen_ov2 = seen_ov2 or (ov2_max9 == 1)
+    # Forced ov2 == 1 vector: h4=36 => 36*1869 = 0x106d4; 0xf92b + 0x106d4 = 0x1ffff => ov=1, r_low=2^144-1 => ov2=1
+    t_ov2 = [M32, M32, M32, M32, 0xF92B, 0, 0, 0, 36 << 16, 0]
+    got_ov2, _, ov2_flag = c144_fold(t_ov2)
+    assert ov2_flag == 1 and _from_limbs(c144_canon(got_ov2)) == _from_limbs(t_ov2) % P144
+    c144_edges = [0, 1, 2, P144 - 1, P144 - 2, (1 << 128) - 1, (1 << 144) - 1870]
+    for a in c144_edges:
+        for b in c144_edges:
+            va, vb = _to_limbs(a, 5), _to_limbs(b, 5)
+            assert _from_limbs(c144_add(va, vb)) == (a + b) % P144
+            assert _from_limbs(c144_sub(va, vb)) == (a - b) % P144
+            r, _, ov2 = c144_fold(_mul_limbs(va, vb))
+            seen_ov2 = seen_ov2 or (ov2 == 1)
+            assert _from_limbs(r) < (1 << 144) and _from_limbs(c144_canon(r)) == (a * b) % P144
+    for _ in range(2000):
+        a, b = rng.randrange(P144), rng.randrange(P144)
+        va, vb = _to_limbs(a, 5), _to_limbs(b, 5)
+        assert _from_limbs(c144_add(va, vb)) == (a + b) % P144
+        assert _from_limbs(c144_sub(va, vb)) == (a - b) % P144
+        r, _, _ = c144_fold(_mul_limbs(va, vb))
+        assert _from_limbs(r) < (1 << 144) and _from_limbs(c144_canon(r)) == (a * b) % P144
+
+    # --- 2. Solinas-160 (p160): p = 2^160 - 2^31 - 1 ---
+    P160 = (1 << 160) - (1 << 31) - 1
+    C160 = (1 << 31) + 1
+
+    def s160_canon(v: list[int]) -> list[int]:
+        t0 = ptx.add_cc(v[0], C160)
+        t1 = ptx.addc_cc(v[1], 0)
+        t2 = ptx.addc_cc(v[2], 0)
+        t3 = ptx.addc_cc(v[3], 0)
+        t4 = ptx.addc_cc(v[4], 0)
+        cy = ptx.addc(0, 0)
+        return [t0, t1, t2, t3, t4] if cy else list(v)
+
+    def s160_add(a: list[int], b: list[int]) -> list[int]:
+        s0 = ptx.add_cc(a[0], b[0])
+        s1 = ptx.addc_cc(a[1], b[1])
+        s2 = ptx.addc_cc(a[2], b[2])
+        s3 = ptx.addc_cc(a[3], b[3])
+        s4 = ptx.addc_cc(a[4], b[4])
+        cy = ptx.addc(0, 0)
+        addc = C160 if cy else 0
+        s0 = ptx.add_cc(s0, addc)
+        s1 = ptx.addc_cc(s1, 0)
+        s2 = ptx.addc_cc(s2, 0)
+        s3 = ptx.addc_cc(s3, 0)
+        s4 = ptx.addc(s4, 0)
+        return s160_canon([s0, s1, s2, s3, s4])
+
+    def s160_sub(a: list[int], b: list[int]) -> list[int]:
+        d0 = ptx.sub_cc(a[0], b[0])
+        d1 = ptx.subc_cc(a[1], b[1])
+        d2 = ptx.subc_cc(a[2], b[2])
+        d3 = ptx.subc_cc(a[3], b[3])
+        d4 = ptx.subc_cc(a[4], b[4])
+        br = ptx.subc(0, 0)
+        subc = br & C160
+        d0 = ptx.sub_cc(d0, subc)
+        d1 = ptx.subc_cc(d1, 0)
+        d2 = ptx.subc_cc(d2, 0)
+        d3 = ptx.subc_cc(d3, 0)
+        d4 = ptx.subc(d4, 0)
+        return [d0, d1, d2, d3, d4]
+
+    def s160_fold(t: list[int]) -> tuple[list[int], int]:
+        h0, h1, h2, h3, h4 = t[5], t[6], t[7], t[8], t[9]
+        s0 = (h0 << 31) & M32
+        s1 = ((h0 >> 1) | (h1 << 31)) & M32
+        s2 = ((h1 >> 1) | (h2 << 31)) & M32
+        s3 = ((h2 >> 1) | (h3 << 31)) & M32
+        s4 = ((h3 >> 1) | (h4 << 31)) & M32
+        s5 = h4 >> 1
+        r0 = ptx.add_cc(t[0], h0)
+        r1 = ptx.addc_cc(t[1], h1)
+        r2 = ptx.addc_cc(t[2], h2)
+        r3 = ptx.addc_cc(t[3], h3)
+        r4 = ptx.addc_cc(t[4], h4)
+        r5 = ptx.addc(s5, 0)
+        r0 = ptx.add_cc(r0, s0)
+        r1 = ptx.addc_cc(r1, s1)
+        r2 = ptx.addc_cc(r2, s2)
+        r3 = ptx.addc_cc(r3, s3)
+        r4 = ptx.addc_cc(r4, s4)
+        r5 = ptx.addc(r5, 0)
+        f0 = r5
+        f1 = (r5 << 31) & M32
+        f2 = r5 >> 1
+        r0 = ptx.add_cc(r0, f0)
+        r1 = ptx.addc_cc(r1, f2)
+        r2 = ptx.addc_cc(r2, 0)
+        r3 = ptx.addc_cc(r3, 0)
+        r4 = ptx.addc_cc(r4, 0)
+        ov = ptx.addc(0, 0)
+        r0 = ptx.add_cc(r0, f1)
+        r1 = ptx.addc_cc(r1, 0)
+        r2 = ptx.addc_cc(r2, 0)
+        r3 = ptx.addc_cc(r3, 0)
+        r4 = ptx.addc_cc(r4, 0)
+        ov = ptx.addc(ov, 0)
+        assert ov <= 1, f"Solinas-160 ov={ov} > 1"
+        addc = C160 if ov else 0
+        r0 = ptx.add_cc(r0, addc)
+        r1 = ptx.addc_cc(r1, 0)
+        r2 = ptx.addc_cc(r2, 0)
+        r3 = ptx.addc_cc(r3, 0)
+        r4 = ptx.addc(r4, 0)
+        return [r0, r1, r2, r3, r4], ov
+
+    got_s160_max, ov_s160_max = s160_fold([M32] * 10)
+    assert ov_s160_max == 1 and _from_limbs(s160_canon(got_s160_max)) == ((1 << 320) - 1) % P160
+    s160_edges = [0, 1, P160 - 1, P160 - 2, C160, C160 - 1, (1 << 128) - 1]
+    for a in s160_edges:
+        for b in s160_edges:
+            va, vb = _to_limbs(a, 5), _to_limbs(b, 5)
+            assert _from_limbs(s160_add(va, vb)) == (a + b) % P160
+            assert _from_limbs(s160_sub(va, vb)) == (a - b) % P160
+            r, _ = s160_fold(_mul_limbs(va, vb))
+            assert _from_limbs(s160_canon(r)) == (a * b) % P160
+    for _ in range(2000):
+        a, b = rng.randrange(P160), rng.randrange(P160)
+        va, vb = _to_limbs(a, 5), _to_limbs(b, 5)
+        assert _from_limbs(s160_add(va, vb)) == (a + b) % P160
+        assert _from_limbs(s160_sub(va, vb)) == (a - b) % P160
+        r, _ = s160_fold(_mul_limbs(va, vb))
+        assert _from_limbs(s160_canon(r)) == (a * b) % P160
+
+    # --- 3. Mont-160 (bn-160): 5x32b CIOS Montgomery, R = 2^160 ---
+    PBN = 0xFFFFFFDA48AFD02CCCF4FE550DC1DDF3F4046E43
+    PV = _to_limbs(PBN, 5)
+    PINV32 = (-pow(PV[0], -1, 1 << 32)) & M32
+    R160_INV = pow(1 << 160, -1, PBN)
+
+    def m160_cios(a: list[int], b: list[int]) -> tuple[list[int], int]:
+        t = [0] * 6
+        for i in range(5):
+            c = 0
+            for j in range(5):
+                c += a[i] * b[j] + t[j]
+                assert c < (1 << 64), f"Mont-160 mul u64 overflow: c={c}"
+                t[j] = c & M32
+                c >>= 32
+            top = t[5] + c
+            assert top < (1 << 64), f"Mont-160 top u64 overflow: top={top}"
+            t[5] = top & M32
+            t6 = top >> 32
+            assert t6 <= 1, f"Mont-160 t6={t6} > 1"
+            m = (t[0] * PINV32) & M32
+            d_acc = m * PV[0] + t[0]
+            assert d_acc < (1 << 64), f"Mont-160 red0 u64 overflow: d={d_acc}"
+            d = d_acc >> 32
+            for j in range(1, 5):
+                d += m * PV[j] + t[j]
+                assert d < (1 << 64), f"Mont-160 red u64 overflow: d={d}"
+                t[j - 1] = d & M32
+                d >>= 32
+            d += t[5]
+            assert d < (1 << 64), f"Mont-160 final red u64 overflow: d={d}"
+            t[4] = d & M32
+            t[5] = t6 + (d >> 32)
+            assert t[5] <= 1, f"Mont-160 intermediate t[5]={t[5]} > 1"
+        t5 = t[5]
+        val = _from_limbs(t[:5]) + (t5 << 160)
+        assert val < 2 * PBN
+        if val >= PBN:
+            val -= PBN
+        return _to_limbs(val, 5), t5
+
+    seen_m160_t5 = False
+    m_edges = [0, 1, PBN - 1, PBN - 2, (1 << 160) % PBN, (1 << 159)]
+    for a in m_edges:
+        for b in m_edges:
+            r, t5 = m160_cios(_to_limbs(a, 5), _to_limbs(b, 5))
+            seen_m160_t5 = seen_m160_t5 or (t5 == 1)
+            assert _from_limbs(r) == (a * b * R160_INV) % PBN
+    for _ in range(2000):
+        a, b = rng.randrange(PBN), rng.randrange(PBN)
+        r, t5 = m160_cios(_to_limbs(a, 5), _to_limbs(b, 5))
+        seen_m160_t5 = seen_m160_t5 or (t5 == 1)
+        assert _from_limbs(r) == (a * b * R160_INV) % PBN
+    assert seen_m160_t5, "Mont-160 t[5] == 1 final subtraction branch was never exercised"
+    assert seen_ov2, "Crandall-144 ov2 == 1 branch was never exercised"
+
+    # --- 4. Solinas-192 (p192): p = 2^192 - 2^64 - 1 ---
+    P192 = (1 << 192) - (1 << 64) - 1
+
+    def s192_canon(v: list[int]) -> list[int]:
+        t0 = ptx.add_cc(v[0], 1)
+        t1 = ptx.addc_cc(v[1], 0)
+        t2 = ptx.addc_cc(v[2], 1)
+        t3 = ptx.addc_cc(v[3], 0)
+        t4 = ptx.addc_cc(v[4], 0)
+        t5 = ptx.addc_cc(v[5], 0)
+        cy = ptx.addc(0, 0)
+        return [t0, t1, t2, t3, t4, t5] if cy else list(v)
+
+    def s192_add(a: list[int], b: list[int]) -> list[int]:
+        s0 = ptx.add_cc(a[0], b[0])
+        s1 = ptx.addc_cc(a[1], b[1])
+        s2 = ptx.addc_cc(a[2], b[2])
+        s3 = ptx.addc_cc(a[3], b[3])
+        s4 = ptx.addc_cc(a[4], b[4])
+        s5 = ptx.addc_cc(a[5], b[5])
+        cy = ptx.addc(0, 0)
+        c1 = 1 if cy else 0
+        s0 = ptx.add_cc(s0, c1)
+        s1 = ptx.addc_cc(s1, 0)
+        s2 = ptx.addc_cc(s2, c1)
+        s3 = ptx.addc_cc(s3, 0)
+        s4 = ptx.addc_cc(s4, 0)
+        s5 = ptx.addc(s5, 0)
+        return s192_canon([s0, s1, s2, s3, s4, s5])
+
+    def s192_sub(a: list[int], b: list[int]) -> list[int]:
+        d0 = ptx.sub_cc(a[0], b[0])
+        d1 = ptx.subc_cc(a[1], b[1])
+        d2 = ptx.subc_cc(a[2], b[2])
+        d3 = ptx.subc_cc(a[3], b[3])
+        d4 = ptx.subc_cc(a[4], b[4])
+        d5 = ptx.subc_cc(a[5], b[5])
+        br = ptx.subc(0, 0)
+        sub1 = br & 1
+        d0 = ptx.sub_cc(d0, sub1)
+        d1 = ptx.subc_cc(d1, 0)
+        d2 = ptx.subc_cc(d2, sub1)
+        d3 = ptx.subc_cc(d3, 0)
+        d4 = ptx.subc_cc(d4, 0)
+        d5 = ptx.subc(d5, 0)
+        return [d0, d1, d2, d3, d4, d5]
+
+    def s192_fold(t: list[int]) -> tuple[list[int], int]:
+        r0, r1, r2, r3, r4, r5 = t[0], t[1], t[2], t[3], t[4], t[5]
+        r0 = ptx.add_cc(r0, t[6])
+        r1 = ptx.addc_cc(r1, t[7])
+        r2 = ptx.addc_cc(r2, t[6])
+        r3 = ptx.addc_cc(r3, t[7])
+        r4 = ptx.addc_cc(r4, 0)
+        r5 = ptx.addc_cc(r5, 0)
+        ov = ptx.addc(0, 0)
+        r2 = ptx.add_cc(r2, t[8])
+        r3 = ptx.addc_cc(r3, t[9])
+        r4 = ptx.addc_cc(r4, t[8])
+        r5 = ptx.addc_cc(r5, t[9])
+        ov = ptx.addc(ov, 0)
+        r0 = ptx.add_cc(r0, t[10])
+        r1 = ptx.addc_cc(r1, t[11])
+        r2 = ptx.addc_cc(r2, t[10])
+        r3 = ptx.addc_cc(r3, t[11])
+        r4 = ptx.addc_cc(r4, t[10])
+        r5 = ptx.addc_cc(r5, t[11])
+        ov = ptx.addc(ov, 0)
+        max_ov = ov
+        assert ov <= 3, f"Solinas-192 ov={ov} > 3"
+        while ov:
+            r0 = ptx.add_cc(r0, ov)
+            r1 = ptx.addc_cc(r1, 0)
+            r2 = ptx.addc_cc(r2, ov)
+            r3 = ptx.addc_cc(r3, 0)
+            r4 = ptx.addc_cc(r4, 0)
+            r5 = ptx.addc_cc(r5, 0)
+            ov = ptx.addc(0, 0)
+        return [r0, r1, r2, r3, r4, r5], max_ov
+
+    got_s192_max, ov_s192_max = s192_fold([M32] * 12)
+    assert ov_s192_max == 3 and _from_limbs(s192_canon(got_s192_max)) == ((1 << 384) - 1) % P192
+    s192_edges = [0, 1, 2, P192 - 1, P192 - 2, (1 << 64), (1 << 64) + 1, (1 << 128) - 1]
+    for a in s192_edges:
+        for b in s192_edges:
+            va, vb = _to_limbs(a, 6), _to_limbs(b, 6)
+            assert _from_limbs(s192_add(va, vb)) == (a + b) % P192
+            assert _from_limbs(s192_sub(va, vb)) == (a - b) % P192
+            r, _ = s192_fold(_mul_limbs(va, vb))
+            assert _from_limbs(s192_canon(r)) == (a * b) % P192
+    for _ in range(2000):
+        a, b = rng.randrange(P192), rng.randrange(P192)
+        va, vb = _to_limbs(a, 6), _to_limbs(b, 6)
+        assert _from_limbs(s192_add(va, vb)) == (a + b) % P192
+        assert _from_limbs(s192_sub(va, vb)) == (a - b) % P192
+        r, _ = s192_fold(_mul_limbs(va, vb))
+        assert _from_limbs(s192_canon(r)) == (a * b) % P192
+
+    print(
+        "[PASS] prime_mid 32-bit PTX engines exact: "
+        f"Crandall-144 (ov2={int(seen_ov2)}/max9+forced), "
+        f"Solinas-160 (ov={ov_s160_max}/all-FFFF), "
+        "Mont-160 (5x32 CIOS, t5<=1), "
+        f"Solinas-192 (max_ov={ov_s192_max}/all-FFFF)"
+    )
 
 
 def main() -> int:
@@ -427,6 +829,7 @@ def main() -> int:
     verify_pre96_z3(args.require_z3)
     verify_rho109_fused_29(rng)
     verify_ss_algebra(rng)
+    verify_prime_mid_ptx(rng)
     return 0
 
 

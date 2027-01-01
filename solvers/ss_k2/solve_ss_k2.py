@@ -18,8 +18,11 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import ctypes
 import math
+import os
 from pathlib import Path
+import platform
 import random
 import struct
 import subprocess
@@ -44,6 +47,65 @@ _COMBOS_4D = [
     for c3 in (-1, 0, 1)
     if (c0, c1, c2, c3) > (0, 0, 0, 0)
 ]
+
+
+def _load_ss_k2_fast():
+    if os.environ.get("SSK2_NO_FAST") == "1":
+        return None
+    ext = "dylib" if platform.system() == "Darwin" else "so"
+    lib_path = HERE / f"libss_k2_fast.{ext}"
+    if not lib_path.exists():
+        return None
+    try:
+        lib = ctypes.CDLL(str(lib_path))
+    except OSError:
+        return None
+
+    c_str = ctypes.c_char_p
+    vp = ctypes.c_void_p
+    u32 = ctypes.c_uint32
+    u64 = ctypes.c_uint64
+    u8_p = ctypes.POINTER(ctypes.c_uint8)
+    u32_p = ctypes.POINTER(u32)
+    u64_p = ctypes.POINTER(u64)
+
+    lib.ss_k2_int_lll_4d_hex.argtypes = [c_str, c_str, ctypes.c_size_t]
+    lib.ss_k2_int_lll_4d_hex.restype = ctypes.c_int
+
+    lib.ss_k2_fast_res_even4_deg3_hex.argtypes = [c_str, c_str, ctypes.c_size_t]
+    lib.ss_k2_fast_res_even4_deg3_hex.restype = ctypes.c_int
+
+    lib.ss_k2_ctx_create.argtypes = [
+        c_str, c_str, c_str, c_str, c_str,
+        c_str, c_str, c_str, c_str, c_str,
+        c_str, c_str, c_str, c_str, c_str,
+        c_str, c_str, ctypes.c_int, ctypes.c_int,
+        u32, u32_p, u32_p, u32, u64_p,
+        c_str, c_str, c_str,
+        u32, u8_p, u32_p, u32_p, c_str,
+        u32, u32, ctypes.c_int, ctypes.c_int, u32, u32, ctypes.c_int,
+    ]
+    lib.ss_k2_ctx_create.restype = vp
+
+    lib.ss_k2_ctx_free.argtypes = [vp]
+    lib.ss_k2_ctx_free.restype = None
+
+    lib.ss_k2_ctx_lookup_vlog.argtypes = [vp, ctypes.c_uint8, u32, u32, c_str, ctypes.c_size_t]
+    lib.ss_k2_ctx_lookup_vlog.restype = ctypes.c_int
+
+    lib.ss_k2_descend_ideal.argtypes = [vp, ctypes.c_uint8, u32, u32, c_str, ctypes.c_size_t]
+    lib.ss_k2_descend_ideal.restype = ctypes.c_int
+
+    lib.ss_k2_find_vlog.argtypes = [
+        vp, c_str, c_str, c_str, c_str, c_str, ctypes.c_int,
+        u64, u32, u32, c_str, ctypes.c_size_t,
+        u64_p, u64_p, u64_p, u64_p,
+    ]
+    lib.ss_k2_find_vlog.restype = ctypes.c_int
+    return lib
+
+
+_SSK2_FAST_LIB = _load_ss_k2_fast()
 
 
 # ---------------- Compact Binary Table (SSK2FB01) ----------------
@@ -430,8 +492,31 @@ def build_side0_table_vlog(
 
 
 # ---------------- Exact 4D Integer LLL, Sylvester Resultant & Side-1 Descent ----------------
-def int_lll_4d(basis: Sequence[Sequence[int]]) -> List[List[int]]:
+def _int_lll_4d_fast(basis: Sequence[Sequence[int]]) -> Optional[List[List[int]]]:
+    if _SSK2_FAST_LIB is None:
+        return None
+    in_b = " ".join(f"{int(x):x}" for row in basis for x in row).encode("ascii")
+    cap = max(4096, len(in_b) * 2 + 128)
+    out_buf = ctypes.create_string_buffer(cap)
+    rc = _SSK2_FAST_LIB.ss_k2_int_lll_4d_hex(in_b, out_buf, cap)
+    if rc < -1:
+        cap = -rc + 64
+        out_buf = ctypes.create_string_buffer(cap)
+        rc = _SSK2_FAST_LIB.ss_k2_int_lll_4d_hex(in_b, out_buf, cap)
+    if rc < 0:
+        return None
+    vals = [int(tok, 16) for tok in out_buf.value.decode("ascii").split()]
+    if len(vals) != 16:
+        return None
+    return [vals[i * 4 : (i + 1) * 4] for i in range(4)]
+
+
+def int_lll_4d(basis: Sequence[Sequence[int]], use_fast: bool = True) -> List[List[int]]:
     """Exact integer-scaled 4x4 LLL (de Weger / Cohen Alg 2.6.7 incremental Bareiss updates)."""
+    if use_fast:
+        fast_res = _int_lll_4d_fast(basis)
+        if fast_res is not None:
+            return fast_res
     B = [list(r) for r in basis]
     mu = [[0] * 4 for _ in range(4)]
     d = [1] * 5
@@ -657,6 +742,107 @@ def _unit_test_side1_math() -> None:
     assert exact_side1_ideal_weights(c192, [1, 1, 1, 3], {3: 1}) is None
     assert exact_side1_ideal_weights(c192, hv_3, {3: 2}) is None
 
+    # C++20/GMP vs pure-Python parity tests (when libss_k2_fast is built)
+    if _SSK2_FAST_LIB is not None:
+        # 1. Exact bit-for-bit 4D LLL parity across ss-128, ss-192, ss-256, ss-320
+        for cid_chk in ("ss-128", "ss-192", "ss-256", "ss-320"):
+            c_obj = SsK2Curve(cid_chk)
+            poly_chk = HERE / "polys" / f"{cid_chk.replace('-', '')}_conj42_even.poly"
+            m_chk = verify_poly(cid_chk, poly_chk)
+            s2_chk = (-m_chk[1] * m_chk[1]) % c_obj.p
+            inv_m1_chk = pow(m_chk[1], -1, c_obj.p)
+            gt_chk = c_obj.tate_pairing(c_obj.G)
+            w_chk = (gt_chk[0] * pow((gt_chk[1] * inv_m1_chk) % c_obj.p, -1, c_obj.p)) % c_obj.p
+            lat_chk = [
+                [c_obj.p, 0, 0, 0],
+                [w_chk, 1, 0, 0],
+                [(-s2_chk) % c_obj.p, 0, 1, 0],
+                [(w_chk * s2_chk) % c_obj.p, 0, 0, 1],
+            ]
+            b_fast = int_lll_4d(lat_chk, use_fast=True)
+            b_py = int_lll_4d(lat_chk, use_fast=False)
+            assert b_fast == b_py, f"4D LLL parity mismatch on {cid_chk}"
+
+        # 2. fast_res_even4_deg3 parity on C++ vs Python
+        out_r = ctypes.create_string_buffer(256)
+        in_r = " ".join(f"{x:x}" for x in (19, -7, 9, 9, -18, 11, -2)).encode("ascii")
+        assert _SSK2_FAST_LIB.ss_k2_fast_res_even4_deg3_hex(in_r, out_r, 256) > 0
+        assert int(out_r.value.decode("ascii"), 16) == fast_res_even4_deg3(19, -7, 9, 9, -18, 11, -2)
+
+        # Verify end-to-end Side1DescentCtx.find_vlog C++ vs pure-Python parity on ss-128 (known smooth step at offset 1334)
+        p128_path = HERE / "polys" / "ss128_conj42_even.poly"
+        sm128 = Even42SmCtx("ss-128", p128_path)
+        m128 = verify_poly("ss-128", p128_path)
+        c128 = sm128.curve
+        g_t128 = c128.tate_pairing(c128.G)
+        k_e2e = 42
+        q_e2e = c128.ec_mul(k_e2e, c128.G)
+        q_t128 = c128.tate_pairing(q_e2e)
+        log_g_e2e = 0x112233445566778899AABBCCDDEEFF % sm128.N
+        sm_logs_e2e = (101, 202, 303)
+        c_poly128 = [sm128.C0, 0, sm128.C2, 0, sm128.C4]
+        s2_128 = (-m128[1] * m128[1]) % sm128.P
+        inv_m1_128 = pow(m128[1], -1, sm128.P)
+
+        e_py_s = random.Random(7).randrange(1, sm128.N)
+        sm_st = 7
+        words_c = []
+        for _ in range(6):
+            sm_st = (sm_st + 0x9E3779B97F4A7C15) & ((1 << 64) - 1)
+            z_c = ((sm_st ^ (sm_st >> 30)) * 0xBF58476D1CE4E5B9) & ((1 << 64) - 1)
+            z_c = ((z_c ^ (z_c >> 27)) * 0x94D049BB133111EB) & ((1 << 64) - 1)
+            words_c.append(z_c ^ (z_c >> 31))
+        e_cpp_s = (sum(w_c << (64 * i) for i, w_c in enumerate(words_c)) % (sm128.N - 1)) + 1
+
+        eh = (e_py_s + 1334) % sm128.N
+        cand_hit = c128.fp2_mul(q_t128, c128.fp2_pow(g_t128, eh))
+        v_fp = (cand_hit[1] * inv_m1_128) % sm128.P
+        w_hit = (cand_hit[0] * pow(v_fp, -1, sm128.P)) % sm128.P
+        B_hit = int_lll_4d([[sm128.P, 0, 0, 0], [w_hit, 1, 0, 0], [(-s2_128) % sm128.P, 0, 1, 0], [(w_hit * s2_128) % sm128.P, 0, 0, 1]], use_fast=True)
+        hit_hv = None
+        hit_ids = None
+        for a0, a1, a2, a3 in _COMBOS_4D:
+            hv = [a0 * B_hit[0][j] + a1 * B_hit[1][j] + a2 * B_hit[2][j] + a3 * B_hit[3][j] for j in range(4)]
+            if hv[3] == 0 or math.gcd(sm128.C4, abs(hv[3])) != 1:
+                continue
+            rn = abs(fast_res_even4_deg3(sm128.C0, sm128.C2, sm128.C4, *hv))
+            if rn == 0 or (rn & 1) == 0 or (rn % sm128.C4) == 0:
+                continue
+            facs = factor_if_smooth(rn, 1 << 28)
+            if facs is not None:
+                ids = exact_side1_ideal_weights(c_poly128, hv, Counter(facs))
+                if ids and any(k[0] == 1 for k, _ in ids):
+                    hit_hv, hit_ids = hv, ids
+                    break
+        assert hit_hv is not None and hit_ids is not None
+
+        e2e_vlogs: Dict[Tuple[int, int, int], int] = {}
+        pw1 = _poly_pow_mod([x % sm128.N2 for x in hit_hv], sm128.exp1, sm128.f1, sm128.N2)
+        sm_term = ((pw1[1] // sm128.N) * sm_logs_e2e[1] + (pw1[3] // sm128.N) * sm_logs_e2e[2]) % sm128.N
+        piv_i = 0
+        acc_known = 0
+        for i, (k, w) in enumerate(hit_ids):
+            if i == piv_i:
+                continue
+            e2e_vlogs[k] = (k[1] * 1337 + k[2]) % sm128.N
+            acc_known = (acc_known + w * e2e_vlogs[k]) % sm128.N
+        pk, pw = hit_ids[piv_i]
+        target_sum = ((k_e2e + eh) * log_g_e2e) % sm128.N
+        e2e_vlogs[pk] = ((target_sum - acc_known - sm_term) * pow(pw % sm128.N, -1, sm128.N)) % sm128.N
+
+        ctx_e2e = Side1DescentCtx(
+            sm128, p128_path, m128, e2e_vlogs, sm_logs_e2e, strip_bits=18, cof_max_bits=56,
+        )
+        qt_py = c128.fp2_mul(q_t128, c128.fp2_pow(g_t128, 1334))
+        shift_cpp = (eh - e_cpp_s) % sm128.N
+        qt_cpp = c128.fp2_mul(q_t128, c128.fp2_pow(g_t128, shift_cpp))
+        lv_fast_sh, _, _ = ctx_e2e.find_vlog(qt_cpp, g_t=g_t128, log_g=log_g_e2e, seed=7, max_steps=4, batch_size=4, use_fast=True)
+        lv_py_sh, _, _ = ctx_e2e.find_vlog(qt_py, g_t=g_t128, log_g=log_g_e2e, seed=7, max_steps=4, batch_size=4, use_fast=False)
+        assert lv_fast_sh is not None and lv_py_sh is not None
+        lv_fast = (lv_fast_sh - shift_cpp * log_g_e2e) % sm128.N
+        lv_py = (lv_py_sh - 1334 * log_g_e2e) % sm128.N
+        assert lv_fast == lv_py == (k_e2e * log_g_e2e) % sm128.N, f"ss_k2 find_vlog parity mismatch: {lv_fast} vs {lv_py}"
+
 
 class Side1DescentCtx:
     """Reusable side-1 4D LLL individual-log engine with recursive las_cpu special-Q descent."""
@@ -683,6 +869,7 @@ class Side1DescentCtx:
         self.vlogs = vlogs
         self.sm_logs = sm_logs
         self.las_path = Path(las_path)
+        self.strip_bits = strip_bits
         self.strip_lim = 1 << strip_bits
         self.cof_max_bits = cof_max_bits
         self.desc_lpb = desc_lpb
@@ -697,12 +884,67 @@ class Side1DescentCtx:
         self.c_poly = [sm_ctx.C0, 0, sm_ctx.C2, 0, sm_ctx.C4]
         self.s2 = (-m_root[1] * m_root[1]) % self.P
         self.inv_m1 = pow(m_root[1], -1, self.P)
+        self._p_prod_py: Optional[int] = None
+        self._fast_handle = None
+        if _SSK2_FAST_LIB is not None:
+            s0_items = sorted(sm_ctx.s0_odd_split.items())
+            n_s0 = len(s0_items)
+            s0_qs = (ctypes.c_uint32 * max(1, n_s0))(*(q for q, _ in s0_items)) if n_s0 else (ctypes.c_uint32 * 1)()
+            s0_rs = (ctypes.c_uint32 * max(1, n_s0))(*(r for _, r in s0_items)) if n_s0 else (ctypes.c_uint32 * 1)()
+            skip_items = sorted(sm_ctx.skip_side1_primes)
+            n_sk = len(skip_items)
+            sk_arr = (ctypes.c_uint64 * max(1, n_sk))(*skip_items) if n_sk else (ctypes.c_uint64 * 1)()
+            v_items = list(vlogs.items())
+            n_vl = len(v_items)
+            v_sides = (ctypes.c_uint8 * max(1, n_vl))(*(k[0] for k, _ in v_items)) if n_vl else (ctypes.c_uint8 * 1)()
+            v_ps = (ctypes.c_uint32 * max(1, n_vl))(*(k[1] for k, _ in v_items)) if n_vl else (ctypes.c_uint32 * 1)()
+            v_rs = (ctypes.c_uint32 * max(1, n_vl))(*(k[2] for k, _ in v_items)) if n_vl else (ctypes.c_uint32 * 1)()
+            v_hex = " ".join(f"{lv % self.N:x}" for _, lv in v_items).encode("ascii")
+            self._fast_handle = _SSK2_FAST_LIB.ss_k2_ctx_create(
+                str(poly_path).encode("utf-8"),
+                f"{self.P:x}".encode("ascii"),
+                f"{self.N:x}".encode("ascii"),
+                f"{self.s2:x}".encode("ascii"),
+                f"{self.inv_m1:x}".encode("ascii"),
+                f"{sm_ctx.Y0:x}".encode("ascii"),
+                f"{sm_ctx.Y2:x}".encode("ascii"),
+                f"{sm_ctx.C0:x}".encode("ascii"),
+                f"{sm_ctx.C2:x}".encode("ascii"),
+                f"{sm_ctx.C4:x}".encode("ascii"),
+                f"{sm_ctx.exp0:x}".encode("ascii"),
+                f"{sm_ctx.exp1:x}".encode("ascii"),
+                f"{sm_ctx.f0[0]:x}".encode("ascii"),
+                f"{sm_ctx.f1[0]:x}".encode("ascii"),
+                f"{sm_ctx.f1[2]:x}".encode("ascii"),
+                f"{sm_ctx.d0:x}".encode("ascii"),
+                f"{sm_ctx.s0_scale:x}".encode("ascii"),
+                1 if sm_ctx.d0_mod4 == 1 else sm_ctx.d0_mod4,
+                1 if sm_ctx.d0_splits_2 else 0,
+                n_s0, s0_qs, s0_rs,
+                n_sk, sk_arr,
+                f"{sm_logs[0] % self.N:x}".encode("ascii"),
+                f"{sm_logs[1] % self.N:x}".encode("ascii"),
+                f"{sm_logs[2] % self.N:x}".encode("ascii"),
+                n_vl, v_sides, v_ps, v_rs, v_hex,
+                strip_bits, cof_max_bits,
+                desc_lpb, desc_mfb, desc_lim0, desc_lim1, threads,
+            )
+
+    def __del__(self) -> None:
+        if getattr(self, "_fast_handle", None) and _SSK2_FAST_LIB is not None:
+            _SSK2_FAST_LIB.ss_k2_ctx_free(self._fast_handle)
+            self._fast_handle = None
+
+    @property
+    def p_prod(self) -> int:
+        if self._p_prod_py is not None:
+            return self._p_prod_py
+        sm_ctx = self.sm_ctx
         skip = sm_ctx.skip_side1_primes | {sm_ctx.C4}
         c4, c2, c0 = sm_ctx.C4, sm_ctx.C2, sm_ctx.C0
         disc_c = c2 * c2 - 4 * c4 * c0
 
         def _has_lin_root_even42(pv: int) -> bool:
-            # Handle pv | c4 (e.g. ss-192 C4=9, pv=3): equation degenerates to c2*u + c0 == 0 (mod pv).
             c4m = c4 % pv
             if c4m == 0:
                 c2m = c2 % pv
@@ -710,14 +952,12 @@ class Side1DescentCtx:
                     return (c0 % pv) == 0
                 u0 = ((-c0 % pv) * pow(c2m, -1, pv)) % pv
                 return u0 == 0 or pow(u0, (pv - 1) >> 1, pv) == 1
-            # c4*u^2 + c2*u + c0 == 0 has a root u that is a square (or 0) mod pv.
             d = disc_c % pv
             if d == 0:
                 u0 = (-c2 * pow(2 * c4m, -1, pv)) % pv
                 return u0 == 0 or pow(u0, (pv - 1) >> 1, pv) == 1
             if pow(d, (pv - 1) >> 1, pv) != 1:
                 return False
-            # Tonelli-Shanks for sqrt(d) mod pv
             if (pv & 3) == 3:
                 sq = pow(d, (pv + 1) >> 2, pv)
             else:
@@ -750,13 +990,21 @@ class Side1DescentCtx:
             u2 = ((-c2 - sq) * inv2c4) % pv
             return u2 == 0 or pow(u2, (pv - 1) >> 1, pv) == 1
 
-        # Prune inert/non-linear primes (~62% on ss-128 Even(4,2)): exact_side1_ideal_weights only uses linear roots.
         p_ok = [p for p in range(3, self.strip_lim, 2) if p not in skip and _is_prime(p) and _has_lin_root_even42(p)]
-        self.p_prod = _product_tree(p_ok)[-1][0] if p_ok else 1
+        self._p_prod_py = _product_tree(p_ok)[-1][0] if p_ok else 1
+        return self._p_prod_py
 
     def descend_ideal(self, key: Tuple[int, int, int], depth: int = 0) -> Optional[int]:
         if key in self.vlogs:
             return self.vlogs[key]
+        if self._fast_handle is not None and _SSK2_FAST_LIB is not None and depth == 0:
+            out_buf = ctypes.create_string_buffer(256)
+            rc = _SSK2_FAST_LIB.ss_k2_descend_ideal(self._fast_handle, key[0], key[1], key[2], out_buf, 256)
+            if rc == 1:
+                val = int(out_buf.value.decode("ascii"), 16)
+                self.vlogs[key] = val
+                return val
+            return None
         if depth >= 3 or not self.las_path.exists():
             return None
         side, p, _r = key
@@ -893,7 +1141,45 @@ class Side1DescentCtx:
         seed: int = 1,
         max_steps: int = 12000,
         batch_size: int = 2048,
+        use_fast: bool = True,
     ) -> Tuple[Optional[int], Dict[str, int], float]:
+        if use_fast and self._fast_handle is not None and _SSK2_FAST_LIB is not None:
+            t0 = time.time()
+            is_g = 1 if (g_t is None or log_g is None) else 0
+            out_buf = ctypes.create_string_buffer(256)
+            c_tot = ctypes.c_uint64()
+            c_cp = ctypes.c_uint64()
+            c_om = ctypes.c_uint64()
+            c_df = ctypes.c_uint64()
+            rc = _SSK2_FAST_LIB.ss_k2_find_vlog(
+                self._fast_handle,
+                f"{z[0] % self.P:x}".encode("ascii"),
+                f"{z[1] % self.P:x}".encode("ascii"),
+                f"{(g_t[0] % self.P) if g_t else 0:x}".encode("ascii"),
+                f"{(g_t[1] % self.P) if g_t else 0:x}".encode("ascii"),
+                f"{(log_g % self.N) if log_g is not None else 0:x}".encode("ascii"),
+                is_g,
+                (int(seed) & ((1 << 64) - 1)) or 1,
+                max_steps,
+                batch_size,
+                out_buf,
+                256,
+                ctypes.byref(c_tot),
+                ctypes.byref(c_cp),
+                ctypes.byref(c_om),
+                ctypes.byref(c_df),
+            )
+            dt = time.time() - t0
+            st_d = {
+                "tot": c_tot.value,
+                "cof_pass": c_cp.value,
+                "one_miss_hit": c_om.value,
+                "desc_fail": c_df.value,
+            }
+            if rc == 1:
+                return int(out_buf.value.decode("ascii"), 16), st_d, dt
+            return None, st_d, dt
+
         curve = self.sm_ctx.curve
         rng = random.Random(seed)
         e = rng.randrange(1, self.N)

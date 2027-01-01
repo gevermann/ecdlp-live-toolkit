@@ -25,16 +25,6 @@ static std::string bytes_to_hex(const std::vector<uint8_t>& b) {
     return s;
 }
 
-static bool parse_int_arg(const char* s, int min_v, int max_v, int& out) {
-    if (!s || !*s) return false;
-    char* end = nullptr;
-    errno = 0;
-    long v = std::strtol(s, &end, 10);
-    if (errno != 0 || end == s || *end != '\0' || v < min_v || v > max_v) return false;
-    out = static_cast<int>(v);
-    return true;
-}
-
 static bool load_glog(
     const std::string& glog_path, const std::string& expected_fp, const U320& n, U320& out) {
     std::ifstream gin(glog_path);
@@ -73,62 +63,33 @@ static bool save_glog(
 
 static void print_usage(const char* prog) {
     std::fprintf(stderr, "Usage:\n");
-    std::fprintf(stderr, "  %s --fb fb_char3_163.bin --self-test [--threads N]\n", prog);
-    std::fprintf(stderr, "  %s --fb fb_char3_163.bin --serve [--threads N]\n", prog);
-    std::fprintf(stderr, "  %s --fb fb_char3_163.bin --qx <hex> --qy <hex> [--round R --handle H] [--threads N]\n", prog);
+    std::fprintf(stderr, "  %s --fb fb_char3_163.bin --self-test [--threads N] [--l1-window-ms MS] [--fast-cost COST]\n", prog);
+    std::fprintf(stderr, "  %s --fb fb_char3_163.bin --serve [--threads N] [--l1-window-ms MS] [--fast-cost COST]\n", prog);
+    std::fprintf(stderr, "  %s --fb fb_char3_163.bin --qx <hex> --qy <hex> [--round R --handle H] [--threads N] [--l1-window-ms MS] [--fast-cost COST]\n", prog);
 }
 
 int main(int argc, char** argv) try {
-    std::string fb_path = "fb_char3_163.bin";
-    std::string qx_hex, qy_hex;
-    std::string sign_handle;
-    std::string sign_round;
-    bool self_test = false;
-    bool serve_mode = false;
-    int nthreads = 0;
-
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--fb") {
-            if (i + 1 >= argc) { std::fprintf(stderr, "ERROR: --fb requires a path\n"); return 1; }
-            fb_path = argv[++i];
-        } else if (arg == "--qx") {
-            if (i + 1 >= argc) { std::fprintf(stderr, "ERROR: --qx requires a hex value\n"); return 1; }
-            qx_hex = argv[++i];
-        } else if (arg == "--qy") {
-            if (i + 1 >= argc) { std::fprintf(stderr, "ERROR: --qy requires a hex value\n"); return 1; }
-            qy_hex = argv[++i];
-        } else if (arg == "--threads") {
-            if (i + 1 >= argc || !parse_int_arg(argv[i + 1], 0, 256, nthreads)) {
-                std::fprintf(stderr, "ERROR: --threads requires an integer in [0, 256]\n");
-                return 1;
-            }
-            ++i;
-        } else if (arg == "--handle") {
-            if (i + 1 >= argc) { std::fprintf(stderr, "ERROR: --handle requires a value\n"); return 1; }
-            sign_handle = argv[++i];
-        } else if (arg == "--round") {
-            if (i + 1 >= argc) { std::fprintf(stderr, "ERROR: --round requires a value\n"); return 1; }
-            sign_round = argv[++i];
-        } else if (arg == "--self-test") {
-            self_test = true;
-        } else if (arg == "--serve") {
-            serve_mode = true;
-        } else {
-            std::fprintf(stderr, "ERROR: Unknown argument '%s'\n", arg.c_str());
-            print_usage(argv[0]);
-            return 1;
+    Char3_163CliOptions opts;
+    std::string cli_err;
+    if (!parse_char3_163_cli(argc, argv, opts, cli_err)) {
+        if (cli_err.rfind("missing mode", 0) != 0) {
+            std::fprintf(stderr, "ERROR: %s\n", cli_err.c_str());
         }
-    }
-
-    if (sign_round.empty() != sign_handle.empty()) {
-        std::fprintf(stderr, "ERROR: --round and --handle must either both be provided or both be omitted\n");
+        if (cli_err.rfind("--round and --handle", 0) != 0) {
+            print_usage(argv[0]);
+        }
         return 1;
     }
-    if (!self_test && !serve_mode && (qx_hex.empty() || qy_hex.empty())) {
-        print_usage(argv[0]);
-        return 1;
-    }
+    const std::string& fb_path = opts.fb_path;
+    const std::string& qx_hex = opts.qx_hex;
+    const std::string& qy_hex = opts.qy_hex;
+    const std::string& sign_handle = opts.sign_handle;
+    const std::string& sign_round = opts.sign_round;
+    const bool self_test = opts.self_test;
+    const bool serve_mode = opts.serve_mode;
+    const int nthreads = opts.nthreads;
+    const int64_t l1_window_ms = opts.l1_window_ms;
+    const int fast_cost = opts.fast_cost;
 
     auto t_all = std::chrono::steady_clock::now();
     Char3_163FrobRep rep(/*need_isomorphism=*/true);
@@ -165,7 +126,7 @@ int main(int argc, char** argv) try {
         auto eGG = tate_pairing(G, G);
         Poly12 phi_g = rep.map_pairing_element(eGG);
         std::printf("[STEP 1] Computing and caching log_fb(e(G, G)) -> %s...\n", glog_path.c_str());
-        log_g = desc.individual_log(phi_g, nthreads, true);
+        log_g = desc.individual_log(phi_g, nthreads, true, l1_window_ms, fast_cost);
         CHAR3_REQUIRE(!log_g.is_zero() && log_g < n, "computed log_fb(e(G, G)) is zero or out of range");
         if (!save_glog(glog_path, log_g, fb_fp, n)) {
             std::fprintf(stderr, "[WARN] Failed to write cached %s\n", glog_path.c_str());
@@ -196,7 +157,7 @@ int main(int argc, char** argv) try {
         auto eQG = tate_pairing(Q, G);
         Poly12 phi_z = rep.map_pairing_element(eQG);
         std::printf("\n[STEP 2] Computing log_fb(e(Q, G))...\n");
-        U320 log_z = desc.individual_log(phi_z, nthreads, true);
+        U320 log_z = desc.individual_log(phi_z, nthreads, true, l1_window_ms, fast_cost);
         std::printf("  log_fb(z) = 0x%s\n", log_z.to_hex().c_str());
 
         U320 d_rec = U320::mul_mod(log_z, U320::inv_mod_prime(log_g, n), n);
@@ -252,7 +213,7 @@ int main(int argc, char** argv) try {
                 auto t0 = std::chrono::steady_clock::now();
                 auto eQG = tate_pairing(Qs, G);
                 Poly12 phi_z = rep.map_pairing_element(eQG);
-                U320 log_z = desc.individual_log(phi_z, nthreads, false);
+                U320 log_z = desc.individual_log(phi_z, nthreads, false, l1_window_ms, fast_cost);
                 U320 d_rec = U320::mul_mod(log_z, inv_log_g, n);
                 double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                 if (!(Curve::scalar_mul(d_rec, G) == Qs)) {
@@ -301,7 +262,7 @@ int main(int argc, char** argv) try {
     auto eQG = tate_pairing(Q, G);
     Poly12 phi_z = rep.map_pairing_element(eQG);
     std::printf("[STEP 2] Computing log_fb(e(Q, G))...\n");
-    U320 log_z = desc.individual_log(phi_z, nthreads, true);
+    U320 log_z = desc.individual_log(phi_z, nthreads, true, l1_window_ms, fast_cost);
     U320 d_rec = U320::mul_mod(log_z, U320::inv_mod_prime(log_g, n), n);
     double total_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_all).count();
 

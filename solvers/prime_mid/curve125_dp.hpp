@@ -57,7 +57,12 @@ uint64_t cycle_fp(uint32_t x0, uint32_t x1, uint32_t /*branch_j*/) {
     return (uint64_t(x1) << 32) | uint64_t(x0);
 }
 
-inline uint32_t ieee_crc32(const void* data, size_t len) {
+#if defined(__CUDACC__)
+__host__ __device__ __forceinline__
+#else
+inline
+#endif
+uint32_t ieee_crc32(const void* data, size_t len) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
     uint32_t crc = 0xffffffffu;
     for (size_t i = 0; i < len; ++i) {

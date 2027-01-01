@@ -28,9 +28,14 @@ import os
 import secrets
 import struct
 import sys
+from pathlib import Path
+
+_COMMON_DIR = Path(__file__).resolve().parent.parent / "common"
+if str(_COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(_COMMON_DIR))
+import py_nt as _py_nt
 import tempfile
 import time
-from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -157,30 +162,7 @@ class Mnt6Table:
 
 # ---------------- Fast Number-Theoretic Helpers (Arbitrary 64-bit Primes) ----------------
 def is_prime(n: int) -> bool:
-    if n < 2:
-        return False
-    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
-        if n == p:
-            return True
-        if n % p == 0:
-            return False
-    d, s = n - 1, 0
-    while (d & 1) == 0:
-        d >>= 1
-        s += 1
-    for a in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
-        if a >= n:
-            break
-        x = pow(a, d, n)
-        if x == 1 or x == n - 1:
-            continue
-        for _ in range(s - 1):
-            x = (x * x) % n
-            if x == n - 1:
-                break
-        else:
-            return False
-    return True
+    return _py_nt.is_prime_mr(n)
 
 
 def _rho_split(n: int) -> int:
@@ -263,31 +245,10 @@ def factor_int(n: int, max_bits: int = 84) -> dict:
 
 
 def tonelli_shanks(n: int, p: int):
-    n %= p
-    if n == 0:
-        return 0
-    if p == 2:
-        return n
-    if pow(n, (p - 1) // 2, p) != 1:
+    try:
+        return _py_nt.tonelli_shanks(n, p, raise_on_nonresidue=True)
+    except ValueError:
         return None
-    if p % 4 == 3:
-        return pow(n, (p + 1) // 4, p)
-    q, s = p - 1, 0
-    while (q & 1) == 0:
-        q >>= 1
-        s += 1
-    z = 2
-    while pow(z, (p - 1) // 2, p) != p - 1:
-        z += 1
-    m, c, t, r = s, pow(z, q, p), pow(n, q, p), pow(n, (q + 1) // 2, p)
-    while t != 1:
-        i, tt = 1, (t * t) % p
-        while tt != 1:
-            tt = (tt * tt) % p
-            i += 1
-        b = pow(c, 1 << (m - i - 1), p)
-        m, c, t, r = i, (b * b) % p, (t * b * b) % p, (r * b) % p
-    return r
 
 
 def _poly_mul(a, b, p):

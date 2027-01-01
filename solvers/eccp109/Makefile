@@ -39,7 +39,7 @@ CFLAGS ?= -O3 -std=gnu11 -Wall -Wextra
 ALLCFLAGS = $(CFLAGS) $(ARCHFLAGS) $(VARIANT_DEFS) $(DEFS) -pthread
 LDLIBS ?= -lm
 
-HDR = src/walk109.h
+HDR = src/walk109.h ../common/w109/walk109.h
 
 # rho109cpu / dpserver109 are built by `all` as soon as their sources exist
 BINS = hosttest
@@ -60,16 +60,16 @@ endif
 
 all: $(BINS)
 
-hosttest: src/hosttest.c $(HDR)
+hosttest: src/hosttest.c ../common/w109/hosttest.c $(HDR)
 	$(CC) $(ALLCFLAGS) -o $@ src/hosttest.c $(LDLIBS)
 
-hosttest_r128: src/hosttest.c $(HDR)
+hosttest_r128: src/hosttest.c ../common/w109/hosttest.c $(HDR)
 	$(CC) $(CFLAGS) $(ARCHFLAGS) $(DEFS_R128) -pthread -o $@ src/hosttest.c $(LDLIBS)
 
-rho109cpu: src/rho109cpu.c $(HDR)
+rho109cpu: src/rho109cpu.c ../common/w109/rho109cpu.c $(HDR)
 	$(CC) $(ALLCFLAGS) -o $@ src/rho109cpu.c $(LDLIBS)
 
-dpserver109: src/dpserver109.c $(HDR)
+dpserver109: src/dpserver109.c ../common/w109/dpserver109.c $(HDR)
 	$(CC) $(ALLCFLAGS) -o $@ src/dpserver109.c $(LDLIBS)
 
 mkfilter109: src/mkfilter109.c src/dpfilter109.h $(HDR)

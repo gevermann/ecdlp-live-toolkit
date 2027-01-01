@@ -21,9 +21,15 @@ Checks:
 import argparse
 import hashlib
 import math
+from pathlib import Path
 import random
 import sys
 import time
+
+_COMMON_DIR = Path(__file__).resolve().parent.parent / "common"
+if str(_COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(_COMMON_DIR))
+import py_nt as _py_nt
 
 # 2026-12-18 drand round 34916212 test vector from ecdlp.live/api/curve/ss-512-trapdoor
 CURVES = {
@@ -110,90 +116,23 @@ def sieve_primes(limit: int):
 
 
 def is_prime(n: int) -> bool:
-    if n < 2:
-        return False
-    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47):
-        if n == p:
-            return True
-        if n % p == 0:
-            return False
-    d, s = n - 1, 0
-    while (d & 1) == 0:
-        d >>= 1
-        s += 1
-    for a in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
-        x = pow(a, d, n)
-        if x == 1 or x == n - 1:
-            continue
-        for _ in range(s - 1):
-            x = (x * x) % n
-            if x == n - 1:
-                break
-        else:
-            return False
-    return True
+    return _py_nt.is_prime_mr(n)
 
 
 def sqrt_mod_p(n: int, p: int) -> int:
     """Tonelli-Shanks square root mod odd prime p."""
-    n %= p
-    if n == 0:
-        return 0
-    if pow(n, (p - 1) >> 1, p) != 1:
+    try:
+        return _py_nt.tonelli_shanks(n, p, raise_on_nonresidue=True)
+    except ValueError:
         raise ValueError("not a quadratic residue")
-    if p % 4 == 3:
-        return pow(n, (p + 1) >> 2, p)
-    q, s = p - 1, 0
-    while (q & 1) == 0:
-        q >>= 1
-        s += 1
-    z = 2
-    while pow(z, (p - 1) >> 1, p) != p - 1:
-        z += 1
-    c = pow(z, q, p)
-    r = pow(n, (q + 1) >> 1, p)
-    t = pow(n, q, p)
-    m = s
-    while t != 1:
-        i = 1
-        tmp = (t * t) % p
-        while tmp != 1:
-            tmp = (tmp * tmp) % p
-            i += 1
-        b = pow(c, 1 << (m - i - 1), p)
-        r = (r * b) % p
-        t = (t * b * b) % p
-        c = (b * b) % p
-        m = i
-    return r
 
 
 def ec_add(p1, p2, a: int, p: int):
-    if p1 is None:
-        return p2
-    if p2 is None:
-        return p1
-    x1, y1 = p1
-    x2, y2 = p2
-    if x1 == x2:
-        if (y1 + y2) % p == 0:
-            return None
-        lam = ((3 * x1 * x1 + a) * pow(2 * y1, -1, p)) % p
-    else:
-        lam = ((y2 - y1) * pow(x2 - x1, -1, p)) % p
-    x3 = (lam * lam - x1 - x2) % p
-    return (x3, (lam * (x1 - x3) - y1) % p)
+    return _py_nt.ec_add(p1, p2, a, p)
 
 
 def ec_mul(k: int, pt, a: int, p: int):
-    acc = None
-    cur = pt
-    while k > 0:
-        if k & 1:
-            acc = ec_add(acc, cur, a, p)
-        cur = ec_add(cur, cur, a, p)
-        k >>= 1
-    return acc
+    return _py_nt.ec_mul(k, pt, a, p)
 
 
 def verify_derive_q(curve: dict) -> bool:
@@ -204,12 +143,7 @@ def verify_derive_q(curve: dict) -> bool:
     msg = spec["msg"]
     L = spec["L"]
     len_b = 2 * L
-    dst_p = dst + bytes([len(dst)])
-    b0 = hashlib.sha512(bytes(128) + msg + len_b.to_bytes(2, "big") + b"\x00" + dst_p).digest()
-    b1 = hashlib.sha512(b0 + b"\x01" + dst_p).digest()
-    b2 = hashlib.sha512(bytes(x ^ y for x, y in zip(b0, b1)) + b"\x02" + dst_p).digest()
-    b3 = hashlib.sha512(bytes(x ^ y for x, y in zip(b0, b2)) + b"\x03" + dst_p).digest()
-    uni = (b1 + b2 + b3)[:len_b]
+    uni = _py_nt.expand_message_xmd(msg, dst, len_b, hash_name="sha512")
     u0 = int.from_bytes(uni[:L], "big") % p
     u1 = int.from_bytes(uni[L:], "big") % p
 
@@ -404,12 +338,7 @@ def poly_sub(a, b, p: int):
 
 
 def poly_mul_mod(a, b, f, p: int):
-    r = [0] * (len(a) + len(b) - 1)
-    for i, x in enumerate(a):
-        if x:
-            for j, y in enumerate(b):
-                r[i + j] += x * y
-    return poly_divmod([c % p for c in r], f, p)[1]
+    return _py_nt.poly_mul_mod(a, b, f, p)
 
 
 def poly_gcd(a, b, p: int):
@@ -423,14 +352,7 @@ def poly_gcd(a, b, p: int):
 
 
 def poly_pow_mod(base, exp: int, mod, p: int):
-    res = [1]
-    cur = poly_divmod(base, mod, p)[1]
-    while exp > 0:
-        if exp & 1:
-            res = poly_mul_mod(res, cur, mod, p)
-        cur = poly_mul_mod(cur, cur, mod, p)
-        exp >>= 1
-    return res
+    return _py_nt.poly_pow_mod(base, exp, mod, p)
 
 
 def poly_roots_fp(f, p: int, rng: random.Random):

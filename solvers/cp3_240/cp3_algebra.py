@@ -8,6 +8,13 @@ Field tower:
   F_{p^3} = F_p[w] / (w^3 + 3*w + 1)  (irreducible cubic over F_p)
 """
 import math
+from pathlib import Path
+import sys
+
+_COMMON_DIR = Path(__file__).resolve().parent.parent / "common"
+if str(_COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(_COMMON_DIR))
+import py_nt as _py_nt
 
 P = 0xBACA1639F4241C52B76306849F4C38F5FDC91C3CA837DE60C77B984CE283
 A = 0xBACA1639F4241C52B76306849F4C38F5FDC91C3CA837DE60C77B984CE260  # -35 mod P
@@ -174,21 +181,7 @@ def fp3_sqrt(a):
 
 
 def ec_add(pt1, pt2):
-    if pt1 is None:
-        return pt2
-    if pt2 is None:
-        return pt1
-    x1, y1 = pt1
-    x2, y2 = pt2
-    if x1 == x2:
-        if (y1 + y2) % P == 0:
-            return None
-        lam = (3 * x1 * x1 + A) * pow(2 * y1, -1, P) % P
-    else:
-        lam = (y2 - y1) * pow(x2 - x1, -1, P) % P
-    x3 = (lam * lam - x1 - x2) % P
-    y3 = (lam * (x1 - x3) - y1) % P
-    return (x3, y3)
+    return _py_nt.ec_add(pt1, pt2, A, P)
 
 
 def ec_dbl_fp3(pt):
@@ -203,14 +196,7 @@ def ec_dbl_fp3(pt):
 
 
 def ec_mul(k, pt):
-    res = None
-    b = pt
-    while k:
-        if k & 1:
-            res = ec_add(res, b)
-        b = ec_add(b, b)
-        k >>= 1
-    return res
+    return _py_nt.ec_mul(k, pt, A, P)
 
 
 def find_fp3_point():

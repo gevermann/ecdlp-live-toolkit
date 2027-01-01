@@ -1,78 +1,50 @@
-# `ss_k2` — Unified Supersingular `k=2` Conjugation NFS Toolkit
+# `ss_k2` — Unified Supersingular `k=2` Conjugation NFS Toolkit (`ss-128`..`ss-320`)
 
-Covers all five previously uncovered broken supersingular $k=2$ curves on `ecdlp.live` (`y^2 = x^3 + x`, $p \equiv 3 \pmod 4$, $p + 1 = 4n$, target field $\mathbb{F}_{p^2} = \mathbb{F}_p[t]/(t^2+1)$):
+Supersingular elliptic curves on [ecdlp.live](https://ecdlp.live) ($y^2 = x^3 + x$, $p \equiv 3 \pmod 4$) have embedding degree $k = 2$: a pairing moves the puzzle from the curve into $\mathbb{F}_{p^2} = \mathbb{F}_p[t]/(t^2 + 1)$, cutting the security bits roughly in half. `ss_k2` is a complete **Conjugation Number Field Sieve (NFS)** pipeline covering `ss-128`, `ss-192`, `ss-224`, `ss-256`, and `ss-320`, plus native C++20/GMP acceleration (`libss_k2_fast`) so online solves do not pay repeated subprocess startup costs.
 
-| Curve | Field $p$ | Subgroup $n$ | `Even(4,2)` Poly (`autom2-neg`) | `c(x)` | `sqrt\|uv\|` | `d0 % 8` | `s0_odd_split` | `skip_side1` | `Res/p` |
-|---|---:|---:|---|---|---:|---:|---|---|---:|
-| **`ss-128`** | 128b | 126b | `polys/ss128_conj42_even.poly` | `5x^4 + 15x^2 - 11` | 60.37b | 6 | `{}` | `[]` (2-clean) | 1 |
-| **`ss-192`** | 192b | 190b | `polys/ss192_conj42_even.poly` | `9x^4 - 7x^2 + 19` | 94.11b | 2 | `{}` | `[]` (2-clean) | 3 |
-| **`ss-224`** | 224b | 222b | `polys/ss224_conj42_even.poly` | `7x^4 - 3x^2 + 19` | 108.90b | 6 | `{}` | `[]` (2-clean) | 1 |
-| **`ss-256`** | 256b | 254b | `polys/ss256_conj42_even.poly` | `7x^4 - 11x^2 + 13` | 125.26b | 3 | `{}` | `[]` (2-clean, `imag`) | 1 |
-| **`ss-320`** | 320b | 318b | `polys/ss320_conj42_even.poly` | `x^4 - 3x^2 - 1` | 158.07b | 5 | `{}` | `[]` (2-clean, `imag`) | 1 |
+> **Jargon Guide (First-Use Definitions):** **NFS** (*Number Field Sieve*); **`Even(4,2)` Conjugation NFS** (polynomial pair $(f_0, f_1)$ invariant under $x \mapsto -x$, yielding $C_2$ symmetry); **2-clean polynomial** (side-0 quadratic whose discriminant avoids $p=2$ non-maximality); **SMs** (*Schirokauer Maps*, 3 odd columns handling obstruction terms); **LLL / Cohen Alg. 2.6.7** (*Lenstra–Lenstra–Lovász* integer Bareiss 4D lattice reduction); **Special-Q descent** (splitting large prime ideals recursively into smaller ones via `las_cpu`); **GF($N$) Wiedemann** (sparse matrix nullspace solver mod subgroup order $N$); **ECDSA** (*Elliptic Curve Digital Signature Algorithm*, proof format submitted to `ecdlp.live`); and **GMP** (*GNU Multiple Precision* arithmetic library).
 
-Every polynomial pair is verified to share an exact common root $m = (0, s) \in \mathbb{F}_{p^2} \setminus \mathbb{F}_p$ with $\sigma(x) = -x$ acting as $-1$ on $G_n$, satisfies $x^{N^2} \equiv x \pmod{N, c(x)}$ (`exp1 = N^2 - 1`), and is directly compatible with `solvers/cp3_240/las_cpu` and `las_gpu` (`--sqside 0 --galois autom2-neg`).
+---
 
-## Components
-- **`ss_k2_curves.py`** — Exact curve specs (`ss-36/52/68/128/192/224/256/320`), $\mathbb{F}_{p^2}$ / $E(\mathbb{F}_p)$, reduced Tate pairing, $T_2(\mathbb{F}_p)$ compression, 2D Lagrange-Gauss lift, and ECDSA-SHA256 low-$s$ signing. All 8/8 curves pass `selftest_all()`.
-- **`polyselect_ss_k2.py`** — Generalized exact LLL `Even(4,2)` selector (reusing `solvers/ss384/polyselect_ss384.py`).
-- **`filter_ss_k2.py`** — Exact maximal-order $\mathcal{O}_{K_0}$ signed $C_2$-folding (handles $p=2$ splitting when $d_0 \equiv 1 \pmod 8$, odd $p \mid s_0$ splitting when $p^2 \mid Y_0 Y_2$ and $(d_0 \mid p)=1$, and `skip_side1_primes` for non-maximal index primes at $p=2$), iterative singleton purge, unit-weight degree-2 merge, degree-safe heaviest-row trimming, and parallel exact odd-SM exporter (automatically detects `exp1 = N^2 - 1` vs `N^4 - 1`).
-- **`solve_mat_gfr.cpp`** — Zero-dependency C++20 multi-threaded sparse right-nullspace Wiedemann solver over $\mathrm{GF}(N)$ (reusing `solvers/bwc_gfr/gfr_field_n.hpp` for 2–6 limbs: `ss-128` through `ss-384`) with persistent thread pool and full original-matrix verification.
-- **`solve_ss_k2.py`** — Compact binary `SSK2FB01` table builder (1-missing-ideal log propagation + relation verification + double-checked $\log(g_T)$ on `side1`), online individual-log solver with `--mode {auto,side0,side1}`:
-  - `side0` (`p <= 80b`, e.g., `ss-36`): rational-basis 2D lift with Bernstein remainder-tree screening (**5/5** blind `ss-36` solves in `20.8–62.7 ms`).
-  - `side1` (`ss-128+`): exact integer de Weger 4D LLL on `side 1` (degree-3 $h(x)$ with ~134b $|\mathrm{Res}(c, h)|$ instead of ~190b side-0 norms), programmatic Bareiss Sylvester resultant, Bernstein product-tree stripping, Hensel $e > 1$ check, and recursive `las_cpu` special-Q descent (`--lpb 22 --mfb 44`, `--max-steps 60000`).
+## Live Standings (`2027-01-01`) & 2-Clean Polynomials
 
-> **Note on `ss-384`:** The existing `solvers/ss384/ss384_conj42_even.poly` has `d0 % 8 == 1` (`s0 = 8`, `2_splits = True`), meaning $2$ splits into conjugate ideals in $\mathcal{O}_{K_0}$ there too. `ss-384` is unbroken and was not modified here, so apply `fold_side0_exact`-style handling if running `ss-384` relations.
+| Curve | Field $p$ | Subgroup $n$ | `Even(4,2)` Poly (`autom2-neg`) | `c(x)` | Live `ecdlp.live` #1 (`2027-01-01`) |
+|---|---:|---:|---|---|---|
+| **`ss-128`** | 128b | 126b | `polys/ss128_conj42_even.poly` | `5x^4 + 15x^2 - 11` | **`228 ms`** (`grittygrease`, M3 Ultra) |
+| **`ss-192`** | 192b | 190b | `polys/ss192_conj42_even.poly` | `9x^4 - 7x^2 + 19` | **`255 ms`** (`grittygrease`, M3 Ultra) |
+| **`ss-224`** | 224b | 222b | `polys/ss224_conj42_even.poly` | `7x^4 - 3x^2 + 19` | **`4.68 s`** (`4,678 ms`, `lockbox`) |
+| **`ss-256`** | 256b | 254b | `polys/ss256_conj42_even.poly` | `7x^4 - 11x^2 + 13` | **`1.20 s`** (`1,204 ms`, `zkgbo`) |
+| **`ss-320`** | 320b | 318b | `polys/ss320_conj42_even.poly` | `x^4 - 3x^2 - 1` | **`2.98 s`** (`2,984 ms`, `lockbox`) |
 
-## Verified RTX 5090 (`SM=120`) `las_gpu` Benchmarks (All 5 2-Clean Polys, `--sqside 0 --galois autom2-neg`)
+---
 
-| Curve | Sieve Params | `rel/sq` | Throughput |
-|---|---|---:|---:|
-| **`ss-128`** | `I=12, lpb=24, mfb=48` | **`733.81`** | `3.88B pts/s` |
-| **`ss-192`** | `I=13, lpb=22, mfb=(66,44)` | **`20.18`** (`+37.5%` vs old) | `9.83B pts/s` |
-| **`ss-224`** | `I=13, lpb=25, mfb=(75,50)` | **`29.78`** (`+9.3%` vs old) | `8.91B pts/s` |
-| **`ss-256`** | `I=14, lpb=26, mfb=(78,52)` | **`18.14`** (`imag=True`) | **`17.62B pts/s`** |
-| **`ss-320`** | `I=14, lpb=28, mfb=(84,56)` | **`1.26`** (`imag=True`) | **`21.74B pts/s`** |
+## Components & C++20/GMP Acceleration
 
-*Note:* Upgrading `ss-192` to the 2-clean odd-coefficient `c(x)` lifted a `99s` `I=13, lpb=21` run from `80,472` unique relations (`keep_ratio = 0.362`, `skip_side1={2}`) to **`125,949` unique relations (`keep_ratio = 0.513`, `+56.5%` more unique rels!)**. All 5/5 polys also pass `las_cpu --verify`.
+- **`ss_k2_curves.py`:** Curve specs (`ss-36`..`ss-320`), Tate pairing, $T_2$ compression, and ECDSA signing (`selftest_all()` passes 8/8 curves).
+- **`polyselect_ss_k2.py` & `filter_ss_k2.py`:** Exact LLL `Even(4,2)` selector, maximal-order $\mathcal{O}_{K_0}$ $C_2$ folding, singleton purge, deg-2 merge, and exact 3-SM exporter.
+- **`solve_mat_gfr.cpp`:** Zero-dependency C++20 sparse Wiedemann nullspace solver over $\mathrm{GF}(N)$ (reusing `../bwc_gfr/gfr_field_n.hpp`).
+- **`ss_k2_fast.cpp` -> `libss_k2_fast.{so,dylib}`:** Native C++20/GMP fast path implementing 4D/projective-deg-3 Bareiss LLL, in-memory $C_2$ orbit lookup, and **in-process special-q descent** (reusing `../cp3_240/las_engine.hpp` directly instead of forking `las_cpu` per node). Pure-Python fallback stays intact.
+- **`solve_ss_k2.py serve --table <path> --poly <path>`:** Prints `ready`, reads `<qx> <qy>`, prints `<d_hex>`, and integrates directly with [`runner/daily.py`](../../runner/daily.py).
 
-## Verified `ss-128` End-to-End Results (Apple Silicon CPU)
+---
 
-- **Linear algebra (`solve_mat_gfr`):** `20,705 / 20,705` rows verified `== 0 mod N` in `50.16s` (and `547 / 547` on `ss-36` in `0.10s`).
-- **Table build (`solve_ss_k2.py build-table`):** `+7,809` propagated logs → `28,479` total (`17,353` side-0, `11,126` side-1), `25/25` sampled relations `== 0 mod N`, `side1 log_g` matched across 2 independent seeds (`19.62s` / `133,896` norms and `8.85s` / `61,843` norms), wrote `data/tables/ss128.bin` (`712,228 B`) in `54.11s`.
-- **Blind key recovery (`solve_ss_k2.py selftest --count 5`):** **5/5** exact `d == k_true` solves in `9.05s`, `22.30s`, `6.83s`, `7.17s`, and `18.91s` (`43,251–152,437` norms each).
+## Build, Verification & Live GPU Benchmarks
 
-## Quickstart (`ss-128` End-to-End on a Laptop)
+- **Host-verified (`make -C solvers/ss_k2 test`):** Builds `solve_mat_gfr` and `libss_k2_fast` (when `gmp.h` is installed), runs `solve_mat_gfr --selftest`, `test_ss_k2_fast`, `ss_k2_curves.py`, `polyselect_ss_k2.py --verify-only`, `filter_ss_k2.py --selftest`, and `solve_ss_k2.py unit-test`.
+- **Live GPU-benchmarked (RTX 5090 `sm_120`, `las_gpu --sqside 0 --galois autom2-neg`):** `ss-128`: `733.81 rel/sq`; `ss-192`: `20.18 rel/sq`; `ss-224`: `29.78 rel/sq`; `ss-256`: `17.62B pts/s`; `ss-320`: `21.74B pts/s`.
 
 ```bash
 make -C solvers/cp3_240 las_cpu
 make -C solvers/ss_k2 all test
 
-# 1. Collect verified Even(4,2) relations
-./solvers/cp3_240/las_cpu \
-  --poly solvers/ss_k2/polys/ss128_conj42_even.poly \
-  --sqside 0 --galois autom2-neg \
-  --q0 10000 --q1 350000 -I 10 \
-  --lim0 131072 --lim1 65536 --lpb0 18 --lpb1 18 --mfb0 54 --mfb1 48 \
-  --threads 8 > /tmp/ss128.rels
-
-# 2. C_2-fold, purge, merge & compute exact 3 odd SMs
-python3 solvers/ss_k2/filter_ss_k2.py \
-  --curve ss-128 --poly solvers/ss_k2/polys/ss128_conj42_even.poly \
-  --rels /tmp/ss128.rels \
-  --mat-out /tmp/ss128.mat --sm-out /tmp/ss128.sm --col-map-out /tmp/ss128.cmap \
-  --max-weight 60 --threads 10
-
-# 3. Solve sparse GF(N) nullspace (verified on all rows)
-./solvers/ss_k2/solve_mat_gfr \
-  --mat /tmp/ss128.mat --sm /tmp/ss128.sm --out /tmp/ss128.sol --threads 8
-
-# 4. Propagate logs, double-check log(g_T), write SSK2FB01 table, and run 5 blind d*G == Q solves
+# Build compact SSK2FB01 binary lookup table from filtered col-map + Wiedemann solution:
 python3 solvers/ss_k2/solve_ss_k2.py build-table \
-  --curve ss-128 --poly solvers/ss_k2/polys/ss128_conj42_even.poly \
-  --col-map /tmp/ss128.cmap --sol /tmp/ss128.sol --rels /tmp/ss128.rels \
-  --out data/tables/ss128.bin
-python3 solvers/ss_k2/solve_ss_k2.py selftest \
-  --table data/tables/ss128.bin --poly solvers/ss_k2/polys/ss128_conj42_even.poly --count 5
-```
+  --curve ss-192 --poly solvers/ss_k2/polys/ss192_conj42_even.poly \
+  --col-map work/col_map.txt --sol work/sol.txt \
+  --rels work/rels.txt --out data/tables/ss192_fb.bin \
+  --mode auto --max-trials 64 --threads 8
 
-For `ss-192` through `ss-320`, swap the curve id and `.poly` file and scale `I`, `q`, `lim`, `lpb`, and `mfb` (using `las_gpu` + larger merge/LA infrastructure for `ss-256`/`ss-320`).
+# Persistent serve mode (wired into runner/daily.py via SS{192,224,256,320}_TABLE & _POLY):
+python3 solvers/ss_k2/solve_ss_k2.py serve \
+  --table data/tables/ss192_fb.bin --poly solvers/ss_k2/polys/ss192_conj42_even.poly
+```

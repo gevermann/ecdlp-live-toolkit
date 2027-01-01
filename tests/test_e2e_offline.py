@@ -71,7 +71,7 @@ def test_derivation_and_vectors():
     t0 = time.time()
     assert hashlib.sha256(bytes.fromhex(SIGNATURE)).hexdigest() == RANDOMNESS
     qs = {}
-    for cid in derive_q.CURVES:
+    for cid in derive_q.ALL_CURVES:
         x, y = derive_q.derive_q(cid, ROUND, SIGNATURE, check=True)
         qs[cid] = (x, y)
 

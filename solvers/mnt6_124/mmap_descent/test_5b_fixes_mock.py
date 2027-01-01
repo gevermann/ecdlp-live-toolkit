@@ -316,7 +316,6 @@ for fn, want in [
 ]:
     got = str(inspect.signature(getattr(de.DescentSolver, fn)))
     check(f"signature {fn} unchanged", got == want, got)
-import importlib.util, subprocess
 # Reference = descent_engine.py as committed in 4f3ca6d (PR branch before these optimizations).
 try:
     import subprocess as _sp

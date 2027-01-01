@@ -14,8 +14,14 @@ Credits:
   - Mirrors conventions in solvers/mnt6_124/mnt6_algebra.py (clean-room MIT).
 """
 import math
+from pathlib import Path
 import random
 import sys
+
+_COMMON_DIR = Path(__file__).resolve().parent.parent / "common"
+if str(_COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(_COMMON_DIR))
+import py_nt as _py_nt
 
 # Exact MNT6-159 curve parameters (verified against ecdlp.live/api/curve/mnt6-159).
 P = 0x6DA035D6C365B49575D31C38205468FCFD6A65C5
@@ -168,32 +174,11 @@ def fp6_pow(x, e):
 
 # ---------------- E(F_p) & Reduced Tate Pairing ----------------
 def ec_add(P1, P2):
-    if P1 is None:
-        return P2
-    if P2 is None:
-        return P1
-    x1, y1 = P1
-    x2, y2 = P2
-    if x1 == x2:
-        if (y1 + y2) % P == 0 or y1 % P == 0:
-            return None
-        lam = (3 * x1 * x1 + A) * pow(2 * y1, -1, P) % P
-    else:
-        lam = (y2 - y1) * pow(x2 - x1, -1, P) % P
-    x3 = (lam * lam - x1 - x2) % P
-    y3 = (lam * (x1 - x3) - y1) % P
-    return (x3, y3)
+    return _py_nt.ec_add(P1, P2, A, P)
 
 
 def ec_mul(k, Pt):
-    res = None
-    b = Pt
-    while k:
-        if k & 1:
-            res = ec_add(res, b)
-        b = ec_add(b, b)
-        k >>= 1
-    return res
+    return _py_nt.ec_mul(k, Pt, A, P)
 
 
 def find_twist_point():
@@ -1035,11 +1020,8 @@ def selftest_d14():
     assert (pf1[0] * pf2[1] - pf1[1] * pf2[0]) % R != 0
 
     # Verify classify_ideal_d14 against exact F_ell root counting for all primes 2 <= ell < 250
-    def _is_prime(n):
-        return n >= 2 and all(n % d != 0 for d in range(2, math.isqrt(n) + 1))
-
     for ell in range(2, 250):
-        if not _is_prime(ell):
+        if not _py_nt.is_prime_mr(ell):
             continue
         meta = classify_ideal_d14(ell)
         roots = [r for r in range(ell) if (D14_F_A * r**4 + D14_F_B * r**2 + D14_F_E) % ell == 0]
@@ -1240,11 +1222,8 @@ def selftest():
     assert (pf_prod1, pf_prod3) == ((pf1[0] + pf2[0]) % R, (pf1[1] + pf2[1]) % R), "sm_f_proj6 not homomorphic"
 
     # Verify classify_ideal_phi8 against exact F_ell factorization for all primes 2 <= ell < 200
-    def _is_prime(n):
-        return n >= 2 and all(n % d != 0 for d in range(2, math.isqrt(n) + 1))
-
     for ell in range(2, 200):
-        if not _is_prime(ell):
+        if not _py_nt.is_prime_mr(ell):
             continue
         meta = classify_ideal_phi8(ell)
         w_roots = [w for w in range(ell) if (w * w * w + w * w - 2 * w - 1) % ell == 0]

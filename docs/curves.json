@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "snapshot_date": "2026-12-26",
-  "source": "ecdlp.live/api/overview + PR #93/#94 verified benchmarks",
+  "snapshot_date": "2027-01-01",
+  "source": "ecdlp.live/api/overview (round 35319412, 47 curves, 4370 totalVerifiedBreaks) + verified M1-M6 toolkit builds",
   "curves": [
     {
       "id": "ecdlp-36",
@@ -79,7 +79,7 @@
       "table_note": "2.0 GiB (HF pre_ecdlp64.bin verified)",
       "best_live_at": "208ms (rossng)",
       "build_cmd": "mkdir -p runner/bin && cc -O3 -DBITS=64 solvers/small/pre.c -lpthread -o runner/bin/pre64",
-      "bench_cmd": "python3 runner/daily.py --rehearse --curves ecdlp-64"
+      "bench_cmd": "cc -O2 -std=gnu11 -Wall -Wextra -Werror -I solvers/small solvers/small/small_hosttest.c -o solvers/small/small_hosttest && ./solvers/small/small_hosttest"
     },
     {
       "id": "ss-128",
@@ -89,10 +89,10 @@
       "status": "broken",
       "attack_class": "even42-conj-nfs",
       "solver_dir": "solvers/ss_128",
-      "table_note": "SSK2FB01 (696 KB) or SS128FB1",
+      "table_note": "SS128FB1 binary table (solve_ss128.py) + optional libss128_fast",
       "best_live_at": "228ms (grittygrease)",
-      "build_cmd": "make -C solvers/ss_k2",
-      "bench_cmd": "python3 solvers/ss_128/solve_ss128.py --selftest"
+      "build_cmd": "make -C solvers/ss_128",
+      "bench_cmd": "make -C solvers/ss_128 test"
     },
     {
       "id": "ecdlp-80",
@@ -115,21 +115,8 @@
       "status": "broken",
       "attack_class": "qpa-char3",
       "solver_dir": "solvers/char3",
-      "table_note": "Precomputed FB + .glog",
+      "table_note": "Precomputed FB + .glog (fb_char3_97.bin)",
       "best_live_at": "3.03s (gunnar)",
-      "build_cmd": "make -C solvers/char3",
-      "bench_cmd": "make -C solvers/char3 test"
-    },
-    {
-      "id": "char3-163",
-      "track": "char3",
-      "bits": 259,
-      "eff_bits": 44,
-      "status": "broken",
-      "attack_class": "qpa-char3",
-      "solver_dir": "solvers/char3",
-      "table_note": "Precomputed FB + .glog",
-      "best_live_at": "19.48s (gunnar)",
       "build_cmd": "make -C solvers/char3",
       "bench_cmd": "make -C solvers/char3 test"
     },
@@ -141,10 +128,23 @@
       "status": "broken",
       "attack_class": "even42-conj-nfs",
       "solver_dir": "solvers/ss_k2",
-      "table_note": "SSK2FB01 (2-clean poly verified)",
+      "table_note": "SSK2FB01 (2-clean poly verified) + libss_k2_fast",
       "best_live_at": "255ms (grittygrease)",
       "build_cmd": "make -C solvers/ss_k2",
       "bench_cmd": "make -C solvers/ss_k2 test"
+    },
+    {
+      "id": "char3-163",
+      "track": "char3",
+      "bits": 259,
+      "eff_bits": 44,
+      "status": "broken",
+      "attack_class": "qpa-char3",
+      "solver_dir": "solvers/char3",
+      "table_note": "Precomputed FB + .glog (fb_char3_163.bin)",
+      "best_live_at": "15.56s (jgajek)",
+      "build_cmd": "make -C solvers/char3",
+      "bench_cmd": "make -C solvers/char3 test"
     },
     {
       "id": "ss-224",
@@ -154,7 +154,7 @@
       "status": "broken",
       "attack_class": "even42-conj-nfs",
       "solver_dir": "solvers/ss_k2",
-      "table_note": "SSK2FB01 (2-clean poly verified)",
+      "table_note": "SSK2FB01 (2-clean poly verified) + libss_k2_fast",
       "best_live_at": "4.68s (lockbox)",
       "build_cmd": "make -C solvers/ss_k2",
       "bench_cmd": "make -C solvers/ss_k2 test"
@@ -165,11 +165,11 @@
       "bits": 96,
       "eff_bits": 47,
       "status": "broken",
-      "attack_class": "glv6-rho",
+      "attack_class": "cyclic-correlation+glv6",
       "solver_dir": "solvers/bn96",
-      "table_note": "22.4 GiB (1.0B DPs, HF)",
-      "best_live_at": "1.2m (zkgbo)",
-      "build_cmd": "nvcc -O3 -std=c++17 -arch=sm_120 -DW109_R96 -I solvers/bn96/src solvers/bn96/src/rho109.cu -o solvers/bn96/rho109 -lpthread",
+      "table_note": "Zero-table bn96_cc G_T cyclic-correlation solver, or 22.4 GiB (1.0B DPs, HF) for rho109",
+      "best_live_at": "71.89s (zkgbo)",
+      "build_cmd": "make -C solvers/bn96",
       "bench_cmd": "make -C solvers/bn96 test"
     },
     {
@@ -183,7 +183,7 @@
       "table_note": "5.7 GiB (~765M DPs)",
       "best_live_at": "32.08s (Hatted_Magi)",
       "build_cmd": "make -C solvers/pre96 cuda SM=120",
-      "bench_cmd": "SM=120 bash tools/gpu_bench.sh pre96"
+      "bench_cmd": "make -C solvers/pre96 test inccheck"
     },
     {
       "id": "ss-256",
@@ -193,7 +193,7 @@
       "status": "broken",
       "attack_class": "even42-conj-nfs",
       "solver_dir": "solvers/ss_k2",
-      "table_note": "SSK2FB01 (2-clean poly verified)",
+      "table_note": "SSK2FB01 (2-clean poly verified) + libss_k2_fast",
       "best_live_at": "1.20s (zkgbo)",
       "build_cmd": "make -C solvers/ss_k2",
       "bench_cmd": "make -C solvers/ss_k2 test"
@@ -207,7 +207,7 @@
       "attack_class": "stnfs",
       "solver_dir": "solvers/mnt4_126",
       "table_note": "84.2 MB (fetch_table.py)",
-      "best_live_at": "2.10s (lockbox)",
+      "best_live_at": "2.11s (lockbox)",
       "build_cmd": "make -C solvers/mnt4_126",
       "bench_cmd": "python3 tests/test_cuda_parity.py"
     },
@@ -232,8 +232,8 @@
       "status": "broken",
       "attack_class": "sextnfs",
       "solver_dir": "solvers/mnt6_124",
-      "table_note": "~1.07 GB (fetch_table.py)",
-      "best_live_at": "3.6m (mjos)",
+      "table_note": "~1.07 GB (fetch_table.py; optional 1024 MiB mmap_descent/convert_table)",
+      "best_live_at": "3.58m (mjos)",
       "build_cmd": "make -C solvers/mnt6_124",
       "bench_cmd": "python3 tests/test_mnt6_124.py"
     },
@@ -245,7 +245,7 @@
       "status": "broken",
       "attack_class": "even42-conj-nfs",
       "solver_dir": "solvers/ss_k2",
-      "table_note": "SSK2FB01 (2-clean poly verified)",
+      "table_note": "SSK2FB01 (2-clean poly verified) + libss_k2_fast",
       "best_live_at": "2.98s (lockbox)",
       "build_cmd": "make -C solvers/ss_k2",
       "bench_cmd": "make -C solvers/ss_k2 test"
@@ -272,9 +272,9 @@
       "attack_class": "conj-nfs-2d",
       "solver_dir": "solvers/cp3_240",
       "table_note": "125.5M canonical rows archived on HF (~49% of closure)",
-      "best_live_at": "4.9m (hellkama_eu)",
+      "best_live_at": "4.87m (hellkama_eu)",
       "build_cmd": "make -C solvers/cp3_240",
-      "bench_cmd": "python3 tests/test_cp3_240.py"
+      "bench_cmd": "make -C solvers/cp3_240 test && python3 tests/test_cp3_240.py"
     },
     {
       "id": "bls12-184",
@@ -284,10 +284,10 @@
       "status": "broken",
       "attack_class": "cyclic-correlation",
       "solver_dir": "solvers/bls12_184",
-      "table_note": "896 MiB VRAM (7x62b GPU primes)",
+      "table_note": "CAND_730B_P20 FrozenShard10 / O_DIRECT+io_uring engine; 896 MiB VRAM (7x62b GPU primes)",
       "best_live_at": "6.51h (hellkama_eu)",
       "build_cmd": "make -C solvers/bls12_184",
-      "bench_cmd": "python3 tests/test_bls12_184.py"
+      "bench_cmd": "python3 tests/test_bls12_184.py --quick"
     },
     {
       "id": "bn-128",
@@ -297,7 +297,7 @@
       "status": "broken",
       "attack_class": "cyclic-correlation",
       "solver_dir": "solvers/bn128_cc",
-      "table_note": "Streaming cyclic-correlation NTT",
+      "table_note": "Streaming cyclic-correlation NTT (Option-A + GCS-87b)",
       "best_live_at": "10.73h (hellkama_eu)",
       "build_cmd": "make -C solvers/bn128_cc",
       "bench_cmd": "make -C solvers/bn128_cc test"
@@ -310,7 +310,7 @@
       "status": "unbroken",
       "attack_class": "sextnfs-mp2d14",
       "solver_dir": "solvers/mnt6_159",
-      "table_note": "Unbroken; ~$1,981-$2,460 OD (5090)",
+      "table_note": "Unbroken stepping stone; H=32 3-tier sieve + cofac128 + bwc_phi6_slab_192",
       "best_live_at": "-",
       "build_cmd": "make -C solvers/mnt6_159",
       "bench_cmd": "python3 solvers/mnt6_159/pipeline_mnt6_159.py --selftest"
@@ -320,13 +320,13 @@
       "track": "supersingular",
       "bits": 382,
       "eff_bits": 60,
-      "status": "unbroken",
+      "status": "broken",
       "attack_class": "even42-conj-nfs",
       "solver_dir": "solvers/ss384",
-      "table_note": "Checkpoint A (227.2M uniq) on HF; ~$475-$799 rem.",
-      "best_live_at": "-",
+      "table_note": "Broken 2027-01-01 (proof #4383, Palindromic C2 Conjugation NFS); repo Checkpoint A (227.2M uniq) on HF",
+      "best_live_at": "18.64h (hellkama_eu, proof #4383; 11m 07s compute)",
       "build_cmd": "make -C solvers/ss384",
-      "bench_cmd": "bash solvers/ss384/resume_ss384.sh"
+      "bench_cmd": "make -C solvers/ss384 test"
     },
     {
       "id": "curve125",
@@ -336,23 +336,23 @@
       "status": "unbroken",
       "attack_class": "warpspec-rho",
       "solver_dir": "solvers/prime_mid",
-      "table_note": "Unbroken; ~$6.9k-$9.2k (41.84 B raw/s on 5090)",
+      "table_note": "Unbroken stepping stone; curve125_ws.cu (44.23-44.45 B raw/s on 600W 5090) + prime_mid_rho.cu",
       "best_live_at": "-",
       "build_cmd": "make -C solvers/prime_mid",
       "bench_cmd": "make -C solvers/prime_mid test"
     },
     {
-      "id": "bls12-256",
-      "track": "pairing",
-      "bits": 172,
-      "eff_bits": 85,
+      "id": "eccp-131",
+      "track": "prime",
+      "bits": 131,
+      "eff_bits": 65,
       "status": "unbroken",
-      "attack_class": "cyclic-correlation-plan",
-      "solver_dir": "solvers/bls12_256",
-      "table_note": "d=2^57.62 ops exist; 1.39 EB/prime naive (memory-bound)",
+      "attack_class": "warpspec-rho-excluded",
+      "solver_dir": "solvers/prime_mid",
+      "table_note": "EXCLUDED from SOTA upgrade targets per project scope; params/eccp131.txt preserved for completeness",
       "best_live_at": "-",
-      "build_cmd": "python3 solvers/bls12_256/bls12_256_cc_plan.py",
-      "bench_cmd": "python3 solvers/bls12_256/bls12_256_cc_plan.py"
+      "build_cmd": "make -C solvers/prime_mid",
+      "bench_cmd": "make -C solvers/prime_mid test"
     },
     {
       "id": "ss-512",
@@ -362,7 +362,7 @@
       "status": "unbroken",
       "attack_class": "even42-conj-nfs",
       "solver_dir": "solvers/ss512",
-      "table_note": "2-clean poly + sieve bench only ($218k-$518k sieve)",
+      "table_note": "2-clean Even(4,2) polyselect + sieve bench only",
       "best_live_at": "-",
       "build_cmd": "python3 solvers/ss512/polyselect_ss512.py --selftest",
       "bench_cmd": "python3 solvers/ss512/polyselect_ss512.py --selftest"
@@ -375,10 +375,244 @@
       "status": "unbroken",
       "attack_class": "hidden-snfs-check",
       "solver_dir": "solvers/ss512_trapdoor",
-      "table_note": "Eurocrypt 2017 backdoor model; skip compute",
+      "table_note": "Eurocrypt 2017 backdoor scanner + 2-clean poly; skip full compute",
       "best_live_at": "-",
       "build_cmd": "python3 -m unittest discover -s solvers/ss512_trapdoor -v",
       "bench_cmd": "python3 -m unittest discover -s solvers/ss512_trapdoor -v"
+    },
+    {
+      "id": "secp144k1",
+      "track": "prime",
+      "bits": 144,
+      "eff_bits": 71,
+      "status": "unbroken",
+      "attack_class": "glv6-warpspec-rho",
+      "solver_dir": "solvers/prime_mid",
+      "table_note": "Unbroken stepping stone; 5x32b Crandall + Pornin divsteps + GLV-6 WarpSpec in prime_mid_rho.cu",
+      "best_live_at": "-",
+      "build_cmd": "make -C solvers/prime_mid",
+      "bench_cmd": "make -C solvers/prime_mid test"
+    },
+    {
+      "id": "mnt4-298",
+      "track": "pairing",
+      "bits": 298,
+      "eff_bits": 75,
+      "status": "unbroken",
+      "attack_class": "stnfs-ok2",
+      "solver_dir": "solvers/mnt4_298",
+      "table_note": "STNFS over maximal order O_{K_2} = Z[(1+sqrt(17))/2] algebra & norm sampler",
+      "best_live_at": "-",
+      "build_cmd": "python3 solvers/mnt4_298/mnt4_298_algebra.py selftest",
+      "bench_cmd": "python3 solvers/mnt4_298/mnt4_298_algebra.py selftest"
+    },
+    {
+      "id": "p160",
+      "track": "prime",
+      "bits": 160,
+      "eff_bits": 80,
+      "status": "unbroken",
+      "attack_class": "solinas-warpspec-rho",
+      "solver_dir": "solvers/prime_mid",
+      "table_note": "Unbroken stepping stone; 5x32b Solinas + Pornin divsteps WarpSpec in prime_mid_rho.cu",
+      "best_live_at": "-",
+      "build_cmd": "make -C solvers/prime_mid",
+      "bench_cmd": "make -C solvers/prime_mid test"
+    },
+    {
+      "id": "bn-160",
+      "track": "pairing",
+      "bits": 160,
+      "eff_bits": 80,
+      "status": "unbroken",
+      "attack_class": "glv6-warpspec-rho",
+      "solver_dir": "solvers/prime_mid",
+      "table_note": "Unbroken stepping stone (G1-limited); 5x32b Mont-160 + divsteps + GLV-6 WarpSpec in prime_mid_rho.cu",
+      "best_live_at": "-",
+      "build_cmd": "make -C solvers/prime_mid",
+      "bench_cmd": "make -C solvers/prime_mid test"
+    },
+    {
+      "id": "bls12-256",
+      "track": "pairing",
+      "bits": 172,
+      "eff_bits": 85,
+      "status": "unbroken",
+      "attack_class": "cyclic-correlation-plan",
+      "solver_dir": "solvers/bls12_256",
+      "table_note": "d=2^57.62 ops exist; 11x50b Hoeffding DP=20 296.2 TB peak (memory-bound plan)",
+      "best_live_at": "-",
+      "build_cmd": "python3 solvers/bls12_256/bls12_256_cc_plan.py selftest",
+      "bench_cmd": "python3 solvers/bls12_256/bls12_256_cc_plan.py plan"
+    },
+    {
+      "id": "p192",
+      "track": "prime",
+      "bits": 192,
+      "eff_bits": 96,
+      "status": "unbroken",
+      "attack_class": "solinas-warpspec-rho",
+      "solver_dir": "solvers/prime_mid",
+      "table_note": "Unbroken stepping stone; 6x32b NIST Solinas + Pornin divsteps WarpSpec in prime_mid_rho.cu",
+      "best_live_at": "-",
+      "build_cmd": "make -C solvers/prime_mid",
+      "bench_cmd": "make -C solvers/prime_mid test"
+    },
+    {
+      "id": "rfc6509",
+      "track": "pairing",
+      "bits": 1022,
+      "eff_bits": 97,
+      "status": "unbroken",
+      "attack_class": "conj-nfs-canary",
+      "solver_dir": null,
+      "table_note": "Production-line canary (belowProductionLine=true); no solver",
+      "best_live_at": "-",
+      "build_cmd": "-",
+      "bench_cmd": "-"
+    },
+    {
+      "id": "bn254",
+      "track": "pairing",
+      "bits": 254,
+      "eff_bits": 100,
+      "status": "unbroken",
+      "attack_class": "extnfs-canary",
+      "solver_dir": null,
+      "table_note": "Production-line canary (belowProductionLine=true); no solver",
+      "best_live_at": "-",
+      "build_cmd": "-",
+      "bench_cmd": "-"
+    },
+    {
+      "id": "fourq",
+      "track": "prime",
+      "bits": 246,
+      "eff_bits": 122,
+      "status": "unbroken",
+      "attack_class": "glv4-rho-canary",
+      "solver_dir": null,
+      "table_note": "Production-line canary (belowProductionLine=true); no solver",
+      "best_live_at": "-",
+      "build_cmd": "-",
+      "bench_cmd": "-"
+    },
+    {
+      "id": "bls12-381",
+      "track": "pairing",
+      "bits": 255,
+      "eff_bits": 124,
+      "status": "unbroken",
+      "attack_class": "extnfs-canary",
+      "solver_dir": null,
+      "table_note": "Production-line canary (belowProductionLine=true); no solver",
+      "best_live_at": "-",
+      "build_cmd": "-",
+      "bench_cmd": "-"
+    },
+    {
+      "id": "ed25519",
+      "track": "prime",
+      "bits": 255,
+      "eff_bits": 126,
+      "status": "unbroken",
+      "attack_class": "pollard-rho-canary",
+      "solver_dir": null,
+      "table_note": "Production-line canary (belowProductionLine=true); no solver",
+      "best_live_at": "-",
+      "build_cmd": "-",
+      "bench_cmd": "-"
+    },
+    {
+      "id": "secp256k1",
+      "track": "prime",
+      "bits": 256,
+      "eff_bits": 128,
+      "status": "unbroken",
+      "attack_class": "glv6-rho-canary",
+      "solver_dir": null,
+      "table_note": "Production-line canary (belowProductionLine=true); no solver",
+      "best_live_at": "-",
+      "build_cmd": "-",
+      "bench_cmd": "-"
+    },
+    {
+      "id": "p256",
+      "track": "prime",
+      "bits": 256,
+      "eff_bits": 128,
+      "status": "unbroken",
+      "attack_class": "pollard-rho-canary",
+      "solver_dir": null,
+      "table_note": "Production-line canary (belowProductionLine=true); no solver",
+      "best_live_at": "-",
+      "build_cmd": "-",
+      "bench_cmd": "-"
+    },
+    {
+      "id": "brainpoolp256r1",
+      "track": "prime",
+      "bits": 256,
+      "eff_bits": 128,
+      "status": "unbroken",
+      "attack_class": "pollard-rho-canary",
+      "solver_dir": null,
+      "table_note": "Production-line canary (belowProductionLine=true); no solver",
+      "best_live_at": "-",
+      "build_cmd": "-",
+      "bench_cmd": "-"
+    },
+    {
+      "id": "bls24-509",
+      "track": "pairing",
+      "bits": 409,
+      "eff_bits": 185,
+      "status": "unbroken",
+      "attack_class": "extnfs-canary",
+      "solver_dir": null,
+      "table_note": "Production-line canary (belowProductionLine=true); no solver",
+      "best_live_at": "-",
+      "build_cmd": "-",
+      "bench_cmd": "-"
+    },
+    {
+      "id": "p384",
+      "track": "prime",
+      "bits": 384,
+      "eff_bits": 192,
+      "status": "unbroken",
+      "attack_class": "pollard-rho-canary",
+      "solver_dir": null,
+      "table_note": "Production-line canary (belowProductionLine=true); no solver",
+      "best_live_at": "-",
+      "build_cmd": "-",
+      "bench_cmd": "-"
+    },
+    {
+      "id": "ed448",
+      "track": "prime",
+      "bits": 448,
+      "eff_bits": 223,
+      "status": "unbroken",
+      "attack_class": "pollard-rho-canary",
+      "solver_dir": null,
+      "table_note": "Production-line canary (belowProductionLine=true); no solver",
+      "best_live_at": "-",
+      "build_cmd": "-",
+      "bench_cmd": "-"
+    },
+    {
+      "id": "p521",
+      "track": "prime",
+      "bits": 521,
+      "eff_bits": 261,
+      "status": "unbroken",
+      "attack_class": "pollard-rho-canary",
+      "solver_dir": null,
+      "table_note": "Production-line canary (belowProductionLine=true); no solver",
+      "best_live_at": "-",
+      "build_cmd": "-",
+      "bench_cmd": "-"
     }
   ]
 }

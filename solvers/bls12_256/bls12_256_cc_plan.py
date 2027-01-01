@@ -26,7 +26,14 @@ Zero external dependencies (pure Python 3.9+ stdlib).
 """
 import argparse
 import math
+from pathlib import Path
+import sys
 import time
+
+_COMMON_DIR = Path(__file__).resolve().parent.parent / "common"
+if str(_COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(_COMMON_DIR))
+import py_nt as _py_nt
 
 U = 0x77a11f9b687
 P = 0xe37b46f4f7d348d1dd4c71fc5b0f54ed7e62ce5f08bf6aa9341bb2dbc44ee2d3
@@ -45,57 +52,15 @@ def _lcm(a, b):
 
 
 def _ec_add(P1, P2):
-    if P1 is None:
-        return P2
-    if P2 is None:
-        return P1
-    x1, y1 = P1
-    x2, y2 = P2
-    if x1 == x2:
-        if (y1 + y2) % P == 0:
-            return None
-        lam = (3 * x1 * x1) * pow(2 * y1, -1, P) % P
-    else:
-        lam = (y2 - y1) * pow(x2 - x1, -1, P) % P
-    x3 = (lam * lam - x1 - x2) % P
-    return (x3, (lam * (x1 - x3) - y1) % P)
+    return _py_nt.ec_add(P1, P2, 0, P)
 
 
 def _ec_mul(k, Pt):
-    acc = None
-    b = Pt
-    while k:
-        if k & 1:
-            acc = _ec_add(acc, b)
-        b = _ec_add(b, b)
-        k >>= 1
-    return acc
+    return _py_nt.ec_mul(k, Pt, 0, P)
 
 
 def _is_prime(n):
-    if n < 2:
-        return False
-    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
-        if n == p:
-            return True
-        if n % p == 0:
-            return False
-    d = n - 1
-    s = 0
-    while (d & 1) == 0:
-        d >>= 1
-        s += 1
-    for a in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
-        x = pow(a, d, n)
-        if x in (1, n - 1):
-            continue
-        for _ in range(s - 1):
-            x = (x * x) % n
-            if x == n - 1:
-                break
-        else:
-            return False
-    return True
+    return _py_nt.is_prime_mr(n)
 
 
 def find_crt_primes(bits, count, step=1 << 24, required_div=1):

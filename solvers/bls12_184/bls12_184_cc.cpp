@@ -7,12 +7,21 @@
 //   bls12_184_cc plan       Print exact full-scale bls12-184 splitting & storage blueprint.
 //   bls12_184_cc bench      Benchmark real bls12-184 3-level tile eval + Explicit-CRT.
 #include "bls12_184_cc.hpp"
+#include "bls12_184_cc_campaign.hpp"
+#include "bls12_184_cc_comb.hpp"
+#include "bls12_184_cc_stream.hpp"
 
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <limits>
 #include <random>
+#include <sys/stat.h>
+#include <unistd.h>
 
 using namespace bls12_184;
 using namespace bls12_184_cc;
@@ -275,6 +284,381 @@ static int run_selftest() {
         }
         printf("[PASS] 7. CAND_730B_P20 (8x<2^50 Hoeffding, %.0f sigma, omega & R_M^{-2} CRT 16/16) EXACT!\n", sigma);
     }
+
+    // 8. SignedComb184 + empty-vector guard + cached-omega parity
+    {
+        SignedComb184 combG;
+        combG.build(c, g, 10);
+        for (int t = 0; t < 16; ++t) {
+            const Fr e{{rng(), rng() % c.r.v[1]}};
+            if (!fp12_eq(combG.eval(c, e), fp12_pow_fr(c, g, e))) {
+                fprintf(stderr, "FAIL: SignedComb184 mismatch at t=%d\n", t);
+                return 1;
+            }
+        }
+        const SolveResult184 e_empty1 = solve_bls12_184_cc_zigzag(
+            c, ke, preset, primes, g, g, omega_test, {}, {Fr{{1ULL, 0ULL}}}, true);
+        const SolveResult184 e_empty2 = solve_bls12_184_cc_zigzag(
+            c, ke, preset, primes, g, g, omega_test, {Fr{{1ULL, 0ULL}}}, {}, true);
+        const SolveResult184 e_empty3 = solve_bls12_184_cc_zigzag(
+            c, ke, preset, primes, g, g, omega_test, {}, {}, true);
+        if (e_empty1.found || e_empty2.found || e_empty3.found ||
+            e_empty1.tiles_evaluated != 0 || e_empty2.tiles_evaluated != 0 || e_empty3.tiles_evaluated != 0) {
+            fprintf(stderr, "FAIL: empty alphas/betas guard failed\n");
+            return 1;
+        }
+        printf("[PASS] 8. SignedComb184 (16/16 exact, %.2f MiB) + empty alphas/betas guard EXACT!\n",
+               combG.bytes() / (1024.0 * 1024.0));
+    }
+
+    // 9. CAND_730B_P20 PrimeCorrPlan (n1=124579=7*13*37^2 via Cooley-Tukey+Rader) + Bluestein M=83
+    {
+        const auto primes730 = make_cand730_prime_specs();
+        bn128_cc::PrimeCorrPlan p730;
+        p730.init(primes730[0], PRESET_BLS12_184_CAND730B);
+        if (p730.n1 != 124579u || p730.P != (1u << 20) || !p730.dft_n1.subs[1].use_ct) {
+            fprintf(stderr, "FAIL: CAND_730B_P20 PrimeCorrPlan initialization mismatch\n");
+            return 1;
+        }
+        // Verify Cooley-Tukey 37*37 (M=1369) and Bluestein (M=83) against direct schoolbook DFT!
+        const uint64_t qr = primes730[0].q;
+        const uint64_t gr = primes730[0].prim_root;
+        {
+            // Prime qb = 12 * 83 * 256 + 1 = 254977 (primitive root 5, 83 | qb-1 and 256 | qb-1)
+            const uint64_t qb = 254977ULL;
+            const uint64_t gb = 5ULL;
+            const uint32_t Mb = 83u;
+            const uint64_t root_b = bn128_cc::powmod64(gb, (qb - 1ULL) / Mb, qb);
+            bn128_cc::GenericDFTPlan dp_b;
+            dp_b.init(qb, Mb, root_b);
+            if (!dp_b.use_bluestein) {
+                fprintf(stderr, "FAIL: expected Bluestein for M=83 on q=%llu\n", (unsigned long long)qb);
+                return 1;
+            }
+            std::vector<uint64_t> xb(Mb), bf(Mb), bi(Mb);
+            for (uint32_t j = 0; j < Mb; ++j) xb[j] = rng() % qb;
+            dp_b.apply(xb.data(), bf.data(), false);
+            dp_b.apply(bf.data(), bi.data(), true);
+            for (uint32_t j = 0; j < Mb; ++j) {
+                if (bi[j] != xb[j]) {
+                    fprintf(stderr, "FAIL: Bluestein M=83 round-trip mismatch at j=%u\n", j);
+                    return 1;
+                }
+            }
+            for (uint32_t k : {0u, 1u, 17u, 41u, 82u}) {
+                uint64_t rf = 0;
+                for (uint32_t j = 0; j < Mb; ++j) {
+                    rf = bn128_cc::add_mod_q(
+                        rf, bn128_cc::mulmod64(xb[j], bn128_cc::powmod64(root_b, (uint64_t)j * k % Mb, qb), qb), qb);
+                }
+                if (bf[k] != rf) {
+                    fprintf(stderr, "FAIL: Bluestein M=83 schoolbook mismatch at k=%u\n", k);
+                    return 1;
+                }
+            }
+
+            const uint32_t Mc = 1369u;
+            const uint64_t root_c = bn128_cc::powmod64(gr, (qr - 1ULL) / Mc, qr);
+            bn128_cc::GenericDFTPlan dp_ct;
+            dp_ct.init(qr, Mc, root_c);
+            if (!dp_ct.use_ct) {
+                fprintf(stderr, "FAIL: expected Cooley-Tukey for M=1369\n");
+                return 1;
+            }
+            std::vector<uint64_t> x(Mc), gf(Mc), gi(Mc);
+            for (uint32_t j = 0; j < Mc; ++j) x[j] = rng() % qr;
+            dp_ct.apply(x.data(), gf.data(), false);
+            dp_ct.apply(gf.data(), gi.data(), true);
+            for (uint32_t j = 0; j < Mc; ++j) {
+                if (gi[j] != x[j]) {
+                    fprintf(stderr, "FAIL: Cooley-Tukey M=1369 round-trip mismatch at j=%u\n", j);
+                    return 1;
+                }
+            }
+            for (uint32_t k : {0u, 1u, 36u, 37u, 38u, 137u, 684u, 1331u, 1368u}) {
+                uint64_t rf = 0;
+                for (uint32_t j = 0; j < Mc; ++j) {
+                    rf = bn128_cc::add_mod_q(
+                        rf, bn128_cc::mulmod64(x[j], bn128_cc::powmod64(root_c, (uint64_t)j * k % Mc, qr), qr), qr);
+                }
+                if (gf[k] != rf) {
+                    fprintf(stderr, "FAIL: Cooley-Tukey M=1369 schoolbook mismatch at k=%u\n", k);
+                    return 1;
+                }
+            }
+        }
+        printf("[PASS] 9. CAND_730B_P20 PrimeCorrPlan (n1=7*13*37^2=124579 Cooley-Tukey+Rader) & Bluestein M=83 EXACT!\n");
+    }
+
+    // 10. Disk crash-resume E2E (opta-gcs87 & opta-fz10) + Fused Out-of-Core Streaming + Freeze-and-Stream
+    {
+        const auto tick = static_cast<unsigned long long>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::filesystem::path base_tmp = std::filesystem::temp_directory_path() /
+            ("bls12_184_cc_selftest_" + std::to_string(static_cast<unsigned long long>(::getpid())) +
+             "_" + std::to_string(tick));
+        struct CleanupDir {
+            std::filesystem::path dir;
+            ~CleanupDir() {
+                std::error_code ec;
+                std::filesystem::remove_all(dir, ec);
+            }
+        } cleanup_dir{base_tmp};
+
+        // 10a. Disk crash-resume on PRESET_BLS12_184_TEST
+        for (const char* mode_name : {"opta-gcs87", "opta-fz10"}) {
+            const std::string wdir = (base_tmp / (std::string("disk_") + mode_name)).string();
+            const Fr a_true{{0x123456789abcdef1ULL, 0x0123456789abULL}};
+            const Fp12 z_sec = fp12_pow_fr(c, g, a_true);
+            const Fr al0{{11ULL, 0ULL}}, be0{{13ULL, 0ULL}}, be1{{23ULL, 0ULL}};
+            const Fr rhs_lhs = fr_mul_std(
+                c,
+                fr_sub_std(c, fr_mul_std(c, be0, fr_pow_u64(c, omega_test, 777ULL)),
+                           fr_mul_std(c, be1, fr_pow_u64(c, omega_test, 43210ULL))),
+                a_true);
+            const Fr al1 = fr_add_std(c, al0, rhs_lhs);
+
+            CampaignOptions184 c1{};
+            c1.preset = "test"; c1.mode = mode_name; c1.work_dir = wdir;
+            c1.threads = 4; c1.max_tiles = 1; c1.resume = false; c1.quiet = true;
+            const SolveResult184 r1 = run_campaign_disk_e2e_184(c1, c, ke, g, z_sec, {al0, al1}, {be0, be1});
+            if (r1.found || r1.tiles_evaluated != 1) {
+                fprintf(stderr, "FAIL: disk phase-1 checkpoint failed (%s)\n", mode_name);
+                return 1;
+            }
+            CampaignOptions184 c2 = c1;
+            c2.max_tiles = 0; c2.resume = true;
+            const SolveResult184 r2 = run_campaign_disk_e2e_184(c2, c, ke, g, z_sec, {al0, al1}, {be0, be1});
+            if (!r2.found || !fr_eq(r2.secret_a, a_true)) {
+                fprintf(stderr, "FAIL: disk --resume recovery failed (%s)\n", mode_name);
+                return 1;
+            }
+        }
+        printf("[PASS] 10a. Disk crash-resume E2E (opta-gcs87 & opta-fz10, %s) EXACT!\n",
+               bn128_cc::io_backend_name());
+
+        // 10b. Fused out-of-core Option-A streaming bit-exact vs in-memory + GCS-87b & FZ12 recovery
+        for (bool use_fz10 : {false, true}) {
+            const std::string sdir = (base_tmp / (use_fz10 ? "stream_fz10" : "stream_gcs87")).string();
+            const std::string scratch = sdir + "/scratch";
+            const std::string tiles = sdir + "/tiles";
+            bn128_cc::ensure_dir(sdir);
+            bn128_cc::ensure_dir(scratch);
+            bn128_cc::ensure_dir(tiles);
+
+            const Fr al0{{10001ULL, 1ULL}}, al1{{20002ULL, 2ULL}}, be0{{40004ULL, 4ULL}};
+            const Fr p_mr = c.frob_p_mod_r;
+            const Fr h = fr_mul_std(c, fr_pow_u64(c, omega_test, 4321ULL), fr_pow_u64(c, p_mr, 5ULL));
+            const Fr a_true = fr_mul_std(
+                c,
+                fr_sub_std(c, fr_mul_std(c, h, al1), al0),
+                fr_inv_std(c, fr_sub_std(
+                    c,
+                    fr_mul_std(c, be0, fr_pow_u64(c, omega_test, 1234ULL)),
+                    fr_mul_std(c, h, fr_mul_std(c, be0, fr_pow_u64(c, omega_test, 56789ULL))))));
+            const Fp12 z = fp12_pow_fr(c, g, a_true);
+
+            SignedComb184 combG, combZ;
+            combG.build(c, g, 10);
+            combZ.build(c, z, 10);
+
+            if (!use_fz10) {
+                const TileVertex184 va0 = build_vertex_184_comb(c, ke, half_p, plans, combG, omega_test, n_orb, al0, true);
+                const TileVertex184 vb0 = build_vertex_184_comb(c, ke, half_p, plans, combZ, omega_test, n_orb, be0, false);
+                const auto ref0 = evaluate_tile_fp184(plans, crt, va0, vb0);
+
+                bn128_cc::StreamConfig ucfg{};
+                ucfg.work_dir = sdir; ucfg.nthreads = 4; ucfg.num_shards = 16;
+                ucfg.stripe_cols = 16; ucfg.comb_bits = 10; ucfg.use_direct = false; ucfg.quiet = true;
+                stream_eval_tile_all_primes_184(c, ke, combG, combZ, plans, omega_test, al0, be0, scratch, ucfg);
+
+                const bn128_cc::Packed50MatrixSpec spec =
+                    bn128_cc::Packed50MatrixSpec::make(preset.n1(), preset.n2);
+                std::vector<std::vector<uint64_t>> rows(primes.size(), std::vector<uint64_t>(preset.n2));
+                std::vector<uint8_t> raw(spec.row_bytes);
+                uint64_t col[16];
+                size_t mismatches = 0;
+                for (uint32_t r0 = 0; r0 < 12u; ++r0) {
+                    std::vector<bn128_cc::DirectStripeFile> fO(primes.size());
+                    for (size_t s = 0; s < primes.size(); ++s) {
+                        if (!fO[s].open_file(bn128_cc::stream_out_path(scratch, s, r0), false, false)) {
+                            fprintf(stderr, "FAIL: open stream out\n");
+                            return 1;
+                        }
+                    }
+                    for (uint64_t i = 0; i < preset.n1(); ++i) {
+                        for (size_t s = 0; s < primes.size(); ++s) {
+                            if (!fO[s].read_all(i * spec.row_bytes, raw.data(), spec.row_bytes)) {
+                                fprintf(stderr, "FAIL: read stream out\n");
+                                return 1;
+                            }
+                            bn128_cc::unpack_row_50(raw.data(), preset.n2, rows[s].data());
+                        }
+                        for (uint64_t j = 0; j < preset.n2; ++j) {
+                            for (size_t s = 0; s < primes.size(); ++s) col[s] = rows[s][j];
+                            const Fp got = crt.reconstruct(col);
+                            const uint64_t phi = (i * preset.n2 + j + static_cast<uint64_t>(r0) * n_orb) % d_ord;
+                            if (!fp_eq(got, ref0[static_cast<size_t>(phi)])) ++mismatches;
+                        }
+                    }
+                    for (size_t s = 0; s < primes.size(); ++s) {
+                        fO[s].close();
+                        ::unlink(bn128_cc::stream_out_path(scratch, s, r0).c_str());
+                    }
+                }
+                if (mismatches != 0) {
+                    fprintf(stderr, "FAIL: out-of-core streaming tile 0 mismatch (%zu)\n", mismatches);
+                    return 1;
+                }
+            }
+
+            bn128_cc::StreamConfig scfg{};
+            scfg.work_dir = sdir; scfg.nthreads = 4; scfg.num_shards = 16;
+            scfg.stripe_cols = 16; scfg.comb_bits = 10; scfg.use_direct = false; scfg.quiet = true;
+
+            stream_eval_fused_tile_all_primes_184(c, ke, combG, combZ, plans, omega_test, al0, be0, scratch, scfg);
+            const Phase4Result184 p4_0 = stream_phase4_fused_idft_crt_184(
+                c, plans, crt, g, z, omega_test, al0, be0, 0u, 0u, scratch, tiles, scfg, true, use_fz10);
+            stream_eval_fused_tile_all_primes_184(c, ke, combG, combZ, plans, omega_test, al1, be0, scratch, scfg);
+            const Phase4Result184 p4_1 = stream_phase4_fused_idft_crt_184(
+                c, plans, crt, g, z, omega_test, al1, be0, 1u, 1u, scratch, tiles, scfg, true, use_fz10);
+
+            bool recovered = false;
+            if (use_fz10) {
+                for (const auto& hit : p4_1.fz10_hits) {
+                    const BSGSResult184 br = run_comb_frob_bsgs184(
+                        c, combG, combZ, g, z, omega_test, d_ord, p_mr, al0, be0, hit.j1, al1, be0, hit.j2);
+                    if (br.found && fr_eq(br.secret_a, a_true)) recovered = true;
+                }
+            } else {
+                for (const auto& hit : p4_1.hits) {
+                    const auto j1s = stream_find_indices_for_hash_fused_184(
+                        c, ke, combG, combZ, plans, crt, omega_test, al0, be0, hit.hash, scratch, scfg);
+                    const auto j2s = stream_find_indices_for_hash_fused_184(
+                        c, ke, combG, combZ, plans, crt, omega_test, al1, be0, hit.hash, scratch, scfg);
+                    for (uint64_t j1 : j1s) {
+                        for (uint64_t j2 : j2s) {
+                            const BSGSResult184 br = run_comb_frob_bsgs184(
+                                c, combG, combZ, g, z, omega_test, d_ord, p_mr, al0, be0, j1, al1, be0, j2);
+                            if (br.found && fr_eq(br.secret_a, a_true)) recovered = true;
+                        }
+                    }
+                }
+            }
+            if (!recovered) {
+                fprintf(stderr, "FAIL: fused streaming recovery failed (%s)\n", use_fz10 ? "opta-fz10" : "opta-gcs87");
+                return 1;
+            }
+            (void)p4_0;
+        }
+        printf("[PASS] 10b. Fused Phase 1-4 out-of-core streaming (118,992/118,992 exact, GCS-87b & FZ12) EXACT!\n");
+
+        // 10c. Freeze-and-Stream eviction (m0=2, 3 tiles) + --resume + load_fp12_target_file_184
+        {
+            const std::string edir = (base_tmp / "evict").string();
+            bn128_cc::ensure_dir(edir);
+            const Fp12 z = fp12_pow_fr(c, g, Fr{{0x123456789abcdefULL, 42ULL}});
+            bn128_cc::StreamConfig scfg{};
+            scfg.work_dir = edir; scfg.nthreads = 4; scfg.num_shards = 16;
+            scfg.stripe_cols = 16; scfg.comb_bits = 10; scfg.use_direct = false; scfg.quiet = true;
+            const uint32_t m0 = 2u;
+            const SolveResult184 e1 = run_streaming_campaign_184(c, ke, preset, primes, g, z, m0, 1u, false, scfg, false);
+            const SolveResult184 e2 = run_streaming_campaign_184(c, ke, preset, primes, g, z, m0, 2u, true, scfg, false);
+            if (e1.found || e1.tiles_evaluated != 1u || e2.tiles_evaluated != 3u) {
+                fprintf(stderr, "FAIL: Freeze-and-Stream resume count mismatch\n");
+                return 1;
+            }
+            struct stat stbuf{};
+            const std::string tdir = edir + "/tiles_gcs87";
+            if (::stat(bn128_cc::gcs_tile_subdir(tdir, 0u).c_str(), &stbuf) != 0 ||
+                ::stat(bn128_cc::gcs_tile_subdir(tdir, 1u).c_str(), &stbuf) != 0 ||
+                ::stat(bn128_cc::gcs_tile_subdir(tdir, 2u).c_str(), &stbuf) == 0) {
+                fprintf(stderr, "FAIL: Freeze-and-Stream eviction state mismatch\n");
+                return 1;
+            }
+
+            const std::string tf_good = edir + "/target_good.hex";
+            const std::string tf_bad = edir + "/target_bad.hex";
+            auto write_hex_file = [&](const std::string& p, const Fp12& a, const Fp12& b, bool corrupt_limbp) {
+                FILE* fp = std::fopen(p.c_str(), "w");
+                if (!fp) return;
+                for (int which = 0; which < 2; ++which) {
+                    const auto arr = fp12_to_canon_array(c, which == 0 ? a : b);
+                    for (size_t k = 0; k < 12; ++k) {
+                        const Fp v = (corrupt_limbp && which == 0 && k == 0) ? c.p : arr[k];
+                        std::fprintf(fp, "%s%s\n", fp_to_hex(v, true).c_str(),
+                                     (which == 0 && k == 0) ? "#inline" : "");
+                    }
+                }
+                std::fclose(fp);
+            };
+            write_hex_file(tf_good, g, z, false);
+            write_hex_file(tf_bad, g, z, true);
+            Fp12 lg{}, lz{};
+            if (!load_fp12_target_file_184(tf_good, c, lg, lz) || !fp12_eq(lg, g) || !fp12_eq(lz, z)) {
+                fprintf(stderr, "FAIL: load_fp12_target_file_184 valid target failed\n");
+                return 1;
+            }
+            if (load_fp12_target_file_184(tf_bad, c, lg, lz)) {
+                fprintf(stderr, "FAIL: load_fp12_target_file_184 accepted limb >= p\n");
+                return 1;
+            }
+            printf("[PASS] 10c. Freeze-and-Stream eviction (m0=2, 3 tiles), --resume, & target validator EXACT!\n");
+        }
+
+        // 10d. Regression test: FZ13 coarse_sum[8192] preserves all 13 bits [39..51] with 10-byte records
+        {
+            if (!fz10_is_exact_64(4096u) || !fz10_is_exact_64(8192u) ||
+                fz10_is_exact_64(16u) || fz10_is_exact_64(5000u)) {
+                fprintf(stderr, "FAIL: fz10_is_exact_64 check mismatch\n");
+                return 1;
+            }
+            const std::string fdir = (base_tmp / "fz13_bits").string();
+            bn128_cc::ensure_dir(fdir);
+            const uint32_t nsh = 4096u;
+            const uint64_t h_a = 0xABCDE123456789ABULL;
+            const uint32_t sh = fz10_shard_64(h_a, nsh);
+            std::vector<Fz10Entry184> e_a = {unpack_fz10_stage12(pack_fz10_stage12(h_a, 12345ULL))};
+            const std::string p_a = fdir + "/tile0.fz10";
+            write_fz10_shard_184(p_a, e_a, nsh, sh);
+            struct stat fz_st{};
+            if (::stat(p_a.c_str(), &fz_st) != 0 ||
+                static_cast<size_t>(fz_st.st_size) != kFz13HdrBytes + sizeof(bn128_cc::FrozenRec10)) {
+                fprintf(stderr, "FAIL: FZ13 shard size mismatch (expected 10-byte records)\n");
+                return 1;
+            }
+            const std::vector<Fz10Entry184> rd_a = read_fz10_shard_184(p_a, true, nsh, sh);
+            for (uint32_t bit = 39u; bit <= 51u; ++bit) {
+                const uint64_t h_b = h_a ^ (1ULL << bit);
+                if (fz10_shard_64(h_b, nsh) != sh || fz10_h39_64(h_b) != fz10_h39_64(h_a)) {
+                    fprintf(stderr, "FAIL: FZ13 test hash did not agree in sh/h39 for bit %u\n", bit);
+                    return 1;
+                }
+                std::vector<Fz10Entry184> e_b = {unpack_fz10_stage12(pack_fz10_stage12(h_b, 67890ULL))};
+                const std::string p_b = fdir + "/tile1.fz10";
+                write_fz10_shard_184(p_b, e_b, nsh, sh);
+                const std::vector<Fz10Entry184> rd_b = read_fz10_shard_184(p_b, true, nsh, sh);
+                std::vector<Phase4Result184::Fz10Hit> hits;
+                merge_join_fz10_sorted_184(rd_b, rd_a, 0u, hits);
+                if (!hits.empty()) {
+                    fprintf(stderr, "FAIL: FZ13 false positive when differing only in bit %u\n", bit);
+                    return 1;
+                }
+            }
+            // Confirm identical 64-bit hash still yields exactly 1 hit.
+            std::vector<Fz10Entry184> e_eq = {unpack_fz10_stage12(pack_fz10_stage12(h_a, 99999ULL))};
+            const std::string p_eq = fdir + "/tile_eq.fz10";
+            write_fz10_shard_184(p_eq, e_eq, nsh, sh);
+            const std::vector<Fz10Entry184> rd_eq = read_fz10_shard_184(p_eq, true, nsh, sh);
+            std::vector<Phase4Result184::Fz10Hit> eq_hits;
+            merge_join_fz10_sorted_184(rd_eq, rd_a, 0u, eq_hits);
+            if (eq_hits.size() != 1u || eq_hits[0].j1 != 12345ULL || eq_hits[0].j2 != 99999ULL) {
+                fprintf(stderr, "FAIL: FZ13 identical hash did not yield expected hit\n");
+                return 1;
+            }
+            printf("[PASS] 10d. FZ13 coarse_sum[8192] bits [39..51] collision-free regression (13/13 bits + 10B rec) EXACT!\n");
+        }
+    }
     printf("ALL BLS12-184 CYCLIC-CORRELATION TESTS PASSED!\n");
     return 0;
 }
@@ -317,10 +701,83 @@ static int run_bench() {
 }
 
 int main(int argc, char** argv) {
+    auto parse_u64_strict = [](const char* s, const char* flag, uint64_t& out) {
+        if (!s || *s == '\0' || !std::isdigit(static_cast<unsigned char>(*s))) {
+            fprintf(stderr, "Invalid unsigned integer for %s: '%s'\n", flag, s ? s : "");
+            std::exit(1);
+        }
+        errno = 0;
+        char* end = nullptr;
+        const unsigned long long v = std::strtoull(s, &end, 10);
+        if (errno != 0 || end == s || *end != '\0') {
+            fprintf(stderr, "Invalid unsigned integer for %s: '%s'\n", flag, s);
+            std::exit(1);
+        }
+        out = static_cast<uint64_t>(v);
+    };
     const char* cmd = (argc >= 2) ? argv[1] : "selftest";
     if (!std::strcmp(cmd, "selftest")) return run_selftest();
     if (!std::strcmp(cmd, "plan")) { print_bls12_184_plan(); return 0; }
     if (!std::strcmp(cmd, "bench")) return run_bench();
-    fprintf(stderr, "Usage: %s [selftest|plan|bench]\n", argv[0]);
+    if (!std::strcmp(cmd, "io_bench")) {
+        const std::string dir = argc >= 3 ? argv[2] : "/tmp";
+        uint64_t mb = 512ULL;
+        if (argc >= 4) parse_u64_strict(argv[3], "io_bench MB", mb);
+        return bn128_cc::run_io_bench(dir, static_cast<size_t>(mb), 4ULL) ? 0 : 1;
+    }
+    if (!std::strcmp(cmd, "run")) {
+        auto parse_u32_strict = [&](const char* s, const char* flag) -> uint32_t {
+            uint64_t v = 0;
+            parse_u64_strict(s, flag, v);
+            if (v > std::numeric_limits<uint32_t>::max()) {
+                fprintf(stderr, "Value out of uint32 range for %s: '%s'\n", flag, s);
+                std::exit(1);
+            }
+            return static_cast<uint32_t>(v);
+        };
+        auto parse_int_strict = [&](const char* s, const char* flag) -> int {
+            uint64_t v = 0;
+            parse_u64_strict(s, flag, v);
+            if (v > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+                fprintf(stderr, "Value out of int range for %s: '%s'\n", flag, s);
+                std::exit(1);
+            }
+            return static_cast<int>(v);
+        };
+        CampaignOptions184 opt{};
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            auto next = [&]() -> const char* {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Missing value for %s\n", arg.c_str());
+                    std::exit(1);
+                }
+                return argv[++i];
+            };
+            if (arg == "--preset") opt.preset = next();
+            else if (arg == "--mode") opt.mode = next();
+            else if (arg == "--work-dir") opt.work_dir = next();
+            else if (arg == "--target-file") opt.target_file = next();
+            else if (arg == "--threads") opt.threads = parse_u32_strict(next(), "--threads");
+            else if (arg == "--m0") opt.m0 = parse_u32_strict(next(), "--m0");
+            else if (arg == "--max-tiles") opt.max_tiles = parse_u32_strict(next(), "--max-tiles");
+            else if (arg == "--shards") opt.num_shards = parse_u32_strict(next(), "--shards");
+            else if (arg == "--stripe-cols") {
+                uint64_t v = 0;
+                parse_u64_strict(next(), "--stripe-cols", v);
+                opt.stripe_cols = v;
+            }
+            else if (arg == "--comb-bits") opt.comb_bits = parse_int_strict(next(), "--comb-bits");
+            else if (arg == "--resume") opt.resume = true;
+            else if (arg == "--dry-run") opt.dry_run = true;
+            else if (arg == "--quiet") opt.quiet = true;
+            else {
+                fprintf(stderr, "Unknown flag: %s\n", arg.c_str());
+                return 1;
+            }
+        }
+        return cmd_run_184(opt);
+    }
+    fprintf(stderr, "Usage: %s [selftest | plan | bench | io_bench [dir] [MB] | run [opts]]\n", argv[0]);
     return 1;
 }

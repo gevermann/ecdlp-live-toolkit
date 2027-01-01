@@ -9,33 +9,20 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+_COMMON_DIR = HERE.parent / "common"
+if str(_COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(_COMMON_DIR))
 import cp3_algebra as c3
+import py_nt as _py_nt
 
 P = c3.P
 R = c3.R
 
 
 def gauss_reduce_2d(p, u):
-    """Short vector (v0, v1) with v0 + v1*u == 0 mod p and |v0|, |v1| ~ sqrt(p)."""
-    a0, a1 = p, 0
-    b0, b1 = u % p, 1
-    while True:
-        na = a0 * a0 + a1 * a1
-        nb = b0 * b0 + b1 * b1
-        if nb > na:
-            a0, a1, b0, b1 = b0, b1, a0, a1
-            na, nb = nb, na
-        mu = (a0 * b0 + a1 * b1) // nb
-        # round to nearest
-        if 2 * ((a0 * b0 + a1 * b1) - mu * nb) > nb:
-            mu += 1
-        elif 2 * ((a0 * b0 + a1 * b1) - mu * nb) < -nb:
-            mu -= 1
-        if mu == 0:
-            break
-        a0 -= mu * b0
-        a1 -= mu * b1
-    return b0, b1  # b0 == b1*u mod p -> b0 - b1*u == 0 mod p
+    """Short vector (v0, v1) with v0 - v1*u == 0 mod p and |v0|, |v1| ~ sqrt(p)."""
+    s1, _s2 = _py_nt.gauss_reduce_2d((p, 0), (u % p, 1))
+    return s1  # b0 == b1*u mod p -> b0 - b1*u == 0 mod p
 
 
 def is_irred_mod_p(coeffs, p):

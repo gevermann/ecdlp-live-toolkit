@@ -11,6 +11,8 @@ Gates verified:
   - Gate E: Fresh unseen test point Q_fresh = [k_fresh]G solved end-to-end with wall-clock
             timing breakdown (Stage 5a, Stage 5b/5c, total) and exact k == k_fresh verification.
 """
+from __future__ import annotations
+
 import argparse
 import hashlib
 import secrets

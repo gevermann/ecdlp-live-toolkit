@@ -66,10 +66,19 @@ run_pre80() {
   nvcc -O3 -std=c++17 -arch="sm_${SM}" -I solvers/pre80 solvers/pre80/pre80.cu -o "$bin" -lpthread >/dev/null
   "$bin" fieldtest 0 >/dev/null
   local line
-  line="$("$bin" bench 0 | tail -n 3)"
+  # Note: k_serve80_ws (WarpSpec) activates only when T % 480 == 0 and W in {4,6,8} (e.g. PRE80_T=81600 PRE80_W=8);
+  # the default PRE80_T=87040 PRE80_W=4 uses legacy k_serve80 because 87040 % 480 != 0.
+  local t="${PRE80_T:-87040}"
+  local w="${PRE80_W:-4}"
+  case "$w" in 1|2|4|6|8) ;; *) w=4 ;; esac
+  line="$(PRE80_T="$t" PRE80_W="$w" "$bin" bench 0 | tail -n 3)"
   local rate
   rate="$(printf '%s\n' "$line" | grep -oE '[0-9]+\.[0-9]+ ?G ?(steps/)?s' | tail -n1 || echo "see log")"
-  echo "| \`ecdlp-80\` | \`k_serve80 W=4\` | \`${rate}\` | \`fieldtest\` ok |"
+  local variant="k_serve80 W=${w} T=${t}"
+  if (( t % 480 == 0 && (w == 4 || w == 6 || w == 8) )) && [[ "${PRE80_WS:-1}" =~ ^[0-9]+$ ]] && (( 10#${PRE80_WS:-1} == 1 )); then
+    variant="k_serve80_ws W=${w} T=${t}"
+  fi
+  echo "| \`ecdlp-80\` | \`${variant}\` | \`${rate}\` | \`fieldtest\` ok |"
 }
 
 case "$TARGET" in

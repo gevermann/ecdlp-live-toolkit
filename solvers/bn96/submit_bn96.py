@@ -16,6 +16,12 @@ Set ECDLP_HANDLE to your ecdlp.live handle before `submit` or `armed-run`.
 """
 import argparse, hashlib, json, os, re, secrets, subprocess, sys, threading, time
 import urllib.request, urllib.error
+from pathlib import Path
+
+_COMMON_DIR = Path(__file__).resolve().parent.parent / "common"
+if str(_COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(_COMMON_DIR))
+import py_nt as _py_nt
 
 P = 0x800edc33324abaad30caa07b
 N = 0x800edc33324a059dbcf2a185
@@ -40,26 +46,11 @@ UA = {"User-Agent": "ecdlp-live-toolkit/0.1", "Content-Type": "application/json"
 
 
 def ec_add(p1, p2):
-    if p1 is None: return p2
-    if p2 is None: return p1
-    x1, y1 = p1; x2, y2 = p2
-    if x1 == x2:
-        if (y1 + y2) % P == 0: return None
-        lam = (3 * x1 * x1) * pow(2 * y1, -1, P) % P
-    else:
-        lam = (y2 - y1) * pow(x2 - x1, -1, P) % P
-    x3 = (lam * lam - x1 - x2) % P
-    y3 = (lam * (x1 - x3) - y1) % P
-    return (x3, y3)
+    return _py_nt.ec_add(p1, p2, 0, P)
 
 
 def ec_mul(k, pt):
-    r = None; b = pt; k %= N
-    while k:
-        if k & 1: r = ec_add(r, b)
-        b = ec_add(b, b)
-        k >>= 1
-    return r
+    return _py_nt.ec_mul(k % N, pt, 0, P)
 
 
 def compress(pt):
@@ -84,15 +75,7 @@ def decompress(comp_hex):
 
 
 def _expand_xmd(msg, dst, out_len):
-    ell = -(-out_len // 32)
-    dst_p = dst + bytes([len(dst)])
-    b0 = hashlib.sha256(bytes(64) + msg + out_len.to_bytes(2, "big") + b"\x00" + dst_p).digest()
-    b1 = hashlib.sha256(b0 + b"\x01" + dst_p).digest()
-    out, prev = b1, b1
-    for i in range(2, ell + 1):
-        prev = hashlib.sha256(bytes(x ^ y for x, y in zip(b0, prev)) + bytes([i]) + dst_p).digest()
-        out += prev
-    return out[:out_len]
+    return _py_nt.expand_message_xmd(msg, dst, out_len, hash_name="sha256")
 
 
 def _map_svdw_bn96(u):

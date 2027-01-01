@@ -20,107 +20,45 @@
 #include <thread>
 #include <vector>
 #include <cuda_runtime.h>
+#include "pre64_host.h"
 
 typedef uint64_t u64;
 typedef uint32_t u32;
 typedef unsigned __int128 u128;
 
-static constexpr u64 P_HOST = 0xffffffffffffff43ULL;
-static constexpr u64 C_HOST = 189ULL;
-static constexpr u64 N_HOST = 0xfffffffff4110c1dULL;
-static constexpr u64 A_HOST = P_HOST - 3ULL;
-static constexpr u64 GX_HOST = 4ULL;
-static constexpr u64 GY_HOST = 0xc8ff979844ad4580ULL;
-static constexpr int DPBITS = 14;
-static constexpr int HSHIFT = 42;
-static constexpr int R_STEPS = 2048;
-static constexpr int PBITS = 24;
-static constexpr int PSHIFT = 32 - PBITS;
-static constexpr u64 MAXLEN = 20ULL << DPBITS;
-static u64 DELTA = 0;
+static constexpr u64 P_HOST = PRE64_P_HOST;
+static constexpr u64 C_HOST = PRE64_C_HOST;
+static constexpr u64 N_HOST = PRE64_N_HOST;
+static constexpr u64 A_HOST = PRE64_A_HOST;
+static constexpr u64 GX_HOST = PRE64_GX_HOST;
+static constexpr u64 GY_HOST = PRE64_GY_HOST;
+static constexpr int DPBITS = PRE64_DPBITS;
+static constexpr int HSHIFT = PRE64_HSHIFT;
+static constexpr int R_STEPS = PRE64_R_STEPS;
+static constexpr int PBITS = PRE64_PBITS;
+static constexpr int PSHIFT = PRE64_PSHIFT;
+static constexpr u64 MAXLEN = PRE64_MAXLEN;
 
 #define CK(e) do { cudaError_t _e = (e); if (_e != cudaSuccess) { \
   fprintf(stderr, "pre64: CUDA %s @%d: %s\n", #e, __LINE__, cudaGetErrorString(_e)); exit(2); } } while (0)
 
-// ---------------- host arithmetic (identical to src/pre.c) ----------------
-static inline u64 h_mulm(u64 a, u64 b) {
-  u128 t = (u128)a * b; u64 lo = (u64)t, hi = (u64)(t >> 64);
-  u128 t2 = (u128)lo + (u128)hi * C_HOST; lo = (u64)t2; hi = (u64)(t2 >> 64);
-  u64 r = lo + hi * C_HOST; if (r < lo) r += C_HOST;
-  return r >= P_HOST ? r - P_HOST : r;
-}
-static inline u64 h_addm(u64 a, u64 b) { u64 s = a + b; if (s < a) s += C_HOST; return s >= P_HOST ? s - P_HOST : s; }
-static inline u64 h_subm(u64 a, u64 b) { return a >= b ? a - b : a - b - C_HOST; }
-static inline u64 h_invm(u64 a) {
-  if (a >= P_HOST) a %= P_HOST;
-  if (a <= 1) return a;
-  u64 u = a, v = P_HOST, x1 = 1, x2 = 0;
-  const u64 hp = (P_HOST >> 1) + 1;
-  while (u != 1 && v != 1) {
-    while (!(u & 1)) { u >>= 1; x1 = (x1 & 1) ? ((x1 >> 1) + hp) : (x1 >> 1); }
-    while (!(v & 1)) { v >>= 1; x2 = (x2 & 1) ? ((x2 >> 1) + hp) : (x2 >> 1); }
-    if (u >= v) { u -= v; x1 = (x1 >= x2) ? (x1 - x2) : (u64)((u128)x1 + P_HOST - x2); }
-    else        { v -= u; x2 = (x2 >= x1) ? (x2 - x1) : (u64)((u128)x2 + P_HOST - x1); }
-  }
-  return u == 1 ? x1 : x2;
-}
-static inline u64 h_addn(u64 a, u64 b) { u128 s = (u128)a + b; return s >= N_HOST ? (u64)(s - N_HOST) : (u64)s; }
-static inline u64 h_subn(u64 a, u64 b) { return a >= b ? a - b : (u64)((u128)a + N_HOST - b); }
-static inline u64 h_mulnn(u64 a, u64 b) { return (u64)((u128)a * b % N_HOST); }
-struct hpt { u64 x, y; int inf; };
-static hpt h_add(hpt p, hpt q) {
-  if (p.inf) return q; if (q.inf) return p;
-  u64 l;
-  if (p.x == q.x) {
-    if (h_addm(p.y, q.y) == 0) return {0, 0, 1};
-    l = h_mulm(h_addm(h_mulm(3, h_mulm(p.x, p.x)), A_HOST), h_invm(h_addm(p.y, p.y)));
-  } else {
-    l = h_mulm(h_subm(q.y, p.y), h_invm(h_subm(q.x, p.x)));
-  }
-  u64 x = h_subm(h_subm(h_mulm(l, l), p.x), q.x);
-  return {x, h_subm(h_mulm(l, h_subm(p.x, x)), p.y), 0};
-}
-static hpt h_mul(u64 k, hpt p) {
-  hpt r = {0, 0, 1};
-  while (k) { if (k & 1) r = h_add(r, p); p = h_add(p, p); k >>= 1; }
-  return r;
-}
-static inline u64 h_mix(u64 z) {
-  z += 0x9E3779B97F4A7C15ULL;
-  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-  return z ^ (z >> 31);
-}
-static inline u64 h_base_of(unsigned t) { return h_mix(0xB45E0000ULL + (u64)t) % N_HOST; }
-static u64 h_Mx[R_STEPS], h_My[R_STEPS], h_Mc[R_STEPS];
-static void h_setup() {
-  hpt G = {GX_HOST, GY_HOST, 0};
-  for (int k = 0; k < R_STEPS; k++) {
-    h_Mc[k] = h_mix(0x5EED640000ULL + (u64)k) % N_HOST;
-    hpt M = h_mul(h_Mc[k], G);
-    h_Mx[k] = M.x; h_My[k] = M.y;
-  }
-  DELTA = h_mix(0xDE17A64ULL) % N_HOST;
-}
-static inline int h_step1(u64 *x, u64 *y, u64 *a) {
-  unsigned k = (unsigned)((*x >> HSHIFT) & (R_STEPS - 1));
-  u64 dd = h_subm(h_Mx[k], *x); if (!dd) return 0;
-  u64 l = h_mulm(h_subm(h_My[k], *y), h_invm(dd));
-  u64 x3 = h_subm(h_subm(h_mulm(l, l), *x), h_Mx[k]);
-  *y = h_subm(h_mulm(l, h_subm(*x, x3)), *y); *x = x3; *a = h_addn(*a, h_Mc[k]);
-  return 1;
-}
-static int h_replay(u64 id, u64 *xdp, u64 *log_out) {
-  unsigned t = (unsigned)(id >> 28); u64 j = id & 0x0FFFFFFFULL;
-  u64 a = h_addn(h_base_of(t), h_mulnn(j, DELTA));
-  hpt S = h_mul(a, {GX_HOST, GY_HOST, 0}); if (S.inf) return 0;
-  u64 x = S.x, y = S.y;
-  for (u64 s = 0; s < MAXLEN; s++) {
-    if (!h_step1(&x, &y, &a)) return 0;
-    if ((x & ((1u << DPBITS) - 1)) == 0) { *xdp = x; *log_out = a; return 1; }
-  }
-  return 0;
-}
+// ---------------- host arithmetic (delegated to pre64_host.h) ----------------
+typedef pre64_hpt hpt;
+#define h_Mx pre64_h_Mx
+#define h_My pre64_h_My
+#define h_Mc pre64_h_Mc
+static inline u64 h_mulm(u64 a, u64 b) { return pre64_h_mulm(a, b); }
+static inline u64 h_addm(u64 a, u64 b) { return pre64_h_addm(a, b); }
+static inline u64 h_subm(u64 a, u64 b) { return pre64_h_subm(a, b); }
+static inline u64 h_invm(u64 a) { return pre64_h_invm(a); }
+static inline u64 h_addn(u64 a, u64 b) { return pre64_h_addn(a, b); }
+static inline u64 h_subn(u64 a, u64 b) { return pre64_h_subn(a, b); }
+static inline u64 h_mulnn(u64 a, u64 b) { return pre64_h_mulnn(a, b); }
+static inline hpt h_add(hpt p, hpt q) { return pre64_h_add(p, q); }
+static inline hpt h_mul(u64 k, hpt p) { return pre64_h_mul(k, p); }
+static inline u64 h_mix(u64 z) { return pre64_h_mix(z); }
+static inline void h_setup() { pre64_h_setup(); }
+static inline int h_replay(u64 id, u64 *xdp, u64 *log_out) { return pre64_h_replay(id, xdp, log_out); }
 
 // ---------------- device side (64-bit Crandall P = 2^64 - 189) ----------------
 __device__ __forceinline__ u64 d_mulm(u64 a, u64 b) {
@@ -319,11 +257,30 @@ static void init_ctx(Ctx &ctx, const char *tbl_path, int dev) {
   CK(cudaSetDevice(dev));
   FILE *f = fopen(tbl_path, "rb");
   if (!f) { perror(tbl_path); exit(1); }
-  fseeko(f, 0, SEEK_END); ctx.ntab = (u64)ftello(f) / 8; fseeko(f, 0, SEEK_SET);
-  if (ctx.ntab > 0xFFFFFFFFULL) { fprintf(stderr, "pre64: table > 4B entries\n"); exit(1); }
+  if (fseeko(f, 0, SEEK_END) != 0) { perror(tbl_path); fclose(f); exit(1); }
+  off_t sz = ftello(f);
+  if (sz <= 0 || (sz % 8) != 0) {
+    fprintf(stderr, "pre64: empty or misaligned table %s (%lld bytes)\n", tbl_path, (long long)sz);
+    fclose(f);
+    exit(1);
+  }
+  ctx.ntab = (u64)sz / 8;
+  fseeko(f, 0, SEEK_SET);
+  if (ctx.ntab > 0xFFFFFFFFULL) { fprintf(stderr, "pre64: table > 4B entries\n"); fclose(f); exit(1); }
   u64 *htab = (u64 *)malloc(ctx.ntab * 8);
-  if (!htab || fread(htab, 8, ctx.ntab, f) != ctx.ntab) { fprintf(stderr, "short read\n"); exit(1); }
+  if (!htab || fread(htab, 8, ctx.ntab, f) != ctx.ntab) { fprintf(stderr, "short read\n"); free(htab); fclose(f); exit(1); }
   fclose(f);
+  char err[512];
+  if (pre64_table_selfcheck(htab, ctx.ntab, PRE64_SELFCHECK, tbl_path, err, sizeof(err)) != 0) {
+    fprintf(stderr, "%s\n", err);
+    free(htab);
+    exit(1);
+  }
+  if (PRE64_SELFCHECK > 0u) {
+    u64 ns = ctx.ntab < (u64)PRE64_SELFCHECK ? ctx.ntab : (u64)PRE64_SELFCHECK;
+    fprintf(stderr, "pre64: table self-check %llu/%llu entries replayed\n",
+            (unsigned long long)ns, (unsigned long long)ns);
+  }
   u32 *hpref = (u32 *)malloc(((1u << PBITS) + 1) * sizeof(u32));
   u64 idx = 0;
   for (u64 b = 0; b < (1ULL << PBITS); b++) {
@@ -343,9 +300,15 @@ static void init_ctx(Ctx &ctx, const char *tbl_path, int dev) {
   free(hpref);
 
   // Geometry: 21760 threads (170 blocks = 1/SM on RTX 5090) x 4 walkers = 87,040 walkers
-  ctx.T = getenv("PRE64_T") ? (u32)atoi(getenv("PRE64_T")) : 21760u;
-  ctx.W = getenv("PRE64_W") ? (u32)atoi(getenv("PRE64_W")) : 4u;
-  if (ctx.W != 2u && ctx.W != 4u && ctx.W != 8u) ctx.W = 4u;
+  if (pre64_parse_u32_env("PRE64_T", 21760u, 1u, (1u << 24), &ctx.T, err, sizeof(err)) != 0 ||
+      pre64_parse_u32_env("PRE64_W", 4u, 2u, 8u, &ctx.W, err, sizeof(err)) != 0) {
+    fprintf(stderr, "pre64: invalid env config: %s\n", err);
+    exit(1);
+  }
+  if (ctx.W != 2u && ctx.W != 4u && ctx.W != 8u) {
+    fprintf(stderr, "pre64: invalid PRE64_W=%u (must be 2, 4, or 8)\n", ctx.W);
+    exit(1);
+  }
   ctx.NW = ctx.T * ctx.W;
   ctx.max_hits = 4096u;
 
@@ -461,9 +424,16 @@ int main(int argc, char **argv) {
     CK(cudaMalloc(&ctx.dMx, sizeof(h_Mx))); CK(cudaMemcpy(ctx.dMx, h_Mx, sizeof(h_Mx), cudaMemcpyHostToDevice));
     CK(cudaMalloc(&ctx.dMy, sizeof(h_My))); CK(cudaMemcpy(ctx.dMy, h_My, sizeof(h_My), cudaMemcpyHostToDevice));
     CK(cudaMalloc(&ctx.dMc, sizeof(h_Mc))); CK(cudaMemcpy(ctx.dMc, h_Mc, sizeof(h_Mc), cudaMemcpyHostToDevice));
-    ctx.T = getenv("PRE64_T") ? (u32)atoi(getenv("PRE64_T")) : 87040u;
-    ctx.W = getenv("PRE64_W") ? (u32)atoi(getenv("PRE64_W")) : 4u;
-    if (ctx.W != 2u && ctx.W != 4u && ctx.W != 8u) ctx.W = 4u;
+    char err[256];
+    if (pre64_parse_u32_env("PRE64_T", 87040u, 1u, (1u << 24), &ctx.T, err, sizeof(err)) != 0 ||
+        pre64_parse_u32_env("PRE64_W", 4u, 2u, 8u, &ctx.W, err, sizeof(err)) != 0) {
+      fprintf(stderr, "pre64: invalid env config: %s\n", err);
+      return 1;
+    }
+    if (ctx.W != 2u && ctx.W != 4u && ctx.W != 8u) {
+      fprintf(stderr, "pre64: invalid PRE64_W=%u (must be 2, 4, or 8)\n", ctx.W);
+      return 1;
+    }
     ctx.NW = ctx.T * ctx.W; ctx.max_hits = 1024u;
     u64 *hIx = (u64 *)malloc(ctx.NW * 8), *hIy = (u64 *)malloc(ctx.NW * 8), *hIa = (u64 *)malloc(ctx.NW * 8);
     hpt G = {GX_HOST, GY_HOST, 0};
@@ -534,8 +504,17 @@ int main(int argc, char **argv) {
     }
     if (pr < 0) { if (errno == EINTR) continue; break; }
     if (scanf("%63s %63s", qx, qy) != 2) break;
+    u64 qx_val = 0, qy_val = 0;
+    char err[256];
+    if (pre64_parse_fe_hex(qx, &qx_val, err, sizeof(err)) != 0 ||
+        pre64_parse_fe_hex(qy, &qy_val, err, sizeof(err)) != 0) {
+      fprintf(stderr, "pre64: invalid Q coordinate: %s\n", err);
+      printf("error\n");
+      fflush(stdout);
+      continue;
+    }
     double ms = 0;
-    u64 d = solve_one(ctx, strtoull(qx, 0, 16), strtoull(qy, 0, 16), &ms);
+    u64 d = solve_one(ctx, qx_val, qy_val, &ms);
     if (d) {
       fprintf(stderr, "pre64: solved in %.2f ms\n", ms);
       printf("%llu\n", (unsigned long long)d);

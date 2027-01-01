@@ -17,6 +17,8 @@ Supports:
   - Piggybacked monotonic extra-ideal cache sync between search calls.
   - Graceful offline-host tolerance and mid-run failover to remaining GPUs.
 """
+from __future__ import annotations
+
 import collections
 import heapq
 import json

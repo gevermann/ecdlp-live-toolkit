@@ -8,8 +8,13 @@
 #include <filesystem>
 #include <fstream>
 #include <set>
+#include <string>
 #include <utility>
 #include <vector>
+
+#if defined(__unix__) || defined(__APPLE__) || __has_include(<unistd.h>)
+#include <unistd.h>
+#endif
 
 using namespace bls12_184;
 
@@ -223,7 +228,23 @@ void bench_local_ingest_and_merge(const std::filesystem::path& tmp_dir) {
 }  // namespace
 
 int main() {
-    const auto tmp_dir = std::filesystem::temp_directory_path() / "bls12_184_phase4_test";
+#if defined(__unix__) || defined(__APPLE__) || __has_include(<unistd.h>)
+    const unsigned long long pid = static_cast<unsigned long long>(::getpid());
+#else
+    const unsigned long long pid = 0ULL;
+#endif
+    const unsigned long long tick = static_cast<unsigned long long>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto tmp_dir = std::filesystem::temp_directory_path() /
+                         ("bls12_184_phase4_test_" + std::to_string(pid) + "_" + std::to_string(tick));
+    struct TmpCleanup {
+        std::filesystem::path dir;
+        ~TmpCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } tmp_cleanup{tmp_dir};
+
     std::filesystem::remove_all(tmp_dir);
     std::filesystem::create_directories(tmp_dir);
 
@@ -233,7 +254,6 @@ int main() {
     test_sharded_and_truncated_recovery(tmp_dir);
     bench_local_ingest_and_merge(tmp_dir);
 
-    std::filesystem::remove_all(tmp_dir);
     std::printf("ALL PHASE 4 BUCKET-SORT TESTS PASSED!\n");
     return 0;
 }

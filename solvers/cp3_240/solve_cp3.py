@@ -8,16 +8,18 @@ Bridges:
   - CADO-NFS reconstructlog-dl log table loader + individual-log verification harness
 """
 import argparse
-from collections import Counter
-from concurrent.futures import ProcessPoolExecutor
+from collections import Counter, deque
+import ctypes
 from fractions import Fraction
 import math
 import os
+import platform
 import random
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -31,6 +33,28 @@ CP3_TABLE_MAGIC = b"CP3FB03\x00"
 CP3_TABLE_MAGIC_V4 = b"CP3FB04\x00"
 CP3_TABLE_MAGIC_V2 = b"CP3FB02\x00"
 _ISO_CACHE = {}
+
+
+def _load_cp3_fast():
+    if os.environ.get("CP3_NO_FAST") == "1":
+        return None
+    ext = "dylib" if platform.system() == "Darwin" else "so"
+    lib_path = HERE / f"libcp3_fast.{ext}"
+    if not lib_path.exists():
+        return None
+    try:
+        lib = ctypes.CDLL(str(lib_path))
+    except OSError:
+        return None
+    lib.cp3_lll_reduce_hex.argtypes = [
+        ctypes.c_char_p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t,
+    ]
+    lib.cp3_lll_reduce_hex.restype = ctypes.c_int
+    return lib
+
+
+_CP3_FAST_LIB = _load_cp3_fast()
 
 
 def load_poly(path):
@@ -217,8 +241,45 @@ def apply_iso(elem_w, w0, g_m):
 
 
 # ---------------- Stage-5A 6D incremental exact-Fraction LLL rational reconstruction ----------------
-def _lll_reduce(basis, delta=Fraction(99, 100)):
-    """Exact rational (Fraction) LLL with incremental row Gram-Schmidt updates."""
+def _lll_reduce_fast(basis, delta=Fraction(99, 100)):
+    """C++20/GMP integer-scaled LLL fast path; returns None if unavailable or rank-deficient."""
+    if _CP3_FAST_LIB is None or not basis:
+        return None
+    n = len(basis)
+    m = len(basis[0])
+    if n <= 1:
+        return [list(v) for v in basis]
+    delta_f = Fraction(delta)
+    if not (Fraction(1, 4) < delta_f < 1):
+        raise ValueError(f"LLL delta must be in (1/4, 1), got {delta_f}")
+    if delta_f.numerator > 0x7FFFFFFF or delta_f.denominator > 0x7FFFFFFF:
+        return None
+    in_bytes = " ".join(f"{int(x):x}" for row in basis for x in row).encode("ascii")
+    cap = max(16384, len(in_bytes) * 2 + 256)
+    out_buf = ctypes.create_string_buffer(cap)
+    rc = _CP3_FAST_LIB.cp3_lll_reduce_hex(
+        in_bytes, n, m, int(delta_f.numerator), int(delta_f.denominator), out_buf, cap,
+    )
+    if rc < -1:
+        cap = -rc + 64
+        out_buf = ctypes.create_string_buffer(cap)
+        rc = _CP3_FAST_LIB.cp3_lll_reduce_hex(
+            in_bytes, n, m, int(delta_f.numerator), int(delta_f.denominator), out_buf, cap,
+        )
+    if rc < 0:
+        return None
+    vals = [int(tok, 16) for tok in out_buf.value.decode("ascii").split()]
+    if len(vals) != n * m:
+        return None
+    return [vals[i * m : (i + 1) * m] for i in range(n)]
+
+
+def _lll_reduce(basis, delta=Fraction(99, 100), use_fast=True):
+    """Exact rational (Fraction) LLL with incremental row Gram-Schmidt updates (GMP fast path)."""
+    if use_fast:
+        fast_res = _lll_reduce_fast(basis, delta=delta)
+        if fast_res is not None:
+            return fast_res
     n = len(basis)
     m = len(basis[0])
     B = [list(v) for v in basis]
@@ -1104,9 +1165,172 @@ def find_smooth_side0_lift_sieve(
     raise RuntimeError(f"init_split_sieve failed after {max_e_trials} random exponents")
 
 
+class PersistentLasCpu:
+    """Persistent stdin/stdout wrapper around `las_cpu --serve` keeping FB/log tables resident."""
+
+    def __init__(
+        self,
+        poly_path,
+        las_cpu_bin,
+        lim0=10_000_000,
+        lim1=16_000_000,
+        galois="autom3.2g",
+        threads=16,
+    ):
+        cmd = [
+            str(las_cpu_bin),
+            "--poly", str(poly_path),
+            "--lim0", str(lim0),
+            "--lim1", str(lim1),
+            "--galois", str(galois),
+            "-t", str(threads),
+            "--quiet",
+            "--serve",
+        ]
+        self._stderr_tail = deque(maxlen=200)
+        self._proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+        )
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, args=(self._proc.stderr,), daemon=True,
+        )
+        self._stderr_thread.start()
+        ready = self._proc.stdout.readline().strip()
+        if ready != "ready":
+            err = self._stderr_text(join_timeout=1.0)
+            self.close()
+            raise RuntimeError(f"las_cpu --serve failed to become ready (got {ready!r}): {err}")
+
+    def _drain_stderr(self, stream):
+        if stream is None:
+            return
+        try:
+            for line in stream:
+                self._stderr_tail.append(line.rstrip("\n"))
+        except (OSError, ValueError):
+            pass
+
+    def _stderr_text(self, join_timeout=0.2):
+        th = getattr(self, "_stderr_thread", None)
+        if th is not None and th.is_alive():
+            th.join(timeout=join_timeout)
+        return "\n".join(self._stderr_tail)
+
+    def query(
+        self,
+        side,
+        q,
+        rho=None,
+        log_i=13,
+        lpb0=31,
+        lpb1=32,
+        mfb0=93,
+        mfb1=96,
+        ncurves0=12,
+        ncurves1=12,
+        exit_early=2,
+        galois=None,
+    ):
+        if self._proc.poll() is not None:
+            raise RuntimeError(f"las_cpu --serve process exited unexpectedly: {self._stderr_text()}")
+        parts = [
+            "SQ", str(side), str(q),
+            f"I={log_i}",
+            f"lpb0={lpb0}", f"lpb1={lpb1}",
+            f"mfb0={mfb0}", f"mfb1={mfb1}",
+            f"ncurves0={ncurves0}", f"ncurves1={ncurves1}",
+            f"exit_early={exit_early or 0}",
+        ]
+        if galois is not None:
+            parts.append(f"galois={galois}")
+        if rho is not None:
+            parts.append(f"rho={rho}")
+        self._proc.stdin.write(" ".join(parts) + "\n")
+        self._proc.stdin.flush()
+        rels = []
+        seen = set()
+        while True:
+            ln = self._proc.stdout.readline()
+            if not ln:
+                raise RuntimeError(f"las_cpu --serve EOF during query: {self._stderr_text()}")
+            s = ln.strip()
+            if s.startswith("DONE "):
+                break
+            if s.startswith("ERROR "):
+                raise RuntimeError(f"las_cpu --serve error: {s}")
+            parsed = parse_cado_relation_line(s)
+            if parsed is not None:
+                key = (parsed[0], parsed[1])
+                if key not in seen:
+                    seen.add(key)
+                    rels.append(parsed)
+        return rels
+
+    def ping(self):
+        if self._proc.poll() is not None:
+            return False
+        self._proc.stdin.write("PING\n")
+        self._proc.stdin.flush()
+        return self._proc.stdout.readline().strip() == "PONG"
+
+    def close(self):
+        proc = getattr(self, "_proc", None)
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                try:
+                    proc.stdin.write("QUIT\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=1)
+                        except subprocess.TimeoutExpired:
+                            pass
+        finally:
+            th = getattr(self, "_stderr_thread", None)
+            if th is not None and th.is_alive():
+                th.join(timeout=1.0)
+            stderr_alive = th is not None and th.is_alive()
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.stderr is not None and not stderr_alive:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+            self._stderr_thread = None
+            self._proc = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+
 def make_adaptive_las_descent(
     poly_path, fb0_path, fb1_path, las_descent_bin,
-    lim0=10_000_000, lim1=16_000_000, threads=16,
+    lim0=10_000_000, lim1=16_000_000, threads=16, persistent_las=None,
 ):
     """Return a descent_fn(side, ell, r_root) with adaptive (lpb, I) ladder + full-sieve fallback."""
     def _descent(side, ell, r_root):
@@ -1119,6 +1343,22 @@ def make_adaptive_las_descent(
             lpb0, lpb1, mfb0, mfb1, log_i = 37, 37, 88, 90, 13
         else:
             lpb0, lpb1, mfb0, mfb1, log_i = 31, 32, 93, 96, 13
+        if persistent_las is not None:
+            rels = persistent_las.query(
+                side, ell, rho=r_root, log_i=log_i,
+                lpb0=lpb0, lpb1=lpb1, mfb0=mfb0, mfb1=mfb1, exit_early=2,
+            )
+            if len(rels) < 3:
+                more = persistent_las.query(
+                    side, ell, rho=r_root, log_i=log_i,
+                    lpb0=lpb0, lpb1=lpb1, mfb0=mfb0, mfb1=mfb1, exit_early=0,
+                )
+                seen = {(r[0], r[1]) for r in rels}
+                for r in more:
+                    if (r[0], r[1]) not in seen:
+                        seen.add((r[0], r[1]))
+                        rels.append(r)
+            return rels
         rels = run_las_descent_one(
             side, ell, r_root, poly_path, fb0_path, fb1_path, las_descent_bin,
             lim0=lim0, lim1=lim1, lpb0=lpb0, lpb1=lpb1, mfb0=mfb0, mfb1=mfb1,
@@ -1394,6 +1634,8 @@ def main():
     ap.add_argument("--cache-log-g", action="store_true", help="Compute and save log(g_T) in CP3FB04 header (--save-bin required)")
     ap.add_argument("--cado-build", type=str, default="", help="CADO-NFS build dir containing sieve/las_descent and filter/sm_simple")
     ap.add_argument("--sieve-bin", type=str, default=str(HERE / "init_split_sieve"), help="Compiled init_split_sieve binary")
+    ap.add_argument("--las-cpu", type=str, default="", help="Optional las_cpu binary to keep resident via --serve for special-q descent")
+    ap.add_argument("--galois", type=str, default="autom3.2g", help="Galois orbit filter passed to las_cpu --serve")
     ap.add_argument("--fb0", type=str, default="", help="Precomputed side-0 factor base (.gz)")
     ap.add_argument("--fb1", type=str, default="", help="Precomputed side-1 factor base (.gz)")
     ap.add_argument("--lim0", type=int, default=10_000_000, help="Side-0 factor base bound matching --fb0")
@@ -1426,61 +1668,70 @@ def main():
         g_x = apply_iso(c3.tate_pairing((c3.GX, c3.GY), T), w0, g_m)
         build = Path(args.cado_build)
         sm_ab_fn, sm_s0_fn = make_sm_simple_evaluator(args.poly, build / "filter" / "sm_simple", tbl)
-        descent_fn = make_adaptive_las_descent(
-            args.poly, args.fb0 or None, args.fb1 or None, build / "sieve" / "las_descent",
-            lim0=args.lim0, lim1=args.lim1, threads=args.threads,
-        )
-        sieve_bin = Path(args.sieve_bin)
-        shared_memo, shared_failed = {}, {}
-        log_g = tbl.get("log_g")
-        if log_g:
-            print(f"[1/2] Reusing cached log(g_T) = 0x{log_g:x} (skipped Stage-3 descent!)", flush=True)
-        else:
-            print("[1/2] Computing log(g_T)...", flush=True)
-            e_g, log_ge = solve_target_log(
-                g_x, g_x, g_m, f_poly, tbl, descent_fn, sm_ab_fn, sm_s0_fn,
-                sieve_bin=sieve_bin, max_prime_bits=args.max_prime_bits, threads=args.threads,
-                memo=shared_memo, failed=shared_failed,
+        persistent_las = None
+        if args.las_cpu:
+            persistent_las = PersistentLasCpu(
+                args.poly, args.las_cpu, lim0=args.lim0, lim1=args.lim1, galois=args.galois, threads=args.threads,
             )
-            # g_x * g_x^e_g = g_x^(e_g + 1)
-            log_g = (log_ge * pow((e_g + 1) % R, -1, R)) % R
-            if log_g == 0:
-                raise SystemExit("ERROR: computed log(g_T) == 0 mod R; check BWC solution / SM weights")
-            tbl["log_g"] = log_g
-        if args.cache_log_g and args.save_bin:
-            save_binary_logs(tbl, args.save_bin)
-            print(f"Saved CP3FB04 (with cached log_g) to {args.save_bin}", flush=True)
-
-        def _solve_one(qx, qy):
-            q_x = apply_iso(c3.tate_pairing((qx, qy), T), w0, g_m)
-            e_q, log_qge = solve_target_log(
-                q_x, g_x, g_m, f_poly, tbl, descent_fn, sm_ab_fn, sm_s0_fn,
-                sieve_bin=sieve_bin, max_prime_bits=args.max_prime_bits, threads=args.threads,
-                memo=shared_memo, failed=shared_failed, log_g=log_g,
+        try:
+            descent_fn = make_adaptive_las_descent(
+                args.poly, args.fb0 or None, args.fb1 or None, build / "sieve" / "las_descent",
+                lim0=args.lim0, lim1=args.lim1, threads=args.threads, persistent_las=persistent_las,
             )
-            log_q = (log_qge - e_q * log_g) % R
-            d = (log_q * pow(log_g, -1, R)) % R
-            if not verify_ecdlp_solution(d, (qx, qy)):
-                raise RuntimeError(f"ERROR: recovered d={d} failed d*G == Q check!")
-            return d
+            sieve_bin = Path(args.sieve_bin)
+            shared_memo, shared_failed = {}, {}
+            log_g = tbl.get("log_g")
+            if log_g:
+                print(f"[1/2] Reusing cached log(g_T) = 0x{log_g:x} (skipped Stage-3 descent!)", flush=True)
+            else:
+                print("[1/2] Computing log(g_T)...", flush=True)
+                e_g, log_ge = solve_target_log(
+                    g_x, g_x, g_m, f_poly, tbl, descent_fn, sm_ab_fn, sm_s0_fn,
+                    sieve_bin=sieve_bin, max_prime_bits=args.max_prime_bits, threads=args.threads,
+                    memo=shared_memo, failed=shared_failed,
+                )
+                # g_x * g_x^e_g = g_x^(e_g + 1)
+                log_g = (log_ge * pow((e_g + 1) % R, -1, R)) % R
+                if log_g == 0:
+                    raise SystemExit("ERROR: computed log(g_T) == 0 mod R; check BWC solution / SM weights")
+                tbl["log_g"] = log_g
+            if args.cache_log_g and args.save_bin:
+                save_binary_logs(tbl, args.save_bin)
+                print(f"Saved CP3FB04 (with cached log_g) to {args.save_bin}", flush=True)
 
-        if args.serve:
-            print("ready", flush=True)
-            for line in sys.stdin:
-                parts = line.strip().split()
-                if len(parts) < 2:
-                    continue
-                try:
-                    d = _solve_one(int(parts[0], 0), int(parts[1], 0))
-                    print(f"{d:x}", flush=True)
-                except Exception as exc:
-                    print(f"ERROR {exc}", flush=True)
-        elif args.qx and args.qy:
-            qx = int(args.qx, 0)
-            qy = int(args.qy, 0)
-            print("[2/2] Computing log(q_T)...", flush=True)
-            d = _solve_one(qx, qy)
-            print(f"SOLVED CP3-240! d = {d} (0x{d:x})")
+            def _solve_one(qx, qy):
+                q_x = apply_iso(c3.tate_pairing((qx, qy), T), w0, g_m)
+                e_q, log_qge = solve_target_log(
+                    q_x, g_x, g_m, f_poly, tbl, descent_fn, sm_ab_fn, sm_s0_fn,
+                    sieve_bin=sieve_bin, max_prime_bits=args.max_prime_bits, threads=args.threads,
+                    memo=shared_memo, failed=shared_failed, log_g=log_g,
+                )
+                log_q = (log_qge - e_q * log_g) % R
+                d = (log_q * pow(log_g, -1, R)) % R
+                if not verify_ecdlp_solution(d, (qx, qy)):
+                    raise RuntimeError(f"ERROR: recovered d={d} failed d*G == Q check!")
+                return d
+
+            if args.serve:
+                print("ready", flush=True)
+                for line in sys.stdin:
+                    parts = line.strip().split()
+                    if len(parts) < 2:
+                        continue
+                    try:
+                        d = _solve_one(int(parts[0], 0), int(parts[1], 0))
+                        print(f"{d:x}", flush=True)
+                    except Exception as exc:
+                        print(f"ERROR {exc}", flush=True)
+            elif args.qx and args.qy:
+                qx = int(args.qx, 0)
+                qy = int(args.qy, 0)
+                print("[2/2] Computing log(q_T)...", flush=True)
+                d = _solve_one(qx, qy)
+                print(f"SOLVED CP3-240! d = {d} (0x{d:x})")
+        finally:
+            if persistent_las is not None:
+                persistent_las.close()
 
 
 if __name__ == "__main__":

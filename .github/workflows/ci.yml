@@ -28,13 +28,13 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      - run: python3 tests/test_runner_lifecycle.py
       - run: python3 tests/test_e2e_offline.py
       # A solver binary and its table are one versioned artifact: mismatch them and
       # `serve` used to hang forever instead of erroring, which `replay check 8/8` cannot
       # see. Asserts that serve now refuses such a table at startup, that -DSELFCHECK=0
       # still reproduces the hang, and that tools/check_tables.py catches it either way.
       - run: python3 tests/test_table_lineage.py
-      - run: python3 tests/test_audit_regressions.py
 
   # README Quickstart A.3: the heavy-curve host unit tests. ~45 s for all three.
   # Each one also compiles walk109.h / the .inc headers as C++17 (cxxcheck),
@@ -49,9 +49,17 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - run: make -C solvers/pre96 test
+      - name: small pre64 host unit test
+        run: |
+          cc -O2 -std=gnu11 -Wall -Wextra -Werror -I solvers/small solvers/small/small_hosttest.c -o "$RUNNER_TEMP/small_hosttest"
+          "$RUNNER_TEMP/small_hosttest"
+      - run: make -C solvers/pre96 test inccheck
       - run: make -C solvers/bn96 test
+      - name: bn96_cc serve protocol & boundary test (ubuntu)
+        if: runner.os == 'Linux'
+        run: python3 -m unittest tests.test_audit_regressions.TestGate2ProtocolAndCliRegressions.test_bn96_cc_serve_line_isolation_and_boundary_inputs -v
       - run: make -C solvers/eccp109 test
+      - run: make -C solvers/prime_mid test
 
   # The same offline suite with every C binary built under AddressSanitizer +
   # UBSan. test_e2e_offline.py hardcodes `cc -O3 ...`, so the flags are injected
@@ -80,10 +88,9 @@ jobs:
         run: cc --version | head -1 && command -v cc
       - run: python3 tests/test_e2e_offline.py
 
-  # solvers/eccp109 and solvers/bn96 are warning-clean today, so -Werror is a
-  # real gate there. pre96 (3 unused statics in field96_host.inc /
-  # pre96_host.inc) and solvers/small/pre.c are reported but not blocking,
-  # so this job going red always means something new.
+  # solvers/eccp109, solvers/bn96, and solvers/pre96 are warning-clean today,
+  # so -Werror is a real gate there. solvers/small/pre.c is reported (advisory)
+  # so any regression in pre96/eccp109/bn96/small_hosttest fails the build.
   warnings:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -98,9 +105,12 @@ jobs:
         run: make -C solvers/eccp109 CFLAGS="-O2 -std=gnu11 -Wall -Wextra -Werror -Wno-stringop-truncation"
       - name: bn96 -Werror
         run: make -C solvers/bn96 CFLAGS="-O2 -std=gnu11 -Wall -Wextra -Werror -Wno-stringop-truncation"
-      - name: pre96 -Werror (advisory)
-        continue-on-error: true
-        run: make -C solvers/pre96 CFLAGS="-O2 -std=gnu11 -Wall -Wextra -Werror"
+      - name: pre96 -Werror
+        run: make -C solvers/pre96 CFLAGS="-O2 -std=gnu11 -Wall -Wextra -Werror" test inccheck
+      - name: small_hosttest -Werror
+        run: |
+          cc -O2 -std=gnu11 -Wall -Wextra -Werror -I solvers/small solvers/small/small_hosttest.c -o "$RUNNER_TEMP/small_hosttest"
+          "$RUNNER_TEMP/small_hosttest"
       - name: solvers/small/pre.c -Werror, all 6 variants (advisory)
         continue-on-error: true
         run: |
@@ -218,11 +228,11 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+      - name: install GMP (Ubuntu)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libgmp-dev
       - name: ss512-trapdoor unit tests
         run: python3 -m unittest discover -s solvers/ss512_trapdoor -v
-      - name: runner lifecycle & check_tables tests
-        run: python3 -m unittest tests/test_runner_lifecycle.py -v
-      - name: cp3-240 stdlib unittest suite & C++20 tests
+      - name: cp3-240 stdlib unittest suite & C++20/GMP tests
         run: |
           make -C solvers/cp3_240 test
           python3 tests/test_cp3_240.py
@@ -230,10 +240,10 @@ jobs:
         run: |
           python3 solvers/bls12_256/bls12_256_cc_plan.py selftest
           python3 solvers/mnt4_298/mnt4_298_algebra.py selftest
-      - name: ss_k2 & prime_mid host suites
+      - name: ss_128 & ss_k2 host suites
         run: |
+          make -C solvers/ss_128 test
           make -C solvers/ss_k2 test
-          make -C solvers/prime_mid test
 
   mnt6_159_and_ss384:
     runs-on: ubuntu-latest
@@ -279,6 +289,8 @@ jobs:
           python tools/toolkit.py verify-curves
           python tools/toolkit.py lint-docs
           python formal/verify_field_ptx.py
+      - name: audit regression suite (Python 3.9)
+        run: python tests/test_audit_regressions.py -v
       - name: runner imports with stdlib only
         run: |
           cd runner && python -c "import daily, fastpath, derive_q, ecdlp, drand_sweep"
