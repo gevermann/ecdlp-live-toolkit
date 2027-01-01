@@ -57,6 +57,13 @@ mkdir -p "${TMP}/bf_tbl" "${TMP}/bf_online"
   04cc974ebbcbfdc3636feb9f11c7 07611b0eb1229c0bfc5f35521692 \
   --node 1 --seed 0x0a11ce01 --dpb 16 --epoch 1 --out "${TMP}/bf_online" \
   --filter "${TMP}/test.bf" --max-seconds 3 --dev "${DEV}" > "${TMP}/bf_hits.out"
+if [ -s "${TMP}/bf_hits.out" ]; then
+  if grep -Evq '^FILTER_HIT node=[0-9]+ key=[0-9a-f]{16} id=[0-9a-f]{16} a_lo=[0-9a-f]{16} a_hi_s=[0-9a-f]{16}$' "${TMP}/bf_hits.out"; then
+    echo "FAIL: malformed FILTER_HIT line(s):" >&2
+    grep -Ev '^FILTER_HIT node=[0-9]+ key=[0-9a-f]{16} id=[0-9a-f]{16} a_lo=[0-9a-f]{16} a_hi_s=[0-9a-f]{16}$' "${TMP}/bf_hits.out" | head -n 5 >&2
+    exit 1
+  fi
+fi
 echo "  GPU Bloom filter e2e: OK ($(wc -l < "${TMP}/bf_hits.out") FILTER_HIT lines)"
 
 echo "=== ALL 5 CUDA SOLVERS + BLOOM FILTER PASSED ==="

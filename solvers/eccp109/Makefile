@@ -52,6 +52,9 @@ endif
 ifneq ($(wildcard src/mkfilter109.c),)
   BINS += mkfilter109
 endif
+ifneq ($(wildcard src/hitwatch109.c),)
+  BINS += hitwatch109
+endif
 
 .PHONY: all test cxxcheck clean
 
@@ -72,18 +75,30 @@ dpserver109: src/dpserver109.c $(HDR)
 mkfilter109: src/mkfilter109.c src/dpfilter109.h $(HDR)
 	$(CC) $(ALLCFLAGS) -o $@ src/mkfilter109.c $(LDLIBS)
 
-# walk109.h must also be valid C++17 (it is included by the nvcc .cu host part)
-cxxcheck: src/hosttest.c $(HDR)
-	$(CXX) -std=c++17 -x c++ -Wall $(VARIANT_DEFS) $(DEFS) -fsyntax-only src/hosttest.c
+hitwatch109: src/hitwatch109.c src/fastinv109.h $(HDR)
+	$(CC) $(ALLCFLAGS) -o $@ src/hitwatch109.c $(LDLIBS)
 
-test: hosttest hosttest_r128 cxxcheck
+fastinv109_test: src/fastinv109_test.c src/fastinv109.h $(HDR)
+	$(CC) $(ALLCFLAGS) -o $@ src/fastinv109_test.c $(LDLIBS)
+
+fastinv109_test_r128: src/fastinv109_test.c src/fastinv109.h $(HDR)
+	$(CC) $(CFLAGS) $(ARCHFLAGS) $(DEFS_R128) -pthread -o $@ src/fastinv109_test.c $(LDLIBS)
+
+# walk109.h and fastinv109.h must also be valid C++17 (included by nvcc .cu / host tools)
+cxxcheck: src/hosttest.c src/fastinv109_test.c src/fastinv109.h $(HDR)
+	$(CXX) -std=c++17 -x c++ -Wall -Wextra $(VARIANT_DEFS) $(DEFS) -fsyntax-only src/hosttest.c
+	$(CXX) -std=c++17 -x c++ -Wall -Wextra $(VARIANT_DEFS) $(DEFS) -fsyntax-only src/fastinv109_test.c
+
+test: hosttest hosttest_r128 fastinv109_test fastinv109_test_r128 hitwatch109 cxxcheck
 	mkdir -p build
 	./hosttest params build/hosttest_ops.txt
 	W109_RBITS=$(RBITS) $(PYTHON) tools/check_field.py build/hosttest_ops.txt
 	./hosttest_r128 params build/hosttest_r128_ops.txt
 	W109_RBITS=128 $(PYTHON) tools/check_field.py build/hosttest_r128_ops.txt
+	./fastinv109_test
+	./fastinv109_test_r128
 	rm -f build/hosttest_ops.txt build/hosttest_r128_ops.txt
 
 clean:
-	rm -f hosttest hosttest_r128 rho109cpu dpserver109 mkfilter109
+	rm -f hosttest hosttest_r128 rho109cpu dpserver109 mkfilter109 hitwatch109 fastinv109_test fastinv109_test_r128
 	rm -rf build

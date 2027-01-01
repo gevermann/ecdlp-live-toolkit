@@ -15,6 +15,8 @@ Run from the repository root:
   python3 tests/test_e2e_offline.py
 """
 import hashlib
+import resource
+import struct
 import subprocess
 import sys
 import tempfile
@@ -340,6 +342,244 @@ def test_eccp109_certicom_planted_e2e(tmp):
     print(f"[PASS] Stage 5: 109-bit Certicom ECCp-109 planted-table solve (d={hex(found_d)}) + mkfilter109 ({time.time() - t0:.2f}s)")
 
 
+def test_hitwatch109_offline(tmp):
+    """Offline E2E suite for hitwatch109 + fastinv109.h (also runs under ASan+UBSan in CI)."""
+    t0 = time.time()
+    p = 0x1BD579792B380B5B521E6D9FB599
+    a = 0x0FD4C926FD178E9805E663021744
+    b = 0x153D3CBB508FFE3A7F31FF4FAFFD
+    n = 0x1BD579792B380B049C4D13A75AE5
+    G = (0x04CC974EBBCBFDC3636FEB9F11C7, 0x07611B0EB1229C0BFC5F35521692)
+    d_cert = 281183840311601949668207954530684
+
+    def ec_add(P, Q):
+        if P is None:
+            return Q
+        if Q is None:
+            return P
+        x1, y1 = P
+        x2, y2 = Q
+        if x1 == x2:
+            if (y1 + y2) % p == 0:
+                return None
+            lam = (3 * x1 * x1 + a) * pow(2 * y1, -1, p) % p
+        else:
+            lam = (y2 - y1) * pow(x2 - x1, -1, p) % p
+        x3 = (lam * lam - x1 - x2) % p
+        return (x3, (lam * (x1 - x3) - y1) % p)
+
+    def ec_mul(k, P):
+        R, B = None, P
+        while k:
+            if k & 1:
+                R = ec_add(R, B)
+            B = ec_add(B, B)
+            k >>= 1
+        return R
+
+    Q_cert = ec_mul(d_cert, G)
+    qx, qy = f"{Q_cert[0]:x}", f"{Q_cert[1]:x}"
+    d_hex = f"{d_cert:x}"
+
+    src_dir = ROOT / "solvers" / "eccp109" / "src"
+    params = ROOT / "solvers" / "eccp109" / "params" / "eccp109.txt"
+    rho = tmp / "rho109cpu"
+    srv = tmp / "dpserver109"
+    hw = tmp / "hitwatch109"
+    cflags = ["-O3", "-std=gnu11", "-Wall", "-Wextra", "-DW109_R116", "-pthread"]
+    if not rho.exists():
+        subprocess.run(["cc", *cflags, "-o", str(rho), str(src_dir / "rho109cpu.c"), "-lm"], check=True)
+    if not srv.exists():
+        subprocess.run(["cc", *cflags, "-o", str(srv), str(src_dir / "dpserver109.c"), "-lm"], check=True)
+    subprocess.run(["cc", *cflags, "-o", str(hw), str(src_dir / "hitwatch109.c"), "-lm"], check=True)
+
+    hw_root = tmp / "hw_suite"
+    hw_root.mkdir()
+    seed = "0xce109"
+    tseed = "0x1097ab1e"
+    dpb = "8"
+
+    # Real online record (32B) for Q_cert
+    onl_dir = hw_root / "onl"
+    onl_dir.mkdir()
+    subprocess.run(
+        [str(rho), str(params), qx, qy, "--node", "0", "--seed", seed, "--dpb", dpb, "--epoch", "1",
+         "--out", str(onl_dir), "--threads", "2", "--max-dps", "2"],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    onl_dp = onl_dir / "node000.e00001.dp"
+    onl_raw = onl_dp.read_bytes()[:32]
+    key, oid, a_lo, a_hi_s = struct.unpack("<QQQQ", onl_raw)
+    onl_mf_text = (onl_dir / "node000.e00001.dp.manifest").read_text()
+
+    def write_mf(path, table_mode, sd, mqx, mqy):
+        lines = []
+        for ln in onl_mf_text.splitlines():
+            if ln.startswith("table_mode="):
+                lines.append(f"table_mode={table_mode}")
+            elif ln.startswith("seed="):
+                lines.append(f"seed={sd}")
+            elif ln.startswith("qx="):
+                lines.append(f"qx={mqx}")
+            elif ln.startswith("qy="):
+                lines.append(f"qy={mqy}")
+            else:
+                lines.append(ln)
+        Path(str(path) + ".manifest").write_text("\n".join(lines) + "\n")
+
+    # 1. Real table_mode=1 .dp + .dp16
+    t1_dir = hw_root / "t1"
+    t1_dir.mkdir()
+    subprocess.run(
+        [str(rho), str(params), "-", "-", "--table-mode", "--node", "1", "--seed", tseed,
+         "--dpb", dpb, "--epoch", "1", "--out", str(t1_dir), "--threads", "2", "--max-dps", "2"],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    t1_dp = t1_dir / "node001.e00001.dp"
+    t1_raw = t1_dp.read_bytes()[:32]
+    t1_mf_text = (t1_dir / "node001.e00001.dp.manifest").read_text()
+
+    # Build a 24B .tbl from the online record via dpserver109 convert
+    tbl_dir = hw_root / "tbl"
+    tbl_dir.mkdir()
+    tbl_file = tbl_dir / "planted.tbl"
+    subprocess.run(
+        [str(srv), "convert", str(params), qx, qy, "--seed", seed, "--dpb", dpb, "--d", d_hex,
+         "--out", str(tbl_file), "--threads", "2", str(onl_dp)],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    write_mf(tbl_file, 1, seed, "-", "-")
+
+    # Helper to run hitwatch109 with commands and assert output lines
+    def run_hw(shard_dir, cmds, extra_args=(), preexec=None):
+        sol_file = hw_root / f"sol_{shard_dir.name}.txt"
+        if sol_file.exists():
+            sol_file.unlink()
+        proc = subprocess.run(
+            [str(hw), str(params), str(shard_dir), "--dpb", dpb, "--cap-log2", "16",
+             "--threads", "2", "--out", str(sol_file), *extra_args],
+            input="\n".join(cmds) + "\n",
+            capture_output=True, text=True, timeout=20, preexec_fn=preexec,
+        )
+        return proc, sol_file
+
+    # Case A: .tbl fast_online=1 (6-field) + fast_online=0 (4-field) + protocol checks
+    overlong = "X" * 1200
+    bad_a_hi = f"{(n >> 64) + 1:016x}"
+    bare_seed = f"0{seed[2:]}"  # leading-zero unprefixed hex seed (must parse as hex, not octal)
+    cmds = [
+        overlong,
+        "BADCMD",
+        "LOOKUP nothex",
+        f"HIT {seed} 0 {key:016x} {oid:016x} 0",
+        f"HIT {seed} 0x0 {key:016x} {oid:016x}",
+        f"HIT -1 0 {key:016x} {oid:016x}",
+        f"HIT +1 0 {key:016x} {oid:016x}",
+        f"HIT 0x 0 {key:016x} {oid:016x}",
+        "TARGET bad bad",
+        f"HIT {seed} 0 {key:016x} {oid:016x}",  # NO_TARGET_SET before TARGET
+        f"TARGET {qx} {qy}",
+        f"HIT {bare_seed} 7 {key:016x} {oid:016x} {a_lo:016x} {a_hi_s:016x}",  # bare hex seed + node mismatch + fast_online=1
+        f"HIT {seed} 0 {key:016x} {oid:016x}",  # replay online
+        f"HIT {seed} 0 {key:016x} {oid:016x} {a_lo:016x} {bad_a_hi}",  # invalid a>=n fallback
+        "STATS",
+        "QUIT",
+    ]
+    res, sol = run_hw(tbl_dir, cmds)
+    assert res.returncode == 0, res.stderr
+    out = res.stdout
+    assert "TABLE_READY " in out
+    assert "CMD_ERR overlong_line" in out
+    assert "CMD_ERR unknown_cmd" in out
+    assert "CMD_ERR bad_lookup" in out
+    assert out.count("CMD_ERR bad_hit") == 5, out
+    assert "TARGET_ERR" in out
+    assert f"NO_TARGET_SET key={key:016x} online_id={oid:016x}" in out
+    assert f"TABLE_LOG key={key:016x} online_id={oid:016x}" in out
+    assert "WARN node_mismatch arg=7 id_node=0" in out
+    assert "invalid a>=n on HIT; falling back to replay" in out
+    assert out.count(f"SOLVED d=0x{d_hex} verified=1") == 3, out
+    assert out.count("sol_saved=1") == 3, out
+    assert sol.exists() and "tbl_rec=" in sol.read_text()
+    assert not list(hw_root.glob(f"{sol.name}.tmp.*"))
+
+    # Case B: .dp (32B) and .dp16 (16B) table_mode=1 via matching online d=0 test
+    # For table_mode=1 self-collision, verify TABLE_LOG and REAL_MATCH using real t1 shard
+    t1_key, t1_id = struct.unpack("<QQ", t1_raw[:16])
+    t1_16_dir = hw_root / "t1_16"
+    t1_16_dir.mkdir()
+    t1_16 = t1_16_dir / "node001.e00001.dp16"
+    t1_16.write_bytes(t1_raw[:16])
+    Path(str(t1_16) + ".manifest").write_text(t1_mf_text)
+    for sdir, label in ((t1_dir, "dp32"), (t1_16_dir, "dp16")):
+        r, _ = run_hw(sdir, [f"LOOKUP {t1_key:016x}", f"HIT {tseed} 1 {t1_key:016x} {t1_id:016x}", "QUIT"])
+        assert r.returncode == 0, f"{label}: {r.stderr}"
+        assert f"FOUND key={t1_key:016x}" in r.stdout, f"{label}: {r.stdout}"
+        assert f"TABLE_LOG key={t1_key:016x} online_id={t1_id:016x}" in r.stdout, f"{label}: {r.stdout}"
+
+    # Case C: solved table_mode=0 .dp via --solved QX:QY:D (solves d_cert!)
+    r, sol = run_hw(
+        onl_dir,
+        [f"TARGET {qx} {qy}", f"HIT {seed} 0 {key:016x} {oid:016x}", "QUIT"],
+        extra_args=("--solved", f"{qx}:{qy}:{d_hex}"),
+    )
+    assert r.returncode == 0, r.stderr
+    assert f"SOLVED d=0x{d_hex} verified=1" in r.stdout, r.stdout
+    assert sol.exists() and "tbl_id=" in sol.read_text()
+
+    # Case D: >64 zero-key records (dynamic g_zeros growth + recyclable worker slots)
+    zdir = hw_root / "zeros"
+    zdir.mkdir()
+    zfile = zdir / "z.dp16"
+    zfile.write_bytes(b"".join(struct.pack("<QQ", 0, i + 1) for i in range(70)))
+    write_mf(zfile, 1, tseed, "-", "-")
+    r, _ = run_hw(zdir, ["LOOKUP 0000000000000000", "HIT 0x1 0 0000000000000000 0000000000000001", "QUIT"])
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.count("FOUND key=0000000000000000") == 70, r.stdout.count("FOUND key=0000000000000000")
+    assert r.stdout.count("REAL_MATCH key=0000000000000000") == 70
+
+    # Case E: truncated shard fails non-zero
+    trunc_dir = hw_root / "trunc"
+    trunc_dir.mkdir()
+    tf = trunc_dir / "bad.dp16"
+    tf.write_bytes(b"\x01" * 17)
+    write_mf(tf, 1, tseed, "-", "-")
+    r, _ = run_hw(trunc_dir, ["QUIT"])
+    assert r.returncode != 0 and "truncated shard" in r.stderr
+
+    # Case F: undersized --cap-log2 fails 90% load guard ((65536 // 10) * 9 == 58977)
+    full_dir = hw_root / "full"
+    full_dir.mkdir()
+    ff = full_dir / "big.dp16"
+    ff.write_bytes(b"\x02" * (60000 * 16))
+    write_mf(ff, 1, tseed, "-", "-")
+    r, _ = run_hw(full_dir, ["QUIT"])
+    assert r.returncode != 0 and "90%" in r.stderr
+
+    # Case G: EMFILE safety — 110 .dp shards with soft RLIMIT_NOFILE=96, plus real collision HIT
+    fd_dir = hw_root / "fdtest"
+    fd_dir.mkdir()
+    for i in range(110):
+        sf = fd_dir / f"s{i:03d}.dp"
+        sf.write_bytes(onl_raw)
+        write_mf(sf, 0, seed, qx, qy)
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard == resource.RLIM_INFINITY or hard >= 96:
+        def lower_nofile():
+            resource.setrlimit(resource.RLIMIT_NOFILE, (96, hard))
+        r, sol = run_hw(
+            fd_dir,
+            [f"TARGET {qx} {qy}", f"HIT {seed} 0 {key:016x} {oid:016x} {a_lo:016x} {a_hi_s:016x}", "QUIT"],
+            extra_args=("--solved", f"{qx}:{qy}:{d_hex}"),
+            preexec=lower_nofile,
+        )
+        assert r.returncode == 0 and "TABLE_READY n_keys=110 n_files=110" in r.stdout, (r.stdout, r.stderr)
+        assert f"SOLVED d=0x{d_hex} verified=1" in r.stdout and "sol_saved=1" in r.stdout, (r.stdout, r.stderr)
+        assert sol.exists()
+
+    print(f"[PASS] Stage 5b: hitwatch109 offline E2E (.tbl/.dp/.dp16/solved/zeros/guards/NOFILE) ({time.time() - t0:.2f}s)")
+
+
 def test_offline_signing(qs):
     t0 = time.time()
     handle = "test_user"
@@ -403,6 +643,7 @@ def main():
         test_small_c_ss68_field128_and_input_guards(qs, tmp)
         test_distributed_rho109_e2e(qs, tmp)
         test_eccp109_certicom_planted_e2e(tmp)
+        test_hitwatch109_offline(tmp)
     test_offline_signing(qs)
     test_mnt4_126_offline()
     print(f"\nALL OFFLINE E2E TESTS PASSED in {time.time() - t0:.2f}s (zero network, zero submissions)")

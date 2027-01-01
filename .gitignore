@@ -14,6 +14,7 @@ __pycache__/
 *.dp
 *.dp16
 solution.txt
+solution.txt.tmp*
 solution.out
 .ruff_cache/
 *.log
@@ -32,6 +33,9 @@ solvers/*/rho109
 solvers/*/rho109cpu
 solvers/*/dpserver109
 solvers/*/mkfilter109
+solvers/*/hitwatch109
+solvers/*/fastinv109_test
+solvers/*/fastinv109_test_r128
 solvers/*/build/
 solvers/pre96/hosttest96
 solvers/pre96/pre96

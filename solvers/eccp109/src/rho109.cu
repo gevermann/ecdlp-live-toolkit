@@ -3048,8 +3048,9 @@ static int run_loop(Gpu *g, FILE *f, double max_seconds, double stats_period, co
           w109_dprec_encode(&r, &enc[(size_t)i * W109_DPREC_SIZE]);
           if (bf && dpbf_contains(bf, r.key)) {
             fhits++; batch_hits++;
-            fprintf(stdout, "FILTER_HIT node=%u key=%016llx id=%016llx\n",
-                    g->node, (unsigned long long)r.key, (unsigned long long)r.id);
+            fprintf(stdout, "FILTER_HIT node=%u key=%016llx id=%016llx a_lo=%016llx a_hi_s=%016llx\n",
+                    g->node, (unsigned long long)r.key, (unsigned long long)r.id,
+                    (unsigned long long)r.a_lo, (unsigned long long)r.a_hi_s);
           }
         }
         if (batch_hits) fflush(stdout);
@@ -3082,11 +3083,12 @@ static int run_loop(Gpu *g, FILE *f, double max_seconds, double stats_period, co
     fprintf(stderr,
             "%s: done t=%.2fs accepted=%.4e (%.3f G steps/s) attempts=%.3f G/s rejects=%llu dps=%llu (%.1f/s) "
             "dp-implied=%.3f G steps/s (ratio %.4f) restarts=%llu cycle-abandons=%llu maxlen-abandons=%llu "
-            "deferred=%llu\n",
+            "deferred=%llu filter-hits=%llu\n",
             tag, el, (double)steps, el > 0 ? (double)steps / el / 1e9 : 0.0, el > 0 ? att / el / 1e9 : 0.0,
             (unsigned long long)rej, (unsigned long long)dps, el > 0 ? (double)dps / el : 0.0,
             el > 0 ? (double)dps / el * dpw / 1e9 : 0.0, ratio, (unsigned long long)rst,
-            (unsigned long long)cyc, (unsigned long long)mxl, (unsigned long long)def);
+            (unsigned long long)cyc, (unsigned long long)mxl, (unsigned long long)def,
+            (unsigned long long)fhits);
     if (check_rate && rc == 0) {
       if (dps < RATE_MIN_RECORDS)
         fprintf(stderr, "%s: rate check INCONCLUSIVE (%llu records < %llu); run longer or lower --dpb\n", tag,
@@ -3660,6 +3662,7 @@ static void usage(void) {
           "  rho109 walk      <params> <Qx> <Qy> --node N --seed S --dpb B --epoch E --out FILE|DIR [--table-mode]\n"
           "                   [--no-a] [--ws] [--filter FILE.bf] [--dev K] [--max-seconds T] [--stats SEC] [--append]\n"
           "                   (Qx Qy may be \"- -\" with --table-mode; --no-a writes 16-byte .dp16 records;\n"
+          "                   --filter emits FILTER_HIT node=N key=K id=ID (plus a_lo=A a_hi_s=H without --no-a);\n"
           "                   --ws enables the 15+1 double-buffered WarpSpec kernel on W109_R116, requires --no-a and PRE_W=14;\n"
           "                   --append resumes an existing non-empty --out file, default refuses it to avoid dup trails)\n"
           "                   --node/--seed/--dpb/--epoch are REQUIRED; E < 2^18 must be NEW on every restart of a node;\n"
