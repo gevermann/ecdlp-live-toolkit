@@ -15,6 +15,7 @@ import os
 import platform
 import random
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -251,8 +252,40 @@ def _fast_batch_strip_product(fast_ctx, norms, odd_exp=64):
 
 
 # ---------------- Compact SS128FB1 Binary Log Table ----------------
+def _atomic_write_bytes(path, data):
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if out_path.exists():
+        mode = out_path.stat().st_mode & 0o777
+    else:
+        cur_umask = os.umask(0)
+        os.umask(cur_umask)
+        mode = 0o666 & ~cur_umask
+    fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent), prefix=f".{out_path.name}.", suffix=".tmp")
+    replaced = False
+    try:
+        try:
+            f = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, out_path)
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def save_ss128_table(tbl, path):
-    """Write SS128FB1 binary table: magic(8) + N(16) + log_g(16) + n_logs(4) + entries(24 each)."""
+    """Write SS128FB1 binary table atomically: magic(8) + N(16) + log_g(16) + n_logs(4) + entries(24 each)."""
     logs = tbl["logs"]
     log_g = (tbl.get("log_g") or 0) % N
     out = bytearray()
@@ -269,7 +302,7 @@ def save_ss128_table(tbl, path):
         r_enc = 0xFFFFFFFF if r_val == -1 else r_val
         lv %= N
         out += struct.pack("<IIQQ", p_val, r_enc, lv & ((1 << 64) - 1), lv >> 64)
-    Path(path).write_bytes(bytes(out))
+    _atomic_write_bytes(path, bytes(out))
 
 
 def load_ss128_table(path):
@@ -692,6 +725,660 @@ def solve_ss128(qx, qy, tbl, max_prime_bits=24, max_trials=50000, fb_prod_cache=
     raise RuntimeError(f"recovered d={hex(d)} failed d*G == Q check")
 
 
+# ---------------- Offline SS128FB1 Table Builder ----------------
+def _primes_1mod4_upto(max_prime):
+    if max_prime < 5:
+        return []
+    lim = int(max_prime)
+    sieve = bytearray(b"\x01") * (lim + 1)
+    sieve[0:2] = b"\x00\x00"
+    for i in range(2, math.isqrt(lim) + 1):
+        if sieve[i]:
+            sieve[i * i : lim + 1 : i] = b"\x00" * ((lim - i * i) // i + 1)
+    return [p for p in range(5, lim + 1, 4) if sieve[p]]
+
+
+def _sqrt_neg1_mod_p(p):
+    r = s128._py_nt.tonelli_shanks(p - 1, p, raise_on_nonresidue=True)
+    return min(r, p - r)
+
+
+def _parse_rel_line(line, max_prime=None):
+    raw = line.strip()
+    if not raw or raw.startswith("#"):
+        return None
+    if ":" not in raw:
+        raise ValueError(f"malformed relation line (missing ':'): {raw!r}")
+    e_str, rhs = raw.split(":", 1)
+    e_val = int(e_str.strip(), 0) % N
+    rhs = rhs.strip()
+    if not rhs:
+        raise ValueError(f"malformed relation line (empty terms): {raw!r}")
+    parts = [tok.strip() for tok in rhs.split(",")]
+    if any(not tok for tok in parts):
+        raise ValueError(f"malformed relation line (empty comma token): {raw!r}")
+    if len(parts) % 2 != 0:
+        raise ValueError(f"malformed relation line (odd p,coeff count): {raw!r}")
+    terms = {}
+    for i in range(0, len(parts), 2):
+        p = int(parts[i], 0)
+        coeff = int(parts[i + 1], 0)
+        if p < 5 or (p & 3) != 1 or p >= (1 << 32) or not s128.is_prime(p):
+            raise ValueError(f"invalid split prime p={p} in relation line")
+        if max_prime is not None and p > max_prime:
+            raise ValueError(f"relation prime p={p} exceeds max_prime={max_prime}")
+        if coeff == 0:
+            continue
+        nv = terms.get(p, 0) + coeff
+        if nv == 0:
+            terms.pop(p, None)
+        else:
+            terms[p] = nv
+    if not terms:
+        if e_val != 0:
+            raise ValueError(f"empty terms with nonzero e={e_val}")
+        return None
+    return e_val, terms
+
+
+def _rel_dedup_key(e_val, terms):
+    return (e_val % N, tuple(sorted(terms.items())))
+
+
+def _load_relations(paths, max_prime=None):
+    rels = []
+    seen = set()
+    for path in paths:
+        with open(path, "r", encoding="utf-8") as f:
+            for lineno, line in enumerate(f, 1):
+                try:
+                    parsed = _parse_rel_line(line, max_prime=max_prime)
+                except ValueError as exc:
+                    raise ValueError(f"{path}:{lineno}: {exc}") from exc
+                if parsed is None:
+                    continue
+                key = _rel_dedup_key(*parsed)
+                if key not in seen:
+                    seen.add(key)
+                    rels.append(parsed)
+    return rels
+
+
+def _save_relations(rels, path):
+    lines = ["# ss-128 antisymmetric relations: e:p,sgn*mult,... (p == 1 mod 4, log_g = 1)\n"]
+    for e_val, terms in rels:
+        if not terms:
+            continue
+        body = ",".join(f"{p},{coeff}" for p, coeff in sorted(terms.items()))
+        lines.append(f"{e_val % N}:{body}\n")
+    _atomic_write_bytes(path, "".join(lines).encode("utf-8"))
+
+
+def collect_ss128_relations(
+    max_prime,
+    target_rels,
+    existing_rels=None,
+    seed=None,
+    batch_size=512,
+    max_trials=50_000_000,
+    use_fast=True,
+    fb_primes=None,
+    r_min_map=None,
+    progress_cb=None,
+):
+    """Collect smooth antisymmetric Z[i] relations for g_T^e == (a + bi)/(a - bi)."""
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be > 0, got {batch_size}")
+    if max_prime < 5 or max_prime >= (1 << 32):
+        raise ValueError(f"max_prime must be in [5, 2^32 - 1], got {max_prime}")
+    if fb_primes is None:
+        fb_primes = _primes_1mod4_upto(max_prime)
+    if r_min_map is None:
+        r_min_map = {p: _sqrt_neg1_mod_p(p) for p in fb_primes}
+    fb_max_bits = int(max_prime).bit_length()
+
+    rels = list(existing_rels) if existing_rels else []
+    seen = {_rel_dedup_key(e, t) for e, t in rels}
+    start_len = len(rels)
+    if len(rels) >= target_rels or max_trials <= 0:
+        return rels, {"lifts": 0, "norms": 0, "elapsed_s": 0.0, "collected_new": 0, "used_fast": False}
+
+    _phi_g, g_t = _get_gt_consts()
+    active_fast = bool(use_fast and _FAST_LIB is not None)
+    fb_prod = _product_tree(fb_primes)[-1][0] if fb_primes else 1
+    fast_ctx = _FastCtx(_FAST_LIB, {(p, 1): 0 for p in fb_primes}, 0) if active_fast else None
+
+    rng = random.Random(seed)
+    e_cur = rng.randrange(1, N)
+    cand = s128.fp2_pow(g_t, e_cur)
+    checked = 0
+    total_norms = 0
+    t0 = time.time()
+    last_report = t0
+
+    while len(rels) < target_rels and checked < max_trials:
+        lim = min(batch_size, max_trials - checked)
+        b_zs = []
+        b_es = []
+        for _ in range(lim):
+            checked += 1
+            b_zs.append(cand)
+            b_es.append(e_cur)
+            cand = s128.fp2_mul(cand, g_t)
+            e_cur = (e_cur + 1) % N
+        if active_fast:
+            cs = _fast_t2_compress_batch(b_zs)
+            nz_cs = [c for c in cs if c is not None]
+            bases = _fast_gauss_lift_batch(nz_cs)
+        else:
+            cs = s128.t2_compress_batch(b_zs)
+            bases = [s128.gauss_lift_t2_basis(c) for c in cs if c is not None]
+
+        b_cands = []
+        b_norms = []
+        bi = 0
+        for e_val, c in zip(b_es, cs):
+            if c is None:
+                continue
+            v, u = bases[bi]
+            bi += 1
+            for a0, b0 in (v, u, (u[0] + v[0], u[1] + v[1]), (u[0] - v[0], u[1] - v[1])):
+                if a0 == 0 and b0 == 0:
+                    continue
+                g_ab = math.gcd(abs(a0), abs(b0))
+                if g_ab > 1:
+                    a0 //= g_ab
+                    b0 //= g_ab
+                if (b0 % P) == 0:
+                    continue
+                nrm = s128.norm_qi(a0, b0)
+                if nrm <= 1:
+                    continue
+                n_odd = nrm >> ((nrm & -nrm).bit_length() - 1) if (nrm & 1) == 0 else nrm
+                if n_odd <= 1:
+                    continue
+                b_cands.append((e_val, a0, b0, n_odd))
+                b_norms.append(n_odd)
+
+        total_norms += len(b_norms)
+        if not b_norms:
+            continue
+        cofs = _fast_batch_strip_product(fast_ctx, b_norms, odd_exp=64) if active_fast else None
+        if cofs is None:
+            cofs = _batch_strip_product(b_norms, fb_prod, odd_exp=64)
+
+        for (e_hit, a, b, n_odd), cof in zip(b_cands, cofs):
+            if cof != 1:
+                continue
+            facs = factor_if_smooth(n_odd, max_prime_bits=fb_max_bits)
+            if facs is None:
+                continue
+            terms = {}
+            ok = True
+            for p, mult in facs.items():
+                if p == 2:
+                    continue
+                if (p & 3) != 1 or p > max_prime or (b % p) == 0:
+                    ok = False
+                    break
+                r_min = r_min_map.get(p)
+                if r_min is None:
+                    ok = False
+                    break
+                r = (a * pow(b, -1, p)) % p
+                if r == r_min:
+                    sgn = 1
+                elif r == p - r_min:
+                    sgn = -1
+                else:
+                    raise RuntimeError(f"internal error: root r={r} does not match sqrt(-1) mod {p}")
+                terms[p] = sgn * mult
+            if not ok or not terms:
+                continue
+            key = _rel_dedup_key(e_hit, terms)
+            if key in seen:
+                continue
+            seen.add(key)
+            rels.append((e_hit, terms))
+            if len(rels) >= target_rels:
+                break
+
+        if progress_cb is not None:
+            now = time.time()
+            if now - last_report >= 5.0:
+                progress_cb(len(rels), target_rels, checked, total_norms, now - t0)
+                last_report = now
+
+    elapsed = time.time() - t0
+    return rels, {
+        "lifts": checked,
+        "norms": total_norms,
+        "elapsed_s": elapsed,
+        "collected_new": len(rels) - start_len,
+        "used_fast": active_fast,
+    }
+
+
+def _peel_singletons(rels):
+    rows = []
+    rhss = []
+    col_rows = {}
+    for e_val, terms in rels:
+        clean = {p: c % N for p, c in terms.items() if (c % N) != 0}
+        if not clean:
+            if (e_val % N) != 0:
+                raise ValueError(f"inconsistent empty relation with e={e_val % N}")
+            continue
+        r_idx = len(rows)
+        rows.append(clean)
+        rhss.append(e_val % N)
+        for p in clean:
+            col_rows.setdefault(p, set()).add(r_idx)
+
+    alive = [True] * len(rows)
+    queue = [p for p, rset in col_rows.items() if len(rset) == 1]
+    peel_stack = []
+    while queue:
+        p = queue.pop()
+        rset = col_rows.get(p)
+        if not rset or len(rset) != 1:
+            continue
+        r_idx = next(iter(rset))
+        if not alive[r_idx]:
+            col_rows.pop(p, None)
+            continue
+        alive[r_idx] = False
+        row = rows[r_idx]
+        coeff = row[p]
+        peel_stack.append((p, coeff, dict(row), rhss[r_idx]))
+        for q in row:
+            qs = col_rows.get(q)
+            if qs is None:
+                continue
+            qs.discard(r_idx)
+            if len(qs) == 0:
+                col_rows.pop(q, None)
+            elif len(qs) == 1:
+                queue.append(q)
+
+    core_rels = [(rhss[i], rows[i]) for i in range(len(rows)) if alive[i]]
+    core_cols = sorted(col_rows.keys())
+    return core_rels, core_cols, peel_stack
+
+
+def _solve_linear_gauss_mod_n(core_rels, core_cols):
+    col_rows = {p: set() for p in core_cols}
+    active_rows = []
+    active_rhs = []
+    for e_val, terms in core_rels:
+        row = {p: c % N for p, c in terms.items() if (c % N) != 0}
+        if not row:
+            if (e_val % N) != 0:
+                raise ValueError("inconsistent empty core relation")
+            continue
+        r_idx = len(active_rows)
+        active_rows.append(row)
+        active_rhs.append(e_val % N)
+        for p in row:
+            col_rows[p].add(r_idx)
+
+    pivots = []
+    used_rows = set()
+    while col_rows:
+        piv_col = min(col_rows, key=lambda c: len(col_rows[c]))
+        targets = col_rows.pop(piv_col)
+        if not targets:
+            raise ValueError(f"underdetermined system: rank {len(pivots)} < {len(core_cols)} (missing pivot for p={piv_col})")
+        piv_row = min(targets, key=lambda r: len(active_rows[r]))
+        targets.discard(piv_row)
+        used_rows.add(piv_row)
+        piv_dict = active_rows[piv_row]
+        inv_piv = pow(piv_dict.pop(piv_col), -1, N)
+        for c in piv_dict:
+            col_rows[c].discard(piv_row)
+            piv_dict[c] = (piv_dict[c] * inv_piv) % N
+        piv_rhs = (active_rhs[piv_row] * inv_piv) % N
+        active_rows[piv_row] = {}
+        active_rhs[piv_row] = 0
+        pivots.append((piv_col, piv_dict, piv_rhs))
+
+        for r in targets:
+            row_r = active_rows[r]
+            factor = row_r.pop(piv_col)
+            for c, cv in piv_dict.items():
+                if c in row_r:
+                    nv = (row_r[c] - factor * cv) % N
+                    if nv == 0:
+                        del row_r[c]
+                        col_rows[c].discard(r)
+                    else:
+                        row_r[c] = nv
+                else:
+                    nv = (-factor * cv) % N
+                    if nv != 0:
+                        row_r[c] = nv
+                        col_rows[c].add(r)
+            active_rhs[r] = (active_rhs[r] - factor * piv_rhs) % N
+
+    for r_idx in range(len(active_rows)):
+        if r_idx not in used_rows and active_rhs[r_idx] % N != 0:
+            raise ValueError(f"inconsistent linear system mod N at excess row {r_idx}")
+
+    sol = {}
+    for piv_col, piv_dict, piv_rhs in reversed(pivots):
+        acc = piv_rhs
+        for c, cv in piv_dict.items():
+            acc = (acc - cv * sol[c]) % N
+        sol[piv_col] = acc
+    return sol
+
+
+def _solve_linear_bwc_mod_n(core_rels, core_cols, solve_mat_path):
+    exe = Path(solve_mat_path)
+    if not exe.is_file() or not os.access(str(exe), os.X_OK):
+        raise FileNotFoundError(f"solve_mat_gfr binary not executable: {exe}")
+    nrows = len(core_rels)
+    ncols = len(core_cols)
+    if ncols == 0:
+        return {}
+    if nrows < ncols + 1:
+        raise ValueError(f"solve_mat_gfr requires nrows >= ncols + 1 (got nrows={nrows}, ncols={ncols})")
+    col_idx = {p: i for i, p in enumerate(core_cols)}
+
+    with tempfile.TemporaryDirectory(prefix="ss128_bwc_") as td:
+        mat_p = Path(td) / "sys.mat"
+        sm_p = Path(td) / "sys.sm"
+        with open(mat_p, "w", encoding="utf-8") as fm, open(sm_p, "w", encoding="utf-8") as fs:
+            fm.write(f"{nrows} {ncols}\n")
+            fs.write(f"{nrows} 1 0x{N:x}\n")
+            for e_val, terms in core_rels:
+                entries = []
+                for p, raw_c in sorted(terms.items()):
+                    c = raw_c % N
+                    if c == 0:
+                        continue
+                    signed_c = c - N if c > N // 2 else c
+                    if not (-(1 << 31) <= signed_c < (1 << 31)):
+                        raise ValueError(f"coefficient {signed_c} out of int32 range for solve_mat_gfr")
+                    entries.append(f"{col_idx[p]}:{signed_c}")
+                fm.write(f"{len(entries)}")
+                if entries:
+                    fm.write(" " + " ".join(entries))
+                fm.write("\n")
+                fs.write(f"0x{(-e_val) % N:x}\n")
+
+        exe_resolved = str(exe.resolve())
+
+        def _run_bwc(seed):
+            out_p = Path(td) / f"sys_{seed}.sol"
+            proc = subprocess.run(
+                [exe_resolved, "--mat", str(mat_p), "--sm", str(sm_p), "--out", str(out_p), "--seed", str(seed)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout).strip()
+                raise RuntimeError(f"solve_mat_gfr failed (rc={proc.returncode}): {detail}")
+            vals = [int(ln.strip(), 0) % N for ln in out_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if len(vals) != ncols + 1:
+                raise RuntimeError(f"solve_mat_gfr output length mismatch: got {len(vals)}, expected {ncols + 1}")
+            x_sm = vals[ncols]
+            if x_sm == 0:
+                raise RuntimeError("solve_mat_gfr returned zero SM component")
+            inv_sm = pow(x_sm, -1, N)
+            return {p: (vals[i] * inv_sm) % N for i, p in enumerate(core_cols)}
+
+        # Run two distinct seeds to detect rank-deficient consistent cores (nullity >= 2).
+        sol = _run_bwc(1)
+        sol_chk = _run_bwc(2)
+        if sol != sol_chk:
+            raise ValueError("underdetermined system: solve_mat_gfr returned distinct solutions across seeds")
+
+    for r_idx, (e_val, terms) in enumerate(core_rels):
+        acc = sum(c * sol[p] for p, c in terms.items()) % N
+        if acc != (e_val % N):
+            raise RuntimeError(f"solve_mat_gfr core verification failed at row {r_idx}")
+    return sol
+
+
+def _default_solve_mat_path():
+    return HERE.parent / "ss_k2" / "solve_mat_gfr"
+
+
+def _solve_ss128_relations(rels, solver="auto", solve_mat_path=None):
+    core_rels, core_cols, peel_stack = _peel_singletons(rels)
+    if solve_mat_path is None:
+        solve_mat_path = _default_solve_mat_path()
+    chosen = solver
+    if len(core_cols) == 0:
+        sol = {}
+        chosen = "peel"
+    else:
+        if chosen == "auto":
+            exe = Path(solve_mat_path)
+            if (
+                len(core_cols) > 400
+                and len(core_rels) >= len(core_cols) + 1
+                and exe.is_file()
+                and os.access(str(exe), os.X_OK)
+            ):
+                chosen = "bwc"
+            else:
+                chosen = "gauss"
+        if chosen == "bwc":
+            sol = _solve_linear_bwc_mod_n(core_rels, core_cols, solve_mat_path)
+        elif chosen == "gauss":
+            sol = _solve_linear_gauss_mod_n(core_rels, core_cols)
+        else:
+            raise ValueError(f"unknown solver: {solver}")
+
+    peeled_solved = 0
+    peeled_skipped = 0
+    for p, coeff, row, rhs in reversed(peel_stack):
+        if any(q not in sol for q in row if q != p):
+            peeled_skipped += 1
+            continue
+        acc = rhs
+        for q, qv in row.items():
+            if q != p:
+                acc = (acc - qv * sol[q]) % N
+        sol[p] = (acc * pow(coeff, -1, N)) % N
+        peeled_solved += 1
+
+    return sol, {
+        "solver": chosen,
+        "core_rows": len(core_rels),
+        "core_cols": len(core_cols),
+        "peeled_solved": peeled_solved,
+        "peeled_skipped": peeled_skipped,
+    }
+
+
+def verify_ss128_relations(rels, sol):
+    verified = 0
+    skipped = 0
+    for idx, (e_val, terms) in enumerate(rels):
+        if any(p not in sol for p in terms):
+            skipped += 1
+            continue
+        acc = sum(c * sol[p] for p, c in terms.items()) % N
+        if acc != (e_val % N):
+            raise ValueError(f"relation {idx} residual nonzero mod N: got {acc}, expected {e_val % N}")
+        verified += 1
+    return verified, skipped
+
+
+def build_ss128_table_dict(sol, r_min_map=None):
+    logs = {}
+    for p in sorted(sol):
+        r_min = r_min_map[p] if (r_min_map is not None and p in r_min_map) else _sqrt_neg1_mod_p(p)
+        logs[(p, r_min)] = sol[p] % N
+        logs[(p, p - r_min)] = 0
+    return {"logs": logs, "log_g": 1}
+
+
+def _build_table_main(argv):
+    ap = argparse.ArgumentParser(
+        prog="solve_ss128.py build-table",
+        description="Collect Z[i] relations, solve antisymmetric logs mod N, and write SS128FB1 table",
+    )
+    ap.add_argument("--out", type=str, required=True, help="Output SS128FB1 table path (atomic write)")
+    bound_grp = ap.add_mutually_exclusive_group()
+    bound_grp.add_argument("--max-prime", type=int, default=None, help="Inclusive factor-base prime bound B (p == 1 mod 4)")
+    bound_grp.add_argument("--max-prime-bits", type=int, default=16, help="Exclusive bit-length bound: p < 2^bits (default: 16)")
+    ap.add_argument("--seed", type=int, default=None, help="PRNG seed for relation collection")
+    ap.add_argument("--batch-size", type=int, default=512, help="Lifts per Bernstein batch (default: 512)")
+    ap.add_argument("--max-trials", type=int, default=50_000_000, help="Max g_T^e lifts to test (0 skips collection)")
+    ap.add_argument("--extra-rels", type=int, default=16, help="Surplus relations above factor-base size (default: 16)")
+    ap.add_argument("--rels-out", type=str, default="", help="Save collected relations (e:p,sgn*mult,...) for resume/pooling")
+    ap.add_argument("--from-rels", type=str, action="append", default=[], help="Load pre-collected relations file (repeatable)")
+    ap.add_argument("--solver", choices=("auto", "gauss", "bwc"), default="auto", help="Linear solver mod N (default: auto)")
+    ap.add_argument("--solve-mat", type=str, default="", help="Path to solve_mat_gfr binary (default: ../ss_k2/solve_mat_gfr)")
+    ap.add_argument("--verify-rels", action="store_true", help="Verify every solved relation residual is 0 mod N before saving")
+    ap.add_argument("--verify-solves", type=int, default=0, help="Solve K planted targets via solve_ss128 after saving")
+    args = ap.parse_args(argv)
+
+    if args.max_prime is not None:
+        max_prime = args.max_prime
+    else:
+        if not (3 <= args.max_prime_bits <= 31):
+            print(f"ERROR: --max-prime-bits must be in [3, 31], got {args.max_prime_bits}", file=sys.stderr)
+            return 1
+        max_prime = (1 << args.max_prime_bits) - 1
+    if max_prime < 5 or max_prime >= (1 << 32):
+        print(f"ERROR: max prime bound must be in [5, 2^32 - 1], got {max_prime}", file=sys.stderr)
+        return 1
+    if args.batch_size <= 0 or args.extra_rels < 0 or args.max_trials < 0 or args.verify_solves < 0:
+        print("ERROR: --batch-size must be > 0 and --extra-rels/--max-trials/--verify-solves must be >= 0", file=sys.stderr)
+        return 1
+
+    seed = args.seed if args.seed is not None else random.SystemRandom().randrange(1, 1 << 64)
+    try:
+        rels = _load_relations(args.from_rels, max_prime=max_prime) if args.from_rels else []
+    except Exception as exc:
+        print(f"ERROR loading relations: {exc}", file=sys.stderr)
+        return 1
+    if args.from_rels:
+        print(f"Loaded {len(rels):,} unique relations from {len(args.from_rels)} file(s)", file=sys.stderr, flush=True)
+
+    fb_primes = None
+    r_min_map = None
+    target_rels = 0
+    if args.max_trials > 0:
+        fb_primes = _primes_1mod4_upto(max_prime)
+        if not fb_primes:
+            print(f"ERROR: no primes p == 1 mod 4 up to {max_prime}", file=sys.stderr)
+            return 1
+        target_rels = len(fb_primes) + args.extra_rels
+        if len(rels) < target_rels:
+            r_min_map = {p: _sqrt_neg1_mod_p(p) for p in fb_primes}
+    if args.max_trials > 0 and len(rels) < target_rels:
+        print(
+            f"Collecting ss-128 relations: B={max_prime:,} ({len(fb_primes):,} split primes), "
+            f"target={target_rels:,}, seed={seed}, fast={'on' if _FAST_LIB is not None else 'off'}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+        def _progress(cur, tgt, lifts, norms, dt):
+            rate = norms / dt if dt > 0 else 0.0
+            print(
+                f"  [collect] {cur:,}/{tgt:,} rels | {lifts:,} lifts ({norms:,} norms, {rate:,.0f} norms/s) | {dt:.1f}s",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        rels, stats = collect_ss128_relations(
+            max_prime=max_prime,
+            target_rels=target_rels,
+            existing_rels=rels,
+            seed=seed,
+            batch_size=args.batch_size,
+            max_trials=args.max_trials,
+            fb_primes=fb_primes,
+            r_min_map=r_min_map,
+            progress_cb=_progress,
+        )
+        rate = stats["norms"] / stats["elapsed_s"] if stats["elapsed_s"] > 0 else 0.0
+        print(
+            f"Collected {stats['collected_new']:,} new rels (total {len(rels):,}) in {stats['elapsed_s']:.2f}s "
+            f"({stats['lifts']:,} lifts, {stats['norms']:,} norms, {rate:,.0f} norms/s)",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    if not rels:
+        print("ERROR: insufficient relations (0 collected/loaded)", file=sys.stderr)
+        return 1
+
+    if args.rels_out:
+        _save_relations(rels, args.rels_out)
+        print(f"Saved {len(rels):,} relations -> {args.rels_out}", file=sys.stderr, flush=True)
+
+    if args.max_trials > 0 and len(rels) < target_rels:
+        print(
+            f"ERROR: insufficient relations collected: got {len(rels):,} < target {target_rels:,} "
+            f"(exhausted max_trials={args.max_trials:,})",
+            file=sys.stderr,
+        )
+        return 1
+
+    solve_mat_path = args.solve_mat if args.solve_mat else _default_solve_mat_path()
+    try:
+        t_sol = time.time()
+        sol, info = _solve_ss128_relations(rels, solver=args.solver, solve_mat_path=solve_mat_path)
+        dt_sol = time.time() - t_sol
+    except Exception as exc:
+        print(f"ERROR solving linear system mod N: {exc}", file=sys.stderr)
+        return 1
+    if not sol:
+        print("ERROR: linear solver produced 0 solved primes", file=sys.stderr)
+        return 1
+    print(
+        f"Solved {len(sol):,} split primes via {info['solver']} in {dt_sol:.2f}s "
+        f"(core={info['core_rows']:,}x{info['core_cols']:,}, peeled={info['peeled_solved']:,}, "
+        f"isolated_skipped={info['peeled_skipped']:,})",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    if args.verify_rels:
+        try:
+            n_ok, n_skip = verify_ss128_relations(rels, sol)
+        except Exception as exc:
+            print(f"ERROR relation verification failed: {exc}", file=sys.stderr)
+            return 1
+        print(f"Verified {n_ok:,}/{len(rels):,} relations == 0 mod N (skipped {n_skip:,} with isolated unsolved primes)", file=sys.stderr, flush=True)
+
+    tbl = build_ss128_table_dict(sol, r_min_map=r_min_map)
+    save_ss128_table(tbl, args.out)
+    print(f"Wrote SS128FB1 table ({len(tbl['logs']):,} entries, log_g=1) -> {args.out}", file=sys.stderr, flush=True)
+
+    if args.verify_solves > 0:
+        loaded = load_ss128_table(args.out)
+        verify_rng = random.Random(seed ^ 0xA5A55A5A)
+        fb_bits = max_prime.bit_length()
+        cache = {}
+        for i in range(args.verify_solves):
+            d_true = verify_rng.randrange(2, N)
+            q_pt = s128.ec_mul(d_true, (s128.GX, s128.GY))
+            t0 = time.time()
+            try:
+                d_got = solve_ss128(
+                    q_pt[0], q_pt[1], loaded,
+                    max_prime_bits=fb_bits, max_trials=500_000, fb_prod_cache=cache,
+                )
+            except Exception as exc:
+                print(f"ERROR verify-solves target {i + 1}/{args.verify_solves} failed: {exc}", file=sys.stderr)
+                return 1
+            if d_got != d_true:
+                print(f"ERROR verify-solves mismatch on target {i + 1}: got {d_got:x}, expected {d_true:x}", file=sys.stderr)
+                return 1
+            print(f"  [verify-solve] {i + 1}/{args.verify_solves} OK ({(time.time() - t0) * 1e3:.1f} ms)", file=sys.stderr, flush=True)
+    return 0
+
+
 def selftest():
     s128.selftest()
     # Test SS128FB1 binary table round-trip (with cached log_g)
@@ -876,11 +1563,135 @@ def selftest():
         lq_py = lift_log_from_table(qt_e2e, g_t, e2e_tbl, max_prime_bits=31, max_trials=1024, log_g=log_g_e2e, seed=12345, use_fast=False)
         assert lq_fast == lq_py == (k_e2e * log_g_e2e) % N, f"lift parity mismatch: {lq_fast} vs {lq_py}"
 
-    print("[PASS] SS128FB1 round-trip, C_2 OneMissTable, batch strip & Z[i] ideal extraction verified!" + (" (C++20/GMP parity OK!)" if _FAST_LIB is not None else " (pure-Python)"))
+    # Test offline table builder helpers (peeling, isolated pair guard, rel I/O, Gauss mod N, log_g=1 solve)
+    iso_rels = [
+        (10, {5: 1, 13: 1}),       # isolated pair -> must remain unsolved (not falsely assigned!)
+        (107, {17: 1, 29: 2}),     # coupled to core (17=27, 29=40, 37=60) -> solved via back-substitution
+        (100, {29: 1, 37: 1}),
+        (260, {29: 2, 37: 3}),
+        (160, {29: 1, 37: 2}),
+    ]
+    sol_iso, iso_info = _solve_ss128_relations(iso_rels, solver="gauss")
+    assert 5 not in sol_iso and 13 not in sol_iso, f"isolated pair leaked: {sol_iso}"
+    assert sol_iso == {17: 27, 29: 40, 37: 60}, sol_iso
+    assert iso_info["peeled_solved"] == 1 and iso_info["peeled_skipped"] == 1
+    assert verify_ss128_relations(iso_rels, sol_iso) == (4, 1)
+
+    with tempfile.TemporaryDirectory() as td:
+        rp = Path(td) / "rels.txt"
+        _save_relations(iso_rels, rp)
+        reloaded_rels = _load_relations([rp], max_prime=100)
+        assert reloaded_rels == iso_rels, (reloaded_rels, iso_rels)
+
+        # Verify real linear solver + SS128FB1 writer (log_g=1) + lift_log_from_table recovery on d > 1
+        d_bt = 1337
+        q_bt = s128.ec_mul(d_bt, (s128.GX, s128.GY))
+        phi_g_bt, g_t_bt = _get_gt_consts()
+        qt_bt = _fast_tate_pairing(q_bt) if _FAST_LIB is not None else s128.tate_pairing(q_bt, phi_g_bt)
+        bt_rng = random.Random(20270102)
+        e_bt_start = bt_rng.randrange(1, N)
+        lim_bt = 100000
+        sv_bt = bytearray(b"\x01") * lim_bt
+        sv_bt[0:2] = b"\x00\x00"
+        for p_i in range(2, math.isqrt(lim_bt) + 1):
+            if sv_bt[p_i]:
+                sv_bt[p_i * p_i : lim_bt : p_i] = b"\x00" * ((lim_bt - 1 - p_i * p_i) // p_i + 1)
+        fb_bt_list = [p_i for p_i in range(5, lim_bt, 4) if sv_bt[p_i]]
+        fb_bt_prod = _product_tree(fb_bt_list)[-1][0]
+        fc_bt = _FastCtx(_FAST_LIB, {(p_i, 1): 0 for p_i in fb_bt_list}, 0) if _FAST_LIB is not None else None
+        cand_bt = s128.fp2_mul(qt_bt, s128.fp2_pow(g_t_bt, e_bt_start))
+        zs_bt, es_bt = [], []
+        for off in range(1024):
+            zs_bt.append(cand_bt)
+            es_bt.append((e_bt_start + off) % N)
+            cand_bt = s128.fp2_mul(cand_bt, g_t_bt)
+        cs_bt = _fast_t2_compress_batch(zs_bt) if _FAST_LIB is not None else s128.t2_compress_batch(zs_bt)
+        bases_bt = _fast_gauss_lift_batch([c for c in cs_bt if c is not None]) if _FAST_LIB is not None else [s128.gauss_lift_t2_basis(c) for c in cs_bt if c is not None]
+        cands_bt, norms_bt = [], []
+        bi_bt = 0
+        for e_here, c_val in zip(es_bt, cs_bt):
+            if c_val is None:
+                continue
+            vb, ub = bases_bt[bi_bt]
+            bi_bt += 1
+            for a0, b0 in (vb, ub, (ub[0] + vb[0], ub[1] + vb[1]), (ub[0] - vb[0], ub[1] - vb[1])):
+                if a0 == 0 and b0 == 0:
+                    continue
+                g0 = math.gcd(abs(a0), abs(b0))
+                a1, b1 = a0 // g0, b0 // g0
+                if (b1 % P) == 0:
+                    continue
+                nrm = s128.norm_qi(a1, b1)
+                n_odd = nrm >> ((nrm & -nrm).bit_length() - 1) if (nrm & 1) == 0 else nrm
+                if n_odd <= 1:
+                    continue
+                cands_bt.append((e_here, a1, b1, n_odd))
+                norms_bt.append(n_odd)
+        cofs_bt = _fast_batch_strip_product(fc_bt, norms_bt, 64) if fc_bt is not None else None
+        if cofs_bt is None:
+            cofs_bt = _batch_strip_product(norms_bt, fb_bt_prod, 64)
+        hit_e = None
+        hit_terms = None
+        hit_max_p = 0
+        for idx in sorted(range(len(cands_bt)), key=lambda i: cofs_bt[i])[:80]:
+            e_here, a1, b1, n_odd = cands_bt[idx]
+            cof = cofs_bt[idx]
+            if cof.bit_length() > 92:
+                continue
+            if cof.bit_length() > 31 and s128.is_prime(cof):
+                continue
+            if factor_if_smooth(cof, max_prime_bits=31) is None:
+                continue
+            facs_bt = factor_if_smooth(n_odd, max_prime_bits=31)
+            if facs_bt is not None and facs_bt and all((pv & 3) == 1 and pv < (1 << 31) for pv in facs_bt):
+                t_bt = {}
+                for pv, mult in facs_bt.items():
+                    rm = _sqrt_neg1_mod_p(pv)
+                    rr = (a1 * pow(b1, -1, pv)) % pv
+                    t_bt[pv] = mult if rr == rm else -mult
+                hit_e = e_here
+                hit_terms = t_bt
+                hit_max_p = max(t_bt)
+                break
+        assert hit_terms is not None, "failed to find 31b-smooth lift for build-table selftest"
+        # Plant exact x_p consistent with log_g=1 and Q = d_bt * G on the hit primes
+        planted = {}
+        hp_list = sorted(hit_terms)
+        for pv in hp_list[1:]:
+            planted[pv] = bt_rng.randrange(1, N)
+        acc_known = sum(hit_terms[pv] * planted[pv] for pv in hp_list[1:]) % N
+        p0 = hp_list[0]
+        planted[p0] = (((d_bt + hit_e) - acc_known) * pow(hit_terms[p0] % N, -1, N)) % N
+        # Build full-rank random sparse relations over hp_list so the real linear solver recovers planted x_p
+        bt_rels = []
+        for _ in range(len(hp_list) + 8):
+            row_t = {pv: bt_rng.choice((-2, -1, 1, 2)) for pv in hp_list}
+            rhs_e = sum(cv * planted[pv] for pv, cv in row_t.items()) % N
+            bt_rels.append((rhs_e, row_t))
+        bt_sol, _ = _solve_ss128_relations(bt_rels, solver="gauss")
+        assert bt_sol == planted
+        assert verify_ss128_relations(bt_rels, bt_sol) == (len(bt_rels), 0)
+        bt_tbl = build_ss128_table_dict(bt_sol)
+        assert bt_tbl["log_g"] == 1
+        bt_path = Path(td) / "bt.bin"
+        save_ss128_table(bt_tbl, bt_path)
+        bt_loaded = load_ss128_table(bt_path)
+        assert bt_loaded["log_g"] == 1
+        lq_bt = lift_log_from_table(
+            qt_bt, g_t_bt, bt_loaded,
+            max_prime_bits=hit_max_p.bit_length(), max_trials=1024,
+            log_g=1, seed=20270102, use_fast=False,
+        )
+        assert lq_bt == d_bt, f"build-table lift mismatch: {lq_bt} != {d_bt}"
+        assert (lq_bt * _inv_log_g(bt_loaded["log_g"])) % N == d_bt
+
+    print("[PASS] SS128FB1 round-trip, C_2 OneMissTable, batch strip, Z[i] ideals & build-table pipeline verified!" + (" (C++20/GMP parity OK!)" if _FAST_LIB is not None else " (pure-Python)"))
 
 
 def main():
-    ap = argparse.ArgumentParser(description="ss-128 T_2(F_p) 2D Gauss lift solver")
+    if len(sys.argv) > 1 and sys.argv[1] == "build-table":
+        raise SystemExit(_build_table_main(sys.argv[2:]))
+    ap = argparse.ArgumentParser(description="ss-128 T_2(F_p) 2D Gauss lift solver (also supports 'build-table' subcommand)")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--table", type=str, default="", help="Path to SS128FB1 binary log table")
     ap.add_argument("--qx", type=str, default="")

@@ -1,9 +1,9 @@
-// Clean-room MIT 15+1 WarpSpec + Pornin divsteps CUDA Pollard-rho kernel
-// benchmark & random-walk replay harness for solvers/prime_mid/
+// Clean-room MIT 15+1 WarpSpec + Pornin divsteps CUDA Pollard-rho ECDLP DP solver
+// for solvers/prime_mid/
 // (curve125, secp144k1, p160, bn-160, p192; eccp-131 excluded):
-//   - curve125  : 4x32b Crandall 2^125 - 9        (2-fold negation, curve125_dp compatible)
+//   - curve125  : 4x32b Crandall 2^125 - 9        (2-fold negation, curve125_dp ABI adapter)
 //   - secp144k1 : 5x32b Crandall 2^144 - 1869     (a=0, b=7, GLV-6)
-//   - p160      : 5x32b Solinas 2^160 - 2^31 - 1  (a=-3, 2-fold negation)
+//   - p160      : 5x32b Solinas 2^160 - 2^31 - 1  (a=-3, 2-fold negation, 161-bit order)
 //   - bn160     : 5x32b CIOS Mont R=2^160         (a=0, b=3, GLV-6)
 //   - p192      : 6x32b Solinas 2^192 - 2^64 - 1  (a=-3, 2-fold negation)
 //
@@ -12,8 +12,9 @@
 //      + warp 15 dedicated Pornin 2020 divsteps inverter, 0-stall ping-pong SMEM).
 //   2. B_BANK=4 double-buffered walkers/lane with fused reverse+forward prefix passes
 //      and explicit word-wise SMEM slots (85.5 KiB @ 192b, <= 99 KiB).
-//   3. CRC-32 DP sink + 2-cycle branch-bump guard (no target Q or general
-//      short-cycle escape kernel yet; kernel benchmark & random-walk replay harness).
+//   3. Target Q-mode (a0*G + b0*Q), PMD3 self-describing CRC-32 DP sink, 2-cycle
+//      branch-bump guard, and periodic lag-tag cycle escape (PERIOD=2048, LAG=12, BUMP=13)
+//      matching solvers/prime_mid/prime_mid_replay.cpp bit-for-bit.
 //
 // Build: nvcc -O3 -std=c++17 -arch=sm_120 solvers/prime_mid/prime_mid_rho.cu -o prime_mid_rho
 // Run:   ./prime_mid_rho [fieldtest|selftest|bench|walk|all] [args...]
@@ -24,10 +25,12 @@
 
 #ifdef __CUDACC__
 #include <cuda_runtime.h>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -45,7 +48,6 @@ using namespace prime_mid_32;
 static constexpr uint32_t PM_WS_THREADS = 512u;
 static constexpr uint32_t PM_WS_W_WALK  = 15u;
 static constexpr uint32_t PM_WS_N_GRP   = 5u;
-static constexpr uint32_t PM_TAB_SZ     = 64u;
 static constexpr uint32_t PM_B_BANK     = 4u;
 static constexpr uint32_t PM_SH_PREF    = PM_B_BANK - 1u;
 
@@ -121,7 +123,9 @@ void k_prime_mid_ws(
     PrimeMidDpRec* __restrict__ dp_buf,
     uint32_t dp_cap,
     const uint64_t* __restrict__ seed_buf,
-    uint32_t step_offset
+    uint32_t step_offset,
+    uint32_t* __restrict__ cyc_tag_buf = nullptr,
+    uint8_t* __restrict__ esc_buf = nullptr
 ) {
     using T = CurveTraits<CID>;
     using F = typename T::Field;
@@ -282,15 +286,32 @@ void k_prime_mid_ws(
                     continue;
                 }
 
+                const uint32_t st = step_offset + (s >> 1) + 1u;
+                const uint32_t ph = st & (PM_CYC_PERIOD - 1u);
+                uint32_t esc_bump = 0u;
+                if (cyc_tag_buf) {
+                    if (ph == 0u) {
+                        cyc_tag_buf[idx] = P_c.x.v[0];
+                    } else if (ph == PM_CYC_LAG && P_c.x.v[0] == cyc_tag_buf[idx]) {
+                        nj = (nj + PM_CYC_BUMP) & (PM_TAB_SZ - 1u);
+                        esc_bump = PM_FLAG_ESCAPED;
+                        if (esc_buf) {
+                            esc_buf[idx] = static_cast<uint8_t>(PM_FLAG_ESCAPED);
+                        }
+                    }
+                }
+
                 if ((P_c.x.v[0] & dp_mask) == 0u) {
                     unsigned long long slot = atomicAdd(dp_hits, 1ULL);
                     if (dp_buf && slot < static_cast<unsigned long long>(dp_cap)) {
+                        uint32_t esc_flag = esc_bump | (esc_buf ? static_cast<uint32_t>(esc_buf[idx]) : 0u);
+                        uint32_t rec_flags = esc_flag
+                            | ((neg & 1u) ? PM_FLAG_NEG_BIT : 0u)
+                            | ((rot & 3u) << PM_FLAG_ROT_SHIFT);
                         PrimeMidDpRec rec{};
                         pack_pm_rec<NL>(rec, P_c.x, P_c.y,
                                         seed_buf ? seed_buf[idx] : static_cast<uint64_t>(idx),
-                                        step_offset + (s >> 1) + 1u,
-                                        ((neg & 1u) << 1) | ((rot & 3u) << 2),
-                                        rot);
+                                        st, rec_flags, rot);
                         dp_buf[slot] = rec;
                     }
                 }
@@ -326,78 +347,110 @@ void k_prime_mid_ws(
 template <int CID>
 static void build_step_table(std::vector<EcPt32<CurveTraits<CID>::NL>>& tab_pt,
                              std::vector<Scalar32<CurveTraits<CID>::NL>>& tab_sc,
-                             uint64_t table_seed = 0x5090cafe1234ULL) {
+                             uint64_t table_seed = PM_DEFAULT_TABLE_SEED) {
     using T = CurveTraits<CID>;
-    constexpr int NL = T::NL;
-    const EcPt32<NL> G32 = {T::GX_F, T::GY_F, 0u};
     tab_pt.resize(PM_TAB_SZ);
     tab_sc.resize(PM_TAB_SZ);
-    for (uint32_t j = 0u; j < PM_TAB_SZ; ++j) {
-        uint64_t rng = table_seed ^ (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(j + 1u));
-        uint64_t lo = c125_dp::splitmix64(rng);
-        uint64_t hi = c125_dp::splitmix64(rng);
-        Scalar32<NL> s = scalar_from_u128<T>(lo, hi);
-        if (scalar_is_zero<T>(s)) s.v[0] = 1u;
-        tab_sc[j] = s;
-        tab_pt[j] = ec_mul32<T>(G32, s);
+    pm_step_table<T>(tab_pt.data(), tab_sc.data(), table_seed);
+}
+
+template <int NL>
+static bool parse_hex_fe32(const char* s, Fe32<NL>& out) {
+    if (!s || !*s) return false;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    if (!*s) return false;
+    out = fe32_zero<NL>();
+    for (; *s; ++s) {
+        uint32_t nib = 0u;
+        if (*s >= '0' && *s <= '9') nib = static_cast<uint32_t>(*s - '0');
+        else if (*s >= 'a' && *s <= 'f') nib = static_cast<uint32_t>(*s - 'a' + 10);
+        else if (*s >= 'A' && *s <= 'F') nib = static_cast<uint32_t>(*s - 'A' + 10);
+        else return false;
+        if ((out.v[NL - 1] >> 28) != 0u) return false;
+        for (int i = NL - 1; i > 0; --i) {
+            out.v[i] = (out.v[i] << 4) | (out.v[i - 1] >> 28);
+        }
+        out.v[0] = (out.v[0] << 4) | nib;
     }
+    return true;
+}
+
+static bool parse_u64_arg(const char* s, uint64_t& out) {
+    if (!s || !*s || s[0] == '-') return false;
+    int base = 10;
+    const char* p = s;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        base = 16;
+        p += 2;
+        if (!*p) return false;
+    }
+    for (const char* q = p; *q; ++q) {
+        bool ok = (*q >= '0' && *q <= '9')
+            || (base == 16 && ((*q >= 'a' && *q <= 'f') || (*q >= 'A' && *q <= 'F')));
+        if (!ok) return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    unsigned long long v = std::strtoull(s, &end, base);
+    if (errno != 0 || !end || *end != '\0') return false;
+    out = static_cast<uint64_t>(v);
+    return true;
 }
 
 template <int CID>
-static Scalar32<CurveTraits<CID>::NL> walk_start_scalar(uint64_t seed) {
+static bool validate_target_q(const char* qx_hex, const char* qy_hex,
+                              Fe32<CurveTraits<CID>::NL>& qx_c,
+                              Fe32<CurveTraits<CID>::NL>& qy_c,
+                              EcPt32<CurveTraits<CID>::NL>& Q_f) {
     using T = CurveTraits<CID>;
-    uint64_t st = seed ^ 0xa0761d6478bd642fULL;
-    uint64_t lo = c125_dp::splitmix64(st);
-    uint64_t hi = c125_dp::splitmix64(st);
-    Scalar32<T::NL> s = scalar_from_u128<T>(lo, hi);
-    if (scalar_is_zero<T>(s)) s.v[0] = 1u;
-    return s;
+    using F = typename T::Field;
+    if (!parse_hex_fe32<T::NL>(qx_hex, qx_c) || !parse_hex_fe32<T::NL>(qy_hex, qy_c)) {
+        std::fprintf(stderr, "[FAIL] %s invalid hex coordinate for Q\n", T::NAME);
+        return false;
+    }
+    if (fe32_cmp(qx_c, T::P) >= 0 || fe32_cmp(qy_c, T::P) >= 0) {
+        std::fprintf(stderr, "[FAIL] %s target Q coordinate >= p\n", T::NAME);
+        return false;
+    }
+    Q_f = {F::to_field(qx_c), F::to_field(qy_c), 0u};
+    if (Q_f.inf || !ec_on_curve32<T>(Q_f)) {
+        std::fprintf(stderr, "[FAIL] %s target Q is not on curve\n", T::NAME);
+        return false;
+    }
+    if (!ec_mul32<T>(Q_f, scalar_order<T>()).inf) {
+        std::fprintf(stderr, "[FAIL] %s target Q is not in prime-order subgroup (n*Q != O)\n", T::NAME);
+        return false;
+    }
+    return true;
 }
 
 template <int CID>
 static bool replay_verify_dp_exact(const PrimeMidDpRec& rec,
+                                   bool q_mode,
+                                   const EcPt32<CurveTraits<CID>::NL>& Q_f,
                                    const std::vector<EcPt32<CurveTraits<CID>::NL>>& tab_pt,
                                    const std::vector<Scalar32<CurveTraits<CID>::NL>>& tab_sc,
                                    uint32_t dp_mask) {
     using T = CurveTraits<CID>;
-    using F = typename T::Field;
     constexpr int NL = T::NL;
     const EcPt32<NL> G32 = {T::GX_F, T::GY_F, 0u};
 
-    Scalar32<NL> sc = walk_start_scalar<CID>(rec.seed);
     EcPt32<NL> pf{}, pc{};
-    uint32_t neg = 0u, rot = 0u;
-    canon_orbit32<T>(ec_mul32<T>(G32, sc), pf, pc, neg, rot);
-    sc = apply_orbit_scalar<T>(sc, neg, rot);
-    uint32_t j = pc.x.v[0] & (PM_TAB_SZ - 1u);
-
-    for (uint32_t st = 1u; st <= rec.step; ++st) {
-        Fe32<NL> dx = F::sub(tab_pt[j].x, pf.x);
-        if (fe32_is_zero(dx)) {
-            j = (j + 1u) & (PM_TAB_SZ - 1u);
-            continue;
-        }
-        EcPt32<NL> nxt_raw = ec_add32<T>(pf, tab_pt[j]);
-        EcPt32<NL> nf{}, nc{};
-        uint32_t nneg = 0u, nrot = 0u;
-        canon_orbit32<T>(nxt_raw, nf, nc, nneg, nrot);
-        uint32_t nj = nc.x.v[0] & (PM_TAB_SZ - 1u);
-        if ((nneg != 0u || nrot != 0u) && nj == j) {
-            j = (j + 1u) & (PM_TAB_SZ - 1u);
-            continue;
-        }
-        sc = apply_orbit_scalar<T>(scalar_add<T>(sc, tab_sc[j]), nneg, nrot);
-        pf = nf;
-        pc = nc;
-        j = nj;
+    Scalar32<NL> a{}, b{};
+    uint32_t flags = 0u, rot = 0u;
+    if (!pm_replay_walk<T>(rec.seed, q_mode, Q_f, tab_pt.data(), tab_sc.data(),
+                           rec.step, dp_mask, &pf, &pc, &a, &b, &flags, &rot)) {
+        return false;
     }
-
-    if ((pc.x.v[0] & dp_mask) != 0u) return false;
     for (int k = 0; k < NL; ++k) {
         if (pc.x.v[k] != rec.x[k] || pc.y.v[k] != rec.y[k]) return false;
     }
-    EcPt32<NL> chk = ec_mul32<T>(G32, sc);
-    return fe32_eq(chk.x, pf.x) && fe32_eq(chk.y, pf.y);
+    if (rec.flags != flags || rec.rot != rot) return false;
+    EcPt32<NL> chk = ec_mul32<T>(G32, a);
+    if (q_mode) {
+        chk = ec_add32<T>(chk, ec_mul32<T>(Q_f, b));
+    }
+    return !chk.inf && fe32_eq(chk.x, pf.x) && fe32_eq(chk.y, pf.y);
 }
 
 template <int CID>
@@ -497,8 +550,13 @@ static size_t ws_smem_bytes() {
 }
 
 template <int CID>
-static int run_selftest_one() {
+static int run_selftest_mode(bool q_mode, const EcPt32<CurveTraits<CID>::NL>& Q_f,
+                             const Fe32<CurveTraits<CID>::NL>& qx_c,
+                             const Fe32<CurveTraits<CID>::NL>& qy_c,
+                             const std::vector<EcPt32<CurveTraits<CID>::NL>>& tab_pt,
+                             const std::vector<Scalar32<CurveTraits<CID>::NL>>& tab_sc) {
     using T = CurveTraits<CID>;
+    using F = typename T::Field;
     constexpr int NL = T::NL;
     const uint32_t blocks = 4u;
     const uint32_t n_walk_threads = blocks * PM_WS_W_WALK * 32u;
@@ -506,10 +564,7 @@ static int run_selftest_one() {
     const uint32_t steps = 64u; // 32 steps per bank
     const uint32_t dp_mask = 0x3fu;
     const uint32_t dp_cap = 8192u;
-
-    std::vector<EcPt32<NL>> tab_pt;
-    std::vector<Scalar32<NL>> tab_sc;
-    build_step_table<CID>(tab_pt, tab_sc);
+    const uint32_t mode_tag = q_mode ? 1u : 0u;
 
     std::vector<Fe32<NL>> tab_rx(PM_TAB_SZ), tab_ry(PM_TAB_SZ);
     for (uint32_t j = 0u; j < PM_TAB_SZ; ++j) {
@@ -517,24 +572,47 @@ static int run_selftest_one() {
         tab_ry[j] = tab_pt[j].y;
     }
 
-    const EcPt32<NL> G32 = {T::GX_F, T::GY_F, 0u};
     std::vector<Fe32<NL>> hwx(total_walks), hwy(total_walks);
     std::vector<uint8_t> hbr(total_walks);
     std::vector<uint64_t> hseed(total_walks);
+    std::vector<uint32_t> hcyc(total_walks);
+    std::vector<uint8_t> hesc(total_walks, 0u);
     for (uint32_t i = 0u; i < total_walks; ++i) {
-        hseed[i] = 0xdead00000000ULL + static_cast<uint64_t>(CID) * 1000000ULL + static_cast<uint64_t>(i);
-        Scalar32<NL> s0 = walk_start_scalar<CID>(hseed[i]);
+        hseed[i] = 0xdead00000000ULL + static_cast<uint64_t>(CID) * 1000000ULL
+                 + static_cast<uint64_t>(mode_tag) * 500000ULL + static_cast<uint64_t>(i);
+        Scalar32<NL> a0{}, b0{};
         EcPt32<NL> pf{}, pc{};
         uint32_t neg = 0u, rot = 0u;
-        canon_orbit32<T>(ec_mul32<T>(G32, s0), pf, pc, neg, rot);
+        pm_walk_start_point<T>(hseed[i], q_mode, Q_f, a0, b0, pf, pc, neg, rot);
         hwx[i] = pf.x;
         hwy[i] = pf.y;
         hbr[i] = static_cast<uint8_t>(pc.x.v[0] & (PM_TAB_SZ - 1u));
+        hcyc[i] = pc.x.v[0];
+    }
+
+    // Plant a cycle-tag match at st=12 on the first walk without a bump at st=12.
+    uint32_t esc_idx = 0u;
+    EcPt32<NL> pc12{};
+    bool found_esc_walk = false;
+    for (uint32_t i = 0u; i < total_walks && i < 64u; ++i) {
+        if (pm_replay_walk<T>(hseed[i], q_mode, Q_f, tab_pt.data(), tab_sc.data(),
+                              PM_CYC_LAG, 0u, nullptr, &pc12, nullptr, nullptr, nullptr, nullptr)) {
+            esc_idx = i;
+            hcyc[esc_idx] = pc12.x.v[0];
+            found_esc_walk = true;
+            break;
+        }
+    }
+    if (!found_esc_walk) {
+        std::fprintf(stderr, "[FAIL] %s (%s) could not select non-bump walk for cycle-escape test\n",
+                     T::NAME, q_mode ? "Q-mode" : "table");
+        return 1;
     }
 
     Fe32<NL> *dwx = nullptr, *dwy = nullptr, *dtrx = nullptr, *dtry = nullptr;
-    uint8_t* dbr = nullptr;
+    uint8_t *dbr = nullptr, *desc = nullptr;
     uint64_t* dseed = nullptr;
+    uint32_t* dcyc = nullptr;
     unsigned long long* ddp_hits = nullptr;
     PrimeMidDpRec* ddp_buf = nullptr;
 
@@ -544,8 +622,15 @@ static int run_selftest_one() {
     CUDA_CHECK(cudaMalloc(&dtrx, PM_TAB_SZ * sizeof(Fe32<NL>)));
     CUDA_CHECK(cudaMalloc(&dtry, PM_TAB_SZ * sizeof(Fe32<NL>)));
     CUDA_CHECK(cudaMalloc(&dseed, total_walks * sizeof(uint64_t)));
+    CUDA_CHECK(cudaMalloc(&dcyc, total_walks * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&desc, total_walks));
     CUDA_CHECK(cudaMalloc(&ddp_hits, sizeof(unsigned long long)));
     CUDA_CHECK(cudaMalloc(&ddp_buf, dp_cap * sizeof(PrimeMidDpRec)));
+
+    auto free_all = [&]() {
+        cudaFree(dwx); cudaFree(dwy); cudaFree(dbr); cudaFree(dtrx); cudaFree(dtry);
+        cudaFree(dseed); cudaFree(dcyc); cudaFree(desc); cudaFree(ddp_hits); cudaFree(ddp_buf);
+    };
 
     CUDA_CHECK(cudaMemcpy(dwx, hwx.data(), total_walks * sizeof(Fe32<NL>), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(dwy, hwy.data(), total_walks * sizeof(Fe32<NL>), cudaMemcpyHostToDevice));
@@ -553,13 +638,16 @@ static int run_selftest_one() {
     CUDA_CHECK(cudaMemcpy(dtrx, tab_rx.data(), PM_TAB_SZ * sizeof(Fe32<NL>), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(dtry, tab_ry.data(), PM_TAB_SZ * sizeof(Fe32<NL>), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(dseed, hseed.data(), total_walks * sizeof(uint64_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dcyc, hcyc.data(), total_walks * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(desc, hesc.data(), total_walks, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemset(ddp_hits, 0, sizeof(unsigned long long)));
 
     const size_t smem = ws_smem_bytes<CID>();
     CUDA_CHECK(cudaFuncSetAttribute(k_prime_mid_ws<CID>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     static_cast<int>(smem)));
     k_prime_mid_ws<CID><<<blocks, PM_WS_THREADS, smem>>>(
-        dwx, dwy, dbr, dtrx, dtry, blocks, steps, dp_mask, ddp_hits, ddp_buf, dp_cap, dseed, 0u);
+        dwx, dwy, dbr, dtrx, dtry, blocks, steps, dp_mask, ddp_hits, ddp_buf, dp_cap,
+        dseed, 0u, dcyc, desc);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -571,24 +659,119 @@ static int run_selftest_one() {
         CUDA_CHECK(cudaMemcpy(recs.data(), ddp_buf, n_rec * sizeof(PrimeMidDpRec), cudaMemcpyDeviceToHost));
     }
 
-    int verified = 0;
-    const int to_check = (n_rec < 32u) ? static_cast<int>(n_rec) : 32;
-    for (int i = 0; i < to_check; ++i) {
-        if (!verify_pm_rec_crc(recs[i])) {
-            std::fprintf(stderr, "[FAIL] %s GPU CRC-32 failed at rec %d\n", T::NAME, i);
+    // Verify planted cycle-escape parity on esc_idx against CPU reference.
+    Fe32<NL> gwx0{}, gwy0{};
+    uint8_t gbr0 = 0u, gesc0 = 0u;
+    CUDA_CHECK(cudaMemcpy(&gwx0, dwx + esc_idx, sizeof(Fe32<NL>), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&gwy0, dwy + esc_idx, sizeof(Fe32<NL>), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&gbr0, dbr + esc_idx, 1, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&gesc0, desc + esc_idx, 1, cudaMemcpyDeviceToHost));
+    {
+        const EcPt32<NL> G32 = {T::GX_F, T::GY_F, 0u};
+        Scalar32<NL> a{}, b{};
+        EcPt32<NL> pf{}, pc{};
+        uint32_t neg = 0u, rot = 0u;
+        pm_walk_start_point<T>(hseed[esc_idx], q_mode, Q_f, a, b, pf, pc, neg, rot);
+        a = apply_orbit_scalar<T>(a, neg, rot);
+        b = apply_orbit_scalar<T>(b, neg, rot);
+        uint32_t j = pc.x.v[0] & (PM_TAB_SZ - 1u);
+        uint32_t cyc_tag = hcyc[esc_idx];
+        uint32_t esc = 0u;
+        for (uint32_t st = 1u; st <= (steps >> 1); ++st) {
+            if (fe32_is_zero(F::sub(tab_pt[j].x, pf.x))) {
+                j = (j + 1u) & (PM_TAB_SZ - 1u);
+                continue;
+            }
+            EcPt32<NL> nf{}, nc{};
+            uint32_t nneg = 0u, nrot = 0u;
+            canon_orbit32<T>(ec_add32<T>(pf, tab_pt[j]), nf, nc, nneg, nrot);
+            uint32_t nj = nc.x.v[0] & (PM_TAB_SZ - 1u);
+            if ((nneg != 0u || nrot != 0u) && nj == j) {
+                j = (j + 1u) & (PM_TAB_SZ - 1u);
+                continue;
+            }
+            a = apply_orbit_scalar<T>(scalar_add<T>(a, tab_sc[j]), nneg, nrot);
+            b = apply_orbit_scalar<T>(b, nneg, nrot);
+            pf = nf;
+            pc = nc;
+            const uint32_t ph = st & (PM_CYC_PERIOD - 1u);
+            if (ph == 0u) {
+                cyc_tag = pc.x.v[0];
+            } else if (ph == PM_CYC_LAG && pc.x.v[0] == cyc_tag) {
+                nj = (nj + PM_CYC_BUMP) & (PM_TAB_SZ - 1u);
+                esc |= PM_FLAG_ESCAPED;
+            }
+            j = nj;
+        }
+        EcPt32<NL> chk = ec_mul32<T>(G32, a);
+        if (q_mode) {
+            chk = ec_add32<T>(chk, ec_mul32<T>(Q_f, b));
+        }
+        if ((esc & PM_FLAG_ESCAPED) == 0u || gesc0 != esc || gbr0 != static_cast<uint8_t>(j) ||
+            !fe32_eq(gwx0, pf.x) || !fe32_eq(gwy0, pf.y) ||
+            chk.inf || !fe32_eq(chk.x, pf.x) || !fe32_eq(chk.y, pf.y)) {
+            std::fprintf(stderr, "[FAIL] %s (%s) GPU cycle-escape parity failed\n",
+                         T::NAME, q_mode ? "Q-mode" : "table");
+            free_all();
             return 1;
         }
-        if (i == 0) {
+    }
+
+    // Verify PMD3 file header sealing and tamper detection.
+    PrimeMidFileHeader hdr{};
+    hdr.magic = PM_DP_MAGIC_V3;
+    hdr.version = PM_DP_VERSION_V3;
+    hdr.curve_id = static_cast<uint32_t>(CID);
+    hdr.dp_bits = 6u;
+    hdr.tab_sz = PM_TAB_SZ;
+    hdr.flags = q_mode ? PM_HDR_Q_MODE : 0u;
+    hdr.n_rec = n_rec;
+    hdr.table_seed = PM_DEFAULT_TABLE_SEED;
+    if (q_mode) {
+        for (int k = 0; k < NL; ++k) {
+            hdr.qx[k] = qx_c.v[k];
+            hdr.qy[k] = qy_c.v[k];
+        }
+    }
+    seal_pm_hdr(hdr);
+    if (!verify_pm_hdr_crc(hdr)) {
+        std::fprintf(stderr, "[FAIL] %s PMD3 header CRC verify failed\n", T::NAME);
+        free_all();
+        return 1;
+    }
+    PrimeMidFileHeader bad_hdr = hdr;
+    bad_hdr.table_seed ^= 1ULL;
+    if (verify_pm_hdr_crc(bad_hdr)) {
+        std::fprintf(stderr, "[FAIL] %s PMD3 header CRC tamper undetected\n", T::NAME);
+        free_all();
+        return 1;
+    }
+
+    int verified = 0;
+    int checked_target = 0;
+    for (uint32_t i = 0u; i < n_rec && checked_target < 32; ++i) {
+        if (recs[i].seed == hseed[esc_idx]) {
+            continue; // esc_idx had planted initial cyc_tag for the escape test above
+        }
+        ++checked_target;
+        if (!verify_pm_rec_crc(recs[i])) {
+            std::fprintf(stderr, "[FAIL] %s GPU CRC-32 failed at rec %u\n", T::NAME, i);
+            free_all();
+            return 1;
+        }
+        if (verified == 0) {
             PrimeMidDpRec syn = recs[i];
             syn.crc32 = 0u;
             seal_pm_rec(syn);
             if (!verify_pm_rec_crc(syn) || syn.crc32 != recs[i].crc32) {
                 std::fprintf(stderr, "[FAIL] %s host seal_pm_rec mismatch\n", T::NAME);
+                free_all();
                 return 1;
             }
             syn.rot ^= 1u;
             if (verify_pm_rec_crc(syn)) {
                 std::fprintf(stderr, "[FAIL] %s CRC tamper undetected\n", T::NAME);
+                free_all();
                 return 1;
             }
         }
@@ -596,26 +779,56 @@ static int run_selftest_one() {
             c125_dp::DpRec c125 = to_c125_dprec(recs[i]);
             if (!c125_dp::verify_rec_crc(c125)) {
                 std::fprintf(stderr, "[FAIL] curve125 DpRec adapter CRC failed\n");
+                free_all();
                 return 1;
             }
         }
-        if (!replay_verify_dp_exact<CID>(recs[i], tab_pt, tab_sc, dp_mask)) {
-            std::fprintf(stderr, "[FAIL] %s GPU->CPU replay mismatch on rec %d (seed=%llu, step=%u)\n",
-                         T::NAME, i, static_cast<unsigned long long>(recs[i].seed), recs[i].step);
+        if (!replay_verify_dp_exact<CID>(recs[i], q_mode, Q_f, tab_pt, tab_sc, dp_mask)) {
+            std::fprintf(stderr, "[FAIL] %s (%s) GPU->CPU replay mismatch on rec %u (seed=%llu, step=%u)\n",
+                         T::NAME, q_mode ? "Q-mode" : "table", i,
+                         static_cast<unsigned long long>(recs[i].seed), recs[i].step);
+            free_all();
             return 1;
         }
         ++verified;
     }
 
-    cudaFree(dwx); cudaFree(dwy); cudaFree(dbr); cudaFree(dtrx);
-    cudaFree(dtry); cudaFree(dseed); cudaFree(ddp_hits); cudaFree(ddp_buf);
-
+    free_all();
     if (verified == 0) {
-        std::fprintf(stderr, "[FAIL] %s selftest produced 0 DPs\n", T::NAME);
+        std::fprintf(stderr, "[FAIL] %s (%s) selftest produced 0 DPs\n",
+                     T::NAME, q_mode ? "Q-mode" : "table");
         return 1;
     }
-    std::printf("  [selftest] %-10s 15+1 WarpSpec: %llu DPs emitted, %d/%d exact CPU replay + CRC32 OK\n",
-                T::NAME, hits, verified, to_check);
+    std::printf("  [selftest] %-10s %-6s 15+1 WS: %llu DPs, %d/%d replay + aG+bQ==P + PMD3 + cyc-esc OK\n",
+                T::NAME, q_mode ? "Q-mode" : "table", hits, verified, checked_target);
+    return 0;
+}
+
+template <int CID>
+static int run_selftest_one() {
+    using T = CurveTraits<CID>;
+    using F = typename T::Field;
+    constexpr int NL = T::NL;
+    std::vector<EcPt32<NL>> tab_pt;
+    std::vector<Scalar32<NL>> tab_sc;
+    build_step_table<CID>(tab_pt, tab_sc);
+
+    EcPt32<NL> zero_q{};
+    Fe32<NL> zero_fe = fe32_zero<NL>();
+    if (run_selftest_mode<CID>(false, zero_q, zero_fe, zero_fe, tab_pt, tab_sc) != 0) {
+        return 1;
+    }
+    // Planted Q = d*G (d is never passed to k_prime_mid_ws).
+    const EcPt32<NL> G32 = {T::GX_F, T::GY_F, 0u};
+    const Scalar32<NL> d_planted = scalar_from_u128<T>(
+        0x51a7c3d9e1f20468ULL ^ static_cast<uint64_t>(CID * 17 + 3),
+        0x0123456789abcdefULL ^ static_cast<uint64_t>(CID * 31 + 7));
+    EcPt32<NL> Q_f = ec_mul32<T>(G32, d_planted);
+    Fe32<NL> qx_c = F::from_field(Q_f.x);
+    Fe32<NL> qy_c = F::from_field(Q_f.y);
+    if (run_selftest_mode<CID>(true, Q_f, qx_c, qy_c, tab_pt, tab_sc) != 0) {
+        return 1;
+    }
     return 0;
 }
 
@@ -647,7 +860,9 @@ static void run_bench_one(uint32_t blocks, uint32_t iters) {
     for (uint32_t b = 0u; b < B_INIT; ++b) {
         const uint64_t seed = 0xbe4c00000000ULL +
             static_cast<uint64_t>(CID) * 100000ULL + static_cast<uint64_t>(b);
-        lanes[b] = ec_mul32<T>(G32, walk_start_scalar<CID>(seed));
+        Scalar32<NL> a0{}, b0{};
+        pm_walk_start_scalars<T>(seed, false, a0, b0);
+        lanes[b] = ec_mul32<T>(G32, a0);
     }
     uint64_t rng_st = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(CID + 1);
     Fe32<NL> dxs[B_INIT], prefs[B_INIT];
@@ -706,7 +921,8 @@ static void run_bench_one(uint32_t blocks, uint32_t iters) {
                                     static_cast<int>(smem)));
     // Warmup
     k_prime_mid_ws<CID><<<blocks, PM_WS_THREADS, smem>>>(
-        dwx, dwy, dbr, dtrx, dtry, blocks, 8u, 0x3fffffffu, ddp_hits, nullptr, 0u, nullptr, 0u);
+        dwx, dwy, dbr, dtrx, dtry, blocks, 8u, 0x3fffffffu, ddp_hits, nullptr, 0u, nullptr, 0u,
+        nullptr, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     cudaEvent_t ev0, ev1;
@@ -714,7 +930,8 @@ static void run_bench_one(uint32_t blocks, uint32_t iters) {
     CUDA_CHECK(cudaEventCreate(&ev1));
     CUDA_CHECK(cudaEventRecord(ev0));
     k_prime_mid_ws<CID><<<blocks, PM_WS_THREADS, smem>>>(
-        dwx, dwy, dbr, dtrx, dtry, blocks, steps, 0x00ffffffu, ddp_hits, nullptr, 0u, nullptr, 0u);
+        dwx, dwy, dbr, dtrx, dtry, blocks, steps, 0x00ffffffu, ddp_hits, nullptr, 0u, nullptr, 0u,
+        nullptr, nullptr);
     CUDA_CHECK(cudaEventRecord(ev1));
     CUDA_CHECK(cudaEventSynchronize(ev1));
 
@@ -740,13 +957,34 @@ static int parse_curve_id(const char* name) {
 }
 
 template <int CID>
-static int run_walk_one(uint32_t dp_bits, uint32_t iters, uint32_t blocks, const char* out_path) {
+static int run_walk_one(const char* qx_hex, const char* qy_hex,
+                        uint32_t dp_bits, uint32_t iters, uint32_t blocks,
+                        const char* out_path, uint64_t table_seed,
+                        uint64_t seed_offset = 0ULL) {
     if (dp_bits < 1u || dp_bits > 32u) {
         std::fprintf(stderr, "Invalid dp_bits=%u (must be in [1, 32])\n", dp_bits);
         return 2;
     }
     using T = CurveTraits<CID>;
     constexpr int NL = T::NL;
+
+    bool q_mode = false;
+    Fe32<NL> qx_c = fe32_zero<NL>();
+    Fe32<NL> qy_c = fe32_zero<NL>();
+    EcPt32<NL> Q_f{};
+    const bool qx_dash = (std::strcmp(qx_hex, "-") == 0);
+    const bool qy_dash = (std::strcmp(qy_hex, "-") == 0);
+    if (qx_dash != qy_dash) {
+        std::fprintf(stderr, "Both qx and qy must be '-' for table mode, or both hex for Q-mode\n");
+        return 2;
+    }
+    if (!qx_dash) {
+        q_mode = true;
+        if (!validate_target_q<CID>(qx_hex, qy_hex, qx_c, qy_c, Q_f)) {
+            return 2;
+        }
+    }
+
     const uint32_t n_walk_threads = blocks * PM_WS_W_WALK * 32u;
     const uint32_t total_walks = 2u * PM_B_BANK * n_walk_threads;
     const uint32_t steps = 2u * iters;
@@ -755,31 +993,37 @@ static int run_walk_one(uint32_t dp_bits, uint32_t iters, uint32_t blocks, const
 
     std::vector<EcPt32<NL>> tab_pt;
     std::vector<Scalar32<NL>> tab_sc;
-    build_step_table<CID>(tab_pt, tab_sc);
+    build_step_table<CID>(tab_pt, tab_sc, table_seed);
     std::vector<Fe32<NL>> tab_rx(PM_TAB_SZ), tab_ry(PM_TAB_SZ);
     for (uint32_t j = 0u; j < PM_TAB_SZ; ++j) {
         tab_rx[j] = tab_pt[j].x;
         tab_ry[j] = tab_pt[j].y;
     }
 
-    const EcPt32<NL> G32 = {T::GX_F, T::GY_F, 0u};
     std::vector<Fe32<NL>> hwx(total_walks), hwy(total_walks);
     std::vector<uint8_t> hbr(total_walks);
     std::vector<uint64_t> hseed(total_walks);
+    std::vector<uint32_t> hcyc(total_walks);
+    std::vector<uint8_t> hesc(total_walks, 0u);
+    const uint64_t seed_base = 0x100000000ULL * static_cast<uint64_t>(CID + 1)
+                             + (q_mode ? 0x80000000ULL : 0ULL)
+                             + seed_offset;
     for (uint32_t i = 0u; i < total_walks; ++i) {
-        hseed[i] = 0x100000000ULL * static_cast<uint64_t>(CID + 1) + static_cast<uint64_t>(i);
-        Scalar32<NL> s0 = walk_start_scalar<CID>(hseed[i]);
+        hseed[i] = seed_base + static_cast<uint64_t>(i);
+        Scalar32<NL> a0{}, b0{};
         EcPt32<NL> pf{}, pc{};
         uint32_t neg = 0u, rot = 0u;
-        canon_orbit32<T>(ec_mul32<T>(G32, s0), pf, pc, neg, rot);
+        pm_walk_start_point<T>(hseed[i], q_mode, Q_f, a0, b0, pf, pc, neg, rot);
         hwx[i] = pf.x;
         hwy[i] = pf.y;
         hbr[i] = static_cast<uint8_t>(pc.x.v[0] & (PM_TAB_SZ - 1u));
+        hcyc[i] = pc.x.v[0];
     }
 
     Fe32<NL> *dwx = nullptr, *dwy = nullptr, *dtrx = nullptr, *dtry = nullptr;
-    uint8_t* dbr = nullptr;
+    uint8_t *dbr = nullptr, *desc = nullptr;
     uint64_t* dseed = nullptr;
+    uint32_t* dcyc = nullptr;
     unsigned long long* ddp_hits = nullptr;
     PrimeMidDpRec* ddp_buf = nullptr;
 
@@ -789,8 +1033,15 @@ static int run_walk_one(uint32_t dp_bits, uint32_t iters, uint32_t blocks, const
     CUDA_CHECK(cudaMalloc(&dtrx, PM_TAB_SZ * sizeof(Fe32<NL>)));
     CUDA_CHECK(cudaMalloc(&dtry, PM_TAB_SZ * sizeof(Fe32<NL>)));
     CUDA_CHECK(cudaMalloc(&dseed, total_walks * sizeof(uint64_t)));
+    CUDA_CHECK(cudaMalloc(&dcyc, total_walks * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&desc, total_walks));
     CUDA_CHECK(cudaMalloc(&ddp_hits, sizeof(unsigned long long)));
     CUDA_CHECK(cudaMalloc(&ddp_buf, dp_cap * sizeof(PrimeMidDpRec)));
+
+    auto free_all = [&]() {
+        cudaFree(dwx); cudaFree(dwy); cudaFree(dbr); cudaFree(dtrx); cudaFree(dtry);
+        cudaFree(dseed); cudaFree(dcyc); cudaFree(desc); cudaFree(ddp_hits); cudaFree(ddp_buf);
+    };
 
     CUDA_CHECK(cudaMemcpy(dwx, hwx.data(), total_walks * sizeof(Fe32<NL>), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(dwy, hwy.data(), total_walks * sizeof(Fe32<NL>), cudaMemcpyHostToDevice));
@@ -798,20 +1049,18 @@ static int run_walk_one(uint32_t dp_bits, uint32_t iters, uint32_t blocks, const
     CUDA_CHECK(cudaMemcpy(dtrx, tab_rx.data(), PM_TAB_SZ * sizeof(Fe32<NL>), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(dtry, tab_ry.data(), PM_TAB_SZ * sizeof(Fe32<NL>), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(dseed, hseed.data(), total_walks * sizeof(uint64_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dcyc, hcyc.data(), total_walks * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(desc, hesc.data(), total_walks, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemset(ddp_hits, 0, sizeof(unsigned long long)));
 
     const size_t smem = ws_smem_bytes<CID>();
     CUDA_CHECK(cudaFuncSetAttribute(k_prime_mid_ws<CID>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     static_cast<int>(smem)));
     k_prime_mid_ws<CID><<<blocks, PM_WS_THREADS, smem>>>(
-        dwx, dwy, dbr, dtrx, dtry, blocks, steps, dp_mask, ddp_hits, ddp_buf, dp_cap, dseed, 0u);
+        dwx, dwy, dbr, dtrx, dtry, blocks, steps, dp_mask, ddp_hits, ddp_buf, dp_cap,
+        dseed, 0u, dcyc, desc);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
-
-    auto free_all = [&]() {
-        cudaFree(dwx); cudaFree(dwy); cudaFree(dbr); cudaFree(dtrx);
-        cudaFree(dtry); cudaFree(dseed); cudaFree(ddp_hits); cudaFree(ddp_buf);
-    };
 
     unsigned long long hits = 0ULL;
     CUDA_CHECK(cudaMemcpy(&hits, ddp_hits, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
@@ -841,7 +1090,23 @@ static int run_walk_one(uint32_t dp_bits, uint32_t iters, uint32_t blocks, const
             free_all();
             return 1;
         }
-        c125_dp::DpFileHeader hdr{PM_DP_MAGIC, PM_DP_VERSION, dp_bits, PM_TAB_SZ, n_rec};
+        PrimeMidFileHeader hdr{};
+        hdr.magic = PM_DP_MAGIC_V3;
+        hdr.version = PM_DP_VERSION_V3;
+        hdr.curve_id = static_cast<uint32_t>(CID);
+        hdr.dp_bits = dp_bits;
+        hdr.tab_sz = PM_TAB_SZ;
+        hdr.flags = q_mode ? PM_HDR_Q_MODE : 0u;
+        hdr.n_rec = n_rec;
+        hdr.table_seed = table_seed;
+        if (q_mode) {
+            for (int k = 0; k < NL; ++k) {
+                hdr.qx[k] = qx_c.v[k];
+                hdr.qy[k] = qy_c.v[k];
+            }
+        }
+        hdr.reserved = 0u;
+        seal_pm_hdr(hdr);
         bool io_ok = (std::fwrite(&hdr, sizeof(hdr), 1, fp) == 1);
         if (io_ok && n_rec > 0u) {
             io_ok = (std::fwrite(recs.data(), sizeof(PrimeMidDpRec), n_rec, fp) == n_rec);
@@ -854,8 +1119,9 @@ static int run_walk_one(uint32_t dp_bits, uint32_t iters, uint32_t blocks, const
         }
     }
 
-    std::printf("[walk] %-10s dpb=%u walks=%u iters=%u -> %llu DPs (%u saved)\n",
-                T::NAME, dp_bits, total_walks, iters, hits, n_rec);
+    std::printf("[walk] %-10s mode=%s dpb=%u walks=%u iters=%u table_seed=0x%llx -> %llu DPs (%u saved)\n",
+                T::NAME, q_mode ? "Q" : "table", dp_bits, total_walks, iters,
+                static_cast<unsigned long long>(table_seed), hits, n_rec);
 
     free_all();
     return 0;
@@ -908,8 +1174,10 @@ int main(int argc, char** argv) {
         }
         const int iters  = (argc > 2) ? parse_pos_int(argv[2]) : 256;
         const int blocks = (argc > 3) ? parse_pos_int(argv[3]) : 680;
-        if (iters <= 0 || blocks <= 0) {
-            std::fprintf(stderr, "Usage: %s bench [iters>0] [blocks>0]\n", argv[0]);
+        const uint32_t walks_per_block = 2u * PM_B_BANK * PM_WS_W_WALK * 32u;
+        const uint32_t max_blocks = std::numeric_limits<uint32_t>::max() / walks_per_block;
+        if (iters <= 0 || blocks <= 0 || static_cast<uint32_t>(blocks) > max_blocks) {
+            std::fprintf(stderr, "Usage: %s bench [iters>0] [1<=blocks<=%u]\n", argv[0], max_blocks);
             return 2;
         }
         cudaDeviceProp prop{};
@@ -924,25 +1192,44 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (cmd == "walk") {
-        if (argc < 3) {
-            std::fprintf(stderr, "Usage: %s walk <curve125|secp144k1|p160|bn160|p192> [dpb] [iters] [blocks] [out.pmdp|-]\n", argv[0]);
+        if (argc < 5) {
+            std::fprintf(stderr,
+                "Usage: %s walk <curve125|secp144k1|p160|bn160|p192> <qx_hex|-> <qy_hex|-> [dpb] [iters] [blocks] [out.pmdp|-] [table_seed] [seed_offset]\n",
+                argv[0]);
             return 2;
         }
         int cid = parse_curve_id(argv[2]);
-        int dpb = (argc > 3) ? parse_pos_int(argv[3]) : 16;
-        int iters = (argc > 4) ? parse_pos_int(argv[4]) : 512;
-        int blocks = (argc > 5) ? parse_pos_int(argv[5]) : 256;
-        const char* out = (argc > 6) ? argv[6] : "-";
-        if (cid < 0 || dpb < 1 || dpb > 32 || iters <= 0 || blocks <= 0) {
-            std::fprintf(stderr, "Invalid walk parameters (dpb must be in [1, 32], iters > 0, blocks > 0)\n");
+        const char* qx_hex = argv[3];
+        const char* qy_hex = argv[4];
+        int dpb = (argc > 5) ? parse_pos_int(argv[5]) : 16;
+        int iters = (argc > 6) ? parse_pos_int(argv[6]) : 512;
+        int blocks = (argc > 7) ? parse_pos_int(argv[7]) : 256;
+        const char* out = (argc > 8) ? argv[8] : "-";
+        uint64_t table_seed = PM_DEFAULT_TABLE_SEED;
+        if (argc > 9 && !parse_u64_arg(argv[9], table_seed)) {
+            std::fprintf(stderr, "Invalid table_seed: %s\n", argv[9]);
+            return 2;
+        }
+        uint64_t seed_offset = 0ULL;
+        if (argc > 10 && !parse_u64_arg(argv[10], seed_offset)) {
+            std::fprintf(stderr, "Invalid seed_offset: %s\n", argv[10]);
+            return 2;
+        }
+        const uint32_t walks_per_block = 2u * PM_B_BANK * PM_WS_W_WALK * 32u;
+        const uint32_t max_blocks = std::numeric_limits<uint32_t>::max() / walks_per_block;
+        if (cid < 0 || dpb < 1 || dpb > 32 || iters <= 0 || blocks <= 0 ||
+            static_cast<uint32_t>(blocks) > max_blocks) {
+            std::fprintf(stderr,
+                "Invalid walk parameters (dpb in [1, 32], iters > 0, 1 <= blocks <= %u)\n",
+                max_blocks);
             return 2;
         }
         switch (cid) {
-            case CID_CURVE125:  return run_walk_one<CID_CURVE125>(dpb, iters, blocks, out);
-            case CID_SECP144K1: return run_walk_one<CID_SECP144K1>(dpb, iters, blocks, out);
-            case CID_P160:      return run_walk_one<CID_P160>(dpb, iters, blocks, out);
-            case CID_BN160:     return run_walk_one<CID_BN160>(dpb, iters, blocks, out);
-            case CID_P192:      return run_walk_one<CID_P192>(dpb, iters, blocks, out);
+            case CID_CURVE125:  return run_walk_one<CID_CURVE125>(qx_hex, qy_hex, dpb, iters, blocks, out, table_seed, seed_offset);
+            case CID_SECP144K1: return run_walk_one<CID_SECP144K1>(qx_hex, qy_hex, dpb, iters, blocks, out, table_seed, seed_offset);
+            case CID_P160:      return run_walk_one<CID_P160>(qx_hex, qy_hex, dpb, iters, blocks, out, table_seed, seed_offset);
+            case CID_BN160:     return run_walk_one<CID_BN160>(qx_hex, qy_hex, dpb, iters, blocks, out, table_seed, seed_offset);
+            case CID_P192:      return run_walk_one<CID_P192>(qx_hex, qy_hex, dpb, iters, blocks, out, table_seed, seed_offset);
         }
     }
     std::fprintf(stderr, "Usage: %s [fieldtest|selftest|bench|walk|all]\n", argv[0]);
