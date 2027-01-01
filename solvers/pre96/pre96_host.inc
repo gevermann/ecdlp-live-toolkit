@@ -36,7 +36,7 @@ _Static_assert(DPB<=24, "DPB>24 breaks the low-24-bit DP-mask test ((x.a & dpmas
 #define ID_J(id) ((id) & ((1u<<JBITS)-1))
 
 static u128 Dpt_x, Dpt_y, DELTA, GAMMA, BETA;
-static u128 alpha_s(uint32_t s){ u64 st=0xA1FA80000ULL+s*7919ULL; u64 h=splitmix_r(&st), l=splitmix_r(&st); return (((u128)h<<64)|l)%N; }
+static inline u128 alpha_s(uint32_t s){ u64 st=0xA1FA80000ULL+s*7919ULL; u64 h=splitmix_r(&st), l=splitmix_r(&st); return (((u128)h<<64)|l)%N; }
 static u64 dpmask = (1u<<DPB)-1;
 static u64 cyc_total;      // cycle abandons reported by the GPU (stats only)
 static inline uint32_t cyc_tag(u128 x){ return (uint32_t)x; }   // low 32 bits of x == GPU cyctag(): limb a | (limb b<<24)
@@ -51,7 +51,7 @@ static void setup_curve(void){
 }
 // one step of the shared walk function; tracks P = aG + bQ.  Steps are multiples
 // of G only (Mb[k]=0), so the step function depends only on the current point.
-static int fstep(u128*x,u128*y,u128*a,u128*b){
+static inline int fstep(u128*x,u128*y,u128*a,u128*b){
   unsigned j=hidx(*x);
   for(int t=0;t<R;t++,j=(j+1)&(R-1)){
     if(Mx[j]==*x) return 0;
@@ -66,7 +66,7 @@ static int fstep(u128*x,u128*y,u128*a,u128*b){
 // Same len counter / phases / tag as the kernel (len = accepted steps = s+1; len 0 is the start point, phase 0).
 // The host also keeps the full x of the recorded point and only gives up when it really recurs (cx==x): a pure
 // 2^-32 tag collision (which the GPU abandons, no emit) must not make a trail of the table unreplayable.
-static int replay(u128 a, u128 b, u128*xo, u128*ao, u128*bo){
+static inline int replay(u128 a, u128 b, u128*xo, u128*ao, u128*bo){
   pt S = b? add(mul(a,G), Q) : mul(a,G); if(S.inf) return 0;
   u128 x=S.x, y=S.y; canon(&y,&a,&b);
   u128 cx=x; uint32_t cyc=cyc_tag(x);
@@ -78,15 +78,15 @@ static int replay(u128 a, u128 b, u128*xo, u128*ao, u128*bo){
   }
   return 0;
 }
-static u128 table_scalar(uint32_t id){ uint32_t s=ID_S(id), w=ID_W(id), j=ID_J(id);
+static inline u128 table_scalar(uint32_t id){ uint32_t s=ID_S(id), w=ID_W(id), j=ID_J(id);
   return addn(addn(alpha_s(s), mulnn(GAMMA,w)), mulnn(DELTA,j)); }
-static u128 q_scalar(uint32_t w, uint32_t j){ return addn(addn(BETA, mulnn(GAMMA,w)), mulnn(DELTA,j)); }
+static inline u128 q_scalar(uint32_t w, uint32_t j){ return addn(addn(BETA, mulnn(GAMMA,w)), mulnn(DELTA,j)); }
 
-static void tolimbs(u128 v, uint32_t*o){ o[0]=(uint32_t)(v&0xFFFFFF); o[1]=(uint32_t)((v>>24)&0xFFFFFF); o[2]=(uint32_t)((v>>48)&0xFFFFFF); o[3]=(uint32_t)((v>>72)&0xFFFFFF); }
+static inline void tolimbs(u128 v, uint32_t*o){ o[0]=(uint32_t)(v&0xFFFFFF); o[1]=(uint32_t)((v>>24)&0xFFFFFF); o[2]=(uint32_t)((v>>48)&0xFFFFFF); o[3]=(uint32_t)((v>>72)&0xFFFFFF); }
 // use + (not |): if a limb ever carries a 25th bit (a device-field carry bug),
 // + propagates it into the next limb instead of silently OR-corrupting the value.
 // On canonical < 2^24 limbs the two are identical.  
-static u128 fromlimbs(uint32_t a, uint32_t b, uint32_t c, uint32_t d){ return (u128)a + ((u128)b<<24) + ((u128)c<<48) + ((u128)d<<72); }
+static inline u128 fromlimbs(uint32_t a, uint32_t b, uint32_t c, uint32_t d){ return (u128)a + ((u128)b<<24) + ((u128)c<<48) + ((u128)d<<72); }
 
 // ---- table (bucketed by the top BB bits of the 64-bit key) ----
 #define BB 24
@@ -107,7 +107,7 @@ static u64 pre96_wfp(void){
 typedef struct { u64 magic, n, bbits, dpbits, wfp; } thdr;
 #define PRE96_TABLE_MAGIC 0x5052453936320002ULL  /* "PRE962" + v2; distinct from the old pre80-derived magic, bumped for the wfp field */
 static uint32_t *toff; static u64 *tent; static u64 tn;
-static int load_table(const char*path){
+static inline int load_table(const char*path){
   FILE*f=fopen(path,"rb"); if(!f) return 0; thdr h;
   if(fread(&h,sizeof h,1,f)!=1 || h.magic!=PRE96_TABLE_MAGIC || h.bbits!=BB || h.dpbits!=DPB
      || h.n>=(1ULL<<32) || h.wfp!=pre96_wfp()){ fclose(f); return 0; }   // reject >=2^32 and wrong walk params
@@ -122,7 +122,7 @@ static int load_table(const char*path){
 // Sort a raw file of {u64 key; u32 id; u32 pad;} records into a bucketed table
 // (CPU only; identical format to the one load_table() reads).  Returns 0 on success.
 typedef struct { u64 key; uint32_t id, pad; } pre96_raw;
-static int pre96_finalize(const char*rawpath, const char*tablepath){
+static inline int pre96_finalize(const char*rawpath, const char*tablepath){
   FILE*rf=fopen(rawpath,"rb"); if(!rf){ perror(rawpath); return 1; } fseek(rf,0,SEEK_END); long rawbytes=ftell(rf); fseek(rf,0,SEEK_SET);
   if(rawbytes<0){ perror("ftell"); fclose(rf); return 1; }
   if((u64)rawbytes%16u) fprintf(stderr,"pre96_finalize: WARNING raw file is %ld bytes, not a multiple of 16 -- a partial/misaligned record; ignoring the trailing %ld byte(s)\n",rawbytes,(long)((u64)rawbytes%16u));   // crash/ENOSPC misalignment

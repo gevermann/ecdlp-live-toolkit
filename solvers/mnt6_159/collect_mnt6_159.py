@@ -21,8 +21,12 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+_COMMON_DIR = os.path.join(os.path.dirname(HERE), "common")
+if _COMMON_DIR not in sys.path:
+    sys.path.insert(0, _COMMON_DIR)
 
 import mnt6_159_algebra as alg
+import py_nt as _py_nt
 
 
 # ---------------- Exact integer 6x6 LLL (zero external deps) ----------------
@@ -129,16 +133,7 @@ def det_int(mat):
 
 
 def _is_prime(n):
-    if n < 2:
-        return False
-    if n % 2 == 0:
-        return n == 2
-    d = 3
-    while d * d <= n:
-        if n % d == 0:
-            return False
-        d += 2
-    return True
+    return _py_nt.is_prime_mr(n)
 
 
 def _primes_upto(lim):

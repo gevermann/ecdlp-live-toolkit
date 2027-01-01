@@ -42,11 +42,35 @@ else
 endif
 endif
 
+ifeq ($(UNAME_S),Darwin)
+  SHLIB := libcp3_fast.dylib
+  SHLIB_FLAGS := -dynamiclib
+else
+  SHLIB := libcp3_fast.so
+  SHLIB_FLAGS := -shared
+endif
+
 .PHONY: all clean test test-gpu-emu gpu init-split
 
-all: las_cpu
+ifeq ($(GMP_LDFLAGS),)
+  GMP_LIB_ONLY := -lgmp
+else
+  GMP_LIB_ONLY := $(GMP_CFLAGS) $(GMP_LDFLAGS) -lgmp
+endif
+HAS_GMP_H := $(wildcard /opt/homebrew/include/gmp.h /usr/local/include/gmp.h /usr/include/gmp.h /usr/include/x86_64-linux-gnu/gmp.h /usr/include/aarch64-linux-gnu/gmp.h)
 
-las_cpu: las_cpu.cpp las_common.h cofac_u192.hpp
+ifeq ($(HAS_GMP_H),)
+all: las_cpu
+FAST_TARGET :=
+else
+all: las_cpu $(SHLIB)
+FAST_TARGET := $(SHLIB)
+endif
+
+$(SHLIB): cp3_fast.cpp
+	$(CXX) $(CXXFLAGS) -fPIC $(SHLIB_FLAGS) cp3_fast.cpp $(GMP_LIB_ONLY) -o $@
+
+las_cpu: las_cpu.cpp las_engine.hpp las_common.h cofac_u192.hpp
 	$(CXX) $(CXXFLAGS) las_cpu.cpp -o las_cpu
 
 las_gpu: las_gpu.cu las_gpu_kernels.h las_common.h
@@ -62,13 +86,18 @@ init-split: init_split_sieve
 
 gpu: las_gpu
 
-test: las_cpu test_gpu_emu
+test: las_cpu test_gpu_emu $(FAST_TARGET)
 	./las_cpu --self-test
 	./test_gpu_emu
+ifneq ($(HAS_GMP_H),)
+	$(CXX) $(CXXFLAGS) -DCP3_FAST_MAIN cp3_fast.cpp $(GMP_LIB_ONLY) -o test_cp3_fast
+	./test_cp3_fast
+	rm -f test_cp3_fast
+endif
 	python3 -W error::ResourceWarning test_colab_g4_runner.py
 
 test-gpu-emu: test_gpu_emu
 	./test_gpu_emu
 
 clean:
-	rm -f las_cpu las_gpu test_gpu_emu init_split_sieve
+	rm -f las_cpu las_gpu test_gpu_emu init_split_sieve libcp3_fast.dylib libcp3_fast.so test_cp3_fast

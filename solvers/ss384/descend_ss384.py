@@ -14,8 +14,14 @@ import argparse
 import math
 from pathlib import Path
 import random
+import sys
 import tempfile
 from typing import Dict, List, Sequence, Tuple
+
+_COMMON_DIR = Path(__file__).resolve().parent.parent / "common"
+if str(_COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(_COMMON_DIR))
+import py_nt as _py_nt
 
 try:
     from .filter_ss384 import (
@@ -71,30 +77,7 @@ def fp2_to_m_basis(z: Tuple[int, int], m: Tuple[int, int] | None = None) -> Tupl
 
 def _is_prime(n: int) -> bool:
     """Deterministic Miller-Rabin for n < 2^64 (strong probabilistic test for larger n)."""
-    if n < 2:
-        return False
-    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
-        if n == p:
-            return True
-        if n % p == 0:
-            return False
-    d, s = n - 1, 0
-    while (d & 1) == 0:
-        d >>= 1
-        s += 1
-    for a in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
-        if a >= n:
-            continue
-        x = pow(a, d, n)
-        if x == 1 or x == n - 1:
-            continue
-        for _ in range(s - 1):
-            x = (x * x) % n
-            if x == n - 1:
-                break
-        else:
-            return False
-    return True
+    return _py_nt.is_prime_mr(n)
 
 
 def verify_rel_factors(a: int, b: int, p0: Sequence[int], p1: Sequence[int]) -> None:

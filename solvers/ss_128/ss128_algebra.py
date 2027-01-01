@@ -9,6 +9,14 @@ Provides:
   - 2D Lagrange-Gauss lattice reduction finding shortest (a, b) with a == b*c (mod p)
 """
 
+from pathlib import Path
+import sys
+
+_COMMON_DIR = Path(__file__).resolve().parent.parent / "common"
+if str(_COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(_COMMON_DIR))
+import py_nt as _py_nt
+
 # Exact parameters from https://ecdlp.live/api/curve/ss-128
 P = 0x91e871f6ce770231df3fcc62d6ef8a9b
 A = 1
@@ -82,85 +90,13 @@ def ec_is_on_curve(pt):
 
 
 def ec_add(p1, p2):
-    if p1 is None:
-        return p2
-    if p2 is None:
-        return p1
-    x1, y1 = p1
-    x2, y2 = p2
-    if x1 == x2:
-        if (y1 + y2) % P == 0:
-            return None
-        lam = ((3 * x1 * x1 + A) * pow(2 * y1, -1, P)) % P
-    else:
-        lam = ((y2 - y1) * pow(x2 - x1, -1, P)) % P
-    x3 = (lam * lam - x1 - x2) % P
-    return (x3, (lam * (x1 - x3) - y1) % P)
-
-
-def _ec_jdouble(pt):
-    if pt is None:
-        return None
-    x, y, z = pt
-    if y == 0 or z == 0:
-        return None
-    yy = (y * y) % P
-    zz = (z * z) % P
-    s = (4 * x * yy) % P
-    m = (3 * x * x + A * zz * zz) % P
-    x3 = (m * m - 2 * s) % P
-    y3 = (m * (s - x3) - 8 * yy * yy) % P
-    z3 = (2 * y * z) % P
-    return (x3, y3, z3)
-
-
-def _ec_jadd(p1, p2):
-    if p1 is None:
-        return p2
-    if p2 is None:
-        return p1
-    x1, y1, z1 = p1
-    x2, y2, z2 = p2
-    z1z1 = (z1 * z1) % P
-    z2z2 = (z2 * z2) % P
-    u1 = (x1 * z2z2) % P
-    u2 = (x2 * z1z1) % P
-    s1 = (y1 * z2 * z2z2) % P
-    s2 = (y2 * z1 * z1z1) % P
-    if u1 == u2:
-        if s1 != s2:
-            return None
-        return _ec_jdouble(p1)
-    h = (u2 - u1) % P
-    r = (s2 - s1) % P
-    hh = (h * h) % P
-    hhh = (h * hh) % P
-    v = (u1 * hh) % P
-    x3 = (r * r - hhh - 2 * v) % P
-    y3 = (r * (v - x3) - s1 * hhh) % P
-    z3 = (h * z1 * z2) % P
-    return (x3, y3, z3)
+    return _py_nt.ec_add(p1, p2, A, P)
 
 
 def ec_mul(k, pt):
     if pt is None:
         return None
-    k %= N
-    if k == 0:
-        return None
-    acc = None
-    cur = (pt[0] % P, pt[1] % P, 1)
-    while k > 0:
-        if k & 1:
-            acc = _ec_jadd(acc, cur)
-        k >>= 1
-        if k:
-            cur = _ec_jdouble(cur)
-    if acc is None:
-        return None
-    zi = pow(acc[2], -1, P)
-    zi2 = (zi * zi) % P
-    return ((acc[0] * zi2) % P, (acc[1] * zi2 * zi) % P)
+    return _py_nt.ec_mul(k % N, pt, A, P)
 
 
 def ec_in_subgroup(pt):
@@ -403,30 +339,7 @@ def norm_qi(a: int, b: int) -> int:
 
 
 def is_prime(n: int) -> bool:
-    if n < 2:
-        return False
-    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
-        if n == p:
-            return True
-        if n % p == 0:
-            return False
-    d, s = n - 1, 0
-    while (d & 1) == 0:
-        d >>= 1
-        s += 1
-    for a in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
-        if a >= n:
-            break
-        x = pow(a, d, n)
-        if x == 1 or x == n - 1:
-            continue
-        for _ in range(s - 1):
-            x = (x * x) % n
-            if x == n - 1:
-                break
-        else:
-            return False
-    return True
+    return _py_nt.is_prime_mr(n)
 
 
 def selftest():

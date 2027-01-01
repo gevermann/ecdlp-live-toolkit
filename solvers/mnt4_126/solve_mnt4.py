@@ -21,7 +21,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
 import json
 import math
-import multiprocessing as mp
 import os
 import queue
 import secrets
@@ -35,6 +34,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+_COMMON_DIR = HERE.parent / "common"
+if str(_COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(_COMMON_DIR))
+import py_nt as _py_nt
 
 # MNT4-126 curve & STNFS tower parameters
 P = 0x33596BA8606BB014D1F9F66E65D97751
@@ -101,25 +104,10 @@ def phi_gt_deg3(v):
     return fp4_pow(easy, (P * P + 1) // R)
 
 def ec_add(p1, p2):
-    if p1 is None: return p2
-    if p2 is None: return p1
-    x1, y1 = p1; x2, y2 = p2
-    if x1 == x2:
-        if (y1 + y2) % P == 0: return None
-        lam = (3 * x1 * x1 + A) * pow(2 * y1, -1, P) % P
-    else:
-        lam = (y2 - y1) * pow(x2 - x1, -1, P) % P
-    x3 = (lam * lam - x1 - x2) % P
-    return (x3, (lam * (x1 - x3) - y1) % P)
+    return _py_nt.ec_add(p1, p2, A, P)
 
 def ec_mul(k, pt):
-    res, cur = None, pt
-    k %= R
-    while k:
-        if k & 1: res = ec_add(res, cur)
-        cur = ec_add(cur, cur)
-        k >>= 1
-    return res
+    return _py_nt.ec_mul(k % R, pt, A, P)
 
 
 # ---------------- Tate Pairing e_r(P, T) in G_T <= F_{p^4}^* ----------------
@@ -208,22 +196,7 @@ def tate_pairing(pt, T_pair):
 
 # ---------------- Number Theory & Tower Algebra ----------------
 def is_prime(n):
-    if n < 2: return False
-    for p0 in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
-        if n == p0: return True
-        if n % p0 == 0: return False
-    d, s = n - 1, 0
-    while (d & 1) == 0: d >>= 1; s += 1
-    for a in (2, 325, 9375, 28178, 450775, 9780504, 1795265022):
-        if a % n == 0: continue
-        x = pow(a, d, n)
-        if x == 1 or x == n - 1: continue
-        for _ in range(s - 1):
-            x = (x * x) % n
-            if x == n - 1: break
-        else:
-            return False
-    return True
+    return _py_nt.is_prime_mr(n)
 
 def sqrt_mod(a, p):
     a %= p

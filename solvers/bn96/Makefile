@@ -41,14 +41,15 @@ ifneq ($(W109_R96),0)
   RBITS := 96
 endif
 
-CFLAGS ?= -O3 -std=gnu11 -Wall -Wextra
+CXXFLAGS ?= -O3 -std=c++20 -Wall -Wextra -Werror
 ALLCFLAGS = $(CFLAGS) $(ARCHFLAGS) $(VARIANT_DEFS) $(DEFS) -pthread
+ALLCXXFLAGS = $(CXXFLAGS) $(ARCHFLAGS) -pthread
 LDLIBS ?= -lm
 
-HDR = src/walk109.h
+HDR = src/walk109.h ../common/w109/walk109.h
 
 # rho109cpu / dpserver109 are built by `all` as soon as their sources exist
-BINS = hosttest
+BINS = hosttest bn96_cc
 ifneq ($(wildcard src/rho109cpu.c),)
   BINS += rho109cpu
 endif
@@ -60,17 +61,20 @@ endif
 
 all: $(BINS)
 
-hosttest: src/hosttest.c $(HDR)
+hosttest: src/hosttest.c ../common/w109/hosttest.c $(HDR)
 	$(CC) $(ALLCFLAGS) -o $@ src/hosttest.c $(LDLIBS)
 
-hosttest_r128: src/hosttest.c $(HDR)
+hosttest_r128: src/hosttest.c ../common/w109/hosttest.c $(HDR)
 	$(CC) $(CFLAGS) $(ARCHFLAGS) $(DEFS_R128) -pthread -o $@ src/hosttest.c $(LDLIBS)
 
-rho109cpu: src/rho109cpu.c $(HDR)
+rho109cpu: src/rho109cpu.c ../common/w109/rho109cpu.c $(HDR)
 	$(CC) $(ALLCFLAGS) -o $@ src/rho109cpu.c $(LDLIBS)
 
-dpserver109: src/dpserver109.c $(HDR)
+dpserver109: src/dpserver109.c ../common/w109/dpserver109.c $(HDR)
 	$(CC) $(ALLCFLAGS) -o $@ src/dpserver109.c $(LDLIBS)
+
+bn96_cc: bn96_cc.cpp
+	$(CXX) $(ALLCXXFLAGS) -o $@ bn96_cc.cpp $(LDLIBS)
 
 # walk109.h must also be valid C++17 (it is included by the nvcc .cu host part)
 cxxcheck: src/hosttest.c $(HDR)
@@ -78,14 +82,15 @@ cxxcheck: src/hosttest.c $(HDR)
 
 # runs the configured build (R = 2^96 by default) and the generic R = 2^128
 # build, each cross-checked against Python big integers
-test: hosttest hosttest_r128 cxxcheck
+test: hosttest hosttest_r128 bn96_cc cxxcheck
 	mkdir -p build
 	./hosttest params build/hosttest_ops.txt
 	W109_RBITS=$(RBITS) $(PYTHON) tools/check_field.py build/hosttest_ops.txt
 	./hosttest_r128 params build/hosttest_r128_ops.txt
 	W109_RBITS=128 $(PYTHON) tools/check_field.py build/hosttest_r128_ops.txt
+	./bn96_cc selftest
 	rm -f build/hosttest_ops.txt build/hosttest_r128_ops.txt
 
 clean:
-	rm -f hosttest hosttest_r128 rho109cpu dpserver109
+	rm -f hosttest hosttest_r128 rho109cpu dpserver109 bn96_cc
 	rm -rf build

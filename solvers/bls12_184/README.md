@@ -1,35 +1,52 @@
 # `bls12_184` — Cyclic-Correlation (CPU + CUDA) & Orbit-Batch Solver
 
-Includes both the clean-room MIT **cyclic-correlation Gaussian-period DLP engine** (`bls12_184_cc`, `bls12_184_cc_gpu`) and the earlier Botrel orbit-batch / 4-step 58-bit NTT implementation (`fp184.hpp`, `pairing184.hpp`, `ntt62.hpp`, `poly_crt.hpp`, `frob_bsgs.hpp`, `orbit_solver.hpp`, `bucket_sort.hpp`).
+`bls12-184` is a pairing-friendly elliptic curve puzzle on [ecdlp.live](https://ecdlp.live) whose secret order $r$ happens to have a smooth number $r - 1$. Because $r - 1$ breaks down into tiny factors, instead of taking square-root steps ($\approx 2^{62}$ steps), a solver can fold the target group into cyclic Gaussian periods and find collisions via giant polynomial correlations (**NTTs**) in cube-root-scale work ($\approx 2^{39.4}$ elements). This directory implements the full clean-room MIT **cyclic-correlation Freeze-and-Stream engine** (`bls12_184_cc` + `bls12_184_cc_gpu`) as well as the earlier Botrel orbit-batch components.
 
-## Cyclic-Correlation Parameters (`bls12_184_cc_primes.hpp`)
-- **`p = 184b`**, **`r = 124b`**, `log2(p)/log2(r) = 1.4872 > 4/3` (`L = 1` regime).
-- **Two verified presets:**
-  1. **Deterministic (`BLS12_184_756G_P24`):** `d = 756,266,626,128` (`2^39.460`) = `12 * 148 * 67 * 6,355,609` (`P = 2^24`), `9 × < 2^50` CPU (`log2(prod) = 449.95 > 406.46`), `7 × < 2^62` GPU (`896 MiB` VRAM @ `P = 2^24`), `4.73 TB/prime`, `42.54 TB/vtx`.
-  2. **L3-Resident Hoeffding (`CAND_730B_P20`, Juho Hanhimäki, MIT License):** `d = 730,869,612,564` (`2^39.411`) = `12 * 481 (13*37) * 259 (7*37) * 488,893` (`P = 2^20`, **`16 MiB` A+B L3-resident pair!**), **`8 × < 2^50`** Hoeffding-bounded CRT (`log2(prod) = 399.53` vs. RMS `383.13` → `(Q/2)/σ = 2^15.40 = 43,336 σ`; Las Vegas `g^a = z` prevents false positives), `4.57 TB/prime`, `36.54 TB/vtx`, V2 `'FZ12'` `FrozenShard10` `7.44 TB/tile` (`32 KiB` `coarse_sum[4096]` merge index).
-- Exact `omega`: `0x09c25ddfb823ec20c4adab4acafbe2f6` (`BLS12_184_756G_P24`) / `0x04ecdca306fee7312b1c6fef40ceae8d` (`CAND_730B_P20`), both verified `omega^(d/12) == p mod r`.
-- **Live campaign benchmarks & §7 roofline notes:**
-  - `@hellkama_eu` (`#3637`, Azure `Standard_L160iaos_v5`, `138.2 TB` NVMe, `b=28` `384 GiB` comb, `M0=8`, `134.0 TB` peak): `6.46 h / $34.63` Spot (3 tiles).
-  - `@odin_free` (`#4267`, AWS `i7ie.48xlarge` Spot, `120.0 TB` NVMe, `b=27` comb): `16h 25m` elapsed (Day 3).
-  - **§7 optimization headroom vs. frozen v1 (`~114 → ~54–61 min/tile`, `1.9–2.1×`):** use separate `conv_p{s}.bin` + immediate `unlink` (avoids ~29% same-inode `O_DIRECT` overwrite stall at `M0=7`), L2-tile the 259-way DRAM transpose and 46,176-way Phase 1/3+4 pack/unpack, and replicate the signed comb per vNUMA node.
+> **Jargon Guide (First-Use Definitions):** **ECDLP / DLP** (*Elliptic-Curve / Discrete Logarithm Problem*); **CRT / NTT** (*Chinese Remainder Theorem / Number-Theoretic Transform*, exact large-integer polynomial multiplication via fast Fourier transforms mod primes); **Kummer $\sigma^2$-eigenbasis** (basis in $\mathbb{F}_{p^{12}}$ that diagonalizes Frobenius rotations); **Comb** (precomputed table for fast exponentiation without modular inversions); **Torsor-BSGS** (*Baby-Step Giant-Step* collision search); **Hoeffding bound** (probabilistic bound letting us use 8 primes instead of 9 with negligible error); **Rader / Cooley–Tukey** (fast DFT algorithms for prime and composite sizes); **Freeze-and-Stream** (disk-bounded out-of-core tile correlation); and **`O_DIRECT` / `io_uring`** (Linux direct-to-NVMe asynchronous I/O bypassing page cache).
 
-## Credits
-- **Juho Hanhimäki** (`@hellkama_eu`, `MIT License`: [`cyclic-correlation-gaussian-period-dlp`](https://github.com/juho-hanhimaki/cyclic-correlation-gaussian-period-dlp), [`bls12-184-campaign`](https://github.com/juho-hanhimaki/bls12-184-campaign)) — `CAND_730B_P20`, `8×50b` Hoeffding CRT, branchless `half_q` `Rader-7/13/37`, V2 `'FZ12'` `coarse_sum[4096]`, and §7 roofline findings.
-- **Odin Freuler** (`@odin_free`) — Public proof [`#4267`](https://ecdlp.live/proof/4267) AWS `i7ie.48xlarge` `b=27` configuration reference.
-- **Gautam Botrel** (`gbotrel/orbit-batch`) — Original cube-root Gaussian-period framework.
+---
 
-## Verified Results
-- **`bls12_184_cc selftest` (`-Wall -Wextra -Werror`, ASan/UBSan):**
-  - Exact `omega^(D/12) == p mod r`, real `G_T` generator (`optimal_ate_pairing`), `KummerEigen184` primal/dual trace (`16/16`), `FROB_ORD` exact `-1` cyclic shift, `ExplicitCRT184` zero-cost `R_M^{-2}` cancellation (`16/16`), zero-sentinel (`j = 12345`, `d = 118,992`), and **blind Zig-Zag `P_inf` DLP recovery (`tiles=3, vtx=4, checks=1, fp=0` in `6.00s`!)**.
-- **`bls12_184_cc_gpu` (RTX 5090 `sm_120`):** all **7/7** primes exact; `P=2^20`: `0.15 ms` (`20.6G elem/s`), `P=2^22`: `0.46 ms` (`27.1G`), `P=2^24`: **`2.63 ms` (`19.2G elem/s`, `~140×` faster/elem than legacy CPU NTT)**.
+## Live Standings (`2027-01-01`) & Parameters (`bls12_184_cc_primes.hpp`)
 
-## Build & Test
+- **Live `ecdlp.live` #1:** **`23,439,011 ms` (`6.51 h`)** by **`hellkama_eu`** (`2026-12-19`, Azure `Standard_L160iaos_v5`); **#2:** `59,093,986 ms` by **`odinfree`** (`AWS i7ie.48xlarge`, `CAND_730B_P20_PI6`, [proof #4267](https://ecdlp.live/proof/4267)).
+- **Curve constants:** `p = 184b`, `r = 124b`, $\log_2 p / \log_2 r = 1.4872 > 4/3$ (`L = 1` regime).
+- **Two verified presets in `bls12_184_cc`:**
+  1. **`BLS12_184_756G_P24` (`--preset full` / deterministic):** `d = 756,266,626,128` (`2^39.460`) = `12 * 148 * 67 * 6,355,609` (`P = 2^24`), `9 × < 2^50` CPU CRT primes (`log2(prod) = 449.95 > 406.46`), `7 × < 2^62` GPU primes (`896 MiB` VRAM).
+  2. **`CAND_730B_P20` (`--preset CAND_730B_P20`, L3-resident Hoeffding):** `d = 730,869,612,564` (`2^39.411`) = `12 * 481 (13*37) * 259 (7*37) * 488,893` (`P = 2^20`, `16 MiB` L3-resident A+B pair), **`8 × < 2^50`** Hoeffding CRT (`43,336 sigma` margin + Las Vegas $g^a = z$ check), V2 `'FZ12'` `FrozenShard10` (`7.44 TB/tile` with `32 KiB` `coarse_sum[4096]` merge index).
+
+---
+
+## Architecture & Streaming Campaign Engine
+
+- **`bls12_184_cc.hpp` / `bls12_184_cc_comb.hpp`:** Exact $\mathbb{F}_{p^{12}}$ tower arithmetic, Kummer conversion, signed-digit comb (`SignedComb184`), cached $\omega^j$ lookup, and empty-vector guards on `solve_bls12_184_cc_zigzag`.
+- **`bls12_184_cc_stream.hpp` / `bls12_184_cc_campaign.hpp`:** Out-of-core **Freeze-and-Stream** engine (`opta-gcs87` and `opta-fz10`) with `O_DIRECT` + Linux `io_uring` auto-detection (`bn128_cc_io.hpp`), `--resume` crash recovery, and `--dry-run` preflight.
+- **`bls12_184_cc_gpu.cu`:** Reuses `../bn128_cc/bn128_cc_gpu.cu` for `7 × 62`-bit GPU NTTs.
+
+---
+
+## Verification & Benchmarks
+
+- **Host-verified (`make -C solvers/bls12_184 test` & `python3 tests/test_bls12_184.py`):**
+  - `test_phase1`, `test_phase2`, `test_phase3_dlp --quick`, `test_phase4_bucket`, `ntt_bench --suite smoke --verify`.
+  - `bls12_184_cc selftest`: verifies `omega^(D/12) == p mod r`, Kummer primal/dual trace (`16/16`), `CAND_730B_P20` (`8×<2^50` CRT `16/16`, `n1 = 7*13*37^2` Cooley–Tukey + Rader), disk crash-resume (`opta-gcs87` & `opta-fz10`), fused Phase 1–4 streaming (`118,992/118,992` exact), Freeze-and-Stream eviction, and `load_fp12_target_file_184`.
+- **`nvcc`-CI-compiled:** `bls12_184_cc_gpu.cu` compiled on `sm_89` and `sm_120` in CI.
+- **Live GPU-benchmarked (RTX 5090 `sm_120`):** `bls12_184_cc_gpu` `7/7` primes exact; `P=2^24` NTT in `2.63 ms` (`19.2G elem/s`).
+
+---
+
+## Build & Run
+
 ```bash
 make -C solvers/bls12_184 all test
 ./solvers/bls12_184/bls12_184_cc plan
 ./solvers/bls12_184/bls12_184_cc bench
-make -C solvers/bls12_184 cc-gpu SM=120 && ./solvers/bls12_184/bls12_184_cc_gpu
+./solvers/bls12_184/bls12_184_cc io_bench /tmp 128
+./solvers/bls12_184/bls12_184_cc run --preset CAND_730B_P20 --mode opta-fz10 --work-dir /tmp/bls184 --dry-run
+make -C solvers/bls12_184 cc-gpu SM=120
 python3 tests/test_bls12_184.py --quick
 ```
 
-Pass `PAIRING_CURVES_JSON=/path/to/pairing_curves.json` optionally to cross-check curve constants against an external JSON file; otherwise the test suite runs completely standalone with stdlib Python 3.9+.
+## Credits
+- **Juho Hanhimäki** (`MIT License`: [`cyclic-correlation-gaussian-period-dlp`](https://github.com/juho-hanhimaki/cyclic-correlation-gaussian-period-dlp), [`bls12-184-campaign`](https://github.com/juho-hanhimaki/bls12-184-campaign)) — `CAND_730B_P20`, `8×50b` Hoeffding CRT, branchless `half_q` `Rader-7/13/37`, V2 `'FZ12'` `FrozenShard10`, and §7 roofline findings.
+- **Odin Freuler (`@odin_free`)** — Public proof [`#4267`](https://ecdlp.live/proof/4267) AWS `i7ie.48xlarge` `b=27` reference.
+- **Gautam Botrel** (`gbotrel/orbit-batch`) — Original cube-root Gaussian-period framework.

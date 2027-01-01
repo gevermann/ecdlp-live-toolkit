@@ -403,7 +403,16 @@ class Prep:
         self.C, self.cid, self.round, self.handle = curve, cid, rnd, handle
         n = curve.n
         self.msg = ("ecdlp.live|v1|%s|%d|%s" % (cid, rnd, handle)).encode()
-        self.z = (int.from_bytes(hashlib.sha256(self.msg).digest(), "big") >> (256 - n.bit_length())) % n
+        sig_hash = getattr(curve, "sig_hash", "sha256")
+        if sig_hash == "sha512":
+            digest = hashlib.sha512(self.msg).digest()
+            digest_bits = 512
+        elif sig_hash == "sha256":
+            digest = hashlib.sha256(self.msg).digest()
+            digest_bits = 256
+        else:
+            raise ValueError(f"unsupported sig_hash: {sig_hash!r}")
+        self.z = (int.from_bytes(digest, "big") >> max(0, digest_bits - n.bit_length())) % n
         while True:                          # one single-use nonce; it only ever signs this one message
             k = secrets.randbelow(n - 1) + 1
             self.r = curve.mul(k, curve.G)[0] % n
@@ -437,8 +446,8 @@ def rehearse(curves, seconds_ahead=25, handle="rehearsal"):
     rnd = round((t0 - derive_q.GENESIS) / derive_q.PERIOD) + 1
     print("rehearsal: round %d drops at T0 = now + %.1fs" % (rnd, t0 - now), flush=True)
 
-    from ecdlp import CURVES as ECDLP_CURVES
-    preps = {c: Prep(Curve(c), c, rnd, handle) for c in curves if c in derive_q.CURVES and c in ECDLP_CURVES}
+    from ecdlp import ALL_CURVES as ECDLP_ALL_CURVES
+    preps = {c: Prep(Curve(c), c, rnd, handle) for c in curves if c in derive_q.ALL_CURVES and c in ECDLP_ALL_CURVES}
     if not preps:
         print("FAIL: no valid curves to rehearse")
         return

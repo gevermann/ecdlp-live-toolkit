@@ -10,8 +10,15 @@ Zero external dependencies (pure Python 3.9+ stdlib).
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 import secrets
+import sys
 from typing import Dict, Optional, Tuple
+
+_COMMON_DIR = Path(__file__).resolve().parent.parent / "common"
+if str(_COMMON_DIR) not in sys.path:
+    sys.path.insert(0, str(_COMMON_DIR))
+import py_nt as _py_nt
 
 Point = Optional[Tuple[int, int]]
 Fp2 = Tuple[int, int]
@@ -61,30 +68,7 @@ TARGET_CURVES = ("ss-128", "ss-192", "ss-224", "ss-256", "ss-320")
 
 
 def _is_prime(n: int) -> bool:
-    if n < 2:
-        return False
-    for q in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43):
-        if n == q:
-            return True
-        if n % q == 0:
-            return False
-    d, s = n - 1, 0
-    while (d & 1) == 0:
-        d >>= 1
-        s += 1
-    for a in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
-        if a >= n:
-            continue
-        x = pow(a, d, n)
-        if x == 1 or x == n - 1:
-            continue
-        for _ in range(s - 1):
-            x = (x * x) % n
-            if x == n - 1:
-                break
-        else:
-            return False
-    return True
+    return _py_nt.is_prime_mr(n)
 
 
 class SsK2Curve:
@@ -143,86 +127,12 @@ class SsK2Curve:
         return (y * y - (x * x * x + self.a * x + self.b)) % p == 0
 
     def ec_add(self, p1: Point, p2: Point) -> Point:
-        if p1 is None:
-            return p2
-        if p2 is None:
-            return p1
-        p = self.p
-        x1, y1 = p1
-        x2, y2 = p2
-        if x1 == x2:
-            if (y1 + y2) % p == 0:
-                return None
-            lam = ((3 * x1 * x1 + self.a) * pow(2 * y1, -1, p)) % p
-        else:
-            lam = ((y2 - y1) * pow(x2 - x1, -1, p)) % p
-        x3 = (lam * lam - x1 - x2) % p
-        return (x3, (lam * (x1 - x3) - y1) % p)
-
-    def _ec_jdouble(self, pt):
-        if pt is None:
-            return None
-        p = self.p
-        x, y, z = pt
-        if y == 0 or z == 0:
-            return None
-        yy = (y * y) % p
-        zz = (z * z) % p
-        s = (4 * x * yy) % p
-        m = (3 * x * x + self.a * zz * zz) % p
-        x3 = (m * m - 2 * s) % p
-        y3 = (m * (s - x3) - 8 * yy * yy) % p
-        z3 = (2 * y * z) % p
-        return (x3, y3, z3)
-
-    def _ec_jadd(self, p1, p2):
-        if p1 is None:
-            return p2
-        if p2 is None:
-            return p1
-        p = self.p
-        x1, y1, z1 = p1
-        x2, y2, z2 = p2
-        z1z1 = (z1 * z1) % p
-        z2z2 = (z2 * z2) % p
-        u1 = (x1 * z2z2) % p
-        u2 = (x2 * z1z1) % p
-        s1 = (y1 * z2 * z2z2) % p
-        s2 = (y2 * z1 * z1z1) % p
-        if u1 == u2:
-            if s1 != s2:
-                return None
-            return self._ec_jdouble(p1)
-        h = (u2 - u1) % p
-        r = (s2 - s1) % p
-        hh = (h * h) % p
-        hhh = (h * hh) % p
-        v = (u1 * hh) % p
-        x3 = (r * r - hhh - 2 * v) % p
-        y3 = (r * (v - x3) - s1 * hhh) % p
-        z3 = (h * z1 * z2) % p
-        return (x3, y3, z3)
+        return _py_nt.ec_add(p1, p2, self.a, self.p)
 
     def ec_mul(self, k: int, pt: Point) -> Point:
         if pt is None:
             return None
-        k %= self.n
-        if k == 0:
-            return None
-        p = self.p
-        acc = None
-        cur = (pt[0] % p, pt[1] % p, 1)
-        while k > 0:
-            if k & 1:
-                acc = self._ec_jadd(acc, cur)
-            k >>= 1
-            if k:
-                cur = self._ec_jdouble(cur)
-        if acc is None:
-            return None
-        zi = pow(acc[2], -1, p)
-        zi2 = (zi * zi) % p
-        return ((acc[0] * zi2) % p, (acc[1] * zi2 * zi) % p)
+        return _py_nt.ec_mul(k % self.n, pt, self.a, self.p)
 
     def in_subgroup(self, pt: Point) -> bool:
         """Return True iff pt is an affine point on E(F_p) of exact prime order n."""

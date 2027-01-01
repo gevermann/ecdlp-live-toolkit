@@ -76,9 +76,11 @@ def cmd_list(args: argparse.Namespace) -> int:
     print(f"{'CURVE':16s} {'EFF':>3s} {'STATUS':9s} {'CLASS':24s} {'SOLVER':22s} {'AT #1'}")
     print("-" * 100)
     for c in sorted(curves, key=lambda x: (x["status"] != "broken", x["eff_bits"], x["id"])):
+        sdir = c.get("solver_dir") or "-"
+        best = c.get("best_live_at") or "-"
         print(
             f"{c['id']:16s} {c['eff_bits']:3d} {c['status']:9s} "
-            f"{c['attack_class']:24s} {c['solver_dir']:22s} {c['best_live_at']}"
+            f"{c['attack_class']:24s} {sdir:22s} {best}"
         )
     return 0
 
@@ -87,10 +89,15 @@ def cmd_bench_cmd(args: argparse.Namespace) -> int:
     cat = load_catalog()
     for c in cat["curves"]:
         if c["id"] == args.curve:
-            print(f"# {c['id']} ({c['attack_class']}, {c['status']}, AT #1: {c['best_live_at']})")
-            print(f"# Solver: {c['solver_dir']} | Table: {c['table_note']}")
-            print(f"Build: {c['build_cmd']}")
-            print(f"Bench: {c['bench_cmd']}")
+            sdir = c.get("solver_dir") or "-"
+            best = c.get("best_live_at") or "-"
+            tnote = c.get("table_note") or "-"
+            bcmd = c.get("build_cmd") or "-"
+            rcmd = c.get("bench_cmd") or "-"
+            print(f"# {c['id']} ({c['attack_class']}, {c['status']}, AT #1: {best})")
+            print(f"# Solver: {sdir} | Table: {tnote}")
+            print(f"Build: {bcmd}")
+            print(f"Bench: {rcmd}")
             return 0
     print(f"ERROR: unknown curve '{args.curve}' (see 'python3 tools/toolkit.py list')", file=sys.stderr)
     return 1
@@ -115,9 +122,10 @@ def cmd_verify_curves(_args: argparse.Namespace) -> int:
             errors.append(f"{cid}: invalid status {c.get('status')!r}")
         if c.get("track") not in {"prime", "supersingular", "pairing", "char3"}:
             errors.append(f"{cid}: invalid track {c.get('track')!r}")
-        raw_sdir = c.get("solver_dir", "")
-        if not raw_sdir or not (ROOT / raw_sdir).is_dir():
-            errors.append(f"{cid}: solver_dir does not exist: {raw_sdir!r}")
+        raw_sdir = c.get("solver_dir")
+        if raw_sdir is not None:
+            if not isinstance(raw_sdir, str) or not raw_sdir.strip() or not (ROOT / raw_sdir).is_dir():
+                errors.append(f"{cid}: solver_dir does not exist: {raw_sdir!r}")
     if errors:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
@@ -127,13 +135,19 @@ def cmd_verify_curves(_args: argparse.Namespace) -> int:
 
 
 def cmd_lint_docs(_args: argparse.Namespace) -> int:
+    skip_dirs = {"data", "bin", "private"}
+    solvers_root = ROOT / "solvers"
+    solver_readmes = sorted(
+        p for p in solvers_root.rglob("README.md")
+        if not any(part in skip_dirs for part in p.relative_to(solvers_root).parts[:-1])
+    )
     md_files = [
         ROOT / "README.md",
         ROOT / "CONTRIBUTING.md",
         ROOT / "CREDITS.md",
         *sorted((ROOT / "docs").glob("*.md")),
         *sorted((ROOT / "formal").glob("*.md")),
-        *sorted((ROOT / "solvers").glob("*/README.md")),
+        *solver_readmes,
     ]
     md_files = [p for p in md_files if p.is_file()]
     broken = []

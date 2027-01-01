@@ -3,10 +3,14 @@
 
 Pure Python 3.9+ stdlib unittest (zero pip dependencies).
 """
+import ast
+import hashlib
 import io
 import json
 import math
+import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,6 +27,8 @@ def _ensure_sys_path(p: Path) -> None:
 
 
 _ensure_sys_path(ROOT / "runner")
+_ensure_sys_path(ROOT / "tools")
+_ensure_sys_path(ROOT / "solvers" / "common")
 _ensure_sys_path(ROOT / "solvers" / "ss_128")
 _ensure_sys_path(ROOT / "solvers" / "ss_k2")
 _ensure_sys_path(ROOT / "solvers" / "ss384")
@@ -37,15 +43,18 @@ import collect_mnt6_159  # noqa: E402
 import derive_q  # noqa: E402
 import descend_ss384  # noqa: E402
 import ecdlp  # noqa: E402
+import fastpath  # noqa: E402
 import filter_ss384  # noqa: E402
 import filter_ss_k2  # noqa: E402
 import merge_mnt6_159  # noqa: E402
 import mnt4_298_algebra  # noqa: E402
+import py_nt  # noqa: E402
 import solve_cp3  # noqa: E402
 import solve_ss128  # noqa: E402
 import solve_ss_k2  # noqa: E402
 import ss128_algebra  # noqa: E402
 import ss_k2_curves  # noqa: E402
+import toolkit  # noqa: E402
 
 
 class TestRunnerRegressions(unittest.TestCase):
@@ -81,6 +90,42 @@ class TestRunnerRegressions(unittest.TestCase):
     def test_ecdlp_curve_on_curve_infinity(self):
         for cid in ecdlp.CURVES:
             self.assertTrue(ecdlp.Curve(cid).on_curve(None), cid)
+
+    def test_ss512_ecdsa_sha512_sign_verify_and_prep_parity(self):
+        # Live ecdlp.live specifies sigScheme=ECDSA-SHA512 for ss-512 and ss-512-trapdoor.
+        for cid in ("ss-512", "ss-512-trapdoor"):
+            c = ecdlp.Curve(cid)
+            d = 7
+            q_pt = c.mul(d, c.G)
+            rnd = 35319412
+            handle = "audit_test"
+            msg = f"ecdlp.live|v1|{cid}|{rnd}|{handle}".encode()
+            sig_curve = c.sign(d, msg)
+            sig_prep = fastpath.Prep(c, cid, rnd, handle).sign(d)
+
+            # Independent ECDSA-SHA512 oracle
+            z_512 = (int.from_bytes(hashlib.sha512(msg).digest(), "big") >> max(0, 512 - c.n.bit_length())) % c.n
+            for label, sig_hex in (("Curve.sign", sig_curve), ("Prep.sign", sig_prep)):
+                raw = bytes.fromhex(sig_hex)
+                self.assertEqual(len(raw), 2 * c.nb, f"{cid} {label}")
+                r = int.from_bytes(raw[:c.nb], "big")
+                s = int.from_bytes(raw[c.nb:], "big")
+                self.assertTrue(1 <= r < c.n and 1 <= s <= c.n // 2, f"{cid} {label}")
+                w = pow(s, -1, c.n)
+                x_pt = c.add(c.mul((z_512 * w) % c.n, c.G), c.mul((r * w) % c.n, q_pt))
+                self.assertIsNotNone(x_pt, f"{cid} {label}")
+                self.assertEqual(x_pt[0] % c.n, r, f"{cid} {label} must hash with SHA-512 (not SHA-256)")
+                self.assertTrue(c.verify(q_pt, msg, sig_hex), f"{cid} Curve.verify failed on {label}")
+
+            # Ensure Curve.verify rejects a SHA-256-hashed signature on ECDSA-SHA512 curves
+            z_256 = (int.from_bytes(hashlib.sha256(msg).digest(), "big") >> max(0, 256 - c.n.bit_length())) % c.n
+            k = 13
+            r256 = c.mul(k, c.G)[0] % c.n
+            s256 = (pow(k, -1, c.n) * (z_256 + r256 * d)) % c.n
+            if s256 > c.n // 2:
+                s256 = c.n - s256
+            sig_256 = r256.to_bytes(c.nb, "big").hex() + s256.to_bytes(c.nb, "big").hex()
+            self.assertFalse(c.verify(q_pt, msg, sig_256), f"{cid} Curve.verify must reject SHA-256 signature")
 
 
 class TestSmallPreRegressions(unittest.TestCase):
@@ -283,6 +328,309 @@ class TestDocsRegressions(unittest.TestCase):
         self.assertIn('fetchJson("https://ecdlp.live/api/leaderboard?scope=alltime&curve=all")', html)
         self.assertIn('fetchJson("https://ecdlp.live/api/leaderboard?scope=daily&curve=all")', html)
         self.assertNotIn(".then(r => r.json())", html)
+
+
+class TestPythonCleanlinessAndDedup(unittest.TestCase):
+    _SKIP_PARTS = frozenset({"private", "data", "bin", ".git"})
+    _STDLIB_39 = frozenset({
+        "abc", "argparse", "array", "ast", "asyncio", "base64", "binascii", "bisect", "collections",
+        "concurrent", "contextlib", "copy", "csv", "ctypes", "dataclasses", "datetime", "decimal",
+        "difflib", "email", "enum", "errno", "fcntl", "fileinput", "fnmatch", "fractions", "functools",
+        "gc", "getopt", "getpass", "glob", "gzip", "hashlib", "heapq", "hmac", "html", "http",
+        "importlib", "inspect", "io", "ipaddress", "itertools", "json", "keyword", "linecache",
+        "locale", "logging", "lzma", "math", "mmap", "multiprocessing", "numbers", "operator", "os",
+        "pathlib", "pickle", "platform", "plistlib", "posixpath", "pprint", "profile", "queue",
+        "random", "re", "resource", "secrets", "select", "selectors", "shlex", "shutil", "signal",
+        "socket", "sqlite3", "ssl", "stat", "statistics", "string", "struct", "subprocess", "sys",
+        "tempfile", "textwrap", "threading", "time", "timeit", "traceback", "types", "typing",
+        "unicodedata", "unittest", "urllib", "uuid", "warnings", "weakref", "xml", "zipfile", "zlib",
+    })
+
+    def _iter_repo_py(self):
+        for p in sorted(ROOT.rglob("*.py")):
+            rel = p.relative_to(ROOT)
+            if any(part in self._SKIP_PARTS for part in rel.parts):
+                continue
+            yield p, rel
+
+    def test_python39_typing_cleanliness(self):
+        pep585 = {"list", "dict", "set", "tuple", "frozenset", "type"}
+        offenders = []
+        for p, rel in self._iter_repo_py():
+            tree = ast.parse(p.read_text(encoding="utf-8"), str(rel))
+            has_future = any(
+                isinstance(n, ast.ImportFrom) and n.module == "__future__"
+                and any(a.name == "annotations" for a in n.names)
+                for n in tree.body
+            )
+            if has_future:
+                continue
+            for n in ast.walk(tree):
+                anns = []
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if n.returns:
+                        anns.append(n.returns)
+                    for a in n.args.posonlyargs + n.args.args + n.args.kwonlyargs:
+                        if a.annotation:
+                            anns.append(a.annotation)
+                elif isinstance(n, ast.AnnAssign) and n.annotation:
+                    anns.append(n.annotation)
+                for ann in anns:
+                    for sub in ast.walk(ann):
+                        if isinstance(sub, ast.Subscript) and isinstance(sub.value, ast.Name) and sub.value.id in pep585:
+                            offenders.append(f"{rel}:{sub.lineno} ({sub.value.id}[...])")
+                        if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr):
+                            offenders.append(f"{rel}:{sub.lineno} (X | Y)")
+        self.assertEqual(offenders, [], f"Bare PEP 585/604 annotations without __future__: {offenders}")
+
+    def test_no_unused_stdlib_imports(self):
+        unused = []
+        for p, rel in self._iter_repo_py():
+            src = p.read_text(encoding="utf-8")
+            lines = src.splitlines()
+            tree = ast.parse(src, str(rel))
+            used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+            for n in tree.body:
+                if isinstance(n, ast.Import):
+                    for a in n.names:
+                        sym = a.asname or a.name.split(".")[0]
+                        if a.name.split(".")[0] in self._STDLIB_39 and sym not in used and "noqa" not in lines[n.lineno - 1]:
+                            unused.append(f"{rel}:{n.lineno} ({sym})")
+                elif isinstance(n, ast.ImportFrom) and n.module and n.module != "__future__":
+                    if n.module.split(".")[0] in self._STDLIB_39:
+                        for a in n.names:
+                            sym = a.asname or a.name
+                            if sym != "*" and sym not in used and "noqa" not in lines[n.lineno - 1]:
+                                unused.append(f"{rel}:{n.lineno} ({sym})")
+        self.assertEqual(unused, [], f"Unused top-level stdlib imports: {unused}")
+
+    def test_py_nt_parity_and_solver_delegation(self):
+        # 1. Primality & Tonelli-Shanks (both p == 3 mod 4 and p == 1 mod 4)
+        for v, want in [(1, False), (2, True), (37, True), (561, False), ((1 << 61) - 1, True), (1000033, True)]:
+            self.assertEqual(py_nt.is_prime_mr(v), want, v)
+        for p_ts in (1000003, 1000033):
+            qr = (12345 * 12345) % p_ts
+            self.assertEqual(pow(py_nt.tonelli_shanks(qr, p_ts), 2, p_ts), qr, p_ts)
+            non_qr = next(x for x in range(2, 50) if pow(x, (p_ts - 1) >> 1, p_ts) == p_ts - 1)
+            self.assertEqual(py_nt.tonelli_shanks(non_qr, p_ts), 0, p_ts)
+            with self.assertRaises(ValueError):
+                py_nt.tonelli_shanks(non_qr, p_ts, raise_on_nonresidue=True)
+
+        # 2. Polynomial mod arithmetic, 2D Gauss & integer LLL
+        p_mod = 1000003
+        f_mod = [2, 0, 1]  # x^2 + 2
+        self.assertEqual(py_nt.poly_mul_mod([3, 1], [4, 1], f_mod, p_mod), [10, 7])
+        self.assertEqual(py_nt.poly_pow_mod([0, 1], 4, f_mod, p_mod), [4])
+        s1, s2 = py_nt.gauss_reduce_2d((p_mod, 0), (123456, 1))
+        self.assertEqual((s1[0] - 123456 * s1[1]) % p_mod, 0)
+        self.assertLessEqual(s1[0] ** 2 + s1[1] ** 2, s2[0] ** 2 + s2[1] ** 2)
+        red = py_nt.int_lll([[1, 0, 1000003], [0, 1, 123456], [0, 0, 7]])
+        self.assertEqual(len(red), 3)
+
+        # 3. EC arithmetic & RFC 9380 XMD parity
+        c = ecdlp.Curve("ecdlp-36")
+        g2_ref = c.add(c.G, c.G)
+        self.assertEqual(py_nt.ec_add(c.G, c.G, c.a, c.p), g2_ref)
+        self.assertEqual(py_nt.ec_mul(17, c.G, c.a, c.p), c.mul(17, c.G))
+        xmd256 = py_nt.expand_message_xmd(b"abc", b"DST", 48, hash_name="sha256")
+        xmd512 = py_nt.expand_message_xmd(b"abc", b"DST", 96, hash_name="sha512")
+        self.assertEqual(len(xmd256), 48)
+        self.assertEqual(len(xmd512), 96)
+
+        # 4. Deduplicated solver modules preserve exported symbols and delegate cleanly
+        self.assertTrue(bls12_256_cc_plan._is_prime((1 << 61) - 1))
+        self.assertEqual(ss128_algebra.ec_mul(5, (ss128_algebra.GX, ss128_algebra.GY)),
+                         py_nt.ec_mul(5, (ss128_algebra.GX, ss128_algebra.GY), ss128_algebra.A, ss128_algebra.P))
+        c_k2 = ss_k2_curves.SsK2Curve("ss-128")
+        self.assertEqual(c_k2.ec_mul(5, c_k2.G), ss128_algebra.ec_mul(5, c_k2.G))
+        self.assertEqual(mnt4_298_algebra.ec_mul(7, (mnt4_298_algebra.GX, mnt4_298_algebra.GY)),
+                         py_nt.ec_mul(7, (mnt4_298_algebra.GX, mnt4_298_algebra.GY), mnt4_298_algebra.A, mnt4_298_algebra.P))
+        self.assertTrue(descend_ss384._is_prime(1000003))
+        self.assertTrue(collect_mnt6_159._is_prime(1000003))
+
+
+class TestGate2ProtocolAndCliRegressions(unittest.TestCase):
+    def test_bn96_cc_serve_line_isolation_and_boundary_inputs(self):
+        bn96_bin = ROOT / "solvers" / "bn96" / "bn96_cc"
+        if not bn96_bin.is_file():
+            self.skipTest("solvers/bn96/bn96_cc not built")
+        p_bn96 = 0x800edc33324abaad30caa07b
+        n_bn96 = 0x800edc33324a059dbcf2a185
+        # Single-token line (QUIT) must NOT desynchronize scanf across newlines and swallow next query (1 2)
+        proc = subprocess.run(
+            [str(bn96_bin), "--serve"],
+            input=f"QUIT\n1 2\nzzzz 2\n1 3\n{p_bn96:x} 2\n0x1 {p_bn96 - 2:x}\n",
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            proc.stdout.splitlines(),
+            ["ready", "error", "1", "error", "error", "error", f"{n_bn96 - 1:x}"],
+        )
+
+    def test_char3_163_single_shot_forwards_l1_tuning_flags(self):
+        src = (ROOT / "solvers" / "char3" / "solve_char3_163.cpp").read_text(encoding="utf-8")
+        calls = re.findall(r"desc\.individual_log\([^;]+\)", src)
+        self.assertGreaterEqual(len(calls), 3)
+        for call in calls:
+            self.assertIn("l1_window_ms", call, f"missing l1_window_ms in {call}")
+            self.assertIn("fast_cost", call, f"missing fast_cost in {call}")
+
+    def test_ss128_and_ssk2_serve_error_handling_and_no_fast_parity(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            t128 = td_path / "ss128.bin"
+            solve_ss128.save_ss128_table({"logs": {(5, 1): 123, (5, 4): 456}, "log_g": 789}, t128)
+            for no_fast in ("0", "1"):
+                env = os.environ.copy()
+                env["SS128_NO_FAST"] = no_fast
+                r = subprocess.run(
+                    [sys.executable, str(ROOT / "solvers" / "ss_128" / "solve_ss128.py"), "--serve", "--table", str(t128)],
+                    input="\n   \nbadhex 2\n1 2\n",
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                lines = r.stdout.splitlines()
+                self.assertEqual(lines[0], "ready")
+                self.assertTrue(lines[1].startswith("ERROR "))
+                self.assertTrue(lines[2].startswith("ERROR "))
+
+            c128 = ss_k2_curves.SsK2Curve("ss-128")
+            tk2 = td_path / "ssk2.bin"
+            solve_ss_k2.save_table(tk2, "ss-128", c128.n, (c128.n.bit_length() + 7) // 8, 1234567, (1, 2, 3), {(0, 5, 1): 111})
+            gx, gy = c128.G
+            for no_fast in ("0", "1"):
+                env = os.environ.copy()
+                env["SSK2_NO_FAST"] = no_fast
+                r = subprocess.run(
+                    [
+                        sys.executable, str(ROOT / "solvers" / "ss_k2" / "solve_ss_k2.py"),
+                        "serve", "--table", str(tk2), "--poly", str(ROOT / "solvers" / "ss_k2" / "polys" / "ss128_conj42_even.poly"),
+                    ],
+                    input=f"\n0x{gx:x} 0x{gy:x}\n0 0\n1 2\nzzzz 1\n",
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                lines = r.stdout.splitlines()
+                self.assertEqual(lines[0], "ready")
+                self.assertEqual(lines[1], "1")
+                self.assertIn("not in the prime-order subgroup", lines[2])
+                self.assertIn("not on curve", lines[3])
+                self.assertTrue(lines[4].startswith("ERROR "))
+
+
+class TestDocsAndCreditsRubric(unittest.TestCase):
+    EXPECTED_SOLVER_READMES = (
+        "bls12_184", "bls12_256", "bn128", "bn128_cc", "bn96", "bwc_gfr", "char3",
+        "common", "cp3_240", "eccp109", "mnt4_126", "mnt4_298", "mnt6_124",
+        "mnt6_124/mmap_descent", "mnt6_159", "pre80", "pre96", "prime_mid",
+        "small", "ss_128", "ss_k2", "ss384", "ss512", "ss512_trapdoor",
+    )
+
+    def test_all_required_docs_and_24_solver_readmes_exist_with_plain_openers(self):
+        required = [
+            ROOT / "README.md",
+            ROOT / "CONTRIBUTING.md",
+            ROOT / "CREDITS.md",
+            ROOT / "formal" / "README.md",
+            ROOT / "docs" / "ARCHITECTURE.md",
+            ROOT / "docs" / "ATTACK_LADDER.md",
+            ROOT / "docs" / "TABLES.md",
+            ROOT / "docs" / "UNBROKEN_SOTA.md",
+            ROOT / "docs" / "REPO_AUDIT_REPORT.md",
+            *(ROOT / "solvers" / s / "README.md" for s in self.EXPECTED_SOLVER_READMES),
+        ]
+        self.assertEqual(len(self.EXPECTED_SOLVER_READMES), 24)
+        for path in required:
+            self.assertTrue(path.is_file(), f"Missing doc: {path.relative_to(ROOT)}")
+            lines = path.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(lines and lines[0].startswith("# "), f"Missing H1 header in {path}")
+            # Verify plain-language opener prose appears before any code fence or table
+            prose = []
+            for ln in lines[1:]:
+                s = ln.strip()
+                if not s:
+                    if prose:
+                        break
+                    continue
+                if s.startswith(("```", "|", "##")):
+                    break
+                prose.append(s)
+            opener = " ".join(prose)
+            self.assertGreater(len(opener), 60, f"Opener too short/missing in {path.relative_to(ROOT)}")
+
+    def test_lint_docs_zero_broken_links(self):
+        rc = toolkit.cmd_lint_docs(None)
+        self.assertEqual(rc, 0)
+
+    def test_curves_json_47_curves_and_eccp131_excluded(self):
+        self.assertEqual(toolkit.cmd_verify_curves(None), 0)
+        cat = json.loads((ROOT / "docs" / "curves.json").read_text(encoding="utf-8"))
+        self.assertEqual(cat["snapshot_date"], "2027-01-01")
+        curves = {c["id"]: c for c in cat["curves"]}
+        self.assertEqual(len(curves), 47)
+        self.assertEqual(curves["char3-163"]["best_live_at"], "15.56s (jgajek)")
+        self.assertEqual(curves["eccp-109"]["status"], "broken")
+        self.assertIn("50m 09s", curves["eccp-109"]["best_live_at"])
+        self.assertEqual(curves["eccp-131"]["status"], "unbroken")
+        self.assertIn("EXCLUDED", curves["eccp-131"]["table_note"].upper())
+        self.assertIsNone(curves["p256"]["solver_dir"])
+
+    def test_credits_md_completeness(self):
+        credits_txt = (ROOT / "CREDITS.md").read_text(encoding="utf-8")
+        required_mentions = [
+            "grittygrease", "drand", "gnark-crypto", "go-libp2p",
+            "Gunnar Evermann", "gevermann", "jok2000", "Claude", "Gemini", "dependabot[bot]",
+            "Brian Strauch", "DrWhax", "jgajek", "nate-santos",
+            "Raullen Chai", "Xinxin Fan", "MachineFi Labs",
+            "Juho Hanhimäki", "Odin Freuler", "Gautam Botrel",
+            "hellkama_eu", "lockbox", "zkgbo", "mjos", "Hatted_Magi", "rossng", "MAXSIM",
+            "kyleaskine/cuda-sieve", "gchilders/msieve_nfsathome", "doublegate/cado-nfs-modern", "CUDA-MPQS",
+            "Pollard", "van Oorschot", "Bernstein", "Tanja Lange", "Pornin",
+            "Gallant", "Lambert", "Vanstone", "de Weger", "Cohen",
+            "Kim", "Barbulescu", "Guillevic", "Schirokauer", "Gaudry", "Joux", "Thomé",
+            "Al Aswad", "Pierrot", "Zhu", "Robinson", "Chris Monico",
+            "Franke", "Kleinjung", "2026/3450", "2009/389", "2306.10593",
+            "Wiedemann", "Coppersmith", "Tonelli", "Shanks", "Cantor", "Zassenhaus", "Lenstra", "Lovász", "RFC 9380",
+        ]
+        missing = [m for m in required_mentions if m not in credits_txt]
+        self.assertEqual(missing, [], f"Missing credits in CREDITS.md: {missing}")
+
+    def test_gate2_doc_url_flag_and_opener_order_fixes(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("datasets/gevermann/ecdlp-live-toolkit", readme)
+        self.assertIn("https://huggingface.co/datasets/gevermann/ecdlp-live-tables", readme)
+        self.assertIn("33 markdown docs", readme)
+
+        tables = (ROOT / "docs" / "TABLES.md").read_text(encoding="utf-8")
+        self.assertIn("hitwatch109", tables)
+        self.assertIn("dpserver109 serve --allow-table-mode --allow-multi-seed", tables)
+        for line in tables.splitlines():
+            if "hitwatch109" in line:
+                self.assertNotIn("--allow-table-mode", line)
+                self.assertNotIn("--allow-multi-seed", line)
+
+        for rel, marker in (
+            ("docs/REPO_AUDIT_REPORT.md", "Post-Overhaul Resolution Header"),
+            ("solvers/bn128/README.md", "Deprecation / Lineage Note"),
+        ):
+            txt = (ROOT / rel).read_text(encoding="utf-8")
+            marker_idx = txt.index(marker)
+            jargon_idx = min(
+                i for i in (txt.find("Quick Terms"), txt.find("Jargon Guide")) if i >= 0
+            )
+            self.assertLess(jargon_idx, marker_idx, f"{rel} defines jargon after {marker}")
 
 
 if __name__ == "__main__":

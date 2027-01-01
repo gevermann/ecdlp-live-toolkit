@@ -366,6 +366,46 @@ static int cmd_selftest() {
             }
         }
 
+        // Cooley-Tukey non-coprime 2D DFT (M = 1369 = 37*37) + Bluestein (M = 83) exactness
+        {
+            const uint64_t qr_ct = 1111012823531521ULL; // divisible by 1369 = 37*37
+            const uint64_t gr_ct = 17ULL;
+            if ((qr_ct - 1ULL) % 1369ULL == 0ULL) {
+                const uint32_t M = 1369u;
+                const uint64_t root = powmod64(gr_ct, (qr_ct - 1ULL) / M, qr_ct);
+                GenericDFTPlan dp;
+                dp.init(qr_ct, M, root);
+                CHECK(dp.use_ct, "GenericDFTPlan activated Cooley-Tukey for M=1369");
+                std::vector<uint64_t> x(M), gf(M), gi(M);
+                for (uint32_t j = 0; j < M; ++j) x[j] = rng() % qr_ct;
+                dp.apply(x.data(), gf.data(), false);
+                dp.apply(gf.data(), gi.data(), true);
+                for (uint32_t j = 0; j < M; ++j) CHECK(gi[j] == x[j], "Cooley-Tukey M=1369 round-trip exact");
+            }
+            const uint64_t qb = 562949953230337ULL; // < 2^49, divisible by 83 * 256
+            const uint64_t gb = 5ULL;
+            const uint32_t Mb = 83u;
+            const uint64_t root_b = powmod64(gb, (qb - 1ULL) / Mb, qb);
+            const uint64_t iroot_b = invmod64(root_b, qb);
+            const uint64_t invMb = invmod64(Mb, qb);
+            GenericDFTPlan dpb;
+            dpb.init(qb, Mb, root_b);
+            CHECK(dpb.use_bluestein, "GenericDFTPlan activated Bluestein for M=83");
+            std::vector<uint64_t> x(Mb), gf(Mb), gi(Mb);
+            for (uint32_t j = 0; j < Mb; ++j) x[j] = rng() % qb;
+            dpb.apply(x.data(), gf.data(), false);
+            dpb.apply(x.data(), gi.data(), true);
+            for (uint32_t k = 0; k < Mb; ++k) {
+                uint64_t rf = 0, ri = 0;
+                for (uint32_t j = 0; j < Mb; ++j) {
+                    rf = add_mod_q(rf, mulmod64(x[j], powmod64(root_b, (uint64_t)j * k % Mb, qb), qb), qb);
+                    ri = add_mod_q(ri, mulmod64(x[j], powmod64(iroot_b, (uint64_t)j * k % Mb, qb), qb), qb);
+                }
+                ri = mulmod64(ri, invMb, qb);
+                CHECK(gf[k] == rf && gi[k] == ri, "Bluestein M=83 fwd/inv exact");
+            }
+        }
+
         // V2 FZ12 coarse_sum[4096] index + WriteOnceIndex43Sidecar round-trip
         {
             std::vector<uint32_t> tops = {0u, 123u, 4095u, 4096u, 500000u, (1u << 24) - 1u};

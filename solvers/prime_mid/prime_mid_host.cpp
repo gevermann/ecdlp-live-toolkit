@@ -5,6 +5,8 @@
 // Build & run: make -C solvers/prime_mid test
 #include "prime_mid.hpp"
 #include "fp64_modmul.hpp"
+#include "prime_mid_field.hpp"
+#include "prime_mid_glv.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -272,6 +274,7 @@ int main() {
     };
     // Exact p160 161-bit order n: limb 2 gets bit 32 set (0x01 << 160)
     curves[3].n.v[2] = (1ULL << 32);
+    for (auto& c : curves) init_mont_constants(c);
 
     std::mt19937_64 rng(0x131144160192ULL);
     for (const auto& c : curves) {
@@ -317,6 +320,176 @@ int main() {
         !verify_fp64(curves[3], std::integral_constant<int, 8>{}) ||
         !verify_fp64(curves[4], std::integral_constant<int, 8>{}) ||
         !verify_fp64(curves[5], std::integral_constant<int, 9>{})) {
+        return 1;
+    }
+
+    // Verify 32-bit limb arithmetic, Pornin divsteps, GLV-6 canonicalization & DP records
+    auto verify_pm32 = [&](const CurveSpec& ref_c, auto cid_tag) -> bool {
+        using namespace prime_mid_32;
+        constexpr int CID = decltype(cid_tag)::value;
+        using T = CurveTraits<CID>;
+        using F = typename T::Field;
+        constexpr int NL = T::NL;
+
+        // Adversarial boundary inputs
+        std::vector<Fe192> edges = {
+            fe_zero(), fe_one(), {2ULL, 0ULL, 0ULL},
+            fe_sub(ref_c.p, fe_one(), ref_c.p),
+            fe_sub(ref_c.p, {2ULL, 0ULL, 0ULL}, ref_c.p),
+            {0xffffffffULL, 0ULL, 0ULL},
+            {0xffffffffULL, 0xffffffffULL, 0ULL},
+            {0x80000000ULL, 0ULL, 0ULL},
+            ref_c.gx, ref_c.gy,
+        };
+        for (const auto& ev : edges) {
+            if (fe_cmp(ev, ref_c.p) >= 0) continue;
+            Fe32<NL> a32 = F::to_field(fe_from_fe192<NL>(ev));
+            Fe32<NL> back = F::from_field(a32);
+            if (!fe_eq(fe_to_fe192<NL>(back), ev)) {
+                fprintf(stderr, "[FAIL] %s 32b to_field/from_field round-trip failed\n", T::NAME);
+                return false;
+            }
+            if (!fe_is_zero(ev)) {
+                Fe32<NL> inv32 = field_inv<F>(a32);
+                Fe32<NL> prod32 = F::mul(a32, inv32);
+                if (!fe32_eq(prod32, F::ONE)) {
+                    fprintf(stderr, "[FAIL] %s 32b edge Pornin inv failed\n", T::NAME);
+                    return false;
+                }
+            }
+        }
+
+        // 10,000 random pairs: add/sub/neg/mul/sqr + 2,000 Pornin invs
+        for (int i = 0; i < 10000; ++i) {
+            Fe192 a = (i < 5) ? edges[static_cast<size_t>(i) % edges.size()] : rand_fe(rng, ref_c.p);
+            Fe192 b = (i < 5) ? edges[static_cast<size_t>(i + 1) % edges.size()] : rand_fe(rng, ref_c.p);
+            if (fe_cmp(a, ref_c.p) >= 0) a = rand_fe(rng, ref_c.p);
+            if (fe_cmp(b, ref_c.p) >= 0) b = rand_fe(rng, ref_c.p);
+
+            Fe32<NL> a32 = F::to_field(fe_from_fe192<NL>(a));
+            Fe32<NL> b32 = F::to_field(fe_from_fe192<NL>(b));
+
+            // add
+            if (!fe_eq(fe_to_fe192<NL>(F::from_field(F::add(a32, b32))), fe_add(a, b, ref_c.p))) {
+                fprintf(stderr, "[FAIL] %s 32b add mismatch at %d\n", T::NAME, i);
+                return false;
+            }
+            // sub
+            if (!fe_eq(fe_to_fe192<NL>(F::from_field(F::sub(a32, b32))), fe_sub(a, b, ref_c.p))) {
+                fprintf(stderr, "[FAIL] %s 32b sub mismatch at %d\n", T::NAME, i);
+                return false;
+            }
+            // neg
+            if (!fe_eq(fe_to_fe192<NL>(F::from_field(F::neg(a32))), fe_neg(a, ref_c.p))) {
+                fprintf(stderr, "[FAIL] %s 32b neg mismatch at %d\n", T::NAME, i);
+                return false;
+            }
+            // mul
+            uint64_t prod6[6];
+            mul3x3(a, b, prod6);
+            Fe192 exp_mul = reduce_384(prod6, ref_c.p);
+            if (!fe_eq(fe_to_fe192<NL>(F::from_field(F::mul(a32, b32))), exp_mul)) {
+                fprintf(stderr, "[FAIL] %s 32b mul mismatch at %d\n", T::NAME, i);
+                return false;
+            }
+            // sqr
+            mul3x3(a, a, prod6);
+            Fe192 exp_sqr = reduce_384(prod6, ref_c.p);
+            if (!fe_eq(fe_to_fe192<NL>(F::from_field(F::sqr(a32))), exp_sqr)) {
+                fprintf(stderr, "[FAIL] %s 32b sqr mismatch at %d\n", T::NAME, i);
+                return false;
+            }
+            // Pornin divsteps inverse
+            if (i < 2000 && !fe_is_zero(a)) {
+                Fe32<NL> inv32 = field_inv<F>(a32);
+                if (!fe32_eq(F::mul(a32, inv32), F::ONE)) {
+                    fprintf(stderr, "[FAIL] %s 32b Pornin divsteps inv failed at %d\n", T::NAME, i);
+                    return false;
+                }
+            }
+        }
+
+        // Verify 32-bit curve traits, n*G == O, random k*G parity, and GLV-6/2-fold canon_orbit32
+        EcPt32<NL> G32 = {T::GX_F, T::GY_F, 0u};
+        if (!ec_on_curve32<T>(G32)) {
+            fprintf(stderr, "[FAIL] %s 32b G not on curve\n", T::NAME);
+            return false;
+        }
+        Scalar32<NL> ord = scalar_order<T>();
+        if (!ec_mul32<T>(G32, ord).inf) {
+            fprintf(stderr, "[FAIL] %s 32b n*G != O\n", T::NAME);
+            return false;
+        }
+        EcPt refG = {ref_c.gx, ref_c.gy, false};
+        for (int i = 0; i < 16; ++i) {
+            uint64_t k0 = rng(), k1 = rng();
+            Scalar32<NL> k32 = scalar_from_u128<T>(k0, k1);
+            EcPt32<NL> P32 = ec_mul32<T>(G32, k32);
+            Fe192 k192 = {k32.v[0] | (NL > 1 ? (uint64_t(k32.v[1]) << 32) : 0ULL),
+                          (NL > 2 ? k32.v[2] : 0ULL) | (NL > 3 ? (uint64_t(k32.v[3]) << 32) : 0ULL),
+                          (NL > 4 ? k32.v[4] : 0ULL) | (NL > 5 ? (uint64_t(k32.v[5]) << 32) : 0ULL)};
+            EcPt refP = ec_mul(refG, k192, k32.hi, ref_c);
+            if (P32.inf != refP.inf || (!P32.inf && (!fe_eq(fe_to_fe192<NL>(F::from_field(P32.x)), refP.x) ||
+                                                     !fe_eq(fe_to_fe192<NL>(F::from_field(P32.y)), refP.y)))) {
+                fprintf(stderr, "[FAIL] %s 32b ec_mul32 mismatch at %d\n", T::NAME, i);
+                return false;
+            }
+            // Check 2-fold or 6-fold orbit canonicalization & scalar correspondence
+            EcPt32<NL> cf0{}, cc0{};
+            uint32_t neg0 = 0u, rot0 = 0u;
+            canon_orbit32<T>(P32, cf0, cc0, neg0, rot0);
+            Scalar32<NL> sk0 = apply_orbit_scalar<T>(k32, neg0, rot0);
+            EcPt32<NL> check0 = ec_mul32<T>(G32, sk0);
+            if (!fe32_eq(check0.x, cf0.x) || !fe32_eq(check0.y, cf0.y)) {
+                fprintf(stderr, "[FAIL] %s 32b apply_orbit_scalar mismatch at %d\n", T::NAME, i);
+                return false;
+            }
+            const int n_conj = T::HAS_GLV6 ? 6 : 2;
+            for (int c_idx = 0; c_idx < n_conj; ++c_idx) {
+                uint32_t r = static_cast<uint32_t>(c_idx >> 1);
+                bool neg = (c_idx & 1) != 0;
+                Fe32<NL> x_rot = (r == 0u) ? P32.x : (r == 1u) ? F::mul(P32.x, T::BETA_F) : F::mul(P32.x, T::BETA2_F);
+                EcPt32<NL> conj = {x_rot, neg ? F::neg(P32.y) : P32.y, 0u};
+                EcPt32<NL> cf{}, cc{};
+                uint32_t c_neg = 0u, c_rot = 0u;
+                canon_orbit32<T>(conj, cf, cc, c_neg, c_rot);
+                if (!fe32_eq(cc.x, cc0.x) || !fe32_eq(cc.y, cc0.y)) {
+                    fprintf(stderr, "[FAIL] %s 32b %d-orbit invariance failed at (%d,%d)\n", T::NAME, n_conj, i, c_idx);
+                    return false;
+                }
+            }
+            // Check PrimeMidDpRec CRC-32 sealing (and C125 DpRec adapter on curve125)
+            PrimeMidDpRec rec{};
+            pack_pm_rec<NL>(rec, cc0.x, cc0.y, 0x12345678ULL + uint64_t(i), uint32_t(i + 7), neg0, rot0);
+            seal_pm_rec(rec);
+            if (!verify_pm_rec_crc(rec)) {
+                fprintf(stderr, "[FAIL] %s PrimeMidDpRec CRC verify failed\n", T::NAME);
+                return false;
+            }
+            rec.rot ^= 1u;
+            if (verify_pm_rec_crc(rec)) {
+                fprintf(stderr, "[FAIL] %s PrimeMidDpRec CRC tamper undetected\n", T::NAME);
+                return false;
+            }
+            if (CID == CID_CURVE125) {
+                rec.rot ^= 1u;
+                c125_dp::DpRec c125 = to_c125_dprec(rec);
+                if (!c125_dp::verify_rec_crc(c125)) {
+                    fprintf(stderr, "[FAIL] curve125 DpRec adapter CRC failed\n");
+                    return false;
+                }
+            }
+        }
+
+        printf("[PASS] %-10s 32b %dx32b + Pornin divsteps (2000 inv) + %s-orbit + DP CRC: OK\n",
+               T::NAME, NL, T::HAS_GLV6 ? "GLV6" : "2fold");
+        return true;
+    };
+    if (!verify_pm32(curves[0], std::integral_constant<int, prime_mid_32::CID_CURVE125>{}) ||
+        !verify_pm32(curves[2], std::integral_constant<int, prime_mid_32::CID_SECP144K1>{}) ||
+        !verify_pm32(curves[3], std::integral_constant<int, prime_mid_32::CID_P160>{}) ||
+        !verify_pm32(curves[4], std::integral_constant<int, prime_mid_32::CID_BN160>{}) ||
+        !verify_pm32(curves[5], std::integral_constant<int, prime_mid_32::CID_P192>{})) {
         return 1;
     }
     return 0;

@@ -1,20 +1,25 @@
 # `solvers/ss_128` — `ss-128` $T_2(\mathbb{F}_p)$ 2D Gauss Lift Solver
 
-Clean-room MIT low-latency online solver for **`ss-128`** (supersingular $k = 2$, $p = 128\text{b}$, $n = 126\text{b}$), targeting sub-`228 ms` daily sprint solves with precomputed `SS128FB1` virtual-log tables and `--serve` integration.
+`ss-128` is a 128-bit supersingular elliptic curve on [ecdlp.live](https://ecdlp.live) (all-time #1: **`228 ms`** by `grittygrease` on Apple M3 Ultra). Even though 128 bits sounds large, supersingular curves have embedding degree $k = 2$, meaning a pairing maps the curve puzzle into a tiny 256-bit quadratic field $\mathbb{F}_{p^2}$ where numbers behave like complex numbers $a + bi$. Using 2D lattice reduction, we compress each target into a pair of ~64-bit numbers $(a, b)$, check if $a^2 + b^2$ factors into small primes in our precomputed table, and recover the secret in fractions of a second.
 
-For the full end-to-end `Even(4,2)` Conjugation NFS table builder (`SSK2FB01`) supporting `ss-128` through `ss-320`, see [solvers/ss_k2/README.md](../ss_k2/README.md).
+> **Jargon Guide (First-Use Definitions):** **Tate pairing** (map from curve points into $\mathbb{F}_{p^2}^\times$); **$T_2(\mathbb{F}_p)$ torus compression** (representing $\mathbb{F}_{p^2}$ elements as $(c+i)/(c-i)$); **2D Lagrange–Gauss lift** (finding the shortest $(a, b)$ with $a \equiv bc \pmod p$); **Bernstein remainder tree** (batch-testing hundreds of norms against the factor-base product simultaneously); **`OneMissTable`** (birthday table eliminating one missing split prime $p \equiv 1 \pmod 4$ via $C_2$-folded tags `("anti", p, r_lo)`); and **GMP** (*GNU Multiple Precision* arithmetic library).
 
-## Upgrades (PR #94)
+---
 
-- **Incremental `g_t` stepping:** `1` `fp2_mul` per trial instead of `fp2_pow` per trial.
-- **Rational-content stripping:** Divides out `gcd(|a|, |b|)` before factoring `a^2 + b^2`, canceling inert `p ≡ 3 (mod 4)` primes.
-- **Bernstein remainder-tree batch stripping (`_batch_strip_product`):** Caches `fb_prod` across queries and avoids Pollard rho on non-smooth norms (**`50,767 trials/s`** in pure Python on host).
-- **Fixed `C_2`-folded `OneMissTable`:** Tags missing split pairs as `("anti", p, r_lo)` vs single-side `("one", p, r)` so a single missing prime $p \equiv 1 \pmod 4$ produces `len(unknown) == 1` and eliminates in $O(1)$.
+## Architecture & Native C++20/GMP Acceleration
 
-## Verify & Run
+- **Pure-Python + C++20/GMP fast path (`ss128_fast.cpp` -> `libss128_fast.{so,dylib}`):**
+  - `solve_ss128.py` preserves its pure-Python fallback (`SS128_NO_FAST=1` disables native loading) and automatically loads `libss128_fast` when built via `make -C solvers/ss_128`.
+  - Accelerates `ss128_tate_pairing`, batch `ss128_t2_compress_batch`, `ss128_gauss_lift_batch`, `ss128_batch_strip_product` (Bernstein remainder tree), and `ss128_lift_log`.
+- **Midnight runner integration:** `solve_ss128.py --serve --table <path>` prints `ready`, reads `<qx> <qy>` (`int(..., 0)`), and prints `<d_hex>` (wired into [`runner/daily.py`](../../runner/daily.py)).
+- For building `SSK2FB01` tables from scratch across `ss-128`..`ss-320`, see [`solvers/ss_k2/README.md`](../ss_k2/README.md).
 
+---
+
+## Build, Verification & Usage
+
+- **Host-verified (`make -C solvers/ss_128 test`):** Compiles `libss128_fast` with `-Wall -Wextra -Werror` (when `gmp.h` is installed), runs `test_ss128_fast`, `ss128_algebra.py`, and `solve_ss128.py --selftest` (including `C_2` `OneMissTable`, `Q=(0,0)` guard, `log_g == 0` guard, and C++20/GMP parity).
 ```bash
-python3 solvers/ss_128/ss128_algebra.py
-python3 solvers/ss_128/solve_ss128.py --selftest
-python3 solvers/ss_128/solve_ss128.py --table ss128.bin --serve
+make -C solvers/ss_128 test
+python3 solvers/ss_128/solve_ss128.py --serve --table runner/tables/ss128.bin
 ```

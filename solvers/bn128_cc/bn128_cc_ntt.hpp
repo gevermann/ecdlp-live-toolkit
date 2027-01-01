@@ -250,6 +250,20 @@ struct GenericDFTPlan {
     std::vector<uint32_t> inv_map;
     std::vector<GenericDFTPlan> subs; // size 0 or 2
 
+    // Non-coprime Cooley-Tukey 2D split M = f0 * f1 (e.g., 37 * 37 = 1369 for CAND_730B_P20)
+    bool use_ct = false;
+    std::vector<uint64_t> ct_tw_fwd, ct_tw_fwd_ws;
+    std::vector<uint64_t> ct_tw_inv, ct_tw_inv_ws;
+
+    // Bluestein chirp-z DFT for arbitrary odd prime M > 80 (when pow2 L >= 2*M - 1 divides q - 1)
+    bool use_bluestein = false;
+    uint32_t blue_L = 0;
+    Pow2NTT blue_ntt;
+    std::vector<uint64_t> blue_chirp_fwd, blue_chirp_fwd_ws;
+    std::vector<uint64_t> blue_chirp_inv, blue_chirp_inv_ws;
+    std::vector<uint64_t> blue_out_inv, blue_out_inv_ws;
+    std::vector<uint64_t> blue_b_fwd_ntt, blue_b_inv_ntt;
+
     // Specialized branchless half_q Rader DFT for primes M in {7, 13, 37} when (M - 1) | (q - 1).
     // Replaces c_{3,0} = (w3 + w3^2)/2 = -1/2 mod q with branchless half_mod_odd_q (saves 1 mul
     // per DFT-3 butterfly; credited to Juho Hanhimaki, bls12-184-campaign ntt50.hpp, MIT).
@@ -477,6 +491,70 @@ struct GenericDFTPlan {
         }
     }
 
+    bool try_init_bluestein(uint64_t mod_q, uint32_t len_M, uint64_t root_M) {
+        if (len_M <= 1u || (len_M & 1u) == 0u || mod_q >= (1ULL << 50)) return false;
+        uint32_t L = 1u;
+        const uint32_t need = 2u * len_M - 1u;
+        while (L < need) {
+            if (L > (1u << 26)) return false;
+            L <<= 1;
+        }
+        if ((mod_q - 1ULL) % L != 0ULL) return false;
+        uint64_t root_L = 0;
+        for (uint64_t base = 2ULL; base < 200ULL; ++base) {
+            const uint64_t cand = powmod64(base, (mod_q - 1ULL) / L, mod_q);
+            if (powmod64(cand, L, mod_q) == 1ULL && powmod64(cand, L / 2u, mod_q) != 1ULL) {
+                root_L = cand;
+                break;
+            }
+        }
+        if (root_L == 0) return false;
+
+        use_bluestein = true;
+        blue_L = L;
+        blue_ntt.init(mod_q, L, root_L);
+
+        // Odd len_M => 2^{-1} mod len_M = (len_M + 1) / 2, so w2^2 = root_M!
+        const uint64_t inv2_M = (static_cast<uint64_t>(len_M) + 1ULL) / 2ULL;
+        const uint64_t w2_fwd = powmod64(root_M, inv2_M, mod_q);
+        const uint64_t w2_inv = powmod64(inv_root, inv2_M, mod_q);
+        const uint64_t w2_fwd_inv = invmod64(w2_fwd, mod_q);
+        const uint64_t w2_inv_inv = invmod64(w2_inv, mod_q);
+
+        blue_chirp_fwd.resize(len_M);
+        blue_chirp_fwd_ws.resize(len_M);
+        blue_chirp_inv.resize(len_M);
+        blue_chirp_inv_ws.resize(len_M);
+        blue_out_inv.resize(len_M);
+        blue_out_inv_ws.resize(len_M);
+        blue_b_fwd_ntt.assign(L, 0ULL);
+        blue_b_inv_ntt.assign(L, 0ULL);
+
+        for (uint32_t k = 0; k < len_M; ++k) {
+            const uint64_t k2_mod = (static_cast<uint64_t>(k) * k) % len_M;
+            const uint64_t cf = powmod64(w2_fwd, k2_mod, mod_q);
+            const uint64_t ci = powmod64(w2_inv, k2_mod, mod_q);
+            blue_chirp_fwd[k] = cf;
+            blue_chirp_fwd_ws[k] = shoup_precomp_fast64(cf, mod_q);
+            blue_chirp_inv[k] = ci;
+            blue_chirp_inv_ws[k] = shoup_precomp_fast64(ci, mod_q);
+            blue_out_inv[k] = mulmod64(ci, invM, mod_q);
+            blue_out_inv_ws[k] = shoup_precomp_fast64(blue_out_inv[k], mod_q);
+
+            const uint64_t bf = powmod64(w2_fwd_inv, k2_mod, mod_q);
+            const uint64_t bi = powmod64(w2_inv_inv, k2_mod, mod_q);
+            blue_b_fwd_ntt[k] = bf;
+            blue_b_inv_ntt[k] = bi;
+            if (k > 0u) {
+                blue_b_fwd_ntt[L - k] = bf;
+                blue_b_inv_ntt[L - k] = bi;
+            }
+        }
+        blue_ntt.forward(blue_b_fwd_ntt.data());
+        blue_ntt.forward(blue_b_inv_ntt.data());
+        return true;
+    }
+
     void init(uint64_t mod_q, uint32_t len_M, uint64_t root_M) {
         q = mod_q;
         M = len_M;
@@ -489,8 +567,22 @@ struct GenericDFTPlan {
         tbl_fwd_ws.clear();
         tbl_inv.clear();
         tbl_inv_ws.clear();
+        ct_tw_fwd.clear();
+        ct_tw_fwd_ws.clear();
+        ct_tw_inv.clear();
+        ct_tw_inv_ws.clear();
+        blue_chirp_fwd.clear();
+        blue_chirp_fwd_ws.clear();
+        blue_chirp_inv.clear();
+        blue_chirp_inv_ws.clear();
+        blue_out_inv.clear();
+        blue_out_inv_ws.clear();
+        blue_b_fwd_ntt.clear();
+        blue_b_inv_ntt.clear();
         use_table = false;
         use_rader = false;
+        use_ct = false;
+        use_bluestein = false;
 
         if (try_init_rader(mod_q, len_M, root_M)) {
             return;
@@ -525,7 +617,43 @@ struct GenericDFTPlan {
                 }
                 return;
             }
-            throw std::invalid_argument("GenericDFTPlan requires small prime <= 80 or coprime composite");
+            // Non-coprime Cooley-Tukey 2D split (e.g., 1369 = 37 * 37 in CAND_730B_P20).
+            uint32_t ct_d = 0;
+            for (uint32_t d = 2; d * d <= M; ++d) {
+                if (M % d == 0) ct_d = d;
+            }
+            if (ct_d != 0) {
+                use_ct = true;
+                f0 = ct_d;
+                f1 = M / ct_d;
+                const size_t sz = static_cast<size_t>(f0) * f1;
+                ct_tw_fwd.resize(sz);
+                ct_tw_fwd_ws.resize(sz);
+                ct_tw_inv.resize(sz);
+                ct_tw_inv_ws.resize(sz);
+                for (uint32_t k0 = 0; k0 < f0; ++k0) {
+                    const uint64_t sf = powmod64(root, k0, q);
+                    const uint64_t si = powmod64(inv_root, k0, q);
+                    uint64_t cf = 1ULL, ci = 1ULL;
+                    for (uint32_t j1 = 0; j1 < f1; ++j1) {
+                        const size_t idx = static_cast<size_t>(k0) * f1 + j1;
+                        ct_tw_fwd[idx] = cf;
+                        ct_tw_fwd_ws[idx] = shoup_precomp_fast64(cf, q);
+                        ct_tw_inv[idx] = ci;
+                        ct_tw_inv_ws[idx] = shoup_precomp_fast64(ci, q);
+                        cf = mulmod64(cf, sf, q);
+                        ci = mulmod64(ci, si, q);
+                    }
+                }
+                subs.resize(2);
+                subs[0].init(q, f0, powmod64(root, f1, q));
+                subs[1].init(q, f1, powmod64(root, f0, q));
+                return;
+            }
+            if (try_init_bluestein(mod_q, len_M, root_M)) {
+                return;
+            }
+            throw std::invalid_argument("GenericDFTPlan requires small prime <= 80, composite, or Bluestein-compatible prime");
         }
         f0 = best0;
         f1 = M / best0;
@@ -545,15 +673,20 @@ struct GenericDFTPlan {
         subs[1].init(q, f1, powmod64(root, (static_cast<uint64_t>(f0) * f0) % M, q));
     }
 
-    // Zero-heap recursive workspace for Good-Thomas 2D DFT (L2-resident per thread!).
+    // Zero-heap recursive workspace for Good-Thomas / Cooley-Tukey / Bluestein DFT (L2-resident per thread!).
     struct Workspace {
         std::vector<uint64_t> buf;
         std::vector<uint64_t> row_in;
         std::vector<uint64_t> row_out;
+        std::vector<uint64_t> blue_buf;
         std::vector<Workspace> sub_ws;
 
         void init_for(const GenericDFTPlan& plan) {
             if (plan.use_table || plan.use_rader) return;
+            if (plan.use_bluestein) {
+                blue_buf.resize(plan.blue_L);
+                return;
+            }
             buf.resize(plan.M);
             row_in.resize(std::max(plan.f0, plan.f1));
             row_out.resize(std::max(plan.f0, plan.f1));
@@ -571,6 +704,24 @@ struct GenericDFTPlan {
             apply_rader(in, out, inv);
             return;
         }
+        if (use_bluestein) {
+            const uint64_t* in_c = inv ? blue_chirp_inv.data() : blue_chirp_fwd.data();
+            const uint64_t* in_c_ws = inv ? blue_chirp_inv_ws.data() : blue_chirp_fwd_ws.data();
+            const uint64_t* out_c = inv ? blue_out_inv.data() : blue_chirp_fwd.data();
+            const uint64_t* out_c_ws = inv ? blue_out_inv_ws.data() : blue_chirp_fwd_ws.data();
+            const uint64_t* b_ntt = inv ? blue_b_inv_ntt.data() : blue_b_fwd_ntt.data();
+            for (uint32_t j = 0; j < M; ++j) {
+                ws.blue_buf[j] = shoup_mul_1q(in[j], in_c[j], in_c_ws[j]);
+            }
+            std::fill(ws.blue_buf.begin() + M, ws.blue_buf.end(), 0ULL);
+            blue_ntt.forward(ws.blue_buf.data());
+            pointwise_mul_mont_50(ws.blue_buf.data(), b_ntt, blue_L, q, blue_ntt.q_inv52);
+            blue_ntt.inverse_scaled(ws.blue_buf.data(), blue_ntt.invN_r52, blue_ntt.invN_r52_ws);
+            for (uint32_t k = 0; k < M; ++k) {
+                out[k] = shoup_mul_1q(ws.blue_buf[k], out_c[k], out_c_ws[k]);
+            }
+            return;
+        }
         if (use_table) {
             const uint64_t* tbl = inv ? tbl_inv.data() : tbl_fwd.data();
             const uint64_t* tbl_ws = inv ? tbl_inv_ws.data() : tbl_fwd_ws.data();
@@ -583,6 +734,23 @@ struct GenericDFTPlan {
                     acc = add_mod_q(acc, shoup_mul_1q(in[j], row[j], rws[j]), q);
                 }
                 out[k] = acc;
+            }
+            return;
+        }
+        if (use_ct) {
+            const uint64_t* tw = inv ? ct_tw_inv.data() : ct_tw_fwd.data();
+            const uint64_t* twws = inv ? ct_tw_inv_ws.data() : ct_tw_fwd_ws.data();
+            for (uint32_t j1 = 0; j1 < f1; ++j1) {
+                for (uint32_t j0 = 0; j0 < f0; ++j0) ws.row_in[j0] = in[static_cast<size_t>(j0) * f1 + j1];
+                subs[0].apply_ws(ws.row_in.data(), ws.row_out.data(), inv, ws.sub_ws[0]);
+                for (uint32_t k0 = 0; k0 < f0; ++k0) {
+                    const size_t idx = static_cast<size_t>(k0) * f1 + j1;
+                    ws.buf[idx] = shoup_mul_1q(ws.row_out[k0], tw[idx], twws[idx]);
+                }
+            }
+            for (uint32_t k0 = 0; k0 < f0; ++k0) {
+                subs[1].apply_ws(ws.buf.data() + static_cast<size_t>(k0) * f1, ws.row_out.data(), inv, ws.sub_ws[1]);
+                for (uint32_t k1 = 0; k1 < f1; ++k1) out[static_cast<size_t>(k1) * f0 + k0] = ws.row_out[k1];
             }
             return;
         }

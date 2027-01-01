@@ -9,7 +9,10 @@ Supports:
 """
 import argparse
 from collections import Counter
+import ctypes
 import math
+import os
+import platform
 import random
 import struct
 import sys
@@ -24,6 +27,225 @@ import ss128_algebra as s128
 P = s128.P
 N = s128.N
 SS128_MAGIC = b"SS128FB1"
+_U64_MASK = (1 << 64) - 1
+
+
+def _load_ss128_fast():
+    if os.environ.get("SS128_NO_FAST") == "1":
+        return None
+    ext = "dylib" if platform.system() == "Darwin" else "so"
+    lib_path = HERE / f"libss128_fast.{ext}"
+    if not lib_path.exists():
+        return None
+    try:
+        lib = ctypes.CDLL(str(lib_path))
+    except OSError:
+        return None
+
+    u64_p = ctypes.POINTER(ctypes.c_uint64)
+    u32_p = ctypes.POINTER(ctypes.c_uint32)
+    u8_p = ctypes.POINTER(ctypes.c_uint8)
+    vp = ctypes.c_void_p
+
+    lib.ss128_tate_pairing.argtypes = [
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        u64_p, u64_p, u64_p, u64_p,
+    ]
+    lib.ss128_tate_pairing.restype = None
+
+    lib.ss128_t2_compress_batch.argtypes = [
+        ctypes.c_size_t, u64_p, u64_p, u64_p, u64_p, u64_p, u64_p, u8_p,
+    ]
+    lib.ss128_t2_compress_batch.restype = None
+
+    lib.ss128_gauss_lift_batch.argtypes = [
+        ctypes.c_size_t, u64_p, u64_p,
+        u64_p, u64_p, u8_p, u64_p, u64_p, u8_p,
+        u64_p, u64_p, u8_p, u64_p, u64_p, u8_p,
+    ]
+    lib.ss128_gauss_lift_batch.restype = None
+
+    lib.ss128_ctx_create.argtypes = [
+        ctypes.c_uint32, u32_p, u32_p, u64_p, u64_p, ctypes.c_uint64, ctypes.c_uint64,
+    ]
+    lib.ss128_ctx_create.restype = vp
+
+    lib.ss128_ctx_set_log_g.argtypes = [vp, ctypes.c_uint64, ctypes.c_uint64]
+    lib.ss128_ctx_set_log_g.restype = None
+
+    lib.ss128_ctx_free.argtypes = [vp]
+    lib.ss128_ctx_free.restype = None
+
+    lib.ss128_batch_strip_product.argtypes = [
+        vp, ctypes.c_size_t,
+        u64_p, u64_p, u64_p, u64_p, ctypes.c_uint32,
+        u64_p, u64_p, u64_p, u64_p,
+    ]
+    lib.ss128_batch_strip_product.restype = None
+
+    lib.ss128_lift_log.argtypes = [
+        vp,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint32,
+        ctypes.c_int, u64_p, u64_p, u64_p, u64_p,
+    ]
+    lib.ss128_lift_log.restype = ctypes.c_int
+    return lib
+
+
+_FAST_LIB = _load_ss128_fast()
+
+
+class _FastCtx:
+    def __init__(self, lib, logs, log_g):
+        self._lib = lib
+        n = len(logs)
+        p_arr = (ctypes.c_uint32 * max(1, n))()
+        r_arr = (ctypes.c_uint32 * max(1, n))()
+        l0_arr = (ctypes.c_uint64 * max(1, n))()
+        l1_arr = (ctypes.c_uint64 * max(1, n))()
+        for idx, ((pv, rv), lv) in enumerate(logs.items()):
+            p_arr[idx] = pv
+            r_arr[idx] = 0xFFFFFFFF if rv == -1 else rv
+            lv_m = lv % N
+            l0_arr[idx] = lv_m & _U64_MASK
+            l1_arr[idx] = lv_m >> 64
+        lg = (log_g or 0) % N
+        self.handle = lib.ss128_ctx_create(
+            n, p_arr, r_arr, l0_arr, l1_arr, lg & _U64_MASK, lg >> 64,
+        )
+        self.n_logs = n
+        self.log_g = lg
+
+    def set_log_g(self, log_g):
+        lg = (log_g or 0) % N
+        if lg != self.log_g:
+            self._lib.ss128_ctx_set_log_g(self.handle, lg & _U64_MASK, lg >> 64)
+            self.log_g = lg
+
+    def __del__(self):
+        if getattr(self, "handle", None) and getattr(self, "_lib", None):
+            self._lib.ss128_ctx_free(self.handle)
+            self.handle = None
+
+
+def _get_fast_ctx(logs, log_g, fb_prod_cache):
+    if _FAST_LIB is None:
+        return None
+    if fb_prod_cache is not None:
+        fc = fb_prod_cache.get("_fast_ctx")
+        if fc is not None and fc.n_logs == len(logs):
+            fc.set_log_g(log_g)
+            return fc
+    fc = _FastCtx(_FAST_LIB, logs, log_g)
+    if fb_prod_cache is not None:
+        fb_prod_cache["_fast_ctx"] = fc
+    return fc
+
+
+def _fast_tate_pairing(p_pt, g_pt=(s128.GX, s128.GY)):
+    if _FAST_LIB is None:
+        return s128.tate_pairing(p_pt, s128.distort(g_pt))
+    if p_pt is None:
+        return s128.FP2_ONE
+    r_lo = ctypes.c_uint64()
+    r_hi = ctypes.c_uint64()
+    i_lo = ctypes.c_uint64()
+    i_hi = ctypes.c_uint64()
+    px, py = p_pt[0] % P, p_pt[1] % P
+    gx, gy = g_pt[0] % P, g_pt[1] % P
+    _FAST_LIB.ss128_tate_pairing(
+        px & _U64_MASK, px >> 64, py & _U64_MASK, py >> 64,
+        gx & _U64_MASK, gx >> 64, gy & _U64_MASK, gy >> 64,
+        ctypes.byref(r_lo), ctypes.byref(r_hi), ctypes.byref(i_lo), ctypes.byref(i_hi),
+    )
+    return (r_lo.value | (r_hi.value << 64), i_lo.value | (i_hi.value << 64))
+
+
+def _fast_t2_compress_batch(zs):
+    if _FAST_LIB is None or not zs:
+        return s128.t2_compress_batch(zs)
+    n = len(zs)
+    u0 = (ctypes.c_uint64 * n)()
+    u1 = (ctypes.c_uint64 * n)()
+    v0 = (ctypes.c_uint64 * n)()
+    v1 = (ctypes.c_uint64 * n)()
+    o0 = (ctypes.c_uint64 * n)()
+    o1 = (ctypes.c_uint64 * n)()
+    ok = (ctypes.c_uint8 * n)()
+    for i, (u, v) in enumerate(zs):
+        u %= P
+        v %= P
+        u0[i] = u & _U64_MASK
+        u1[i] = u >> 64
+        v0[i] = v & _U64_MASK
+        v1[i] = v >> 64
+    _FAST_LIB.ss128_t2_compress_batch(n, u0, u1, v0, v1, o0, o1, ok)
+    return [(o0[i] | (o1[i] << 64)) if ok[i] else None for i in range(n)]
+
+
+def _fast_gauss_lift_batch(cs):
+    if _FAST_LIB is None or not cs:
+        return [s128.gauss_lift_t2_basis(c) for c in cs]
+    n = len(cs)
+    c0 = (ctypes.c_uint64 * n)()
+    c1 = (ctypes.c_uint64 * n)()
+    va0 = (ctypes.c_uint64 * n)()
+    va1 = (ctypes.c_uint64 * n)()
+    van = (ctypes.c_uint8 * n)()
+    vb0 = (ctypes.c_uint64 * n)()
+    vb1 = (ctypes.c_uint64 * n)()
+    vbn = (ctypes.c_uint8 * n)()
+    ua0 = (ctypes.c_uint64 * n)()
+    ua1 = (ctypes.c_uint64 * n)()
+    uan = (ctypes.c_uint8 * n)()
+    ub0 = (ctypes.c_uint64 * n)()
+    ub1 = (ctypes.c_uint64 * n)()
+    ubn = (ctypes.c_uint8 * n)()
+    for i, c in enumerate(cs):
+        cm = c % P
+        c0[i] = cm & _U64_MASK
+        c1[i] = cm >> 64
+    _FAST_LIB.ss128_gauss_lift_batch(
+        n, c0, c1,
+        va0, va1, van, vb0, vb1, vbn,
+        ua0, ua1, uan, ub0, ub1, ubn,
+    )
+    out = []
+    for i in range(n):
+        va = (va0[i] | (va1[i] << 64)) * (-1 if van[i] else 1)
+        vb = (vb0[i] | (vb1[i] << 64)) * (-1 if vbn[i] else 1)
+        ua = (ua0[i] | (ua1[i] << 64)) * (-1 if uan[i] else 1)
+        ub = (ub0[i] | (ub1[i] << 64)) * (-1 if ubn[i] else 1)
+        out.append(((va, vb), (ua, ub)))
+    return out
+
+
+def _fast_batch_strip_product(fast_ctx, norms, odd_exp=64):
+    if fast_ctx is None or not norms:
+        return None
+    n = len(norms)
+    w0 = (ctypes.c_uint64 * n)()
+    w1 = (ctypes.c_uint64 * n)()
+    w2 = (ctypes.c_uint64 * n)()
+    w3 = (ctypes.c_uint64 * n)()
+    for i, val in enumerate(norms):
+        if val < 0 or val >= (1 << 256):
+            return None
+        w0[i] = val & _U64_MASK
+        w1[i] = (val >> 64) & _U64_MASK
+        w2[i] = (val >> 128) & _U64_MASK
+        w3[i] = (val >> 192) & _U64_MASK
+    o0 = (ctypes.c_uint64 * n)()
+    o1 = (ctypes.c_uint64 * n)()
+    o2 = (ctypes.c_uint64 * n)()
+    o3 = (ctypes.c_uint64 * n)()
+    _FAST_LIB.ss128_batch_strip_product(
+        fast_ctx.handle, n, w0, w1, w2, w3, odd_exp, o0, o1, o2, o3,
+    )
+    return [o0[i] | (o1[i] << 64) | (o2[i] << 128) | (o3[i] << 192) for i in range(n)]
 
 
 # ---------------- Compact SS128FB1 Binary Log Table ----------------
@@ -249,6 +471,7 @@ def lift_log_from_table(
     seed=None,
     fb_prod_cache=None,
     batch_size=256,
+    use_fast=True,
 ):
     """Find log(z) mod N via T_2 2D Gauss lifts against tbl.
 
@@ -266,6 +489,37 @@ def lift_log_from_table(
         log_g = tbl.get("log_g")
     if log_g is not None and (log_g % N) == 0:
         log_g = None
+
+    if use_fast and _FAST_LIB is not None and not memo and max_trials > 0:
+        fc = _get_fast_ctx(logs, log_g, fb_prod_cache)
+        seed_u64 = (
+            (int(seed) & _U64_MASK) or 1
+            if seed is not None
+            else (random.SystemRandom().randrange(1, 1 << 64))
+        )
+        out_a_lo = ctypes.c_uint64()
+        out_a_hi = ctypes.c_uint64()
+        out_b_lo = ctypes.c_uint64()
+        out_b_hi = ctypes.c_uint64()
+        z0, z1 = z[0] % P, z[1] % P
+        gt0, gt1 = g_t[0] % P, g_t[1] % P
+        rc = _FAST_LIB.ss128_lift_log(
+            fc.handle,
+            z0 & _U64_MASK, z0 >> 64, z1 & _U64_MASK, z1 >> 64,
+            gt0 & _U64_MASK, gt0 >> 64, gt1 & _U64_MASK, gt1 >> 64,
+            max_prime_bits, max_trials, seed_u64, batch_size,
+            1 if log_g is not None else 0,
+            ctypes.byref(out_a_lo), ctypes.byref(out_a_hi),
+            ctypes.byref(out_b_lo), ctypes.byref(out_b_hi),
+        )
+        a_val = out_a_lo.value | (out_a_hi.value << 64)
+        b_val = out_b_lo.value | (out_b_hi.value << 64)
+        if rc == 1:
+            return a_val
+        if rc == 2:
+            return a_val, b_val
+        raise RuntimeError(f"lift_log_from_table exhausted {max_trials} trials")
+
     rng = random.Random(seed)
     one_miss = OneMissTable(max_bits=max_prime_bits + 4)
     fb_prod = _get_fb_prod(logs, memo, fb_prod_cache)
@@ -402,7 +656,7 @@ def _inv_log_g(log_g):
     return inv
 
 
-def solve_ss128(qx, qy, tbl, max_prime_bits=24, max_trials=50000, fb_prod_cache=None):
+def solve_ss128(qx, qy, tbl, max_prime_bits=24, max_trials=50000, fb_prod_cache=None, use_fast=True):
     """Solve ECDLP on ss-128 for Q = (qx, qy) using precomputed SS128FB1 table."""
     q_pt = (qx % P, qy % P)
     if not s128.ec_is_on_curve(q_pt):
@@ -410,17 +664,19 @@ def solve_ss128(qx, qy, tbl, max_prime_bits=24, max_trials=50000, fb_prod_cache=
     if not s128.ec_in_subgroup(q_pt):
         raise ValueError("target Q is not in the prime-order subgroup")
     phi_g, g_t = _get_gt_consts()
-    q_t = s128.tate_pairing(q_pt, phi_g)
+    q_t = _fast_tate_pairing(q_pt) if (use_fast and _FAST_LIB is not None) else s128.tate_pairing(q_pt, phi_g)
     log_g = tbl.get("log_g")
     if not log_g or (log_g % N) == 0:
         log_ge, e_g = lift_log_from_table(
-            g_t, g_t, tbl, max_prime_bits=max_prime_bits, max_trials=max_trials, log_g=None, fb_prod_cache=fb_prod_cache
+            g_t, g_t, tbl, max_prime_bits=max_prime_bits, max_trials=max_trials,
+            log_g=None, fb_prod_cache=fb_prod_cache, use_fast=use_fast,
         )
         log_g = (log_ge * pow((e_g + 1) % N, -1, N)) % N
         tbl["log_g"] = log_g
     inv_log_g = _inv_log_g(log_g)
     log_q = lift_log_from_table(
-        q_t, g_t, tbl, max_prime_bits=max_prime_bits, max_trials=max_trials, log_g=log_g, fb_prod_cache=fb_prod_cache
+        q_t, g_t, tbl, max_prime_bits=max_prime_bits, max_trials=max_trials,
+        log_g=log_g, fb_prod_cache=fb_prod_cache, use_fast=use_fast,
     )
     d = (log_q * inv_log_g) % N
     if s128.ec_mul(d, (s128.GX, s128.GY)) == q_pt:
@@ -475,7 +731,146 @@ def selftest():
     assert facs is not None and 233 in facs
     ids = ideals_from_qi_lift(13, 8, facs)
     assert ids == [(233, (13 * pow(8, -1, 233)) % 233, 1)]
-    print("[PASS] SS128FB1 round-trip, C_2 OneMissTable, batch strip & Z[i] ideal extraction verified!")
+
+    # Deterministic C++20/GMP vs pure-Python parity tests (when libss128_fast is built)
+    if _FAST_LIB is not None:
+        phi_g, g_t = _get_gt_consts()
+        assert _fast_tate_pairing((s128.GX, s128.GY)) == g_t
+        for k_chk in (2, 7, 42, 0x123456789ABCDEF % N):
+            pt_chk = s128.ec_mul(k_chk, (s128.GX, s128.GY))
+            assert _fast_tate_pairing(pt_chk) == s128.tate_pairing(pt_chk, phi_g)
+
+        prng = random.Random(20270101)
+        test_zs = [(1, 0), (P - 1, 0)]
+        cur_z = g_t
+        for _ in range(30):
+            test_zs.append(cur_z)
+            cur_z = s128.fp2_mul(cur_z, g_t)
+        assert _fast_t2_compress_batch(test_zs) == s128.t2_compress_batch(test_zs)
+
+        test_cs = [0, 1, 2, (1 << 64) - 1, 1 << 64, (1 << 64) + 1, P - 1]
+        test_cs.extend(c for c in _fast_t2_compress_batch(test_zs) if c is not None)
+        test_cs.extend(prng.randrange(0, P) for _ in range(32))
+        fast_bases = _fast_gauss_lift_batch(test_cs)
+        py_bases = [s128.gauss_lift_t2_basis(c) for c in test_cs]
+        assert fast_bases == py_bases, "C++ vs Python gauss_lift_t2_basis parity mismatch"
+
+        strip_tbl = {(2, 1): 1, (5, 2): 2, (13, 5): 3, (17, 4): 4, (29, 12): 5}
+        strip_cache = {}
+        fc_strip = _get_fast_ctx(strip_tbl, 0, strip_cache)
+        fb_p_strip = _get_fb_prod(strip_tbl, {}, strip_cache)
+        test_norms = [2 * 3 * 5 * 5, 5 * 17 * 17 * 37, 13 * 13 * 29 * 31 * 41, (5**7) * (13**3) * ((1 << 130) + 17)]
+        assert _fast_batch_strip_product(fc_strip, test_norms, 64) == _batch_strip_product(test_norms, fb_p_strip, 64)
+
+        # End-to-end lift parity on a consistent synthetic SS128FB1 table for Q = 42 * G
+        k_e2e = 42
+        q_e2e = s128.ec_mul(k_e2e, (s128.GX, s128.GY))
+        qt_e2e = _fast_tate_pairing(q_e2e)
+        log_g_e2e = 0x112233445566778899AABBCCDDEEFF % N
+
+        # Screen 1024 steps quickly via fast sieve + GMP remainder tree
+        lim_sieve = 100000
+        sv = bytearray(b"\x01") * lim_sieve
+        sv[0:2] = b"\x00\x00"
+        for p_i in range(2, math.isqrt(lim_sieve) + 1):
+            if sv[p_i]:
+                sv[p_i * p_i : lim_sieve : p_i] = b"\x00" * ((lim_sieve - 1 - p_i * p_i) // p_i + 1)
+        small_fb = {(p_i, 1): 1 for p_i in range(3, lim_sieve, 2) if sv[p_i]}
+        sc_cache = {}
+        fc_sc = _get_fast_ctx(small_fb, 0, sc_cache)
+
+        def _find_smooth_lift_at(z_pt, start_e):
+            cand_pt = s128.fp2_mul(z_pt, s128.fp2_pow(g_t, start_e))
+            zs_b, es_b = [], []
+            for off in range(1024):
+                zs_b.append(cand_pt)
+                es_b.append((start_e + off) % N)
+                cand_pt = s128.fp2_mul(cand_pt, g_t)
+            cs_b = _fast_t2_compress_batch(zs_b)
+            bases_b = _fast_gauss_lift_batch([c for c in cs_b if c is not None])
+            cands_b, norms_b = [], []
+            bi = 0
+            for e_here, c_val in zip(es_b, cs_b):
+                if c_val is None:
+                    continue
+                vb, ub = bases_b[bi]
+                bi += 1
+                for a0, b0 in (vb, ub, (ub[0] + vb[0], ub[1] + vb[1]), (ub[0] - vb[0], ub[1] - vb[1])):
+                    if a0 == 0 and b0 == 0:
+                        continue
+                    g0 = math.gcd(abs(a0), abs(b0))
+                    a1, b1 = a0 // g0, b0 // g0
+                    nrm = s128.norm_qi(a1, b1)
+                    n_odd = nrm >> ((nrm & -nrm).bit_length() - 1) if (nrm & 1) == 0 else nrm
+                    cands_b.append((e_here, a1, b1, nrm))
+                    norms_b.append(n_odd)
+            cofs_b = _fast_batch_strip_product(fc_sc, norms_b, 64)
+            order = sorted(range(len(cands_b)), key=lambda idx: cofs_b[idx])
+            for idx in order[:80]:
+                e_here, a1, b1, nrm = cands_b[idx]
+                cof = cofs_b[idx]
+                if cof.bit_length() > 92:
+                    continue
+                if cof.bit_length() > 31 and s128.is_prime(cof):
+                    continue
+                if factor_if_smooth(cof, max_prime_bits=31) is None:
+                    continue
+                fac_s = factor_if_smooth(nrm, max_prime_bits=31)
+                if fac_s is not None:
+                    ids_s = ideals_from_qi_lift(a1, b1, fac_s)
+                    if ids_s is not None and any(p > 2 for p, _, _ in ids_s):
+                        return e_here, ids_s
+            raise AssertionError("failed to find synthetic smooth lift for selftest")
+
+        # Python RNG start e for seed=12345, and C++ SplitMix64 start e for seed=12345
+        e_py_start = random.Random(12345).randrange(1, N)
+        sm_st = (12345 + 0x9E3779B97F4A7C15) & _U64_MASK
+        z1 = ((sm_st ^ (sm_st >> 30)) * 0xBF58476D1CE4E5B9) & _U64_MASK
+        z1 = ((z1 ^ (z1 >> 27)) * 0x94D049BB133111EB) & _U64_MASK
+        w_hi = z1 ^ (z1 >> 31)
+        sm_st2 = (sm_st + 0x9E3779B97F4A7C15) & _U64_MASK
+        z2 = ((sm_st2 ^ (sm_st2 >> 30)) * 0xBF58476D1CE4E5B9) & _U64_MASK
+        z2 = ((z2 ^ (z2 >> 27)) * 0x94D049BB133111EB) & _U64_MASK
+        w_lo = z2 ^ (z2 >> 31)
+        e_cpp_start = (((w_hi << 64) | w_lo) % (N - 1)) + 1
+
+        e_py, ids_py = _find_smooth_lift_at(qt_e2e, e_py_start)
+        e_cpp, ids_cpp = _find_smooth_lift_at(qt_e2e, e_cpp_start)
+        e2e_logs = {}
+
+        def _populate_consistent_hit(e_val, ids_list):
+            target_sum = ((k_e2e + e_val) * log_g_e2e) % N
+            # Pick a prime with multiplicity 1 (or any odd prime) not yet fixed
+            piv_idx = None
+            for idx_i, (pv, rv, mult) in enumerate(ids_list):
+                if pv > 2 and (pv, rv) not in e2e_logs and (pv, (pv - rv) % pv) not in e2e_logs:
+                    piv_idx = idx_i
+                    break
+            assert piv_idx is not None
+            cur_sum = 0
+            for idx_i, (pv, rv, mult) in enumerate(ids_list):
+                if idx_i == piv_idx or pv == 2:
+                    continue
+                rc = rv if rv == pv else (pv - rv) % pv
+                if (pv, rv) not in e2e_logs:
+                    e2e_logs[(pv, rv)] = (pv * 1337 + rv) % N
+                if (pv, rc) not in e2e_logs:
+                    e2e_logs[(pv, rc)] = (pv * 7331 + rc) % N
+                cur_sum = (cur_sum + mult * (e2e_logs[(pv, rv)] - e2e_logs[(pv, rc)])) % N
+            pv, rv, mult = ids_list[piv_idx]
+            rc = rv if rv == pv else (pv - rv) % pv
+            e2e_logs[(pv, rc)] = 100
+            need_diff = ((target_sum - cur_sum) * pow(mult, -1, N)) % N
+            e2e_logs[(pv, rv)] = (100 + need_diff) % N
+
+        _populate_consistent_hit(e_py, ids_py)
+        _populate_consistent_hit(e_cpp, ids_cpp)
+        e2e_tbl = {"logs": e2e_logs, "log_g": log_g_e2e}
+        lq_fast = lift_log_from_table(qt_e2e, g_t, e2e_tbl, max_prime_bits=31, max_trials=1024, log_g=log_g_e2e, seed=12345, use_fast=True)
+        lq_py = lift_log_from_table(qt_e2e, g_t, e2e_tbl, max_prime_bits=31, max_trials=1024, log_g=log_g_e2e, seed=12345, use_fast=False)
+        assert lq_fast == lq_py == (k_e2e * log_g_e2e) % N, f"lift parity mismatch: {lq_fast} vs {lq_py}"
+
+    print("[PASS] SS128FB1 round-trip, C_2 OneMissTable, batch strip & Z[i] ideal extraction verified!" + (" (C++20/GMP parity OK!)" if _FAST_LIB is not None else " (pure-Python)"))
 
 
 def main():
@@ -498,7 +893,10 @@ def main():
 
     fb_prod_cache = {}
     if args.serve:
-        _get_fb_prod(tbl["logs"], {}, fb_prod_cache)
+        if _FAST_LIB is not None:
+            _get_fast_ctx(tbl["logs"], tbl.get("log_g"), fb_prod_cache)
+        else:
+            _get_fb_prod(tbl["logs"], {}, fb_prod_cache)
         print("ready", flush=True)
         for line in sys.stdin:
             parts = line.strip().split()

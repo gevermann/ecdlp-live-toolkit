@@ -12,9 +12,11 @@
 //   - Full-scale bls12-184 Option-A / GCS-87b campaign planner
 #pragma once
 
+#include "bls12_184_cc_comb.hpp"
 #include "bls12_184_cc_primes.hpp"
 #include "fp184.hpp"
 #include "pairing184.hpp"
+#include "../bn128_cc/bn128_cc_io.hpp"
 #include "../bn128_cc/bn128_cc_ntt.hpp"
 
 #include <algorithm>
@@ -106,6 +108,18 @@ inline uint64_t hash_fp184_64(const Fp& val, uint64_t key = 0xB184CC2026ULL) noe
     const uint64_t h1 = mix(val.v[0] ^ key ^ 0x9e3779b97f4a7c15ULL);
     const uint64_t h2 = mix(val.v[1] ^ h1 ^ 0xd1b54a32d192ed03ULL);
     return mix(val.v[2] ^ h2 ^ 0x94d049bb133111ebULL);
+}
+
+inline bn128_cc::Hash87 hash_fp184_87(const Fp& val, uint64_t key = 0xB184CC87B2026ULL) noexcept {
+    auto mix = [](uint64_t x) noexcept -> uint64_t {
+        x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL;
+        x ^= x >> 27; x *= 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    };
+    const uint64_t h1 = mix(val.v[0] ^ key ^ 0x9e3779b97f4a7c15ULL);
+    const uint64_t lo = mix(val.v[1] ^ h1 ^ 0xd1b54a32d192ed03ULL);
+    const uint64_t hi_full = mix(val.v[2] ^ lo ^ 0x94d049bb133111ebULL);
+    return bn128_cc::Hash87{lo, static_cast<uint32_t>(hi_full & ((1ULL << 23) - 1ULL))};
 }
 
 // ---------------- 184-bit 9x<2^50 Explicit-CRT with R_M^{-2} cancel ----------------
@@ -419,11 +433,49 @@ inline Fr fr_from_fp_mod_r(const CurveParams& c, const Fp& x) {
 
 inline Fr fr_omega_for_d(const CurveParams& c, uint64_t d_ord) {
     // BLS12_184_OMEGA has exact order BLS12_184_D with omega^(D/12) == p mod r.
+    if (d_ord == BLS12_184_CAND730_D) {
+        return Fr{{BLS12_184_CAND730_OMEGA_LO, BLS12_184_CAND730_OMEGA_HI}};
+    }
     if (BLS12_184_D % d_ord != 0ULL) {
         throw std::invalid_argument("d_ord does not divide BLS12_184_D");
     }
     const Fr omega_full{{BLS12_184_OMEGA_LO, BLS12_184_OMEGA_HI}};
     return fr_pow_u64(c, omega_full, BLS12_184_D / d_ord);
+}
+
+inline TileVertex184 build_vertex_184_comb(
+    const CurveParams& c,
+    const KummerEigen184& ke,
+    const Fp& half_p,
+    const std::vector<bn128_cc::PrimeCorrPlan>& prime_plans,
+    const SignedComb184& comb,
+    const Fr& omega,
+    uint64_t n_orb,
+    const Fr& coeff,
+    bool is_row)
+{
+    TileVertex184 vtx{};
+    vtx.coeff = coeff;
+    const size_t t = prime_plans.size();
+    vtx.per_prime.resize(t);
+    for (size_t s = 0; s < t; ++s) vtx.per_prime[s].resize(static_cast<size_t>(n_orb));
+
+    Fr wi = bls12_184::fr_one_canon();
+    Fp coords[12];
+    for (uint64_t i = 0; i < n_orb; ++i) {
+        const Fr exp = fr_mul_std(c, wi, coeff);
+        const Fp12 el = comb.eval(c, exp);
+        if (is_row) ke.to_normal12(el, coords, /*keep_mont=*/true);
+        else ke.to_dual12(el, coords, /*keep_mont=*/true);
+        for (int u = 0; u < 12; ++u) {
+            for (size_t s = 0; s < t; ++s) {
+                vtx.per_prime[s][static_cast<size_t>(i)][u] =
+                    fp_centered_mod_q(c, coords[u], half_p, prime_plans[s].q, prime_plans[s].two64_mod_q);
+            }
+        }
+        wi = fr_mul_std(c, wi, omega);
+    }
+    return vtx;
 }
 
 inline TileVertex184 build_vertex_184(
@@ -499,6 +551,7 @@ inline SolveResult184 solve_bls12_184_cc_zigzag(
     bool check_zero_sentinel = true)
 {
     SolveResult184 res{};
+    if (alphas.empty() || betas.empty()) return res;
     const uint64_t d_ord = preset.d_ord();
     const uint64_t n_orb = preset.n_orb();
     const Fp half_p = fp_half_p(c);
@@ -512,20 +565,24 @@ inline SolveResult184 solve_bls12_184_cc_zigzag(
     ExplicitCRT184 crt;
     crt.init(c, qs, /*absorb_r_m_sq=*/true);
 
+    SignedComb184 combG, combZ;
+    combG.build(c, g_base, 10);
+    combZ.build(c, z_target, 10);
+
     // Zero sentinel: F(1) = d mod p in canonical F_p
     const Fp zero_fp = bls12_184::fp_from_mont(c, bls12_184::fp_from_u64(c, d_ord));
 
     std::vector<TileVertex184> row_vtx, col_vtx;
     auto get_row = [&](size_t u) -> const TileVertex184& {
         while (row_vtx.size() <= u) {
-            row_vtx.push_back(build_vertex_184(c, ke, half_p, plans, g_base, omega, n_orb, alphas[row_vtx.size()], true));
+            row_vtx.push_back(build_vertex_184_comb(c, ke, half_p, plans, combG, omega, n_orb, alphas[row_vtx.size()], true));
             res.vertices_built++;
         }
         return row_vtx[u];
     };
     auto get_col = [&](size_t v) -> const TileVertex184& {
         while (col_vtx.size() <= v) {
-            col_vtx.push_back(build_vertex_184(c, ke, half_p, plans, z_target, omega, n_orb, betas[col_vtx.size()], false));
+            col_vtx.push_back(build_vertex_184_comb(c, ke, half_p, plans, combZ, omega, n_orb, betas[col_vtx.size()], false));
             res.vertices_built++;
         }
         return col_vtx[v];
@@ -536,11 +593,18 @@ inline SolveResult184 solve_bls12_184_cc_zigzag(
     std::unordered_map<uint64_t, std::vector<EntryRef>> table;
     table.reserve(static_cast<size_t>(d_ord) * 4);
 
-    // Precompute only the 12 Frobenius orbit powers p^s = omega^{s*n_orb} (O(1) memory vs O(d_ord)!).
+    // Precompute only the 12 Frobenius orbit powers p^s = omega^{s*n_orb} AND cached omega^j table
+    // so zero-sentinel and hash-collision checks do O(1) lookups without repeated fr_pow_u64 calls.
     std::array<Fr, 12> frob_pows{};
     frob_pows[0] = bls12_184::fr_one_canon();
     const Fr p_step = fr_pow_u64(c, omega, n_orb);
     for (size_t s = 1; s < 12; ++s) frob_pows[s] = fr_mul_std(c, frob_pows[s - 1], p_step);
+
+    std::vector<Fr> omega_pows(static_cast<size_t>(d_ord));
+    omega_pows[0] = bls12_184::fr_one_canon();
+    for (uint64_t j = 1; j < d_ord; ++j) {
+        omega_pows[static_cast<size_t>(j)] = fr_mul_std(c, omega_pows[static_cast<size_t>(j - 1)], omega);
+    }
 
     const size_t n_tiles_max = std::min(alphas.size(), betas.size());
     for (size_t diag = 0; diag < alphas.size() + betas.size() - 1 && diag < 2 * n_tiles_max; ++diag) {
@@ -552,8 +616,8 @@ inline SolveResult184 solve_bls12_184_cc_zigzag(
             const auto& vb = get_col(v);
             const auto vals = evaluate_tile_fp184(plans, crt, va, vb);
             res.tiles_evaluated++;
-            Fr omega_j = bls12_184::fr_one_canon();
             for (uint64_t j = 0; j < d_ord; ++j) {
+                const Fr& omega_j = omega_pows[static_cast<size_t>(j)];
                 const Fp val = vals[static_cast<size_t>(j)];
                 if (check_zero_sentinel && bls12_184::fp_eq(val, zero_fp)) {
                     // alpha[u] + beta[v] * omega^j * a == 0 mod r  =>  a = -alpha / (beta * omega^j)
@@ -579,7 +643,7 @@ inline SolveResult184 solve_bls12_184_cc_zigzag(
                         // Candidate collision: alpha[u] + beta[v]*omega^j*a vs alpha[ref.u] + beta[ref.v]*omega^{ref.j}*a
                         // Check all Frobenius orbit shifts s = 0..11:
                         //   alphas[ref.u] + t2*a == omega^{s*n_orb} * (va.coeff + t1*a) (mod r).
-                        const Fr t2 = fr_mul_std(c, betas[ref.v], fr_pow_u64(c, omega, ref.j));
+                        const Fr t2 = fr_mul_std(c, betas[ref.v], omega_pows[static_cast<size_t>(ref.j)]);
                         for (uint64_t s = 0; s < 12ULL; ++s) {
                             const Fr ps = frob_pows[static_cast<size_t>(s)];
                             const Fr d_alpha = fr_sub_std(c, alphas[ref.u], fr_mul_std(c, ps, va.coeff));
@@ -597,11 +661,17 @@ inline SolveResult184 solve_bls12_184_cc_zigzag(
                     }
                 }
                 table[h].push_back(EntryRef{static_cast<uint32_t>(u), static_cast<uint32_t>(v), j});
-                omega_j = fr_mul_std(c, omega_j, omega);
             }
         }
     }
     return res;
+}
+
+inline bn128_cc::ZigZagExpectation compute_zigzag_expectation_184(
+    uint64_t d_ord, const Fr& r_val, uint32_t M0)
+{
+    return bn128_cc::compute_zigzag_expectation(
+        d_ord, bn128_cc::U128{r_val.v[0], r_val.v[1]}, M0);
 }
 
 inline void print_bls12_184_plan() {
