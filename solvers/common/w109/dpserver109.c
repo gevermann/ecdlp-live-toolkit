@@ -67,6 +67,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -718,6 +719,11 @@ static int ingest(server *s, const struct dprec *r_in, u64 loc, int is16, u64 r_
   return 0;
 }
 
+static volatile sig_atomic_t g_stop = 0;
+static void on_stop_sig(int sig) { g_stop = sig ? (sig_atomic_t)sig : 1; }
+
+#define LOC_BUSY (~(u64)1)
+
 typedef struct mset_thr { pthread_t th; uint8_t *p; size_t n; int started; } mset_thr;
 static void *mset_worker(void *vp) {
   mset_thr *m = (mset_thr *)vp;
@@ -741,7 +747,67 @@ static void parallel_memset_ff(void *mem, size_t bytes, unsigned nthreads) {
   for (t = 0; t < nt; t++) if (th[t].started) pthread_join(th[t].th, NULL);
 }
 
-static int load_table(server *s, const char *path) {
+typedef struct tload_thr {
+  pthread_t th;
+  server *s;
+  int fd, ti, err, started;
+  u64 lo, hi, inserted;
+} tload_thr;
+static void *tload_worker(void *vp) {
+  enum { CHUNK = 1 << 15, PF = 24 };
+  tload_thr *tl = (tload_thr *)vp;
+  server *s = tl->s;
+  hent *tab = s->tab;
+  const u64 mask = s->mask;
+  const u64 loc_base = LOC_TABLE | ((u64)tl->ti << LOC_FILE_SHIFT);
+  uint8_t *buf = (uint8_t *)malloc((size_t)CHUNK * W109_TBLENT_SIZE);
+  u64 idx = tl->lo, ins = 0;
+  if (!buf) { tl->err = 1; return NULL; }
+  while (idx < tl->hi) {
+    u64 want = tl->hi - idx;
+    ssize_t got;
+    size_t k, nent;
+    if (want > CHUNK) want = CHUNK;
+    got = pread_full(tl->fd, buf, (size_t)want * W109_TBLENT_SIZE, idx * W109_TBLENT_SIZE);
+    if (got < 0) { tl->err = 1; break; }
+    nent = (size_t)got / W109_TBLENT_SIZE;
+    if (nent == 0) break;
+    for (k = 0; k < nent; k++) {
+      if (k + PF < nent) {
+        u64 pkey = w109_get64(buf + (k + PF) * W109_TBLENT_SIZE);
+        __builtin_prefetch(&tab[hslot(s, pkey)], 1, 0);
+      }
+      {
+        const u64 key = w109_get64(buf + k * W109_TBLENT_SIZE);
+        const u64 loc = loc_base | (idx + k);
+        u64 i = hslot(s, key);
+        for (;;) {
+          u64 cur = __atomic_load_n(&tab[i].loc, __ATOMIC_ACQUIRE);
+          if (cur == LOC_EMPTY) {
+            u64 exp = LOC_EMPTY;
+            if (__atomic_compare_exchange_n(&tab[i].loc, &exp, LOC_BUSY, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+              tab[i].key = key;
+              __atomic_store_n(&tab[i].loc, loc, __ATOMIC_RELEASE);
+              ins++;
+              break;
+            }
+            continue;
+          }
+          if (cur == LOC_BUSY) continue;
+          if (tab[i].key == key && (cur & LOC_TABLE)) break;
+          i = (i + 1) & mask;
+        }
+      }
+    }
+    idx += nent;
+  }
+  free(buf);
+  tl->inserted = ins;
+  return NULL;
+}
+
+static int load_table(server *s, const char *path, unsigned nthreads) {
   enum { CHUNK = 1 << 15 };
   uint8_t *buf;
   struct stat stt;
@@ -807,11 +873,47 @@ static int load_table(server *s, const char *path) {
     fprintf(stderr, "dpserver109: too many tables (max %d)\n", MAX_TABLES);
     close(fd); return -1;
   }
-  buf = (uint8_t *)malloc((size_t)CHUNK * W109_TBLENT_SIZE);
-  if (!buf) { close(fd); return -1; }
   s->tblpath[ti] = path;
   s->tblfd[ti] = fd;
   s->ntbl++;
+  if (nthreads > 1 && total >= (1u << 16) && s->count + total <= s->limit) {
+    tload_thr th[MAX_THREADS];
+    size_t nt = nthreads, t;
+    double lt0 = now_s();
+    int err = 0;
+    if (nt > MAX_THREADS) nt = MAX_THREADS;
+    for (t = 0; t < nt; t++) {
+      th[t].s = s; th[t].fd = fd; th[t].ti = ti; th[t].err = 0; th[t].started = 0; th[t].inserted = 0;
+      th[t].lo = total * t / nt;
+      th[t].hi = total * (t + 1) / nt;
+      if (t + 1 < nt && pthread_create(&th[t].th, NULL, tload_worker, &th[t]) == 0) th[t].started = 1;
+      else tload_worker(&th[t]);
+    }
+    for (t = 0; t < nt; t++) {
+      if (th[t].started) pthread_join(th[t].th, NULL);
+      if (th[t].err) err = 1;
+      s->count += th[t].inserted;
+      s->n_tblent += th[t].inserted;
+    }
+    if (err) {
+      fprintf(stderr, "dpserver109: table %s: parallel read error\n", path);
+      close(fd);
+      s->ntbl--;
+      s->tblfd[ti] = -1;
+      return -1;
+    }
+    warn_80(s);
+    fprintf(stderr, "dpserver109: table %s: %llu entries loaded in %.2fs on %zu threads (%llu distinct keys in hash)\n",
+            path, (unsigned long long)total, now_s() - lt0, nt, (unsigned long long)s->n_tblent);
+    return 0;
+  }
+  buf = (uint8_t *)malloc((size_t)CHUNK * W109_TBLENT_SIZE);
+  if (!buf) {
+    close(fd);
+    s->ntbl--;
+    s->tblfd[ti] = -1;
+    return -1;
+  }
   while (idx < total) {
     u64 want = total - idx;
     ssize_t got;
@@ -916,9 +1018,18 @@ static void file_manifest(server *s, dpfile *f) {
                         "purge them ***\n", (unsigned long long)(f->off / (f->is16 ? W109_DPREC16_SIZE : W109_DPREC_SIZE)), f->path);
       return;
     }
+    int old_solved_idx = f->solved_idx;
+    u64 old_seed = f->file_seed;
     f->mf_state = 1;
     f->solved_idx = got_table ? -1 : matched_solved;
     load_file_seed(f, s->seed);
+    if (f->off > 0 && (f->solved_idx != old_solved_idx || f->file_seed != old_seed))
+      fprintf(stderr,
+              "dpserver109: *** WARNING: manifest of %s arrived after %llu records were already ingested and changed "
+              "solved_idx (%d -> %d) or seed (0x%llx -> 0x%llx); restart the server to re-ingest consistently ***\n",
+              f->path, (unsigned long long)(f->off / (f->is16 ? W109_DPREC16_SIZE : W109_DPREC_SIZE)),
+              old_solved_idx, f->solved_idx,
+              (unsigned long long)old_seed, (unsigned long long)f->file_seed);
     if (f->mf_warned || f->mf_transient_warned || f->solved_idx >= 0)
       fprintf(stderr, "dpserver109: manifest of %s matches (seed=0x%llx%s)\n",
               f->path, (unsigned long long)f->file_seed, f->solved_idx >= 0 ? ", solved table_mode=0" : "");
@@ -1157,6 +1268,16 @@ static int cmd_serve(const opts *o) {
     usage();
     return 2;
   }
+  g_stop = 0;
+  {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_stop_sig;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+  }
   memset(&s, 0, sizeof(s));
   if (setup(o, o->wait_target ? 0 : 1, &s.Q, &haveQ) != 0) return 1;
   s.c = &g_c;
@@ -1210,7 +1331,7 @@ static int cmd_serve(const opts *o) {
   fprintf(stderr, "dpserver109: serve build R=2^128, r=%u\n", W109_NSTEPS);
 #endif
   for (i = 0; i < o->ntables; i++)
-    if (load_table(&s, o->tables[i]) != 0) return 1;
+    if (load_table(&s, o->tables[i], o->threads) != 0) return 1;
 
   /* H1b: if the preloaded tables alone already overflowed the hash, serve would
    * start at 100% capacity and DROP every incoming DP (no walk-vs-walk collision
@@ -1233,7 +1354,7 @@ static int cmd_serve(const opts *o) {
     fprintf(stderr, "dpserver109: tables loaded (%llu entries), waiting for target Qx Qy in %s ...\n",
             (unsigned long long)s.n_tblent, o->wait_target);
     fflush(stderr);
-    for (;;) {
+    while (!g_stop) {
       FILE *tf = fopen(o->wait_target, "r");
       if (tf) {
         char qx[256] = {0}, qy[256] = {0};
@@ -1249,11 +1370,18 @@ static int cmd_serve(const opts *o) {
       }
       sleep_ms(5);
     }
+    if (g_stop) {
+      fprintf(stderr, "dpserver109: interrupted while waiting for target\n");
+      dp_fd_cache_close_all();
+      free(mem);
+      free(buf);
+      return 128 + (int)g_stop;
+    }
   }
 
   t0 = now_s();
   tlast = t0;
-  for (;;) {
+  while (!g_stop) {
     u64 got = 0;
     size_t fi;
     double t;
@@ -1270,8 +1398,11 @@ static int cmd_serve(const opts *o) {
       tlast = t;
       rec_last = s.n_records;
     }
-    if (got == 0) sleep_ms(200);
+    if (got == 0) sleep_ms(10);
   }
+  print_stats(&s, t0, now_s() - tlast, s.n_records - rec_last);
+  dp_fd_cache_close_all();
+  return 128 + (int)g_stop;
 }
 
 /* ------------------------------------------- parallel per-record checking */
@@ -1301,26 +1432,24 @@ static void *vworker(void *vp) {
     if (j->is16) {
       if (!w109_replay_id(&g_c, j->Q, j->seed, r->id, j->dpb, r->key, &full)) {
         j->ok[i] = 0;
-        if (j->mode == VJ_LOG) j->lg[i] = 0;
+        if (j->mode == VJ_LOG || j->mode == VJ_LOG_FAST) j->lg[i] = 0;
         continue;
       }
       r = &full;
     }
-    if (j->mode == VJ_LOG) {
+    if (j->mode == VJ_LOG || j->mode == VJ_LOG_FAST) {
       j->lg[i] = 0;
-      if (w109_dprec_a(r) < g_c.n) {
-        /* log*G == a*G + s*b*Q because d*G == Q was verified: this IS the
-         * relation check (canonical sign, DP property and key included) */
-        u64 key = 0;
+      if ((r->key | r->id | r->a_lo | r->a_hi_s) != 0 && w109_dprec_a(r) < g_c.n) {
         u128 L = w109_record_log(&g_c, j->seed, r, j->d);
         j->lg[i] = L;
-        good = w109_key_of_log(&g_c, L, j->dpb, &key) && key == r->key;
-      }
-    } else if (j->mode == VJ_LOG_FAST) {
-      j->lg[i] = 0;
-      if (w109_dprec_a(r) < g_c.n) {
-        j->lg[i] = w109_record_log(&g_c, j->seed, r, j->d);
-        good = 1;
+        if (j->mode == VJ_LOG_FAST) {
+          good = 1;
+        } else {
+          /* log*G == a*G + s*b*Q because d*G == Q was verified: this IS the
+           * relation check (canonical sign, DP property and key included) */
+          u64 key = 0;
+          good = w109_key_of_log(&g_c, L, j->dpb, &key) && key == r->key;
+        }
       }
     } else {
       good = w109_check_relation(&g_c, j->Q, j->seed, j->dpb, r);
@@ -1439,7 +1568,7 @@ static int process_files(const opts *o, int first, int mode, const w109_pt *Q, u
 static int check_manifests(const opts *o, int first, const w109_pt *Q, const char *what) {
   w109_manifest mf;
   int fi, bad = 0;
-  w109_manifest_fill(&mf, &g_c, Q, 0, o->seed, o->dpb, 0, 0);
+  w109_manifest_fill(&mf, &g_c, Q, Q ? 0 : 1, o->seed, o->dpb, 0, 0);
   for (fi = first; fi < o->npos; fi++) {
     int r = w109_manifest_check(o->pos[fi], &mf, 0, NULL);
     if (r < 0) {
@@ -1468,13 +1597,17 @@ static int cmd_convert(const opts *o) {
   char tmpout[4200];
   u64 ngood = 0, nbad = 0;
 
-  if (o->npos < 4 || !o->dhex || !o->out || !o->have_seed || !o->have_dpb) { usage(); return 2; }
-  if (setup(o, 1, &Q, &haveQ) != 0) return 1;
-  if (!w109_parse_hex(o->dhex, &d) || d >= g_c.n || !w109_verify_d(&g_c, d, Q)) {
-    fprintf(stderr, "dpserver109: convert: d*G != Q (wrong --d or Q)\n");
-    return 1;
+  if (o->npos < 4 || !o->out || !o->have_seed || !o->have_dpb) { usage(); return 2; }
+  if (setup(o, 0, &Q, &haveQ) != 0) return 1;
+  if (haveQ) {
+    if (!o->dhex || !w109_parse_hex(o->dhex, &d) || d >= g_c.n || !w109_verify_d(&g_c, d, Q)) {
+      fprintf(stderr, "dpserver109: convert: d*G != Q (wrong --d or Q)\n");
+      return 1;
+    }
+  } else {
+    d = 0;
   }
-  if (check_manifests(o, 3, &Q, "convert") != 0) return 1;
+  if (check_manifests(o, 3, haveQ ? &Q : NULL, "convert") != 0) return 1;
   {
     /* never write over an input: compare device + inode with an existing OUT */
     struct stat so, si;

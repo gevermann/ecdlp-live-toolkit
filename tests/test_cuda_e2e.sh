@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end CUDA compilation + fieldtest + selftest suite for all 5 GPU solvers.
+# End-to-end CUDA compilation + fieldtest + selftest suite for all 6 GPU solvers.
 # Run on any machine with an NVIDIA GPU + nvcc (~3-5 minutes total, zero submissions):
 #   SM=120 bash tests/test_cuda_e2e.sh   # RTX 5090 (Blackwell)
 #   SM=89  bash tests/test_cuda_e2e.sh   # RTX 4090 (Ada)

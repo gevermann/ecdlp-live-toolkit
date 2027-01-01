@@ -268,7 +268,7 @@ static void init_ctx(Ctx &ctx, const char *tbl_path, int dev) {
   fseeko(f, 0, SEEK_SET);
   if (ctx.ntab > 0xFFFFFFFFULL) { fprintf(stderr, "pre64: table > 4B entries\n"); fclose(f); exit(1); }
   u64 *htab = (u64 *)malloc(ctx.ntab * 8);
-  if (!htab || fread(htab, 8, ctx.ntab, f) != ctx.ntab) { fprintf(stderr, "short read\n"); fclose(f); exit(1); }
+  if (!htab || fread(htab, 8, ctx.ntab, f) != ctx.ntab) { fprintf(stderr, "short read\n"); free(htab); fclose(f); exit(1); }
   fclose(f);
   char err[512];
   if (pre64_table_selfcheck(htab, ctx.ntab, PRE64_SELFCHECK, tbl_path, err, sizeof(err)) != 0) {

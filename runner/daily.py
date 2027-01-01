@@ -26,6 +26,11 @@ UA = {'User-Agent': 'ecdlp-live-toolkit/0.1', 'content-type': 'application/json'
 ALL = ['ecdlp-36', 'ss-36', 'ecdlp-52', 'ss-52', 'ss-68', 'ecdlp-64', 'ecdlp-80', 'mnt4-126', 'mnt6-124']
 SMALL = ['ecdlp-36', 'ss-36', 'ecdlp-52', 'ss-52', 'ss-68', 'ecdlp-64']
 SUPPORTED_CURVES = set(derive_q.ALL_CURVES) & set(ECDLP_ALL_CURVES)
+BUILTIN_SERVE_CURVES = frozenset({
+    'ecdlp-36', 'ecdlp-52', 'ecdlp-64', 'ecdlp-80', 'ecdlp-96',
+    'ss-36', 'ss-52', 'ss-68', 'ss-128', 'ss-192', 'ss-224', 'ss-256', 'ss-320',
+    'char3-97', 'char3-163', 'bn-96', 'mnt4-126', 'mnt6-124', 'cp3-240',
+})
 # Optional per-curve pre-POST delay in ms (e.g. ECDLP_STAGGER="ecdlp-36:55,ss-36:55,ecdlp-52:25").
 # Only useful if you run a backup machine on the same handle: delay the backup so it cannot commit
 # first and get your faster primary's submission rejected with 409 (see docs/ARCHITECTURE.md).
@@ -114,7 +119,7 @@ def _parse_solve_response(line, base):
     s = (line or '').strip()
     if not s:
         raise EOFError('solver exited without response')
-    if s.startswith('ERROR'):
+    if s.startswith('ERROR') or s.lower() == 'error':
         raise RuntimeError(s)
     if s.startswith('SOLVED '):
         parts = s.split()
@@ -131,10 +136,9 @@ class PreServer:
     """Persistent solver process: loads its table/FB up front, then solves 'Qx Qy' lines from stdin."""
     def _is_ready_line(self, s):
         ready_prefix = getattr(self, 'ready_prefix', 'ready')
-        allow_preamble = getattr(self, 'allow_preamble', False)
         if isinstance(ready_prefix, tuple):
-            return s == 'ready' or any(s.startswith(pfx) for pfx in ready_prefix)
-        if ready_prefix == 'ready' and not allow_preamble:
+            return any((s == 'ready' if pfx == 'ready' else s.startswith(pfx)) for pfx in ready_prefix)
+        if ready_prefix == 'ready':
             return s == 'ready'
         return s.startswith(ready_prefix)
 
@@ -144,7 +148,10 @@ class PreServer:
         last_line = None
         timed_out = False
         while True:
-            rem = max(0.0, deadline - time.monotonic())
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                timed_out = True
+                break
             out = [None]
             def _rd():
                 try: out[0] = self.p.stdout.readline()
@@ -214,7 +221,7 @@ class PreServer:
             script = BASE.parent / 'solvers' / 'mnt4_126' / 'solve_mnt4.py'
             table = Path(os.environ['MNT4_TABLE']) if os.environ.get('MNT4_TABLE') else (SSD_TABLES / 'mnt4_126_fb_logs.bin')
             if not (script.exists() and table.exists()): return
-            extra = os.environ['MNT4_ARGS'].split() if os.environ.get('MNT4_ARGS') else []
+            extra = shlex.split(os.environ['MNT4_ARGS']) if os.environ.get('MNT4_ARGS') else []
             self.base = 16
             self._spawn('mnt4_126', [sys.executable, str(script), 'serve', '--table', str(table)] + extra)
             return
@@ -228,7 +235,7 @@ class PreServer:
                 table_dir = BASE.parent / 'data' / 'tables' / 'mnt6_124'
             if not (script.exists() and (table_dir / 'vlogs.bin').exists() and (table_dir / 'col_map.bin').exists()):
                 return
-            extra = os.environ['MNT6_ARGS'].split() if os.environ.get('MNT6_ARGS') else []
+            extra = shlex.split(os.environ['MNT6_ARGS']) if os.environ.get('MNT6_ARGS') else []
             self.base = 16
             self._spawn('mnt6_124', [sys.executable, str(script), 'serve', '--table-dir', str(table_dir)] + extra)
             return
@@ -236,7 +243,7 @@ class PreServer:
             exe = _find_exe('pre96', BASE.parent / 'solvers' / 'pre96' / 'pre96')
             table = Path(os.environ['PRE96_TABLE']) if os.environ.get('PRE96_TABLE') else (SSD_TABLES / 'pre96.bin')
             if not (exe and table.exists()): return
-            extra = os.environ['PRE96_ARGS'].split() if os.environ.get('PRE96_ARGS') else []
+            extra = shlex.split(os.environ['PRE96_ARGS']) if os.environ.get('PRE96_ARGS') else []
             self.base = 16
             self._spawn('pre96', [str(exe), 'serve', str(table)] + extra)
             return
@@ -249,7 +256,7 @@ class PreServer:
                 BASE.parent / 'solvers' / 'char3' / f'fb_char3_{bits}.bin',
             )
             if not (exe and fb): return
-            extra = os.environ[f'CHAR3_{bits}_ARGS'].split() if os.environ.get(f'CHAR3_{bits}_ARGS') else []
+            extra = shlex.split(os.environ[f'CHAR3_{bits}_ARGS']) if os.environ.get(f'CHAR3_{bits}_ARGS') else []
             self.base = 16
             self.ready_prefix = '[SERVE] ready'
             self.allow_preamble = True
@@ -259,7 +266,7 @@ class PreServer:
             script = BASE.parent / 'solvers' / 'ss_128' / 'solve_ss128.py'
             table = _first_existing(os.environ.get('SS128_TABLE'), SSD_TABLES / 'ss128.bin', SSD_TABLES / 'ss128_fb.bin')
             if not (script.exists() and table): return
-            extra = os.environ['SS128_ARGS'].split() if os.environ.get('SS128_ARGS') else []
+            extra = shlex.split(os.environ['SS128_ARGS']) if os.environ.get('SS128_ARGS') else []
             self.base = 16
             self.hex_prefix = True
             self.allow_preamble = True
@@ -281,7 +288,7 @@ class PreServer:
                 BASE.parent / 'solvers' / 'ss_k2' / f'ss{bits}.poly',
             )
             if not (script.exists() and table and poly): return
-            extra = os.environ[f'SS{bits}_ARGS'].split() if os.environ.get(f'SS{bits}_ARGS') else []
+            extra = shlex.split(os.environ[f'SS{bits}_ARGS']) if os.environ.get(f'SS{bits}_ARGS') else []
             self.base = 16
             self.hex_prefix = True
             self.allow_preamble = True
@@ -290,7 +297,7 @@ class PreServer:
         if cid == 'bn-96':
             exe = _find_exe('bn96_cc', BASE.parent / 'solvers' / 'bn96' / 'bn96_cc')
             if not exe: return
-            extra = os.environ['BN96_ARGS'].split() if os.environ.get('BN96_ARGS') else []
+            extra = shlex.split(os.environ['BN96_ARGS']) if os.environ.get('BN96_ARGS') else []
             self.base = 16
             self.allow_preamble = True
             self._spawn('bn96_cc', [str(exe), '--serve'] + extra)
@@ -304,13 +311,13 @@ class PreServer:
                 BASE.parent / 'solvers' / 'cp3_240' / 'cado-build',
             )
             if not (script.exists() and logs and cado_build): return
-            extra = os.environ['CP3_ARGS'].split() if os.environ.get('CP3_ARGS') else []
+            extra = shlex.split(os.environ['CP3_ARGS']) if os.environ.get('CP3_ARGS') else []
             self.base = 16
             self.hex_prefix = True
             self.allow_preamble = True
             self._spawn('cp3_240', [sys.executable, str(script), '--serve', '--logs', str(logs), '--cado-build', str(cado_build)] + extra)
             return
-        if not (cid.startswith('ecdlp-') or cid.startswith('ss-')):
+        if cid not in ('ecdlp-36', 'ecdlp-52', 'ecdlp-64', 'ecdlp-80', 'ss-36', 'ss-52', 'ss-68'):
             return
         bits = cid.split('-')[1]
         if not bits.isdigit():
@@ -319,12 +326,12 @@ class PreServer:
         override = None   # bound in both branches: nice_fn below reads it
         if bits == '80':   # GPU table solver, table via PRE80_TABLE override or tables/pre80.bin
             table = Path(os.environ['PRE80_TABLE']) if os.environ.get('PRE80_TABLE') else (SSD_TABLES / 'pre80.bin')
-            args = os.environ['PRE80_ARGS'].split() if os.environ.get('PRE80_ARGS') else []
+            args = shlex.split(os.environ['PRE80_ARGS']) if os.environ.get('PRE80_ARGS') else []
             env, self.base = {'PRE80_METAL': os.environ.get('PRE80_METAL', str(BASE.parent / 'solvers' / 'pre80' / 'pre80.metal'))}, 16
         else:
             table = SSD_TABLES / f'{name}.bin'
             override = os.environ.get(f'{name.upper()}_ARGS')  # PRE64_ARGS, PRE_SS68_ARGS, ...
-            args = override.split() if override else [str(small_threads(cid))]
+            args = shlex.split(override) if override else [str(small_threads(cid))]
             env, self.base = {}, 10
         if not (exe.exists() and table.exists()): return
         # Yield to the tiny curves' first milliseconds. Both heavy curves, or ss-68's un-niced
@@ -673,6 +680,7 @@ class Run:
                     ms = (time.time() - t) * 1000
                     self.log(f'{cid}: solved in {ms / 1000:.2f}s (precomputed table)')
                     self.submit(cid, C, Q, comp, d, ms, prep=prep, verified=True); return
+                self.log(f'{cid}: table solver returned invalid d (d*G != Q)')
             except Exception as e:
                 self.log(f'{cid}: table solver failed ({e!r})')
             srv.close()
@@ -843,9 +851,22 @@ def main():
             sys.exit(f'invalid --curve-cmd {spec!r} (expected CURVE=CMD)')
         cid_k, cmd_v = spec.split('=', 1)
         cid_k = cid_k.strip()
-        if cid_k not in SUPPORTED_CURVES or not cmd_v.strip():
+        cmd_s = cmd_v.strip()
+        if cid_k not in SUPPORTED_CURVES or not cmd_s:
             sys.exit(f'invalid --curve-cmd {spec!r}')
-        curve_cmds[cid_k] = cmd_v.strip()
+        try:
+            argv = shlex.split(cmd_s)
+        except ValueError as e:
+            sys.exit(f'invalid --curve-cmd {spec!r}: {e}')
+        if not argv:
+            sys.exit(f'invalid --curve-cmd {spec!r}: empty command')
+        curve_cmds[cid_k] = argv
+    unwired = [c for c in curves if c not in BUILTIN_SERVE_CURVES and c not in curve_cmds]
+    if unwired:
+        sys.exit(
+            f'curve(s) have no built-in daily.py launcher and no --curve-cmd: {",".join(unwired)} '
+            f'(built-in: {",".join(sorted(BUILTIN_SERVE_CURVES))})'
+        )
     if not re.fullmatch(r'[A-Za-z0-9_]{1,15}', HANDLE):
         sys.exit('set ECDLP_HANDLE to your ecdlp.live handle (1-15 of A-Z a-z 0-9 _; submissions are signed for it)')
     lockf = open(BASE / 'runner.lock', 'w')

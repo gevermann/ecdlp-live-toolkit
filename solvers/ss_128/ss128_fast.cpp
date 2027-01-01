@@ -783,7 +783,7 @@ static bool factor_if_smooth_mpz(const mpz_t n_in, u32 max_prime_bits, std::vect
         }
         if (mpz_probab_prime_p(cur.v, 25) > 0) {
             size_t bl = mpz_sizeinbase(cur.v, 2);
-            if (bl > max_prime_bits) return false;
+            if (bl > max_prime_bits || bl > 64) return false;
             u64 v = (u64)mpz_to_u128(cur.v);
             add_fac(v);
             continue;
@@ -936,8 +936,9 @@ static int lift_log_from_table_c(
     u128 &out_a,
     u128 &out_b
 ) {
+    if (!ctx || batch_size == 0) return -1;
     const bool have_lg = use_log_g && ctx->has_log_g;
-    const u32 one_miss_bits = max_prime_bits + 4;
+    const u32 one_miss_bits = (max_prime_bits >= 28u) ? 32u : (max_prime_bits + 4u);
 
     SplitMix64 rng(seed ? seed : 0x517cc1b727220a95ULL);
     u128 e_cur = rng.randrange_N();
@@ -1246,6 +1247,9 @@ void *ss128_ctx_create(
 
 void ss128_ctx_set_log_g(void *handle, uint64_t log_g_lo, uint64_t log_g_hi) {
     using namespace ss128_fast;
+    if (!handle) {
+        return;
+    }
     auto *ctx = static_cast<SS128Ctx *>(handle);
     u128 lg = (((u128)log_g_hi << 64) | log_g_lo) % N_U128;
     ctx->log_g = lg;
@@ -1300,6 +1304,9 @@ int ss128_lift_log(
     uint64_t *out_b_lo, uint64_t *out_b_hi
 ) {
     using namespace ss128_fast;
+    if (!handle || !out_a_lo || !out_a_hi || !out_b_lo || !out_b_hi || batch_size == 0) {
+        return -1;
+    }
     auto *ctx = static_cast<SS128Ctx *>(handle);
     Fp2 z = {((u128)z0_hi << 64) | z0_lo, ((u128)z1_hi << 64) | z1_lo};
     Fp2 gt = {((u128)gt0_hi << 64) | gt0_lo, ((u128)gt1_hi << 64) | gt1_lo};

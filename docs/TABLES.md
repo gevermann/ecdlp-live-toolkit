@@ -60,8 +60,9 @@ nvcc -O3 -std=c++17 -arch=sm_120 -I solvers/pre80 solvers/pre80/pre80.cu -o runn
 ./runner/bin/pre80 fieldtest 0
 # Collect raw shards (e.g., 12 sessions across GPUs), then finalize + selftest:
 ./runner/bin/pre80 finalize /dev/shm/pre80_shards/s{0..11}.raw runner/tables/pre80_24gb.bin
-./runner/bin/pre80 selftest runner/tables/pre80_24gb.bin --devs 0,1,2,3,4,5 --T 87040 --W 4
+./runner/bin/pre80 selftest runner/tables/pre80_24gb.bin --devs 0,1,2,3,4,5 --T 81600 --W 8
 ```
+*(WarpSpec `k_serve80_ws` activates only when `PRE80_WS=1` [default], `T % 480 == 0`, and `W in {4, 6, 8}`, e.g. `--T 81600 --W 8`. Passing `--T 87040 --W 4` uses legacy `k_serve80` because `87040 % 480 != 0`.)*
 Pass `PRE80_TABLE=/path/to/pre80_24gb.bin` to `runner/daily.py`.
 
 ---
@@ -76,7 +77,7 @@ Pass `PRE80_TABLE=/path/to/pre80_24gb.bin` to `runner/daily.py`.
   ```
 - **`bn-96` (`solvers/bn96/`):**
   - `bn96_cc` (`make -C solvers/bn96 bn96_cc`) requires **zero precomputed tables** (`$G_T$` cyclic-correlation).
-  - For legacy `rho109` (`-DW109_R96`): collect `.dp` shards with `rho109 walk solvers/bn96/params/bn96.txt - - --node 0 --seed 0x424e3936 --dpb 20 --epoch 1 --out shard0.dp --table-mode` and compact with `dpserver109 convert`.
+  - For legacy `rho109` (`-DW109_R96`): collect `.dp` shards with `rho109 walk solvers/bn96/params/bn96.txt - - --node 0 --seed 0x424e3936 --dpb 20 --epoch 1 --out shard0.dp --table-mode` and compact with `./solvers/bn96/dpserver109 convert <params> <Qx> <Qy> --seed <S> --dpb <B> --d <DHEX> --out <TABLE.tbl> <dpfiles...>` (table-mode `- -` also works without `--d`).
 - **`eccp-109` (`solvers/eccp109/`):**
   ```bash
   nvcc -O3 -std=c++17 -arch=sm_120 -DW109_R116 -I solvers/eccp109/src \
@@ -89,7 +90,7 @@ Pass `PRE80_TABLE=/path/to/pre80_24gb.bin` to `runner/daily.py`.
   ./solvers/eccp109/mkfilter109 verify --filter table_114p_8g.bf --dir dp_dir
   ```
   *(HF publishes `pre_eccp109_114p_8g.bf`, `8.0 GiB`, `113.99 Psteps`, `3.397B` DPs, `0.0386%` FPR.*
-  *Combine table shards with solved `table_mode=0` shards via `./solvers/common/w109/dpserver109 serve --allow-table-mode --allow-multi-seed --solved <QX:QY:D>`.*
+  *Combine table shards with solved `table_mode=0` shards via `./solvers/eccp109/dpserver109 serve <params> <Qx> <Qy> --seed <S> --dpb <B> --dir <dp_dir> --cap <LOG2SLOTS> --allow-table-mode --allow-multi-seed --solved <QX:QY:D>`.*
   *Run fast collision watching via `./solvers/eccp109/hitwatch109 <params> <shards_dir> [--dpb 25] [--solved QX:QY:D]`.)*
 
 ---
@@ -99,5 +100,6 @@ Pass `PRE80_TABLE=/path/to/pre80_24gb.bin` to `runner/daily.py`.
 - **`mnt4-126`:** `python3 solvers/mnt4_126/fetch_table.py` (downloads & SHA-256-verifies `mnt4_126_fb_logs.bin` from `raullenchai/open-research`, Apache-2.0; optionally grow with `enrich_table.py`).
 - **`mnt6-124`:** `python3 solvers/mnt6_124/fetch_table.py` (downloads & SHA-256-verifies `vlogs.bin`, `col_map.bin`, `verify_rels.bin` into `data/tables/mnt6_124/`). For `mmap_descent/`, build the local `1024 MiB` mmap table with `make -C solvers/mnt6_124/mmap_descent convert_table && ./solvers/mnt6_124/mmap_descent/convert_table --dir data/tables/mnt6_124` (see [solvers/mnt6_124/mmap_descent/README.md](../solvers/mnt6_124/mmap_descent/README.md)).
 - **`char3-97` / `char3-163`:** Built locally with `./solvers/char3/precompute_fb` / `./solvers/char3/precompute_fb_163` (see [solvers/char3/README.md](../solvers/char3/README.md)).
-- **`ss-128`..`ss-320`:** Build `SSK2FB01` or `SS128FB1` tables locally via [`solvers/ss_k2/solve_ss_k2.py`](../solvers/ss_k2/README.md).
+- **`ss-128`:** Uses `SS128FB1` (2D Gauss lift table over $T_2(\mathbb{F}_p)$; note `solve_ss128.py` loads/serves existing tables and has no public CLI builder).
+- **`ss-192`..`ss-320` (`ss_k2`):** Build `SSK2FB01` (`Even(4,2)` Conjugation NFS) tables locally via `python3 solvers/ss_k2/solve_ss_k2.py build-table` (see [`solvers/ss_k2/README.md`](../solvers/ss_k2/README.md)).
 - **`cp3-240`:** Canonical `autom3.2g` relation shards (`raw_canonical_i16/` + `CP3FB04` logs, see [`solvers/cp3_240/README.md`](../solvers/cp3_240/README.md)).

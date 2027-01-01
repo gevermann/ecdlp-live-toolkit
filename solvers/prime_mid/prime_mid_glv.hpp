@@ -6,7 +6,7 @@
 //   - p160      (2-fold negation, 161-bit order)
 //   - bn160     (GLV-6, b=3, Montgomery domain)
 //   - p192      (2-fold negation)
-// (eccp-131 is explicitly excluded per SPEC.)
+// (eccp-131 is excluded.)
 #pragma once
 
 #include "prime_mid_field.hpp"
@@ -500,7 +500,7 @@ PM_HD Scalar32<Traits::NL> apply_orbit_scalar(const Scalar32<Traits::NL>& s,
     return r;
 }
 
-// ---------------- Portable 64-byte DP Record (all 5 curves) + C125 Adapter ----------------
+// ---------------- Portable 72-byte DP Record (all 5 curves) + C125 Adapter ----------------
 static constexpr uint32_t PM_DP_MAGIC   = 0x32444d50u; // "PMD2"
 static constexpr uint32_t PM_DP_VERSION = 1u;
 
@@ -512,7 +512,7 @@ struct PrimeMidDpRec {
     uint32_t step;     // walk step count
     uint32_t flags;    // FLAG_ESCAPED / orbit flags
     uint32_t rot;      // GLV-6 rotation index at canonicalization (0..2)
-    uint32_t crc32;    // IEEE CRC-32 over preceding 64 bytes
+    uint32_t crc32;    // IEEE CRC-32 over preceding 68 bytes
 };
 #pragma pack(pop)
 
@@ -526,6 +526,10 @@ inline bool verify_pm_rec_crc(const PrimeMidDpRec& r) {
     return r.crc32 == c125_dp::ieee_crc32(&r, offsetof(PrimeMidDpRec, crc32));
 }
 
+// Note: format/CRC adapter only — NOT walk-compatible with curve125_ws.cu / curve125_replay.cpp:
+//   - PM_TAB_SZ=64 != C125_TAB_SZ=256
+//   - canon_orbit32 picks min(y, p - y) rather than even-y parity used by curve125_dp.hpp
+//   - flags bits 1..3 (neg bit 1, rot bits 2..3) differ from curve125_dp.hpp (bit 0 FLAG_ESCAPED only)
 inline c125_dp::DpRec to_c125_dprec(const PrimeMidDpRec& r) {
     c125_dp::DpRec d{};
     for (int i = 0; i < 4; ++i) {

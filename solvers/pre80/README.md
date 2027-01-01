@@ -26,8 +26,9 @@ nvcc -O3 -std=c++17 -arch=sm_120 -I solvers/pre80 solvers/pre80/pre80.cu -o runn
 ./runner/bin/pre80 build raw.bin 0 1 0
 ./runner/bin/pre80 finalize raw.bin pre80.bin
 ./runner/bin/pre80 selftest pre80.bin --devs 0
-./runner/bin/pre80 serve pre80.bin --devs 0,1,2,3 --T 87040 --W 4
+./runner/bin/pre80 serve pre80.bin --devs 0,1,2,3 --T 81600 --W 8
 ```
+*(WarpSpec `k_serve80_ws` activates only when `PRE80_WS=1` [default], `T % 480 == 0`, and `W in {4, 6, 8}`, e.g. `--T 81600 --W 8`. Passing `--T 87040 --W 4` uses legacy `k_serve80` because `87040 % 480 != 0`.)*
 
 ## Experimental macOS Metal Port
 

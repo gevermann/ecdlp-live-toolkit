@@ -83,8 +83,9 @@ class TestRunnerRegressions(unittest.TestCase):
         )
         rnd = 34685812
         batched = derive_q.derive_all_curves(rnd, sig, check=False)
-        self.assertEqual(set(batched.keys()), set(derive_q.CURVES.keys()))
-        for cid in derive_q.CURVES:
+        self.assertEqual(set(batched.keys()), set(derive_q.ALL_CURVES))
+        self.assertEqual(len(batched), 34)
+        for cid in derive_q.ALL_CURVES:
             self.assertEqual(batched[cid], derive_q.derive_q(cid, rnd, sig, check=True), cid)
 
     def test_ecdlp_curve_on_curve_infinity(self):
@@ -363,6 +364,16 @@ class TestPythonCleanlinessAndDedup(unittest.TestCase):
                 and any(a.name == "annotations" for a in n.names)
                 for n in tree.body
             )
+            for n in ast.walk(tree):
+                if (
+                    isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Name)
+                    and n.func.id in ("isinstance", "issubclass")
+                    and len(n.args) >= 2
+                ):
+                    for sub in ast.walk(n.args[1]):
+                        if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr):
+                            offenders.append(f"{rel}:{sub.lineno} (runtime {n.func.id}(..., X | Y))")
             if has_future:
                 continue
             for n in ast.walk(tree):
@@ -424,8 +435,47 @@ class TestPythonCleanlinessAndDedup(unittest.TestCase):
         s1, s2 = py_nt.gauss_reduce_2d((p_mod, 0), (123456, 1))
         self.assertEqual((s1[0] - 123456 * s1[1]) % p_mod, 0)
         self.assertLessEqual(s1[0] ** 2 + s1[1] ** 2, s2[0] ** 2 + s2[1] ** 2)
-        red = py_nt.int_lll([[1, 0, 1000003], [0, 1, 123456], [0, 0, 7]])
+        from fractions import Fraction
+
+        def _det(mat):
+            m = [[Fraction(x) for x in row] for row in mat]
+            n_m = len(m)
+            sgn = 1
+            for i in range(n_m):
+                piv = next((r for r in range(i, n_m) if m[r][i] != 0), None)
+                if piv is None:
+                    return Fraction(0)
+                if piv != i:
+                    m[i], m[piv] = m[piv], m[i]
+                    sgn = -sgn
+                pv = m[i][i]
+                for r in range(i + 1, n_m):
+                    fac = m[r][i] / pv
+                    for c_i in range(i, n_m):
+                        m[r][c_i] -= fac * m[i][c_i]
+            prod = Fraction(sgn)
+            for i in range(n_m):
+                prod *= m[i][i]
+            return prod
+
+        lll_in = [[1, 0, 1000003], [0, 1, 123456], [0, 0, 7]]
+        red = py_nt.int_lll(lll_in)
         self.assertEqual(len(red), 3)
+        self.assertEqual(abs(_det(red)), abs(_det(lll_in)))
+        self.assertLess(sum(x * x for x in red[0]), sum(x * x for x in lll_in[0]))
+        ortho = []
+        norms = []
+        for i, row in enumerate(red):
+            vi = [Fraction(x) for x in row]
+            for j in range(i):
+                mu = sum(Fraction(row[t]) * ortho[j][t] for t in range(3)) / norms[j]
+                self.assertLessEqual(abs(mu), Fraction(1, 2))
+                vi = [vi[t] - mu * ortho[j][t] for t in range(3)]
+            ortho.append(vi)
+            norms.append(sum(x * x for x in vi))
+        for k in range(1, 3):
+            mu_k = sum(Fraction(red[k][t]) * ortho[k - 1][t] for t in range(3)) / norms[k - 1]
+            self.assertGreaterEqual(norms[k], (Fraction(3, 4) - mu_k * mu_k) * norms[k - 1])
 
         # 3. EC arithmetic & RFC 9380 XMD parity
         c = ecdlp.Curve("ecdlp-36")
@@ -480,6 +530,15 @@ class TestGate2ProtocolAndCliRegressions(unittest.TestCase):
             self.assertIn("fast_cost", call, f"missing fast_cost in {call}")
 
     def test_ss128_and_ssk2_serve_error_handling_and_no_fast_parity(self):
+        from collections import Counter
+        import random
+
+        ss128_ext = "dylib" if sys.platform == "darwin" else "so"
+        ss128_has_lib = (ROOT / "solvers" / "ss_128" / f"libss128_fast.{ss128_ext}").is_file()
+        ssk2_has_lib = (ROOT / "solvers" / "ss_k2" / f"libss_k2_fast.{ss128_ext}").is_file()
+        self.assertEqual(solve_ss128._FAST_LIB is not None, ss128_has_lib)
+        self.assertEqual(solve_ss_k2._SSK2_FAST_LIB is not None, ssk2_has_lib)
+
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             t128 = td_path / "ss128.bin"
@@ -502,17 +561,21 @@ class TestGate2ProtocolAndCliRegressions(unittest.TestCase):
                 self.assertTrue(lines[1].startswith("ERROR "))
                 self.assertTrue(lines[2].startswith("ERROR "))
 
-            c128 = ss_k2_curves.SsK2Curve("ss-128")
+            # Non-trivial d=42 (>1) serve check on ss-k2 (side-1 4D LLL + SM path, pure Python)
+            poly_path = ROOT / "solvers" / "ss_k2" / "polys" / "ss128_conj42_even.poly"
+            sm128 = solve_ss_k2.Even42SmCtx("ss-128", poly_path)
+            m128 = solve_ss_k2.verify_poly("ss-128", poly_path)
+            c128 = sm128.curve
+            gx, gy = c128.G
             tk2 = td_path / "ssk2.bin"
             solve_ss_k2.save_table(tk2, "ss-128", c128.n, (c128.n.bit_length() + 7) // 8, 1234567, (1, 2, 3), {(0, 5, 1): 111})
-            gx, gy = c128.G
             for no_fast in ("0", "1"):
                 env = os.environ.copy()
                 env["SSK2_NO_FAST"] = no_fast
                 r = subprocess.run(
                     [
                         sys.executable, str(ROOT / "solvers" / "ss_k2" / "solve_ss_k2.py"),
-                        "serve", "--table", str(tk2), "--poly", str(ROOT / "solvers" / "ss_k2" / "polys" / "ss128_conj42_even.poly"),
+                        "serve", "--table", str(tk2), "--poly", str(poly_path),
                     ],
                     input=f"\n0x{gx:x} 0x{gy:x}\n0 0\n1 2\nzzzz 1\n",
                     text=True,
@@ -528,6 +591,82 @@ class TestGate2ProtocolAndCliRegressions(unittest.TestCase):
                 self.assertIn("not in the prime-order subgroup", lines[2])
                 self.assertIn("not on curve", lines[3])
                 self.assertTrue(lines[4].startswith("ERROR "))
+
+            k_e2e = 42
+            q_e2e = c128.ec_mul(k_e2e, c128.G)
+            g_t128 = c128.tate_pairing(c128.G)
+            q_t128 = c128.tate_pairing(q_e2e)
+            log_g_e2e = 0x112233445566778899AABBCCDDEEFF % sm128.N
+            sm_logs_e2e = (101, 202, 303)
+            c_poly128 = [sm128.C0, 0, sm128.C2, 0, sm128.C4]
+            s2_128 = (-m128[1] * m128[1]) % sm128.P
+            inv_m1_128 = pow(m128[1], -1, sm128.P)
+            eh = (random.Random(7).randrange(1, sm128.N) + 1334) % sm128.N
+            cand_hit = c128.fp2_mul(q_t128, c128.fp2_pow(g_t128, eh))
+            v_fp = (cand_hit[1] * inv_m1_128) % sm128.P
+            w_hit = (cand_hit[0] * pow(v_fp, -1, sm128.P)) % sm128.P
+            B_hit = solve_ss_k2.int_lll_4d(
+                [[sm128.P, 0, 0, 0], [w_hit, 1, 0, 0], [(-s2_128) % sm128.P, 0, 1, 0], [(w_hit * s2_128) % sm128.P, 0, 0, 1]],
+                use_fast=False,
+            )
+            hit_hv = hit_ids = None
+            for a0, a1, a2, a3 in solve_ss_k2._COMBOS_4D:
+                hv = [a0 * B_hit[0][j] + a1 * B_hit[1][j] + a2 * B_hit[2][j] + a3 * B_hit[3][j] for j in range(4)]
+                if hv[3] == 0 or math.gcd(sm128.C4, abs(hv[3])) != 1:
+                    continue
+                rn = abs(solve_ss_k2.fast_res_even4_deg3(sm128.C0, sm128.C2, sm128.C4, *hv))
+                if rn == 0 or (rn & 1) == 0 or (rn % sm128.C4) == 0:
+                    continue
+                facs = solve_ss_k2.factor_if_smooth(rn, 1 << 28)
+                if facs is not None:
+                    ids = solve_ss_k2.exact_side1_ideal_weights(c_poly128, hv, Counter(facs))
+                    if ids and any(k[0] == 1 for k, _ in ids):
+                        hit_hv, hit_ids = hv, ids
+                        break
+            self.assertIsNotNone(hit_hv)
+            self.assertIsNotNone(hit_ids)
+            e2e_vlogs = {}
+            pw1 = solve_ss_k2._poly_pow_mod([x % sm128.N2 for x in hit_hv], sm128.exp1, sm128.f1, sm128.N2)
+            sm_term = ((pw1[1] // sm128.N) * sm_logs_e2e[1] + (pw1[3] // sm128.N) * sm_logs_e2e[2]) % sm128.N
+            acc_known = 0
+            for i, (k, w) in enumerate(hit_ids):
+                if i == 0:
+                    continue
+                e2e_vlogs[k] = (k[1] * 1337 + k[2]) % sm128.N
+                acc_known = (acc_known + w * e2e_vlogs[k]) % sm128.N
+            pk, pw = hit_ids[0]
+            e2e_vlogs[pk] = (((k_e2e + eh) * log_g_e2e - acc_known - sm_term) * pow(pw % sm128.N, -1, sm128.N)) % sm128.N
+            tk2_d42 = td_path / "ssk2_d42.bin"
+            solve_ss_k2.save_table(tk2_d42, "ss-128", c128.n, (c128.n.bit_length() + 7) // 8, log_g_e2e, sm_logs_e2e, e2e_vlogs)
+            env_py = os.environ.copy()
+            env_py["SSK2_NO_FAST"] = "1"
+            wrapper = (
+                "import random, runpy, sys\n"
+                f"EH = {eh}\n"
+                "orig = random.Random.randrange\n"
+                "def patched(self, start, stop=None, step=1):\n"
+                "    if stop is not None and stop > (1 << 100):\n"
+                "        return EH\n"
+                "    return orig(self, start, stop, step)\n"
+                "random.Random.randrange = patched\n"
+                "sys.argv = sys.argv[1:]\n"
+                "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+            )
+            r42 = subprocess.run(
+                [
+                    sys.executable, "-c", wrapper,
+                    str(ROOT / "solvers" / "ss_k2" / "solve_ss_k2.py"),
+                    "serve", "--table", str(tk2_d42), "--poly", str(poly_path), "--max-steps", "4",
+                ],
+                input=f"0x{q_e2e[0]:x} 0x{q_e2e[1]:x}\n",
+                text=True,
+                capture_output=True,
+                env=env_py,
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(r42.returncode, 0, r42.stderr)
+            self.assertEqual(r42.stdout.splitlines(), ["ready", f"{k_e2e:x}"])
 
 
 class TestDocsAndCreditsRubric(unittest.TestCase):
@@ -594,14 +733,14 @@ class TestDocsAndCreditsRubric(unittest.TestCase):
             "Gunnar Evermann", "gevermann", "jok2000", "Claude", "Gemini", "dependabot[bot]",
             "Brian Strauch", "DrWhax", "jgajek", "nate-santos",
             "Raullen Chai", "Xinxin Fan", "MachineFi Labs",
-            "Juho Hanhimäki", "Odin Freuler", "Gautam Botrel",
+            "Juho Hanhimäki", "Oli Freuler", "Gautam Botrel",
             "hellkama_eu", "lockbox", "zkgbo", "mjos", "Hatted_Magi", "rossng", "MAXSIM",
             "kyleaskine/cuda-sieve", "gchilders/msieve_nfsathome", "doublegate/cado-nfs-modern", "CUDA-MPQS",
             "Pollard", "van Oorschot", "Bernstein", "Tanja Lange", "Pornin",
             "Gallant", "Lambert", "Vanstone", "de Weger", "Cohen",
             "Kim", "Barbulescu", "Guillevic", "Schirokauer", "Gaudry", "Joux", "Thomé",
-            "Al Aswad", "Pierrot", "Zhu", "Robinson", "Chris Monico",
-            "Franke", "Kleinjung", "2026/3450", "2009/389", "2306.10593",
+            "Haetham Al Aswad", "Pierrot", "Zhu", "Robinson", "Chris Monico",
+            "Franke", "Kleinjung", "2026/3450", "2009/389", "2212.04999",
             "Wiedemann", "Coppersmith", "Tonelli", "Shanks", "Cantor", "Zassenhaus", "Lenstra", "Lovász", "RFC 9380",
         ]
         missing = [m for m in required_mentions if m not in credits_txt]
@@ -615,7 +754,7 @@ class TestDocsAndCreditsRubric(unittest.TestCase):
 
         tables = (ROOT / "docs" / "TABLES.md").read_text(encoding="utf-8")
         self.assertIn("hitwatch109", tables)
-        self.assertIn("dpserver109 serve --allow-table-mode --allow-multi-seed", tables)
+        self.assertIn("dpserver109 serve <params> <Qx> <Qy> --seed <S> --dpb <B> --dir <dp_dir> --cap <LOG2SLOTS> --allow-table-mode --allow-multi-seed", tables)
         for line in tables.splitlines():
             if "hitwatch109" in line:
                 self.assertNotIn("--allow-table-mode", line)

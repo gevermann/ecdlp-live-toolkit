@@ -643,7 +643,7 @@ def find_random_vector_descent(
     seed: int = 0,
     m: Tuple[int, int] | None = None,
 ) -> Dict[str, object]:
-    """Robinson (2024, arXiv:2306.10593) "descent using random vectors" fallback for ss-384.
+    """Oisín Robinson (2022/2024, arXiv:2212.04999) "descent using random vectors" fallback for ss-384.
 
     Instead of only taking the single shortest LLL basis vector b_0, samples short random
     integer combinations sum_i c_i * b_i (c_i in {-2,-1,0,1,2}) from the LLL-reduced

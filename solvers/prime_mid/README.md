@@ -15,7 +15,7 @@ When elliptic curves have no special pairing or small-characteristic shortcuts, 
    - **Live GPU-benchmarked (`600 W` RTX 5090):** **`44.23–44.45 B raw/s`** (`62.55–62.86 B equiv/s`, `0` spills).
 2. **`prime_mid_field.hpp` + `prime_mid_glv.hpp` + `prime_mid_rho.cu` (`curve125`, `secp144k1`, `p160`, `bn-160`, `p192`):**
    - Factors `5×32b` Crandall-144 ($2^{144}-1869$), `5×32b` Solinas-160 ($2^{160}-2^{31}-1$), `5×32b` Mont-160 (`bn-160`), `6×32b` Solinas-192 ($2^{192}-2^{64}-1$), Pornin `divsteps` modular inversion, and GLV-6 minimum-$x$ canonicalization (`secp144k1`, `bn-160`) into `__host__ __device__` C++20 headers tested locally without `nvcc`.
-   - Upgrades `prime_mid_rho.cu` from its earlier 3×64b `coop32` benchmark (`5.61–7.23 Gsteps/s`) to **`15+1` WarpSpec + `curve125_dp.hpp`-compatible DP emission** (`fieldtest|selftest|bench|walk`).
+   - Upgrades `prime_mid_rho.cu` from its earlier 3×64b `coop32` benchmark (`5.61–7.23 Gsteps/s`) to a **`15+1` WarpSpec kernel benchmark and random-walk replay harness** emitting CRC-32 `PrimeMidDpRec` records (`fieldtest|selftest|bench|walk`). **Limitations:** `prime_mid_rho.cu` does not yet accept a target point `Q` for live ECDLP solving, does not yet include a general short-cycle escape kernel beyond single-step `(j+1)` bumping, and uses `PM_TAB_SZ=64` (versus `C125_TAB_SZ=256` in `curve125_dp.hpp` / `curve125_ws.cu`).
 
 ---
 

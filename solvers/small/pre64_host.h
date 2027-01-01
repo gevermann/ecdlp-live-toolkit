@@ -13,6 +13,8 @@ typedef uint64_t pre64_u64;
 typedef uint32_t pre64_u32;
 #if defined(__GNUC__) || defined(__clang__)
 typedef unsigned __int128 pre64_u128;
+#else
+#error "pre64_host.h requires compiler support for unsigned __int128"
 #endif
 
 #define PRE64_P_HOST  0xffffffffffffff43ULL
@@ -293,9 +295,11 @@ static inline int pre64_table_selfcheck(const pre64_u64 *tab, pre64_u64 ntab,
     pre64_u64 e = tab[i * stride];
     pre64_u64 xd = 0, L = 0;
     if (pre64_h_replay(e & 0xFFFFFFFFULL, &xd, &L) &&
-        pre64_key32(xd) == (e >> 32) &&
-        pre64_h_mul(L, G).x == xd) {
-      continue;
+        pre64_key32(xd) == (e >> 32)) {
+      pre64_hpt chk = pre64_h_mul(L, G);
+      if (!chk.inf && chk.x == xd) {
+        continue;
+      }
     }
     if (errbuf && errsz) {
       snprintf(errbuf, errsz,

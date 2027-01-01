@@ -182,6 +182,7 @@ struct Crandall125 {
 #endif
     }
 
+    // Precondition: inputs a, b must be canonical in [0, p).
     PM_HD static Fe128 add(Fe128 a, Fe128 b) noexcept {
 #if defined(__CUDA_ARCH__)
         uint32_t s0, s1, s2, s3, t0, t1, t2, t3;
@@ -351,6 +352,7 @@ struct Crandall144 {
 #endif
     }
 
+    // Precondition: inputs a, b must be canonical in [0, p).
     PM_HD static Fe160 add(Fe160 a, Fe160 b) noexcept {
 #if defined(__CUDA_ARCH__)
         uint32_t s0, s1, s2, s3, s4, t0, t1, t2, t3, t4;
@@ -536,6 +538,7 @@ struct Solinas160 {
 #endif
     }
 
+    // Precondition: inputs a, b must be canonical in [0, p).
     PM_HD static Fe160 add(Fe160 a, Fe160 b) noexcept {
 #if defined(__CUDA_ARCH__)
         uint32_t s0, s1, s2, s3, s4, cy;
@@ -725,6 +728,7 @@ struct Mont160 {
     PM_HD static Fe160 from_field(Fe160 a) noexcept { return mul(a, fe32_one<5>()); }
     PM_HD static Fe160 mul_lz(Fe160 a, Fe160 b) noexcept { return mul(a, b); }
 
+    // Precondition: inputs a, b must be canonical in [0, p).
     PM_HD static Fe160 add(Fe160 a, Fe160 b) noexcept {
         Fe160 s{};
         uint32_t cy = add_raw32(a, b, s);

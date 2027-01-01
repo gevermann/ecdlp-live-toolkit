@@ -193,12 +193,16 @@ def fetch_drand(round):
             with urllib.request.urlopen(req, timeout=20) as r:
                 d = json.loads(r.read())
             sig = d["signature"]
-            got_round = int(d["round"])
+            raw_round = d["round"]
+            if not (isinstance(raw_round, int) and not isinstance(raw_round, bool)):
+                raise ValueError("invalid round type: %r" % (raw_round,))
+            got_round = raw_round
             if got_round != round:
                 raise ValueError("round mismatch: got %d, want %d" % (got_round, round))
             rnd = hashlib.sha256(bytes.fromhex(sig)).hexdigest()
-            if d.get("randomness") and d["randomness"].lower() != rnd:
-                raise ValueError("randomness != sha256(signature)")
+            if "randomness" in d and d["randomness"] is not None:
+                if not isinstance(d["randomness"], str) or d["randomness"].lower() != rnd:
+                    raise ValueError("randomness != sha256(signature)")
             return {"round": got_round, "randomness": rnd, "signature": sig}
         except Exception as e:  # try next relay
             last = e
@@ -405,7 +409,7 @@ def derive_q_from_msg(curve_id, msg, check=True):
 
 def derive_all_curves(round, signature_hex, curves=None, check=False):
     msg = round_message(round, signature_hex)
-    targets = CURVES if curves is None else curves
+    targets = ALL_CURVES if curves is None else curves
     return {cid: derive_q_from_msg(cid, msg, check=check) for cid in targets}
 
 

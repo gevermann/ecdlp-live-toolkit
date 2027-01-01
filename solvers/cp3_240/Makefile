@@ -53,7 +53,7 @@ endif
 .PHONY: all clean test test-gpu-emu gpu init-split
 
 ifeq ($(GMP_LDFLAGS),)
-  GMP_LIB_ONLY := -lgmp
+  GMP_LIB_ONLY := $(GMP_CFLAGS) -lgmp
 else
   GMP_LIB_ONLY := $(GMP_CFLAGS) $(GMP_LDFLAGS) -lgmp
 endif

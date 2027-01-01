@@ -90,7 +90,7 @@ static inline u64 mpz_get_u64(const mpz_t x) {
 }
 
 // ---------------- Exact 4D Integer LLL (matches solve_ss_k2.py:int_lll_4d bit-for-bit) ----------------
-static void int_lll_4d_mpz(std::array<std::array<Mpz, 4>, 4> &B) {
+static bool int_lll_4d_mpz(std::array<std::array<Mpz, 4>, 4> &B) {
     Mpz mu[4][4];
     Mpz d[5];
     mpz_set_ui(d[0].v, 1);
@@ -105,8 +105,12 @@ static void int_lll_4d_mpz(std::array<std::array<Mpz, 4>, 4> &B) {
                 mpz_sub(u.v, u.v, tmp.v);
                 mpz_divexact(u.v, u.v, d[t].v);
             }
-            if (j < i) mpz_set(mu[i][j].v, u.v);
-            else mpz_set(d[i + 1].v, u.v);
+            if (j < i) {
+                mpz_set(mu[i][j].v, u.v);
+            } else {
+                if (mpz_sgn(u.v) <= 0) return false;
+                mpz_set(d[i + 1].v, u.v);
+            }
         }
     }
 
@@ -137,6 +141,7 @@ static void int_lll_4d_mpz(std::array<std::array<Mpz, 4>, 4> &B) {
         if (mpz_cmp(lhs.v, rhs.v) >= 0) {
             k++;
         } else {
+            if (mpz_sgn(d[k].v) <= 0) return false;
             std::swap(B[k], B[k - 1]);
             for (int j = 0; j < k - 1; j++) mpz_swap(mu[k][j].v, mu[k - 1][j].v);
             for (int i = k + 1; i < 4; i++) {
@@ -150,6 +155,7 @@ static void int_lll_4d_mpz(std::array<std::array<Mpz, 4>, 4> &B) {
                 mpz_divexact(mu[i][k].v, tmp.v, d[k].v);
             }
             mpz_divexact(d[k].v, b_new.v, d[k].v);
+            if (mpz_sgn(d[k].v) <= 0) return false;
             k = (k > 1) ? (k - 1) : 1;
         }
     }
@@ -169,6 +175,7 @@ static void int_lll_4d_mpz(std::array<std::array<Mpz, 4>, 4> &B) {
             }
         }
     }
+    return true;
 }
 
 // ---------------- Exact Resultant & Bernstein Remainder Tree ----------------
@@ -593,7 +600,6 @@ struct SsK2Ctx {
     Mpz P, N, N2;
     Mpz s2, inv_m1;
     Mpz Y0, Y2, C0, C2, C4;
-    i64 c0_i64 = 0, c2_i64 = 0, c4_i64 = 0;
     std::vector<Mpz> f0, f1;
     Mpz exp0, exp1;
     Mpz sm_logs[3];
@@ -638,25 +644,20 @@ struct SsK2Ctx {
     }
 
     void build_side1_strip_product() {
-        i64 disc_c = c2_i64 * c2_i64 - 4 * c4_i64 * c0_i64;
+        Mpz disc_c, four_c4;
+        mpz_mul(disc_c.v, C2.v, C2.v);
+        mpz_mul_ui(four_c4.v, C4.v, 4);
+        mpz_submul(disc_c.v, four_c4.v, C0.v);
         auto has_lin_root = [&](u32 pv) -> bool {
-            i64 c4m_s = c4_i64 % (i64)pv;
-            if (c4m_s < 0) c4m_s += (i64)pv;
-            u64 c4m = (u64)c4m_s;
-            i64 c2m_s = c2_i64 % (i64)pv;
-            if (c2m_s < 0) c2m_s += (i64)pv;
-            u64 c2m = (u64)c2m_s;
-            i64 c0m_s = c0_i64 % (i64)pv;
-            if (c0m_s < 0) c0m_s += (i64)pv;
-            u64 c0m = (u64)c0m_s;
+            u64 c4m = mpz_fdiv_ui(C4.v, pv);
+            u64 c2m = mpz_fdiv_ui(C2.v, pv);
+            u64 c0m = mpz_fdiv_ui(C0.v, pv);
             if (c4m == 0) {
                 if (c2m == 0) return c0m == 0;
                 u64 u0 = (u64)(((u128)(c0m ? pv - c0m : 0ULL) * inv_mod64(c2m, pv)) % pv);
                 return u0 == 0 || pow_mod64(u0, (pv - 1) >> 1, pv) == 1;
             }
-            i64 dm_s = disc_c % (i64)pv;
-            if (dm_s < 0) dm_s += (i64)pv;
-            u64 d = (u64)dm_s;
+            u64 d = mpz_fdiv_ui(disc_c.v, pv);
             if (d == 0) {
                 u64 neg_c2 = c2m ? (pv - c2m) : 0ULL;
                 u64 u0 = (u64)(((u128)neg_c2 * inv_mod64((2 * c4m) % pv, pv)) % pv);
@@ -676,7 +677,7 @@ struct SsK2Ctx {
         std::vector<Mpz> ok_ps;
         for (u32 p : primes) {
             if (p < 3u) continue;
-            if (c4_i64 != 0 && (c4_i64 % (i64)p == 0)) continue;
+            if (mpz_sgn(C4.v) != 0 && mpz_divisible_ui_p(C4.v, p)) continue;
             if (skip_side1_primes.count(p)) continue;
             if (has_lin_root(p)) ok_ps.emplace_back((unsigned long)p);
         }
@@ -726,6 +727,7 @@ struct SsK2Ctx {
                 mpz_mul(tmp.v, c1.v, c1.v);
                 mpz_addmul(norm_ok.v, k1.v, tmp.v);
                 mpz_abs(norm_ok.v, norm_ok.v);
+                if (mpz_sgn(norm_ok.v) == 0) return false;
 
                 if (d0_splits_2) {
                     i64 e2 = 0;
@@ -760,6 +762,7 @@ struct SsK2Ctx {
                 mpz_mul(tmp.v, v.v, v.v);
                 mpz_submul(norm_ok.v, d0.v, tmp.v);
                 mpz_abs(norm_ok.v, norm_ok.v);
+                if (mpz_sgn(norm_ok.v) == 0) return false;
                 for (const auto &kv : s0_odd_split) {
                     u32 q = kv.first, r_sq = kv.second;
                     i64 eq = 0;
@@ -858,7 +861,7 @@ struct SsK2Ctx {
             u64 p = pf.p;
             u32 e = pf.e;
             if (p >= (1ULL << 32)) return false;
-            if ((c4_i64 % (i64)p == 0) && (e > 1 || mpz_divisible_ui_p(hv[(size_t)deg_h].v, p))) {
+            if (mpz_divisible_ui_p(C4.v, p) && (e > 1 || mpz_divisible_ui_p(hv[(size_t)deg_h].v, p))) {
                 return false;
             }
             std::vector<u64> cp(5), hp(4);
@@ -1285,7 +1288,7 @@ struct SsK2Ctx {
                     mpz_set(B[1][0].v, ws[k].v); mpz_set_ui(B[1][1].v, 1);
                     mpz_set(B[2][0].v, neg_s2.v); mpz_set_ui(B[2][2].v, 1);
                     mpz_mul(B[3][0].v, ws[k].v, s2.v); mpz_mod(B[3][0].v, B[3][0].v, P.v); mpz_set_ui(B[3][3].v, 1);
-                    int_lll_4d_mpz(B);
+                    if (!int_lll_4d_mpz(B)) continue;
 
                     for (int ci = 0; ci < 40; ci++) {
                         std::array<Mpz, 4> hv;
@@ -1385,7 +1388,7 @@ int ss_k2_int_lll_4d_hex(const char *in_hex, char *out_buf, size_t out_cap) {
             if (!parse_hex_mpz(B[i][j].v, tok.c_str())) return -1;
         }
     }
-    int_lll_4d_mpz(B);
+    if (!int_lll_4d_mpz(B)) return -1;
     std::string out;
     for (int i = 0; i < 4; i++) {
         for (int j = 0; j < 4; j++) {
@@ -1439,37 +1442,43 @@ void *ss_k2_ctx_create(
     int desc_lpb, int desc_mfb, uint32_t desc_lim0, uint32_t desc_lim1, int threads
 ) {
     using namespace ss_k2_fast;
+    if (strip_bits >= 31u || desc_lpb <= 0 || desc_lpb >= 31) return nullptr;
+    if (n_s0_odd > 0 && (!s0_qs || !s0_rs)) return nullptr;
+    if (n_skip_s1 > 0 && !skip_s1_ps) return nullptr;
+    if (n_vlogs > 0 && (!v_sides || !v_ps || !v_rs || !vlogs_hex_lines)) return nullptr;
     auto *ctx = new SsK2Ctx();
     ctx->poly_path = poly_path ? poly_path : "";
-    parse_hex_mpz(ctx->P.v, p_hex);
-    parse_hex_mpz(ctx->N.v, n_hex);
+    bool ok = parse_hex_mpz(ctx->P.v, p_hex) &&
+              parse_hex_mpz(ctx->N.v, n_hex) &&
+              parse_hex_mpz(ctx->s2.v, s2_hex) &&
+              parse_hex_mpz(ctx->inv_m1.v, inv_m1_hex) &&
+              parse_hex_mpz(ctx->Y0.v, y0_hex) &&
+              parse_hex_mpz(ctx->Y2.v, y2_hex) &&
+              parse_hex_mpz(ctx->C0.v, c0_hex) &&
+              parse_hex_mpz(ctx->C2.v, c2_hex) &&
+              parse_hex_mpz(ctx->C4.v, c4_hex) &&
+              parse_hex_mpz(ctx->f0[0].v, f0_0_hex) &&
+              parse_hex_mpz(ctx->f1[0].v, f1_0_hex) &&
+              parse_hex_mpz(ctx->f1[2].v, f1_2_hex) &&
+              parse_hex_mpz(ctx->exp0.v, exp0_hex) &&
+              parse_hex_mpz(ctx->exp1.v, exp1_hex) &&
+              parse_hex_mpz(ctx->d0.v, d0_hex) &&
+              parse_hex_mpz(ctx->s0_scale.v, s0_scale_hex) &&
+              parse_hex_mpz(ctx->sm_logs[0].v, sm0_hex) &&
+              parse_hex_mpz(ctx->sm_logs[1].v, sm1_hex) &&
+              parse_hex_mpz(ctx->sm_logs[2].v, sm2_hex);
+    if (!ok || mpz_sgn(ctx->P.v) <= 0 || mpz_sgn(ctx->N.v) <= 0) {
+        delete ctx;
+        return nullptr;
+    }
     mpz_mul(ctx->N2.v, ctx->N.v, ctx->N.v);
-    parse_hex_mpz(ctx->s2.v, s2_hex);
-    parse_hex_mpz(ctx->inv_m1.v, inv_m1_hex);
-    parse_hex_mpz(ctx->Y0.v, y0_hex);
-    parse_hex_mpz(ctx->Y2.v, y2_hex);
-    parse_hex_mpz(ctx->C0.v, c0_hex);
-    parse_hex_mpz(ctx->C2.v, c2_hex);
-    parse_hex_mpz(ctx->C4.v, c4_hex);
-    ctx->c0_i64 = mpz_get_si(ctx->C0.v);
-    ctx->c2_i64 = mpz_get_si(ctx->C2.v);
-    ctx->c4_i64 = mpz_get_si(ctx->C4.v);
+    mpz_set_ui(ctx->f0[2].v, 1);
+    mpz_set_ui(ctx->f1[4].v, 1);
 
-    parse_hex_mpz(ctx->f0[0].v, f0_0_hex); mpz_set_ui(ctx->f0[2].v, 1);
-    parse_hex_mpz(ctx->f1[0].v, f1_0_hex); parse_hex_mpz(ctx->f1[2].v, f1_2_hex); mpz_set_ui(ctx->f1[4].v, 1);
-    parse_hex_mpz(ctx->exp0.v, exp0_hex);
-    parse_hex_mpz(ctx->exp1.v, exp1_hex);
-
-    parse_hex_mpz(ctx->d0.v, d0_hex);
-    parse_hex_mpz(ctx->s0_scale.v, s0_scale_hex);
     ctx->d0_mod4 = d0_mod4;
     ctx->d0_splits_2 = (d0_splits_2 != 0);
     for (u32 i = 0; i < n_s0_odd; i++) ctx->s0_odd_split[s0_qs[i]] = s0_rs[i];
     for (u32 i = 0; i < n_skip_s1; i++) ctx->skip_side1_primes.insert(skip_s1_ps[i]);
-
-    parse_hex_mpz(ctx->sm_logs[0].v, sm0_hex);
-    parse_hex_mpz(ctx->sm_logs[1].v, sm1_hex);
-    parse_hex_mpz(ctx->sm_logs[2].v, sm2_hex);
 
     ctx->vlogs.reserve((size_t)n_vlogs * 2u + 16u);
     const char *vp = vlogs_hex_lines ? vlogs_hex_lines : "";
@@ -1479,7 +1488,10 @@ void *ss_k2_ctx_create(
         while (*vp && !std::isspace((unsigned char)*vp)) vp++;
         std::string tok(st, (size_t)(vp - st));
         Mpz lv;
-        parse_hex_mpz(lv.v, tok.c_str());
+        if (tok.empty() || !parse_hex_mpz(lv.v, tok.c_str())) {
+            delete ctx;
+            return nullptr;
+        }
         ctx->vlogs[{v_sides[i], v_ps[i], v_rs[i]}] = std::move(lv);
     }
 
@@ -1501,6 +1513,7 @@ void ss_k2_ctx_free(void *handle) {
 
 int ss_k2_ctx_lookup_vlog(void *handle, uint8_t side, uint32_t p, uint32_t r, char *out_buf, size_t out_cap) {
     using namespace ss_k2_fast;
+    if (!handle || !out_buf || out_cap == 0) return -1;
     auto *ctx = static_cast<SsK2Ctx *>(handle);
     auto it = ctx->vlogs.find({side, p, r});
     if (it == ctx->vlogs.end()) return 0;
@@ -1512,6 +1525,7 @@ int ss_k2_ctx_lookup_vlog(void *handle, uint8_t side, uint32_t p, uint32_t r, ch
 
 int ss_k2_descend_ideal(void *handle, uint8_t side, uint32_t p, uint32_t r, char *out_buf, size_t out_cap) {
     using namespace ss_k2_fast;
+    if (!handle || !out_buf || out_cap == 0) return -1;
     auto *ctx = static_cast<SsK2Ctx *>(handle);
     Mpz val;
     if (!ctx->descend_ideal_c({side, p, r}, 0, val)) return 0;
@@ -1532,13 +1546,13 @@ int ss_k2_find_vlog(
     uint64_t *out_one_miss, uint64_t *out_desc_fail
 ) {
     using namespace ss_k2_fast;
+    if (!handle || !z0_hex || !z1_hex || !out_buf || out_cap == 0) return -1;
     auto *ctx = static_cast<SsK2Ctx *>(handle);
     Mpz z0, z1, gt0, gt1, lg, res;
-    parse_hex_mpz(z0.v, z0_hex);
-    parse_hex_mpz(z1.v, z1_hex);
-    if (gt0_hex && *gt0_hex) parse_hex_mpz(gt0.v, gt0_hex);
-    if (gt1_hex && *gt1_hex) parse_hex_mpz(gt1.v, gt1_hex);
-    if (log_g_hex && *log_g_hex) parse_hex_mpz(lg.v, log_g_hex);
+    if (!parse_hex_mpz(z0.v, z0_hex) || !parse_hex_mpz(z1.v, z1_hex)) return -1;
+    if (gt0_hex && *gt0_hex && !parse_hex_mpz(gt0.v, gt0_hex)) return -1;
+    if (gt1_hex && *gt1_hex && !parse_hex_mpz(gt1.v, gt1_hex)) return -1;
+    if (log_g_hex && *log_g_hex && !parse_hex_mpz(lg.v, log_g_hex)) return -1;
     u64 tot = 0, cp = 0, om = 0, df = 0;
     int rc = ctx->find_vlog_c(z0.v, z1.v, gt0.v, gt1.v, lg.v, is_g != 0,
                               seed, max_steps, batch_size, res, tot, cp, om, df);

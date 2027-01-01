@@ -2,7 +2,7 @@
 
 `mnt6-159` is the easiest remaining unbroken pairing-friendly curve on [ecdlp.live](https://ecdlp.live) (`58` effective security bits, 954-bit target field $\mathbb{F}_{p^6}$). Unlike `mnt6-124`, nobody has yet published a precomputed factor-base table for it. This directory provides the full end-to-end **Sextic Tower Number Field Sieve (SexTNFS)** pipeline — algebraic parameter selection, 6-dimensional GPU lattice sieving, 128-bit GPU/CPU cofactorization, and $C_6$ orbit merging feeding [`solvers/bwc_gfr/`](../bwc_gfr/README.md) — ready for a full campaign.
 
-> **Jargon Guide (First-Use Definitions):** **SexTNFS** (*Sextic Tower Number Field Sieve*, using a cubic base field $K_3$ and quadratic/quartic extensions); **6D Lattice Sieve** (searching 6-integer tuples $(a_0,a_1,a_2,b_0,b_1,b_2)$ over $K_3$); **Special-Q** (sublattice anchored at a prime ideal $q$); **LLL / Minkowski LLL** (*Lenstra–Lenstra–Lovász* lattice basis reduction in Euclidean vs canonical algebraic embedding); **Cofactorization (`cofac128` / `td128` / `rho128`)** (splitting remaining un-sieved composites via trial division and Brent's Pollard rho); **$C_6 / \Phi_6$ folding** (using order-6 Galois symmetry to shrink the matrix by $6\times$); **SMs** (*Schirokauer Maps*, 3 dense columns eliminating obstruction characters); **SMEM** (*GPU Shared Memory*); **FB** (*Factor Base*); and **CAS** (*Compare-And-Swap* atomic operation).
+> **Jargon Guide (First-Use Definitions):** **SexTNFS** (*Sextic Tower Number Field Sieve*, using a cubic base field $K_3$ and quadratic/quartic extensions); **6D Lattice Sieve** (searching 6-integer tuples $(a_0,a_1,a_2,b_0,b_1,b_2)$ over $K_3$); **Special-Q** (sublattice anchored at a prime ideal $q$); **LLL / Minkowski LLL** (*Lenstra–Lenstra–Lovász* lattice basis reduction in Euclidean vs canonical algebraic embedding); **Cofactorization (`cofac128` / `td128` / `rho128`)** (splitting remaining un-sieved composites via trial division and Brent's Pollard rho); **$C_6 / \Phi_6$ folding** (using order-6 Galois symmetry to shrink the matrix by $6\times$); **SMs** (*Schirokauer Maps*, 3 dense columns eliminating obstruction characters); **AOS** (*Array of Structures*, interleaved memory layout); **SMEM** (*GPU Shared Memory*); **FB** (*Factor Base*); and **CAS** (*Compare-And-Swap* atomic operation).
 
 ---
 
@@ -20,7 +20,7 @@
 - **Host-verified (`make -C solvers/mnt6_159 test`, `mnt6_159_algebra.py all`, `collect_mnt6_159.py selftest`, `pipeline_mnt6_159.py --selftest`):**
   - Verifies curve membership, $R\cdot G = O$, Tate pairing bilinearity, $C_6$ orbit folding, `Z^4+1` & `Mp2d14` ideal maps ($2 \le \ell < 250$), `cofac_ipc_159` work-stealing cofactorization (incl. $q_\ell^2, q_\ell^3 \mid N_g$), `merge_mnt6_159.py` ($8.23\times$ root-cached `fold_relation_phi6`), and cross-language `.phi6` + `.sm` nullspace export into `solvers/bwc_gfr/test_bwc_gfr --verify-phi6`.
 - **`nvcc`-CI-compiled:** `sieve6d_sq_159.cu`, `sieve6d_bucket_159.cu`, `sieve6d_h32_159.cu`, and `cofac128_159.cu` compiled on `sm_89` and `sm_120`.
-- **Live GPU-benchmarked (RTX 5090 `sm_120`, 600 W, `Mp2d14`, `H=32`, PR #106):**
+- **Live GPU-benchmarked (RTX 5090 `sm_120`, 600 W, `Mp2d14`, `H=32` 3-tier sieve):**
   - `sieve6d_h32_159`: **`27.87 Bp/s`** FULL (`+9.4%`), **`18.84 Bp/s`** HALF (`+31.9%`), `64K u32` single-pass SMEM emitter (`ov=0`, `9.92 s` for `110M` raw hits).
   - `cofac128_159`: **`9.69M/s`** `125b_3x34+23`, `4.04–7.52 B/s` `td128`.
   - `bwc_phi6_slab_192`: `50.86–54.57 Gnz/s` (`W=1` AOS).

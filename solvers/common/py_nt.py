@@ -224,9 +224,6 @@ def int_lll(
     if not (Fraction(1, 4) < delta_f < 1):
         raise ValueError(f"int_lll: delta must be in (1/4, 1), got {delta_f}")
 
-    def dot(u: list[int], v: list[int]) -> int:
-        return sum(ui * vi for ui, vi in zip(u, v))
-
     def gram_schmidt() -> tuple[list[list[Fraction]], list[Fraction]]:
         ortho: list[list[Fraction]] = []
         norms: list[Fraction] = []

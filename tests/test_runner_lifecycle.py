@@ -267,11 +267,26 @@ class TestRunnerLifecycle(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 derive_q.fetch_drand(34685812)
 
+        # Reject non-int round (bool/float/str) and empty/bad randomness when key is present.
+        for bad_payload in (
+            {"round": True, "randomness": rnd_hex, "signature": sig},
+            {"round": 34685812.0, "randomness": rnd_hex, "signature": sig},
+            {"round": "34685812", "randomness": rnd_hex, "signature": sig},
+            {"round": 34685812, "randomness": "", "signature": sig},
+            {"round": 34685812, "randomness": 123, "signature": sig},
+        ):
+            with mock.patch.object(
+                derive_q.urllib.request, "urlopen", return_value=_Resp(bad_payload)
+            ):
+                with self.assertRaises(RuntimeError):
+                    derive_q.fetch_drand(34685812)
+
     def test_derive_q_batch_matches_single(self):
         sig = "9578fad75fbdda4a24278a995939f237fb3bdd0698554f55685b930c7623fff17ef7c2831351d0dc13a5e592f7f5ff8b"
         rnd = 34685812
         qs = derive_q.derive_all_curves(rnd, sig, check=True)
-        self.assertEqual(set(qs.keys()), set(derive_q.CURVES.keys()))
+        self.assertEqual(set(qs.keys()), set(derive_q.ALL_CURVES))
+        self.assertEqual(len(qs), 34)
         for cid, q in qs.items():
             self.assertEqual(derive_q.derive_q(cid, rnd, sig, check=False), q)
 
@@ -841,7 +856,30 @@ class TestPyNtAndExpandedCurves(unittest.TestCase):
         self.assertEqual(abs(s1[0] * s2[1] - s1[1] * s2[0]), 1000003)
         self.assertLessEqual(s1[0]**2 + s1[1]**2, s2[0]**2 + s2[1]**2)
 
-        # int_lll (4D) reduces norm and preserves exact determinant
+        # int_lll (4D) reduces norm, preserves exact determinant, and satisfies Lovasz (delta=3/4)
+        from fractions import Fraction
+
+        def _det(mat):
+            m = [[Fraction(x) for x in row] for row in mat]
+            n_m = len(m)
+            sgn = 1
+            for i in range(n_m):
+                piv = next((r for r in range(i, n_m) if m[r][i] != 0), None)
+                if piv is None:
+                    return Fraction(0)
+                if piv != i:
+                    m[i], m[piv] = m[piv], m[i]
+                    sgn = -sgn
+                pv = m[i][i]
+                for r in range(i + 1, n_m):
+                    fac = m[r][i] / pv
+                    for c_i in range(i, n_m):
+                        m[r][c_i] -= fac * m[i][c_i]
+            prod = Fraction(sgn)
+            for i in range(n_m):
+                prod *= m[i][i]
+            return prod
+
         basis = [
             [1000000007, 0, 0, 0],
             [123456789, 1, 0, 0],
@@ -850,7 +888,22 @@ class TestPyNtAndExpandedCurves(unittest.TestCase):
         ]
         red = py_nt.int_lll(basis)
         self.assertEqual(len(red), 4)
+        self.assertEqual(abs(_det(red)), abs(_det(basis)))
+        self.assertLess(sum(x * x for x in red[0]), sum(x * x for x in basis[0]))
         self.assertLess(sum(x * x for x in red[0]), 10**9)
+        ortho = []
+        norms = []
+        for i, row in enumerate(red):
+            vi = [Fraction(x) for x in row]
+            for j in range(i):
+                mu = sum(Fraction(row[t]) * ortho[j][t] for t in range(4)) / norms[j]
+                self.assertLessEqual(abs(mu), Fraction(1, 2))
+                vi = [vi[t] - mu * ortho[j][t] for t in range(4)]
+            ortho.append(vi)
+            norms.append(sum(x * x for x in vi))
+        for k in range(1, 4):
+            mu_k = sum(Fraction(red[k][t]) * ortho[k - 1][t] for t in range(4)) / norms[k - 1]
+            self.assertGreaterEqual(norms[k], (Fraction(3, 4) - mu_k * mu_k) * norms[k - 1])
 
         # ec_add & ec_mul
         C = ecdlp.Curve("bn-96")
@@ -979,8 +1032,28 @@ class TestDailyProtocolsAndToolkit(unittest.TestCase):
         self.assertEqual(daily._parse_solve_response("SOLVED 0x1a2b3c 0.412s", 16), 0x1A2B3C)
         with self.assertRaises(RuntimeError):
             daily._parse_solve_response("ERROR bad coords", 16)
+        with self.assertRaises(RuntimeError):
+            daily._parse_solve_response("error", 16)
         with self.assertRaises(EOFError):
             daily._parse_solve_response("", 16)
+
+        srv = daily.PreServer.__new__(daily.PreServer)
+        srv.ready_prefix = ("ready", "[SERVE] ready")
+        srv.allow_preamble = True
+        self.assertTrue(srv._is_ready_line("ready"))
+        self.assertTrue(srv._is_ready_line("[SERVE] ready (char3-97)"))
+        self.assertFalse(srv._is_ready_line("ready check failed"))
+        srv.ready_prefix = "ready"
+        self.assertTrue(srv._is_ready_line("ready"))
+        self.assertFalse(srv._is_ready_line("ready check failed"))
+
+        # Malformed --curve-cmd quote and unwired curve fail before lock acquisition.
+        with mock.patch.object(sys, "argv", ["daily.py", "--curves", "ecdlp-36", "--curve-cmd", "ecdlp-36='unterminated"]):
+            with self.assertRaises(SystemExit):
+                daily.main()
+        with mock.patch.object(sys, "argv", ["daily.py", "--curves", "eccp-109"]):
+            with self.assertRaises(SystemExit):
+                daily.main()
 
     def test_preserver_generic_curve_cmd_and_builtin_protocols(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1057,38 +1130,40 @@ class TestDailyProtocolsAndToolkit(unittest.TestCase):
     def test_toolkit_null_solver_dir_and_nested_lint_docs(self):
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
+            cat_entries = [
+                {
+                    "id": "p256",
+                    "track": "prime",
+                    "bits": 256,
+                    "eff_bits": 128,
+                    "status": "unbroken",
+                    "attack_class": "production-canary",
+                    "solver_dir": None,
+                    "table_note": "Infeasible",
+                    "best_live_at": "-",
+                    "build_cmd": None,
+                    "bench_cmd": None,
+                },
+            ]
+            for cid in derive_q.ALL_CURVES:
+                cat_entries.append({
+                    "id": cid,
+                    "track": "char3" if cid.startswith("char3-") else "prime",
+                    "bits": 36,
+                    "eff_bits": 18,
+                    "status": "broken",
+                    "attack_class": "precomputed-rho",
+                    "solver_dir": "solvers/small",
+                    "table_note": "4 MB",
+                    "best_live_at": "159ms",
+                    "build_cmd": "make",
+                    "bench_cmd": "make test",
+                })
             cat_file = td_p / "curves.json"
             cat_file.write_text(json.dumps({
                 "schema_version": 1,
                 "snapshot_date": "2027-01-01",
-                "curves": [
-                    {
-                        "id": "p256",
-                        "track": "prime",
-                        "bits": 256,
-                        "eff_bits": 128,
-                        "status": "unbroken",
-                        "attack_class": "production-canary",
-                        "solver_dir": None,
-                        "table_note": "Infeasible",
-                        "best_live_at": "-",
-                        "build_cmd": None,
-                        "bench_cmd": None,
-                    },
-                    {
-                        "id": "ecdlp-36",
-                        "track": "prime",
-                        "bits": 36,
-                        "eff_bits": 18,
-                        "status": "broken",
-                        "attack_class": "precomputed-rho",
-                        "solver_dir": "solvers/small",
-                        "table_note": "4 MB",
-                        "best_live_at": "159ms",
-                        "build_cmd": "make",
-                        "bench_cmd": "make test",
-                    },
-                ],
+                "curves": cat_entries,
             }), encoding="utf-8")
 
             with mock.patch.object(toolkit, "CURVES_JSON", cat_file):
@@ -1096,29 +1171,37 @@ class TestDailyProtocolsAndToolkit(unittest.TestCase):
                 self.assertEqual(toolkit.cmd_list(mock.MagicMock(status=None, track=None)), 0)
                 self.assertEqual(toolkit.cmd_bench_cmd(mock.MagicMock(curve="p256")), 0)
 
-            # Non-null missing solver_dir must still fail verify-curves
-            bad_cat = td_p / "bad_curves.json"
-            bad_cat.write_text(json.dumps({
+            # Missing derive_q.ALL_CURVES entries must fail verify-curves
+            missing_cat = td_p / "missing_curves.json"
+            missing_cat.write_text(json.dumps({
                 "schema_version": 1,
                 "snapshot_date": "2027-01-01",
-                "curves": [{
-                    "id": "broken-path",
-                    "track": "prime",
-                    "bits": 36,
-                    "eff_bits": 18,
-                    "status": "broken",
-                    "attack_class": "rho",
-                    "solver_dir": "solvers/does_not_exist",
-                    "table_note": "-",
-                    "best_live_at": "-",
-                    "build_cmd": "-",
-                    "bench_cmd": "-",
-                }],
+                "curves": cat_entries[:-1],
             }), encoding="utf-8")
-            with mock.patch.object(toolkit, "CURVES_JSON", bad_cat):
+            with mock.patch.object(toolkit, "CURVES_JSON", missing_cat):
                 self.assertEqual(toolkit.cmd_verify_curves(mock.MagicMock()), 1)
 
-            # lint-docs scans nested README.md (and skips data/, bin/, private/)
+            # Bad solver_dir (missing, traversal, broken+null) and bool bits must fail verify-curves
+            for override in (
+                {"solver_dir": "solvers/does_not_exist"},
+                {"solver_dir": "../outside"},
+                {"solver_dir": "/tmp"},
+                {"status": "broken", "solver_dir": None},
+                {"bits": True},
+                {"bits": 10, "eff_bits": 18},
+            ):
+                mutated = [dict(e) for e in cat_entries]
+                mutated[1].update(override)
+                bad_cat = td_p / "bad_curves.json"
+                bad_cat.write_text(json.dumps({
+                    "schema_version": 1,
+                    "snapshot_date": "2027-01-01",
+                    "curves": mutated,
+                }), encoding="utf-8")
+                with mock.patch.object(toolkit, "CURVES_JSON", bad_cat):
+                    self.assertEqual(toolkit.cmd_verify_curves(mock.MagicMock()), 1, override)
+
+            # lint-docs scans nested README.md (skips data/, bin/, private/), strips inline code & titles, rejects root escape
             fake_root = td_p / "repo"
             (fake_root / "docs").mkdir(parents=True)
             (fake_root / "formal").mkdir(parents=True)
@@ -1129,14 +1212,19 @@ class TestDailyProtocolsAndToolkit(unittest.TestCase):
             (fake_root / "README.md").write_text("# Root\n", encoding="utf-8")
             (fake_root / "CONTRIBUTING.md").write_text("# Contrib\n", encoding="utf-8")
             (fake_root / "CREDITS.md").write_text("# Credits\n", encoding="utf-8")
-            # Broken links inside data/bin/private are skipped
             for skip in ("data", "bin", "private"):
                 (fake_root / "solvers" / "s1" / skip / "README.md").write_text("[bad](./missing.md)\n", encoding="utf-8")
-            # Valid nested README passes, broken nested README fails
-            (fake_root / "solvers" / "s1" / "sub" / "README.md").write_text("[ok](../../../README.md)\n", encoding="utf-8")
+            (fake_root / "solvers" / "s1" / "sub" / "README.md").write_text(
+                '[ok](../../../README.md "Root")\n'
+                '[ok2](<../../../README.md#root> "Title")\n'
+                '`[ignored](./missing.md)`\n',
+                encoding="utf-8",
+            )
             with mock.patch.object(toolkit, "ROOT", fake_root):
                 self.assertEqual(toolkit.cmd_lint_docs(mock.MagicMock()), 0)
                 (fake_root / "solvers" / "s1" / "sub" / "README.md").write_text("[broken](./missing.md)\n", encoding="utf-8")
+                self.assertEqual(toolkit.cmd_lint_docs(mock.MagicMock()), 1)
+                (fake_root / "solvers" / "s1" / "sub" / "README.md").write_text("[escape](/etc/hosts)\n", encoding="utf-8")
                 self.assertEqual(toolkit.cmd_lint_docs(mock.MagicMock()), 1)
 
 

@@ -22,7 +22,8 @@ namespace bls12_184 {
 // Seven 58-bit NTT primes: q_i = k_i * 2^40 + 1 < 2^58.
 // Product Q = prod q_i > 2^405.99, covering d * (p - 1)^2 < 2^403 for d <= 2^35,
 // while leaving 32*q_i < 2^63 signed int64_t headroom for reduction-free lazy
-// Barrett Stockham butterflies across all m <= 17 layers (inspired by ePrint 2026/3450).
+// Barrett Stockham butterflies across all m <= 17 layers (adapted from Chien, Lin & Yang,
+// ePrint 2026/3450, ML-DSA NTT on Cortex-M4, scaled to 58-bit signed Barrett arithmetic).
 // -----------------------------------------------------------------------------
 struct NTTPrime {
     uint64_t q;              // Prime modulus (< 2^58)
@@ -136,7 +137,8 @@ inline constexpr uint64_t mont_mul(uint64_t a, uint64_t b, const NTTPrime& p) {
 }
 
 // -----------------------------------------------------------------------------
-// Signed 58-bit Lazy Barrett Arithmetic (inspired by ePrint 2026/3450)
+// Signed 58-bit Lazy Barrett Arithmetic (adapted from Chien, Lin & Yang,
+// ePrint 2026/3450, ML-DSA NTT on Cortex-M4, scaled to 58-bit signed Barrett arithmetic)
 // For q < 2^58, 32*q < 2^63. Storing only Omega_ceil = ceil(w * 2^64 / q) for
 // centered w in (-q/2, q/2) lets us recover w = mulhi_s64(Omega_ceil, q) EXACTLY
 // (since 0 <= eps*q/2^64 < 1/64 < 1). Butterflies compute x +/- (y*w - t*q) with

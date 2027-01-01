@@ -62,6 +62,7 @@ solvers/bwc_gfr/test_bwc_gfr
 solvers/bwc_gfr/test_bm_hgcd
 solvers/bwc_gfr/bwc_gfr
 solvers/bwc_gfr/bwc_phi6_192
+solvers/bwc_gfr/bwc_phi6_slab_192
 solvers/bwc_gfr/bwc_u384
 solvers/bn128/test_gcs_dupset
 solvers/bn128/test_bn128_e2e
@@ -85,6 +86,8 @@ solvers/mnt6_159/cofac_bench_159_gpu
 solvers/mnt6_159/test_sieve6d_159
 solvers/mnt6_159/test_bucket6d_159
 solvers/mnt6_159/sieve6d_h32_159
+solvers/mnt6_159/sieve6d_sq_159
+solvers/mnt6_159/sieve6d_bucket_159
 solvers/mnt6_159/cofac128_159
 solvers/mnt6_124/mmap_descent/convert_table
 solvers/small/small_hosttest

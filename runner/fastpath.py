@@ -415,7 +415,10 @@ class Prep:
         self.z = (int.from_bytes(digest, "big") >> max(0, digest_bits - n.bit_length())) % n
         while True:                          # one single-use nonce; it only ever signs this one message
             k = secrets.randbelow(n - 1) + 1
-            self.r = curve.mul(k, curve.G)[0] % n
+            pt = curve.mul(k, curve.G)
+            if pt is None:
+                continue
+            self.r = pt[0] % n
             if self.r:
                 self.kinv = pow(k, -1, n); break
         # One warm connection, opened before T0 so the submit never pays a TLS handshake.

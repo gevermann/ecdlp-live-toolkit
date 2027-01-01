@@ -1167,7 +1167,11 @@ static inline u64 w109_step_digest(const w109_ctx *c) {
 #ifdef W109_R96
   h = w109_digest_mix(h, (u128)0x9696ULL);
 #elif !defined(W109_R116)
+#if W109_GLV6
+  if (!c->glv6) h = w109_digest_mix(h, (u128)0x128128ULL);
+#else
   h = w109_digest_mix(h, (u128)0x128128ULL);
+#endif
 #endif
   for (k = 0; k < W109_NSTEPS; k++) {
     h = w109_digest_mix(h, w109_from_mont(c, c->Mx[k]));

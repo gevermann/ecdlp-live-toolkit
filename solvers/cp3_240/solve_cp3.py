@@ -8,7 +8,7 @@ Bridges:
   - CADO-NFS reconstructlog-dl log table loader + individual-log verification harness
 """
 import argparse
-from collections import Counter
+from collections import Counter, deque
 import ctypes
 from fractions import Fraction
 import math
@@ -19,6 +19,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -249,6 +250,10 @@ def _lll_reduce_fast(basis, delta=Fraction(99, 100)):
     if n <= 1:
         return [list(v) for v in basis]
     delta_f = Fraction(delta)
+    if not (Fraction(1, 4) < delta_f < 1):
+        raise ValueError(f"LLL delta must be in (1/4, 1), got {delta_f}")
+    if delta_f.numerator > 0x7FFFFFFF or delta_f.denominator > 0x7FFFFFFF:
+        return None
     in_bytes = " ".join(f"{int(x):x}" for row in basis for x in row).encode("ascii")
     cap = max(16384, len(in_bytes) * 2 + 256)
     out_buf = ctypes.create_string_buffer(cap)
@@ -1182,6 +1187,7 @@ class PersistentLasCpu:
             "--quiet",
             "--serve",
         ]
+        self._stderr_tail = deque(maxlen=200)
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -1189,11 +1195,30 @@ class PersistentLasCpu:
             stderr=subprocess.PIPE,
             text=True,
         )
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr, args=(self._proc.stderr,), daemon=True,
+        )
+        self._stderr_thread.start()
         ready = self._proc.stdout.readline().strip()
         if ready != "ready":
-            err = self._proc.stderr.read()
+            err = self._stderr_text(join_timeout=1.0)
             self.close()
             raise RuntimeError(f"las_cpu --serve failed to become ready (got {ready!r}): {err}")
+
+    def _drain_stderr(self, stream):
+        if stream is None:
+            return
+        try:
+            for line in stream:
+                self._stderr_tail.append(line.rstrip("\n"))
+        except (OSError, ValueError):
+            pass
+
+    def _stderr_text(self, join_timeout=0.2):
+        th = getattr(self, "_stderr_thread", None)
+        if th is not None and th.is_alive():
+            th.join(timeout=join_timeout)
+        return "\n".join(self._stderr_tail)
 
     def query(
         self,
@@ -1208,9 +1233,10 @@ class PersistentLasCpu:
         ncurves0=12,
         ncurves1=12,
         exit_early=2,
+        galois=None,
     ):
         if self._proc.poll() is not None:
-            raise RuntimeError("las_cpu --serve process exited unexpectedly")
+            raise RuntimeError(f"las_cpu --serve process exited unexpectedly: {self._stderr_text()}")
         parts = [
             "SQ", str(side), str(q),
             f"I={log_i}",
@@ -1219,6 +1245,8 @@ class PersistentLasCpu:
             f"ncurves0={ncurves0}", f"ncurves1={ncurves1}",
             f"exit_early={exit_early or 0}",
         ]
+        if galois is not None:
+            parts.append(f"galois={galois}")
         if rho is not None:
             parts.append(f"rho={rho}")
         self._proc.stdin.write(" ".join(parts) + "\n")
@@ -1228,7 +1256,7 @@ class PersistentLasCpu:
         while True:
             ln = self._proc.stdout.readline()
             if not ln:
-                raise RuntimeError("las_cpu --serve EOF during query")
+                raise RuntimeError(f"las_cpu --serve EOF during query: {self._stderr_text()}")
             s = ln.strip()
             if s.startswith("DONE "):
                 break
@@ -1267,12 +1295,16 @@ class PersistentLasCpu:
                     proc.terminate()
                     proc.wait(timeout=3)
         finally:
+            th = getattr(self, "_stderr_thread", None)
+            if th is not None and th.is_alive():
+                th.join(timeout=1.0)
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None:
                     try:
                         stream.close()
                     except OSError:
                         pass
+            self._stderr_thread = None
             self._proc = None
 
     def __enter__(self):
@@ -1589,6 +1621,7 @@ def main():
     ap.add_argument("--cado-build", type=str, default="", help="CADO-NFS build dir containing sieve/las_descent and filter/sm_simple")
     ap.add_argument("--sieve-bin", type=str, default=str(HERE / "init_split_sieve"), help="Compiled init_split_sieve binary")
     ap.add_argument("--las-cpu", type=str, default="", help="Optional las_cpu binary to keep resident via --serve for special-q descent")
+    ap.add_argument("--galois", type=str, default="autom3.2g", help="Galois orbit filter passed to las_cpu --serve")
     ap.add_argument("--fb0", type=str, default="", help="Precomputed side-0 factor base (.gz)")
     ap.add_argument("--fb1", type=str, default="", help="Precomputed side-1 factor base (.gz)")
     ap.add_argument("--lim0", type=int, default=10_000_000, help="Side-0 factor base bound matching --fb0")
@@ -1624,7 +1657,7 @@ def main():
         persistent_las = None
         if args.las_cpu:
             persistent_las = PersistentLasCpu(
-                args.poly, args.las_cpu, lim0=args.lim0, lim1=args.lim1, threads=args.threads,
+                args.poly, args.las_cpu, lim0=args.lim0, lim1=args.lim1, galois=args.galois, threads=args.threads,
             )
         try:
             descent_fn = make_adaptive_las_descent(

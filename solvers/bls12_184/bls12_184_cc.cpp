@@ -324,14 +324,41 @@ static int run_selftest() {
         const uint64_t qr = primes730[0].q;
         const uint64_t gr = primes730[0].prim_root;
         {
-            const uint32_t M = 83u;
-            const uint64_t root_b = bn128_cc::powmod64(gr, (qr - 1ULL) / M, qr);
-            // Wait: 83 may not divide qr-1; test on a prime where M=83 divides (q-1) or test CT M=1369 on qr!
-            (void)root_b;
+            // Prime qb = 12 * 83 * 256 + 1 = 254977 (primitive root 5, 83 | qb-1 and 256 | qb-1)
+            const uint64_t qb = 254977ULL;
+            const uint64_t gb = 5ULL;
+            const uint32_t Mb = 83u;
+            const uint64_t root_b = bn128_cc::powmod64(gb, (qb - 1ULL) / Mb, qb);
+            bn128_cc::GenericDFTPlan dp_b;
+            dp_b.init(qb, Mb, root_b);
+            if (!dp_b.use_bluestein) {
+                fprintf(stderr, "FAIL: expected Bluestein for M=83 on q=%llu\n", (unsigned long long)qb);
+                return 1;
+            }
+            std::vector<uint64_t> xb(Mb), bf(Mb), bi(Mb);
+            for (uint32_t j = 0; j < Mb; ++j) xb[j] = rng() % qb;
+            dp_b.apply(xb.data(), bf.data(), false);
+            dp_b.apply(bf.data(), bi.data(), true);
+            for (uint32_t j = 0; j < Mb; ++j) {
+                if (bi[j] != xb[j]) {
+                    fprintf(stderr, "FAIL: Bluestein M=83 round-trip mismatch at j=%u\n", j);
+                    return 1;
+                }
+            }
+            for (uint32_t k : {0u, 1u, 17u, 41u, 82u}) {
+                uint64_t rf = 0;
+                for (uint32_t j = 0; j < Mb; ++j) {
+                    rf = bn128_cc::add_mod_q(
+                        rf, bn128_cc::mulmod64(xb[j], bn128_cc::powmod64(root_b, (uint64_t)j * k % Mb, qb), qb), qb);
+                }
+                if (bf[k] != rf) {
+                    fprintf(stderr, "FAIL: Bluestein M=83 schoolbook mismatch at k=%u\n", k);
+                    return 1;
+                }
+            }
+
             const uint32_t Mc = 1369u;
             const uint64_t root_c = bn128_cc::powmod64(gr, (qr - 1ULL) / Mc, qr);
-            const uint64_t iroot_c = bn128_cc::invmod64(root_c, qr);
-            const uint64_t invMc = bn128_cc::invmod64(Mc, qr);
             bn128_cc::GenericDFTPlan dp_ct;
             dp_ct.init(qr, Mc, root_c);
             if (!dp_ct.use_ct) {
@@ -348,7 +375,7 @@ static int run_selftest() {
                     return 1;
                 }
             }
-            for (uint32_t k : {0u, 1u, 37u, 1368u}) {
+            for (uint32_t k : {0u, 1u, 36u, 37u, 38u, 137u, 684u, 1331u, 1368u}) {
                 uint64_t rf = 0;
                 for (uint32_t j = 0; j < Mc; ++j) {
                     rf = bn128_cc::add_mod_q(
@@ -359,10 +386,8 @@ static int run_selftest() {
                     return 1;
                 }
             }
-            (void)iroot_c;
-            (void)invMc;
         }
-        printf("[PASS] 9. CAND_730B_P20 PrimeCorrPlan (n1=7*13*37^2=124579 Cooley-Tukey+Rader) EXACT!\n");
+        printf("[PASS] 9. CAND_730B_P20 PrimeCorrPlan (n1=7*13*37^2=124579 Cooley-Tukey+Rader) & Bluestein M=83 EXACT!\n");
     }
 
     // 10. Disk crash-resume E2E (opta-gcs87 & opta-fz10) + Fused Out-of-Core Streaming + Freeze-and-Stream
@@ -579,6 +604,59 @@ static int run_selftest() {
                 return 1;
             }
             printf("[PASS] 10c. Freeze-and-Stream eviction (m0=2, 3 tiles), --resume, & target validator EXACT!\n");
+        }
+
+        // 10d. Regression test: FZ13 coarse_sum[8192] preserves all 13 bits [39..51] with 10-byte records
+        {
+            if (!fz10_is_exact_64(4096u) || !fz10_is_exact_64(8192u) ||
+                fz10_is_exact_64(16u) || fz10_is_exact_64(5000u)) {
+                fprintf(stderr, "FAIL: fz10_is_exact_64 check mismatch\n");
+                return 1;
+            }
+            const std::string fdir = (base_tmp / "fz13_bits").string();
+            bn128_cc::ensure_dir(fdir);
+            const uint32_t nsh = 4096u;
+            const uint64_t h_a = 0xABCDE123456789ABULL;
+            const uint32_t sh = fz10_shard_64(h_a, nsh);
+            std::vector<Fz10Entry184> e_a = {unpack_fz10_stage12(pack_fz10_stage12(h_a, 12345ULL))};
+            const std::string p_a = fdir + "/tile0.fz10";
+            write_fz10_shard_184(p_a, e_a, nsh, sh);
+            struct stat fz_st{};
+            if (::stat(p_a.c_str(), &fz_st) != 0 ||
+                static_cast<size_t>(fz_st.st_size) != kFz13HdrBytes + sizeof(bn128_cc::FrozenRec10)) {
+                fprintf(stderr, "FAIL: FZ13 shard size mismatch (expected 10-byte records)\n");
+                return 1;
+            }
+            const std::vector<Fz10Entry184> rd_a = read_fz10_shard_184(p_a, true, nsh, sh);
+            for (uint32_t bit = 39u; bit <= 51u; ++bit) {
+                const uint64_t h_b = h_a ^ (1ULL << bit);
+                if (fz10_shard_64(h_b, nsh) != sh || fz10_h39_64(h_b) != fz10_h39_64(h_a)) {
+                    fprintf(stderr, "FAIL: FZ13 test hash did not agree in sh/h39 for bit %u\n", bit);
+                    return 1;
+                }
+                std::vector<Fz10Entry184> e_b = {unpack_fz10_stage12(pack_fz10_stage12(h_b, 67890ULL))};
+                const std::string p_b = fdir + "/tile1.fz10";
+                write_fz10_shard_184(p_b, e_b, nsh, sh);
+                const std::vector<Fz10Entry184> rd_b = read_fz10_shard_184(p_b, true, nsh, sh);
+                std::vector<Phase4Result184::Fz10Hit> hits;
+                merge_join_fz10_sorted_184(rd_b, rd_a, 0u, hits);
+                if (!hits.empty()) {
+                    fprintf(stderr, "FAIL: FZ13 false positive when differing only in bit %u\n", bit);
+                    return 1;
+                }
+            }
+            // Confirm identical 64-bit hash still yields exactly 1 hit.
+            std::vector<Fz10Entry184> e_eq = {unpack_fz10_stage12(pack_fz10_stage12(h_a, 99999ULL))};
+            const std::string p_eq = fdir + "/tile_eq.fz10";
+            write_fz10_shard_184(p_eq, e_eq, nsh, sh);
+            const std::vector<Fz10Entry184> rd_eq = read_fz10_shard_184(p_eq, true, nsh, sh);
+            std::vector<Phase4Result184::Fz10Hit> eq_hits;
+            merge_join_fz10_sorted_184(rd_eq, rd_a, 0u, eq_hits);
+            if (eq_hits.size() != 1u || eq_hits[0].j1 != 12345ULL || eq_hits[0].j2 != 99999ULL) {
+                fprintf(stderr, "FAIL: FZ13 identical hash did not yield expected hit\n");
+                return 1;
+            }
+            printf("[PASS] 10d. FZ13 coarse_sum[8192] bits [39..51] collision-free regression (13/13 bits + 10B rec) EXACT!\n");
         }
     }
     printf("ALL BLS12-184 CYCLIC-CORRELATION TESTS PASSED!\n");

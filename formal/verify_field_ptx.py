@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
-"""Scoped formal/bit-exact verifier for high-risk PTX field arithmetic and solver algebra.
+"""Python specification model & bit-exact verifier for high-risk PTX arithmetic and solver algebra.
+
+NOTE: This script models the PTX/C++/CUDA algorithms below in Python; it does NOT parse,
+compile, or execute `.cu`, `.cuh`, or `.hpp` source files directly (except where noted:
+it directly imports and runs Python code from `solvers/ss_k2` and `solvers/ss_128`).
 
 Checks:
-  1. solvers/pre96/pre96_field32.cuh (p = 2^96 - 17):
-     - Bit-exact PTX instruction simulation of red1_32, crandall_fold96, fadd32, fsub32, fmul32
+  1. Model of solvers/pre96/pre96_field32.cuh (p = 2^96 - 17):
+     - Python PTX-carry model of red1_32, fused crandall_fold96 (ov2 | cy), fadd32, fsub32, fmul32
      - Explicit Fold-3 (ov2 == 1) & all-0xFFFFFFFF limb stress
-     - Optional universal Z3 BitVec proofs (runs automatically when z3-solver is installed)
-  2. solvers/eccp109/src/rho109.cu (4x29b, -DW109_R116):
-     - Exact fused excess-borrow simulation of d_mm_sub_p_29 and d_msqr_sub2_p2_29
+     - Optional Z3 BitVec universal proofs for red1_32, fadd32, and fsub32
+       (skipped automatically unless z3-solver is installed; pass --require-z3 to enforce)
+  2. Model of solvers/eccp109/src/rho109.cu (4x29b, -DW109_R116):
+     - Python excess-borrow model of fused d_mm_sub_p_29 and d_msqr_sub2_p2_29
        on the real eccp109 and secp112r1 primes
-  3. solvers/ss_128 & solvers/ss_k2:
-     - C_2-folded OneMissTable soundness
-     - Cohen Alg 2.6.7 incremental Bareiss int_lll_4d exactness vs full Gram-Schmidt
-  4. solvers/prime_mid/prime_mid_field.hpp (32-bit limb engines):
-     - Crandall-144 (secp144k1, p = 2^144 - 1869): PTX add, sub, canon, fold_lz + ov2==1 stress
-     - Solinas-160  (p160, p = 2^160 - 2^31 - 1)   : PTX add, sub, canon, fold_lz + all-0xFFFFFFFF stress
-     - Mont-160     (bn-160)                       : 5x32b CIOS mul, add, sub + final-sub boundary stress
-     - Solinas-192  (p192, p = 2^192 - 2^64 - 1)   : PTX add, sub, canon, fold_lz + ov==3 + all-0xFFFFFFFF stress
+  3. Direct Python imports from solvers/ss_128 & solvers/ss_k2:
+     - solve_ss128.OneMissTable (legacy 2-tuple & C_2-folded 3-tuple elimination soundness)
+     - solve_ss_k2.int_lll_4d (Cohen Alg 2.6.7 incremental Bareiss vs full Gram-Schmidt)
+  4. Model of solvers/prime_mid/prime_mid_field.hpp (32-bit limb engines):
+     - Crandall-144 (secp144k1, p = 2^144 - 1869): PTX add, sub, canon, fold + ov2==1 stress
+     - Solinas-160  (p160, p = 2^160 - 2^31 - 1)   : PTX add, sub, canon, fold + all-0xFFFFFFFF stress
+     - Mont-160     (bn-160)                       : 5x32b CIOS mul, u64 bounds + t[5]==1 final-sub stress
+     - Solinas-192  (p192, p = 2^192 - 2^64 - 1)   : PTX add, sub, canon, fold + ov==3 + all-0xFFFFFFFF stress
 """
 from __future__ import annotations
 
@@ -27,6 +32,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "solvers" / "ss_k2"))
+sys.path.insert(0, str(ROOT / "solvers" / "ss_128"))
 
 M32 = 0xFFFFFFFF
 M29 = (1 << 29) - 1
@@ -126,11 +132,12 @@ def verify_pre96_ptx(rng: random.Random) -> None:
         r2 = p.addc_cc(r2, 0)
         ov2 = p.addc(0, 0)
         assert ov2 in (0, 1)
-        add17 = 17 if ov2 else 0
-        r0 = p.add_cc(r0, add17)
-        r1 = p.addc_cc(r1, 0)
-        r2 = p.addc(r2, 0)
-        return red1_32(r0, r1, r2)
+        # Matches fused Fold-3 + red1_32 in solvers/pre96/pre96_field32.cuh:159-187
+        t0 = p.add_cc(r0, c17)
+        t1 = p.addc_cc(r1, 0)
+        t2 = p.addc_cc(r2, 0)
+        cy = p.addc(0, 0)
+        return (t0, t1, t2) if (ov2 | cy) else (r0, r1, r2)
 
     def fadd32(x: tuple[int, int, int], y: tuple[int, int, int]) -> tuple[int, int, int]:
         p = _PTX()
@@ -404,23 +411,28 @@ def verify_ss_algebra(rng: random.Random) -> None:
             L = [[p, 0, 0, 0], [w, 1, 0, 0], [(-s2) % p, 0, 1, 0], [(w * s2) % p, 0, 0, 1]]
             assert int_lll_4d(L) == ref_lll_4d(L)
 
-    # C_2-folded OneMissTable soundness check
-    N = 1000003
-    for _ in range(500):
-        z_true = rng.randrange(N)
-        q_pos = rng.randrange(N)
-        q_neg = rng.randrange(N)
-        v_anti = (q_pos - q_neg) % N
+    # Direct test of solvers/ss_128/solve_ss128.py OneMissTable
+    from solve_ss128 import N as SS128_N, OneMissTable  # type: ignore
+
+    for _ in range(250):
+        z_true = rng.randrange(SS128_N)
+        q_pos = rng.randrange(SS128_N)
+        q_neg = rng.randrange(SS128_N)
+        v_anti = (q_pos - q_neg) % SS128_N
         c1 = rng.choice([-2, -1, 1, 2])
         c2 = rng.choice([-2, -1, 1, 2])
-        if (c1 - c2) % N == 0:
+        if (c1 - c2) % SS128_N == 0:
             continue
-        b1 = (z_true - c1 * v_anti) % N
-        b2 = (z_true - c2 * v_anti) % N
-        v_rec = ((b2 - b1) * pow((c1 - c2) % N, -1, N)) % N
-        z_rec = (b1 + c1 * v_rec) % N
-        assert v_rec == v_anti and z_rec == z_true
-    print("[PASS] ss_k2 int_lll_4d (100 lattices, 64..256b) & C_2 OneMissTable soundness exact")
+        b1 = (z_true - c1 * v_anti) % SS128_N
+        b2 = (z_true - c2 * v_anti) % SS128_N
+        om = OneMissTable(max_bits=28)
+        assert om.add((17, 4), c1, b1) is None
+        assert om.add((17, 4), c2, b2) == (z_true, v_anti)
+        assert om.add(("anti", 17, 4), 1, (z_true - v_anti) % SS128_N) is None
+        assert om.add(("anti", 17, 4), -1, (z_true + v_anti) % SS128_N) == (z_true, v_anti)
+        assert om.add((17, 4), c1, b1) is None  # duplicate coeff dc == 0 rejected
+        assert om.add((1 << 29, 1), 1, b1) is None  # exceeds max_bits rejected
+    print("[PASS] ss_k2 int_lll_4d (100 lattices, 64..256b) & ss_128 OneMissTable soundness exact")
 
 
 def _to_limbs(x: int, nl: int) -> list[int]:
@@ -657,18 +669,25 @@ def verify_prime_mid_ptx(rng: random.Random) -> None:
             c = 0
             for j in range(5):
                 c += a[i] * b[j] + t[j]
+                assert c < (1 << 64), f"Mont-160 mul u64 overflow: c={c}"
                 t[j] = c & M32
                 c >>= 32
             top = t[5] + c
+            assert top < (1 << 64), f"Mont-160 top u64 overflow: top={top}"
             t[5] = top & M32
             t6 = top >> 32
+            assert t6 <= 1, f"Mont-160 t6={t6} > 1"
             m = (t[0] * PINV32) & M32
-            d = (m * PV[0] + t[0]) >> 32
+            d_acc = m * PV[0] + t[0]
+            assert d_acc < (1 << 64), f"Mont-160 red0 u64 overflow: d={d_acc}"
+            d = d_acc >> 32
             for j in range(1, 5):
                 d += m * PV[j] + t[j]
+                assert d < (1 << 64), f"Mont-160 red u64 overflow: d={d}"
                 t[j - 1] = d & M32
                 d >>= 32
             d += t[5]
+            assert d < (1 << 64), f"Mont-160 final red u64 overflow: d={d}"
             t[4] = d & M32
             t[5] = t6 + (d >> 32)
             assert t[5] <= 1, f"Mont-160 intermediate t[5]={t[5]} > 1"
@@ -679,15 +698,20 @@ def verify_prime_mid_ptx(rng: random.Random) -> None:
             val -= PBN
         return _to_limbs(val, 5), t5
 
+    seen_m160_t5 = False
     m_edges = [0, 1, PBN - 1, PBN - 2, (1 << 160) % PBN, (1 << 159)]
     for a in m_edges:
         for b in m_edges:
-            r, _ = m160_cios(_to_limbs(a, 5), _to_limbs(b, 5))
+            r, t5 = m160_cios(_to_limbs(a, 5), _to_limbs(b, 5))
+            seen_m160_t5 = seen_m160_t5 or (t5 == 1)
             assert _from_limbs(r) == (a * b * R160_INV) % PBN
     for _ in range(2000):
         a, b = rng.randrange(PBN), rng.randrange(PBN)
-        r, _ = m160_cios(_to_limbs(a, 5), _to_limbs(b, 5))
+        r, t5 = m160_cios(_to_limbs(a, 5), _to_limbs(b, 5))
+        seen_m160_t5 = seen_m160_t5 or (t5 == 1)
         assert _from_limbs(r) == (a * b * R160_INV) % PBN
+    assert seen_m160_t5, "Mont-160 t[5] == 1 final subtraction branch was never exercised"
+    assert seen_ov2, "Crandall-144 ov2 == 1 branch was never exercised"
 
     # --- 4. Solinas-192 (p192): p = 2^192 - 2^64 - 1 ---
     P192 = (1 << 192) - (1 << 64) - 1

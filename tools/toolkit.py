@@ -24,7 +24,46 @@ REQUIRED_FIELDS = {
     "build_cmd",
     "bench_cmd",
 }
-LINK_RE = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)")
+LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+
+
+def _inline_code_spans(line: str) -> list:
+    """Return [(start, end), ...) ranges for inline backtick code spans."""
+    spans = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] != "`":
+            i += 1
+            continue
+        j = i
+        while j < n and line[j] == "`":
+            j += 1
+        ticks = line[i:j]
+        end = line.find(ticks, j)
+        if end == -1:
+            break
+        spans.append((i, end + len(ticks)))
+        i = end + len(ticks)
+    return spans
+
+
+def _is_inside_code_span(pos: int, spans: list) -> bool:
+    return any(s <= pos < e for s, e in spans)
+
+
+def _extract_link_target(raw_dest: str) -> str:
+    """Unwrap <...> targets and strip optional Markdown link titles and #fragments."""
+    s = raw_dest.strip()
+    if s.startswith("<"):
+        close = s.find(">")
+        if close != -1:
+            target = s[1:close].strip()
+        else:
+            target = s[1:].strip()
+    else:
+        target = s.split(None, 1)[0] if s else ""
+    return target.split("#", 1)[0].strip()
 
 
 def load_catalog() -> dict:
@@ -105,27 +144,73 @@ def cmd_bench_cmd(args: argparse.Namespace) -> int:
 
 def cmd_verify_curves(_args: argparse.Namespace) -> int:
     cat = load_catalog()
-    assert cat.get("schema_version") == 1, "bad schema_version"
-    curves = cat.get("curves", [])
-    assert isinstance(curves, list) and curves, "empty curves list"
-    seen = set()
     errors = []
+    if cat.get("schema_version") != 1:
+        print("ERROR: bad schema_version", file=sys.stderr)
+        return 1
+    curves = cat.get("curves", [])
+    if not isinstance(curves, list) or not curves:
+        print("ERROR: empty curves list", file=sys.stderr)
+        return 1
+    root_resolved = ROOT.resolve()
+    seen = set()
     for c in curves:
+        if not isinstance(c, dict):
+            errors.append(f"curve entry must be an object: {c!r}")
+            continue
         cid = c.get("id", "<missing>")
         missing = REQUIRED_FIELDS - set(c.keys())
         if missing:
             errors.append(f"{cid}: missing fields {sorted(missing)}")
-        if cid in seen:
-            errors.append(f"{cid}: duplicate curve id")
-        seen.add(cid)
-        if c.get("status") not in {"broken", "unbroken"}:
-            errors.append(f"{cid}: invalid status {c.get('status')!r}")
+        for field in ("id", "attack_class", "table_note", "best_live_at"):
+            val = c.get(field)
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f"{cid}: {field} must be a non-empty string: {val!r}")
+        if isinstance(cid, str):
+            if cid in seen:
+                errors.append(f"{cid}: duplicate curve id")
+            seen.add(cid)
+        bits = c.get("bits")
+        eff_bits = c.get("eff_bits")
+        bits_ok = isinstance(bits, int) and not isinstance(bits, bool) and bits > 0
+        eff_ok = isinstance(eff_bits, int) and not isinstance(eff_bits, bool) and eff_bits > 0
+        if not bits_ok:
+            errors.append(f"{cid}: bits must be a positive int: {bits!r}")
+        if not eff_ok:
+            errors.append(f"{cid}: eff_bits must be a positive int: {eff_bits!r}")
+        if bits_ok and eff_ok and bits < eff_bits:
+            errors.append(f"{cid}: bits ({bits}) must be >= eff_bits ({eff_bits})")
+        status = c.get("status")
+        if status not in {"broken", "unbroken"}:
+            errors.append(f"{cid}: invalid status {status!r}")
         if c.get("track") not in {"prime", "supersingular", "pairing", "char3"}:
             errors.append(f"{cid}: invalid track {c.get('track')!r}")
         raw_sdir = c.get("solver_dir")
-        if raw_sdir is not None:
-            if not isinstance(raw_sdir, str) or not raw_sdir.strip() or not (ROOT / raw_sdir).is_dir():
-                errors.append(f"{cid}: solver_dir does not exist: {raw_sdir!r}")
+        if raw_sdir is None:
+            if status == "broken":
+                errors.append(f"{cid}: broken curve must specify solver_dir")
+        elif not isinstance(raw_sdir, str) or not raw_sdir.strip():
+            errors.append(f"{cid}: solver_dir must be a non-empty string or null: {raw_sdir!r}")
+        elif Path(raw_sdir).is_absolute():
+            errors.append(f"{cid}: solver_dir must be relative: {raw_sdir!r}")
+        else:
+            sdir_resolved = (ROOT / raw_sdir).resolve()
+            try:
+                sdir_resolved.relative_to(root_resolved)
+            except ValueError:
+                errors.append(f"{cid}: solver_dir escapes repository root: {raw_sdir!r}")
+            else:
+                if not sdir_resolved.is_dir():
+                    errors.append(f"{cid}: solver_dir does not exist: {raw_sdir!r}")
+
+    runner_dir = str(ROOT / "runner")
+    if runner_dir not in sys.path:
+        sys.path.insert(0, runner_dir)
+    import derive_q  # noqa: E402
+
+    missing_derived = sorted(set(derive_q.ALL_CURVES) - seen)
+    if missing_derived:
+        errors.append(f"docs/curves.json missing derive_q.ALL_CURVES ids: {missing_derived}")
     if errors:
         for e in errors:
             print(f"ERROR: {e}", file=sys.stderr)
@@ -152,6 +237,7 @@ def cmd_lint_docs(_args: argparse.Namespace) -> int:
     md_files = [p for p in md_files if p.is_file()]
     broken = []
     checked = 0
+    root_resolved = ROOT.resolve()
     for md in md_files:
         text = md.read_text(encoding="utf-8")
         # Skip fenced code blocks
@@ -162,12 +248,20 @@ def cmd_lint_docs(_args: argparse.Namespace) -> int:
                 continue
             if in_fence:
                 continue
+            spans = _inline_code_spans(line)
             for m in LINK_RE.finditer(line):
-                target = m.group(1).strip()
+                if _is_inside_code_span(m.start(), spans):
+                    continue
+                target = _extract_link_target(m.group(1))
                 if not target or target.startswith(("http://", "https://", "mailto:", "file://")):
                     continue
                 resolved = (md.parent / target).resolve()
                 checked += 1
+                try:
+                    resolved.relative_to(root_resolved)
+                except ValueError:
+                    broken.append(f"{md.relative_to(ROOT)}:{lineno}: link escapes repository root -> {target}")
+                    continue
                 if not resolved.exists():
                     broken.append(f"{md.relative_to(ROOT)}:{lineno}: broken link -> {target}")
     if broken:

@@ -107,6 +107,8 @@ class _FastCtx:
         l0_arr = (ctypes.c_uint64 * max(1, n))()
         l1_arr = (ctypes.c_uint64 * max(1, n))()
         for idx, ((pv, rv), lv) in enumerate(logs.items()):
+            if not (0 <= pv < (1 << 32)):
+                raise ValueError(f"p_val out of u32 range: {pv}")
             p_arr[idx] = pv
             r_arr[idx] = 0xFFFFFFFF if rv == -1 else rv
             lv_m = lv % N
@@ -482,6 +484,8 @@ def lift_log_from_table(
     For (a + b*i) / (a - b*i) == z * g_T^e (mod P):
       log(a + b*i) - log(a - b*i) == log(z) + e * log_g (mod N).
     """
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be > 0, got {batch_size}")
     logs = tbl["logs"]
     if memo is None:
         memo = {}
@@ -518,6 +522,8 @@ def lift_log_from_table(
             return a_val
         if rc == 2:
             return a_val, b_val
+        if rc < 0:
+            raise ValueError(f"ss128_lift_log failed with invalid argument (rc={rc})")
         raise RuntimeError(f"lift_log_from_table exhausted {max_trials} trials")
 
     rng = random.Random(seed)

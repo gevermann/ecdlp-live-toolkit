@@ -1,5 +1,6 @@
-// Clean-room MIT 15+1 WarpSpec + Pornin divsteps CUDA Pollard-rho kernel for
-// solvers/prime_mid/ (curve125, secp144k1, p160, bn-160, p192; eccp-131 excluded per SPEC):
+// Clean-room MIT 15+1 WarpSpec + Pornin divsteps CUDA Pollard-rho kernel
+// benchmark & random-walk replay harness for solvers/prime_mid/
+// (curve125, secp144k1, p160, bn-160, p192; eccp-131 excluded):
 //   - curve125  : 4x32b Crandall 2^125 - 9        (2-fold negation, curve125_dp compatible)
 //   - secp144k1 : 5x32b Crandall 2^144 - 1869     (a=0, b=7, GLV-6)
 //   - p160      : 5x32b Solinas 2^160 - 2^31 - 1  (a=-3, 2-fold negation)
@@ -11,7 +12,8 @@
 //      + warp 15 dedicated Pornin 2020 divsteps inverter, 0-stall ping-pong SMEM).
 //   2. B_BANK=4 double-buffered walkers/lane with fused reverse+forward prefix passes
 //      and explicit word-wise SMEM slots (85.5 KiB @ 192b, <= 99 KiB).
-//   3. curve125_dp / PrimeMidDpRec CRC-32 DP sink + cycle-rejection + escape kernel.
+//   3. CRC-32 DP sink + 2-cycle branch-bump guard (no target Q or general
+//      short-cycle escape kernel yet; kernel benchmark & random-walk replay harness).
 //
 // Build: nvcc -O3 -std=c++17 -arch=sm_120 solvers/prime_mid/prime_mid_rho.cu -o prime_mid_rho
 // Run:   ./prime_mid_rho [fieldtest|selftest|bench|walk|all] [args...]
@@ -432,7 +434,14 @@ static int run_fieldtest_one() {
         ha[i] = F::to_field(ra);
         hb[i] = F::to_field(rb);
     }
-    ha[0] = F::ONE; hb[0] = F::neg(F::ONE);
+    Fe32<NL> p_minus_1 = T::P;
+    p_minus_1.v[0] -= 1u;
+    ha[0] = F::ONE;                     hb[0] = F::neg(F::ONE);
+    ha[1] = fe32_zero<NL>();            hb[1] = F::ONE;
+    ha[2] = F::to_field(p_minus_1);     hb[2] = F::ONE;
+    ha[3] = F::to_field(p_minus_1);     hb[3] = F::to_field(p_minus_1);
+    ha[4] = F::ONE;                     hb[4] = fe32_zero<NL>();
+    ha[5] = fe32_zero<NL>();            hb[5] = fe32_zero<NL>();
 
     Fe32<NL> *da = nullptr, *db = nullptr, *dadd = nullptr, *dsub = nullptr,
              *dneg = nullptr, *dmul = nullptr, *dinv = nullptr;
@@ -627,13 +636,52 @@ static void run_bench_one(uint32_t blocks, uint32_t iters) {
         tab_ry[j] = tab_pt[j].y;
     }
 
+    using F = typename T::Field;
+    const EcPt32<NL> G32 = {T::GX_F, T::GY_F, 0u};
     std::vector<Fe32<NL>> hwx(total_walks), hwy(total_walks);
     std::vector<uint8_t> hbr(total_walks);
-    for (uint32_t i = 0u; i < total_walks; ++i) {
-        uint32_t j = i & (PM_TAB_SZ - 1u);
-        hwx[i] = tab_pt[j].x;
-        hwy[i] = tab_pt[j].y;
-        hbr[i] = static_cast<uint8_t>((j + 1u) & (PM_TAB_SZ - 1u));
+    // Initialize distinct splitmix64-seeded trajectories via 256 running points
+    // advanced with Montgomery batch inversion (fast host setup, distinct walks).
+    constexpr uint32_t B_INIT = 256u;
+    std::vector<EcPt32<NL>> lanes(B_INIT);
+    for (uint32_t b = 0u; b < B_INIT; ++b) {
+        const uint64_t seed = 0xbe4c00000000ULL +
+            static_cast<uint64_t>(CID) * 100000ULL + static_cast<uint64_t>(b);
+        lanes[b] = ec_mul32<T>(G32, walk_start_scalar<CID>(seed));
+    }
+    uint64_t rng_st = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(CID + 1);
+    Fe32<NL> dxs[B_INIT], prefs[B_INIT];
+    uint32_t js[B_INIT];
+    for (uint32_t base = 0u; base < total_walks; base += B_INIT) {
+        const uint32_t cnt = (total_walks - base < B_INIT) ? (total_walks - base) : B_INIT;
+        Fe32<NL> acc = F::ONE;
+        for (uint32_t b = 0u; b < cnt; ++b) {
+            const uint32_t j = static_cast<uint32_t>(c125_dp::splitmix64(rng_st) & (PM_TAB_SZ - 1u));
+            js[b] = j;
+            prefs[b] = acc;
+            Fe32<NL> dx = F::sub(tab_pt[j].x, lanes[b].x);
+            if (lanes[b].inf || fe32_is_zero(dx)) dx = F::ONE;
+            dxs[b] = dx;
+            acc = F::mul_lz(acc, dx);
+        }
+        Fe32<NL> inv = field_inv<F>(F::canon(acc));
+        for (int b = static_cast<int>(cnt) - 1; b >= 0; --b) {
+            const uint32_t ub = static_cast<uint32_t>(b);
+            const uint32_t j = js[ub];
+            const Fe32<NL> inv_dx = F::mul_lz(inv, prefs[ub]);
+            inv = F::mul_lz(inv, dxs[ub]);
+            EcPt32<NL> next_p{};
+            if (lanes[ub].inf || fe32_is_zero(F::sub(tab_pt[j].x, lanes[ub].x))) {
+                next_p = ec_add32<T>(lanes[ub], tab_pt[j]);
+            } else {
+                next_p = ec_add_known_inv<T>(lanes[ub], tab_pt[j], inv_dx);
+            }
+            if (!next_p.inf) lanes[ub] = next_p;
+            const uint32_t idx = base + ub;
+            hwx[idx] = lanes[ub].x;
+            hwy[idx] = lanes[ub].y;
+            hbr[idx] = static_cast<uint8_t>(lanes[ub].x.v[0] & (PM_TAB_SZ - 1u));
+        }
     }
 
     Fe32<NL> *dwx = nullptr, *dwy = nullptr, *dtrx = nullptr, *dtry = nullptr;
@@ -693,6 +741,10 @@ static int parse_curve_id(const char* name) {
 
 template <int CID>
 static int run_walk_one(uint32_t dp_bits, uint32_t iters, uint32_t blocks, const char* out_path) {
+    if (dp_bits < 1u || dp_bits > 32u) {
+        std::fprintf(stderr, "Invalid dp_bits=%u (must be in [1, 32])\n", dp_bits);
+        return 2;
+    }
     using T = CurveTraits<CID>;
     constexpr int NL = T::NL;
     const uint32_t n_walk_threads = blocks * PM_WS_W_WALK * 32u;
@@ -756,9 +808,20 @@ static int run_walk_one(uint32_t dp_bits, uint32_t iters, uint32_t blocks, const
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
+    auto free_all = [&]() {
+        cudaFree(dwx); cudaFree(dwy); cudaFree(dbr); cudaFree(dtrx);
+        cudaFree(dtry); cudaFree(dseed); cudaFree(ddp_hits); cudaFree(ddp_buf);
+    };
+
     unsigned long long hits = 0ULL;
     CUDA_CHECK(cudaMemcpy(&hits, ddp_hits, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
-    const uint32_t n_rec = (hits < dp_cap) ? static_cast<uint32_t>(hits) : dp_cap;
+    if (hits > static_cast<unsigned long long>(dp_cap)) {
+        std::fprintf(stderr, "[FAIL] %s DP buffer overflow: %llu hits > dp_cap %u\n",
+                     T::NAME, hits, dp_cap);
+        free_all();
+        return 1;
+    }
+    const uint32_t n_rec = static_cast<uint32_t>(hits);
     std::vector<PrimeMidDpRec> recs(n_rec);
     if (n_rec > 0u) {
         CUDA_CHECK(cudaMemcpy(recs.data(), ddp_buf, n_rec * sizeof(PrimeMidDpRec), cudaMemcpyDeviceToHost));
@@ -766,8 +829,7 @@ static int run_walk_one(uint32_t dp_bits, uint32_t iters, uint32_t blocks, const
     for (uint32_t i = 0u; i < n_rec; ++i) {
         if (!verify_pm_rec_crc(recs[i])) {
             std::fprintf(stderr, "[FAIL] %s GPU CRC-32 mismatch at walk rec %u\n", T::NAME, i);
-            cudaFree(dwx); cudaFree(dwy); cudaFree(dbr); cudaFree(dtrx);
-            cudaFree(dtry); cudaFree(dseed); cudaFree(ddp_hits); cudaFree(ddp_buf);
+            free_all();
             return 1;
         }
     }
@@ -776,19 +838,26 @@ static int run_walk_one(uint32_t dp_bits, uint32_t iters, uint32_t blocks, const
         std::FILE* fp = std::fopen(out_path, "wb");
         if (!fp) {
             std::fprintf(stderr, "Cannot open %s for writing\n", out_path);
+            free_all();
             return 1;
         }
         c125_dp::DpFileHeader hdr{PM_DP_MAGIC, PM_DP_VERSION, dp_bits, PM_TAB_SZ, n_rec};
-        std::fwrite(&hdr, sizeof(hdr), 1, fp);
-        if (n_rec > 0u) std::fwrite(recs.data(), sizeof(PrimeMidDpRec), n_rec, fp);
-        std::fclose(fp);
+        bool io_ok = (std::fwrite(&hdr, sizeof(hdr), 1, fp) == 1);
+        if (io_ok && n_rec > 0u) {
+            io_ok = (std::fwrite(recs.data(), sizeof(PrimeMidDpRec), n_rec, fp) == n_rec);
+        }
+        if (std::fclose(fp) != 0) io_ok = false;
+        if (!io_ok) {
+            std::fprintf(stderr, "Failed writing DP output to %s\n", out_path);
+            free_all();
+            return 1;
+        }
     }
 
     std::printf("[walk] %-10s dpb=%u walks=%u iters=%u -> %llu DPs (%u saved)\n",
                 T::NAME, dp_bits, total_walks, iters, hits, n_rec);
 
-    cudaFree(dwx); cudaFree(dwy); cudaFree(dbr); cudaFree(dtrx);
-    cudaFree(dtry); cudaFree(dseed); cudaFree(ddp_hits); cudaFree(ddp_buf);
+    free_all();
     return 0;
 }
 
@@ -864,8 +933,8 @@ int main(int argc, char** argv) {
         int iters = (argc > 4) ? parse_pos_int(argv[4]) : 512;
         int blocks = (argc > 5) ? parse_pos_int(argv[5]) : 256;
         const char* out = (argc > 6) ? argv[6] : "-";
-        if (cid < 0 || dpb <= 0 || iters <= 0 || blocks <= 0) {
-            std::fprintf(stderr, "Invalid walk parameters\n");
+        if (cid < 0 || dpb < 1 || dpb > 32 || iters <= 0 || blocks <= 0) {
+            std::fprintf(stderr, "Invalid walk parameters (dpb must be in [1, 32], iters > 0, blocks > 0)\n");
             return 2;
         }
         switch (cid) {

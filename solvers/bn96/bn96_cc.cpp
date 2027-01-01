@@ -14,7 +14,12 @@
 //   - Signed-digit multi-window free-inversion comb + Comb-Powered Frobenius Torsor-BSGS.
 //   - Multi-threaded Zig-Zag P_inf campaign loop (`solve` / `serve` / `--serve`).
 //
-// CLI (SPEC.md §1.2 compliant):
+// Credits:
+//   - Cyclic-correlation splitting, Kummer eigenbasis framework, and Zig-Zag P_inf
+//     credited to Juho Hanhimaki (MIT License):
+//       https://github.com/juho-hanhimaki/cyclic-correlation-gaussian-period-dlp
+//
+// CLI:
 //   bn96_cc selftest                  Verify pairing, Kummer, comb, CRT-NTT, and solve real bn-96 points E2E
 //   bn96_cc bench                     Benchmark pairing, comb, Explicit-CRT, and full d=113.4M tile eval
 //   bn96_cc plan [opts]               Print expected collisions, solve probability, and bounded-RAM plan
@@ -27,6 +32,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -34,6 +40,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -43,6 +50,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace bn96_cc {
@@ -109,17 +117,26 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             task_ = &task;
+            first_err_ = nullptr;
             active_workers_ = active - 1;
             remaining_ = active - 1;
             ++gen_;
         }
         cv_work_.notify_all();
-        task(0);
+        try {
+            task(0);
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!first_err_) first_err_ = std::current_exception();
+        }
+        std::exception_ptr err;
         {
             std::unique_lock<std::mutex> lk(mu_);
             cv_done_.wait(lk, [this]() { return remaining_ == 0; });
             task_ = nullptr;
+            err = std::exchange(first_err_, nullptr);
         }
+        if (err) std::rethrow_exception(err);
     }
 
 private:
@@ -137,8 +154,14 @@ private:
                 should_run = (cur_task != nullptr && tid <= active_workers_);
             }
             if (should_run) {
-                (*cur_task)(tid);
+                std::exception_ptr err;
+                try {
+                    (*cur_task)(tid);
+                } catch (...) {
+                    err = std::current_exception();
+                }
                 std::lock_guard<std::mutex> lk(mu_);
+                if (err && !first_err_) first_err_ = err;
                 if (--remaining_ == 0) cv_done_.notify_one();
             }
         }
@@ -150,6 +173,7 @@ private:
     std::condition_variable cv_work_;
     std::condition_variable cv_done_;
     std::function<void(size_t)>* task_ = nullptr;
+    std::exception_ptr first_err_;
     size_t active_workers_ = 0;
     size_t remaining_ = 0;
     u64 gen_ = 0;
@@ -1868,6 +1892,28 @@ inline TablePlan compute_table_plan(u128 n_ord, u64 d_ord, size_t na, size_t nb,
     return tp;
 }
 
+struct WorkspaceBytes {
+    u64 table_bytes = 0;
+    u64 acc_crt_bytes = 0;
+    u64 schan_bytes = 0;
+    u64 hat_pair_bytes = 0;
+    u64 fp_pair_bytes = 0;
+    u64 stream_ws_bytes() const noexcept { return acc_crt_bytes + schan_bytes + hat_pair_bytes; }
+    u64 packed_fp_ws_bytes() const noexcept { return stream_ws_bytes() + fp_pair_bytes; }
+};
+
+inline WorkspaceBytes compute_workspace_bytes(const SplitPreset& pr, size_t table_cap) noexcept {
+    const u64 n_orb = pr.n_orb();
+    const u64 d_ord = pr.d_ord();
+    WorkspaceBytes ws{};
+    ws.table_bytes = static_cast<u64>(table_cap) * sizeof(FlatEntry);
+    ws.acc_crt_bytes = d_ord * sizeof(u128);
+    ws.schan_bytes = 12ULL * n_orb * sizeof(u64);
+    ws.hat_pair_bytes = 2ULL * 12ULL * n_orb * sizeof(u64);
+    ws.fp_pair_bytes = 2ULL * n_orb * sizeof(Fp12Packed);
+    return ws;
+}
+
 struct SolverCtx {
     PairingCtx pair;
     u128 gx_val = BN96_GX;
@@ -2028,7 +2074,11 @@ struct SolverCtx {
         const bool cache_all_hat = (static_cast<double>(n_verts) * static_cast<double>(hat_vtx_bytes) <= static_cast<double>(vtx_budget));
         const bool cache_all_ntt = cache_all_hat &&
             (static_cast<double>(n_verts) * static_cast<double>(ntt_vtx_bytes) <= static_cast<double>(vtx_budget));
-        const bool use_packed_fp_stream = !cache_all_hat && (mem_mb >= 1024u);
+        // Gate packed-Fp streaming on total concurrent RAM: ht + acc_crt + Schan + va_hat_s/vb_hat_s + fp_a/fp_b.
+        const WorkspaceBytes ws = compute_workspace_bytes(pr, tp.cap);
+        const bool use_packed_fp_stream = !cache_all_hat &&
+            (static_cast<double>(ws.table_bytes) + static_cast<double>(ws.packed_fp_ws_bytes()) <=
+             static_cast<double>(mem_bytes));
 
         std::vector<TileVertex> vA, vB;
         if (cache_all_hat) {
@@ -2271,7 +2321,23 @@ static int cmd_selftest(const SolverCtx& sc, size_t threads) {
             }
             CHK(got[j] == ref, "3-level cyclic correlation matches direct Gaussian period T_H");
         }
-        std::printf("  [ok] 3-level cyclic correlation (d=%llu, n1=%llu, n2=%llu, P=%llu): 16/16 bit-exact!\n",
+        // Verify packed-Fp streaming path matches cached-hat path bit-for-bit on PRESET_BN96_TEST.
+        {
+            std::vector<Fp12Packed> fp_a, fp_b;
+            std::vector<u128> acc_packed;
+            std::vector<u64> va_hat_s, vb_hat_s, Schan_p, buf_am_p, buf_bm_p;
+            build_vertex_fp(fctx, modn, sc.combG_fast, pr.omega, pr.n_orb(), alpha, true, pool, fp_a);
+            build_vertex_fp(fctx, modn, combZ, pr.omega, pr.n_orb(), beta, false, pool, fp_b);
+            sc.eval_tile_crt_packed_fp(pr, sc.plans_test, fp_a, fp_b, pool, acc_packed,
+                                       va_hat_s, vb_hat_s, Schan_p, buf_am_p, buf_bm_p);
+            for (u64 j0 = 0; j0 < pr.n_orb(); ++j0) {
+                for (u64 r0 = 0; r0 < 12ULL; ++r0) {
+                    const u128 got_p = sc.crt.finalize_compact(acc_packed[static_cast<size_t>(j0) * 12u + r0]);
+                    CHK(got_p == got[r0 * pr.n_orb() + j0], "packed-Fp stream matches cached-hat eval");
+                }
+            }
+        }
+        std::printf("  [ok] 3-level cyclic correlation (d=%llu, n1=%llu, n2=%llu, P=%llu): 16/16 + packed-Fp exact!\n",
                     static_cast<unsigned long long>(pr.d_ord()),
                     static_cast<unsigned long long>(pr.n1),
                     static_cast<unsigned long long>(pr.n2),
@@ -2302,11 +2368,18 @@ static int cmd_selftest(const SolverCtx& sc, size_t threads) {
         const u128 d_true = modn.mul_std(num, modn.inv_std(den));
         const G1Pt Q = g1_mul(fp, d_true, G);
         u128 d_got = 0;
-        // Use mem_mb=2 (128K slots * 16B) and k_side=10 (S=733,200) -> forces multi-pass (P>1) hash-partitioned scan!
+        // Use mem_mb=3 (64K slots * 16B = 1 MiB + 0.45 MiB packed-Fp ws <= 3 MiB) and k_side=10 (S=733,200) -> forces multi-pass (P>1) + use_packed_fp_stream!
+        {
+            const TablePlan tp_chk = compute_table_plan(BN96_N, pr.d_ord(), k_side, k_side, 0u, 3u, false);
+            const WorkspaceBytes ws_chk = compute_workspace_bytes(pr, tp_chk.cap);
+            const u64 hat_vtx = static_cast<u64>(sc.plans_test.size()) * 12ULL * pr.n_orb() * sizeof(u64);
+            CHK(static_cast<double>(2u * k_side) * hat_vtx > double((3ULL << 20) / 2u), "selftest must disable cache_all_hat");
+            CHK(ws_chk.table_bytes + ws_chk.packed_fp_ws_bytes() <= (3ULL << 20), "selftest must enable use_packed_fp_stream");
+        }
         const bool ok = sc.solve_point(fp.from_mont(Q.x), fp.from_mont(Q.y), d_got,
-                                       pr, sc.plans_test, alphas, betas, 0, /*mem_mb=*/2u,
+                                       pr, sc.plans_test, alphas, betas, 0, /*mem_mb=*/3u,
                                        std::max<size_t>(2u, threads), false);
-        CHK(ok && d_got == d_true, "E2E random-tile multi-pass bn-96 G1 solve exact");
+        CHK(ok && d_got == d_true, "E2E random-tile multi-pass packed-Fp bn-96 G1 solve exact");
     }
     // Zero-sentinel recovery (alpha + d*beta*w^j == 0 mod n)
     {
@@ -2456,6 +2529,18 @@ static int cmd_plan(size_t tiles, uint32_t dp_bits, size_t mem_mb, size_t thread
                 mem_mb, freeze_stream ? "freeze-and-stream" : "hash-partitioned multi-pass");
     std::printf("  Table RAM / pass  : %.1f MiB (%zu slots, %zu pass%s)\n",
                 tp.table_mb, tp.cap, tp.num_passes, tp.num_passes == 1 ? "" : "es");
+    const WorkspaceBytes ws = compute_workspace_bytes(pr, tp.cap);
+    std::printf("  Stream workspace  : %.1f MiB (acc_crt=%.1f, Schan=%.1f, hat_pair=%.1f, fp_pair=%.1f MiB)\n",
+                static_cast<double>(ws.packed_fp_ws_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(ws.acc_crt_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(ws.schan_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(ws.hat_pair_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(ws.fp_pair_bytes) / (1024.0 * 1024.0));
+    if (static_cast<double>(ws.table_bytes) + static_cast<double>(ws.packed_fp_ws_bytes()) >
+        static_cast<double>(std::max<size_t>(1u, mem_mb)) * 1024.0 * 1024.0) {
+        std::printf("  [info] Packed-Fp streaming disabled under --mem-mb %zu (uses prime-by-prime fallback: %.1f MiB ws)\n",
+                    mem_mb, static_cast<double>(ws.stream_ws_bytes()) / (1024.0 * 1024.0));
+    }
     std::printf("  Threads           : %zu\n", eff_threads);
     if (dp_bits > 0u) {
         std::printf("  [warn] dp_bits=%u drops %llu/%llu (%.2f%%) of collisions!\n",
@@ -2504,17 +2589,54 @@ int main(int argc, char** argv) {
     bool use_test_preset = false;
     std::vector<const char*> pos;
 
+    auto parse_u64_strict = [](const char* s, const char* flag, uint64_t& out) -> bool {
+        if (!s || *s == '\0' || !std::isdigit(static_cast<unsigned char>(*s))) {
+            std::fprintf(stderr, "bn96_cc: invalid integer for %s: '%s'\n", flag, s ? s : "");
+            return false;
+        }
+        errno = 0;
+        char* end = nullptr;
+        const unsigned long long v = std::strtoull(s, &end, 10);
+        if (errno != 0 || end == s || *end != '\0') {
+            std::fprintf(stderr, "bn96_cc: invalid integer for %s: '%s'\n", flag, s);
+            return false;
+        }
+        out = static_cast<uint64_t>(v);
+        return true;
+    };
+
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--dp-bits" && i + 1 < argc) {
-            dp_bits = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-            if (dp_bits > 24u) dp_bits = 24u;
+            uint64_t v = 0;
+            if (!parse_u64_strict(argv[++i], "--dp-bits", v) || v > 24u) {
+                std::fprintf(stderr, "bn96_cc: --dp-bits must be in [0, 24]\n");
+                return 2;
+            }
+            dp_bits = static_cast<uint32_t>(v);
         } else if (a == "--tiles" && i + 1 < argc) {
-            tiles = std::max<size_t>(1u, std::strtoul(argv[++i], nullptr, 10));
+            uint64_t v = 0;
+            if (!parse_u64_strict(argv[++i], "--tiles", v) || v == 0u || v > 65535u) {
+                std::fprintf(stderr, "bn96_cc: --tiles must be in [1, 65535]\n");
+                return 2;
+            }
+            tiles = static_cast<size_t>(v);
         } else if (a == "--mem-mb" && i + 1 < argc) {
-            mem_mb = std::max<size_t>(1u, std::strtoul(argv[++i], nullptr, 10));
+            uint64_t v = 0;
+            if (!parse_u64_strict(argv[++i], "--mem-mb", v) || v == 0u ||
+                v > std::numeric_limits<size_t>::max()) {
+                std::fprintf(stderr, "bn96_cc: --mem-mb must be >= 1\n");
+                return 2;
+            }
+            mem_mb = static_cast<size_t>(v);
         } else if (a == "--threads" && i + 1 < argc) {
-            threads = std::max<size_t>(1u, std::strtoul(argv[++i], nullptr, 10));
+            uint64_t v = 0;
+            if (!parse_u64_strict(argv[++i], "--threads", v) || v == 0u ||
+                v > std::numeric_limits<size_t>::max()) {
+                std::fprintf(stderr, "bn96_cc: --threads must be >= 1\n");
+                return 2;
+            }
+            threads = static_cast<size_t>(v);
         } else if (a == "--freeze-stream") {
             freeze_stream = true;
         } else if (a == "--test-preset") {

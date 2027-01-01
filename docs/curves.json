@@ -326,7 +326,7 @@
       "table_note": "Checkpoint A (227.2M uniq) on HF; empirical 2-core cliff at ~1.02B",
       "best_live_at": "-",
       "build_cmd": "make -C solvers/ss384",
-      "bench_cmd": "bash solvers/ss384/resume_ss384.sh"
+      "bench_cmd": "make -C solvers/ss384 test"
     },
     {
       "id": "curve125",

@@ -6,7 +6,7 @@
 //       https://github.com/juho-hanhimaki/bls12-184-campaign
 //       https://github.com/juho-hanhimaki/cyclic-correlation-gaussian-period-dlp
 //   - AWS i7ie.48xlarge (120 TB NVMe, b=27) deployment data point from
-//     Odin Freuler (@odin_free), ecdlp.live proof #4267.
+//     Oli Freuler (@odin_free), ecdlp.live proof #4267.
 //
 // Curve:
 //   p = 0x00b551a9c27acd335b8b8e94ab0bb5d9923dd44d82589c4f (184-bit)

@@ -74,7 +74,10 @@ inline double mode_peak_tb_184(const CampaignOptions184& opt, uint32_t m0) {
     const double d = static_cast<double>(cand730 ? BLS12_184_CAND730_D : BLS12_184_D);
     const double n_primes = cand730 ? 8.0 : 9.0;
     const double one_prime_tb = (d * 6.25) / 1e12;
-    const double optA_tb = (n_primes + 2.0) * one_prime_tb;
+    // stream_eval_fused_tile_all_primes_184 keeps all n_primes of AH and BH live
+    // simultaneously before Phase 3 allocates one CV channel (1/12 of a prime),
+    // unlinks AH[s][w], and renames CV -> BH[s][w].
+    const double optA_tb = (2.0 * n_primes + 1.0 / 12.0) * one_prime_tb;
     const double two_vtx_tb = 2.0 * n_primes * one_prime_tb;
     const double d_bits = std::log2(d);
     const double gcs87_tb = (d * ((87.0 - d_bits + 1.44 + 0.11) / 8.0)) / 1e12;
@@ -250,14 +253,41 @@ inline SolveResult184 run_campaign_disk_e2e_184(
             v, build_vertex_184_comb(ctx, ke, half_p, plans, combZ, omega, n_orb, betas[v], false)).first->second;
     };
 
+    auto compute_target_hash = [&]() -> std::string {
+        uint64_t h = 14695981039346656037ULL;
+        const char* derive_ver = "bls12_184_cc_disk_e2e_v1";
+        h = bn128_cc::fnv1a_64(reinterpret_cast<const uint8_t*>(derive_ver), std::strlen(derive_ver), h);
+        auto mix_fp = [&](const bls12_184::Fp& v) {
+            const bls12_184::Fp s = bls12_184::fp_from_mont(ctx, v);
+            h = bn128_cc::fnv1a_64(reinterpret_cast<const uint8_t*>(s.v), sizeof(s.v), h);
+        };
+        const auto ga = bls12_184::fp12_to_array(g_base);
+        const auto za = bls12_184::fp12_to_array(z_target);
+        for (const auto& x : ga) mix_fp(x);
+        for (const auto& x : za) mix_fp(x);
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+        return std::string(buf);
+    };
+    const std::string target_hash = compute_target_hash();
+    const uint32_t expected_shards = opt.num_shards == 0u ? 1u : opt.num_shards;
+
     bn128_cc::CampaignState st{};
     st.mode = opt.mode;
     st.preset = opt.preset;
     st.m0 = m0;
+    st.num_shards = expected_shards;
+    st.target_hash = target_hash;
     uint32_t start_m = 0;
     if (opt.resume && bn128_cc::load_campaign_state(state_path, st)) {
         if (st.mode != opt.mode || st.preset != opt.preset || st.m0 != m0) {
             throw std::runtime_error("run_campaign_disk_e2e_184: checkpoint mismatch (mode/preset/m0)");
+        }
+        if (st.num_shards != expected_shards) {
+            throw std::runtime_error("run_campaign_disk_e2e_184: checkpoint mismatch (num_shards)");
+        }
+        if (st.target_hash != target_hash) {
+            throw std::runtime_error("run_campaign_disk_e2e_184: checkpoint mismatch (target_hash)");
         }
         if (st.solved) {
             SolveResult184 sres{};
@@ -514,6 +544,16 @@ inline int cmd_run_184(const CampaignOptions184& opt_in) {
     }
     if (opt.num_shards != 0 && (opt.num_shards < 1u || opt.num_shards > (1u << 23))) {
         fprintf(stderr, "ERROR: --shards must be in [1, %u]\n", 1u << 23);
+        return 1;
+    }
+    if ((is_full || is_cand730) && opt.mode == "opta-fz10" && opt.num_shards != 0 &&
+        !fz10_is_exact_64(opt.num_shards)) {
+        fprintf(stderr, "ERROR: --preset %s --mode opta-fz10 requires power-of-two --shards >= 4096 (got %u)\n",
+                opt.preset.c_str(), opt.num_shards);
+        return 1;
+    }
+    if (opt.stripe_cols == 0) {
+        fprintf(stderr, "ERROR: --stripe-cols must be >= 1\n");
         return 1;
     }
     if (opt.comb_bits != 0 && (opt.comb_bits < 1 || opt.comb_bits > 28)) {

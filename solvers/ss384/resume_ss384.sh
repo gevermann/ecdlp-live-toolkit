@@ -132,6 +132,6 @@ if [[ "$STAGE" == "filter" || "$STAGE" == "all" ]]; then
 fi
 
 if [[ "$STAGE" == "la" || "$STAGE" == "all" ]]; then
-    echo "# Note: bwc_u384 solve currently uses scalar O(L^2) Berlekamp-Massey; integrate NTT/FLINT half-GCD BM before running at N_m=10M-14M."
+    echo "# Note: bwc_u384 solve defaults to --bm hgcd (half-GCD Berlekamp-Massey)."
     run_cmd "$BWC_BIN" solve --mat "$MAT_OUT" --sm "$SM_OUT" --out "$X_OUT"
 fi

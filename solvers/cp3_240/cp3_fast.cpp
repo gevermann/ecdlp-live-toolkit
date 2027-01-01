@@ -159,7 +159,11 @@ int cp3_lll_reduce_hex(
     size_t out_cap
 ) {
     using namespace cp3_fast;
-    if (!in_hex || n <= 0 || m <= 0 || den_delta <= 0 || !out_buf || out_cap == 0) return -1;
+    if (!in_hex || n <= 0 || m <= 0 || num_delta <= 0 || den_delta <= 0 ||
+        (int64_t)num_delta * 4 <= (int64_t)den_delta || (int64_t)num_delta >= (int64_t)den_delta ||
+        !out_buf || out_cap == 0) {
+        return -1;
+    }
     std::vector<std::vector<Mpz>> B((size_t)n, std::vector<Mpz>((size_t)m));
     const char *p = in_hex;
     for (int i = 0; i < n; i++) {

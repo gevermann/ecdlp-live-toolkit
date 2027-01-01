@@ -41,6 +41,7 @@ ifneq ($(W109_R96),0)
   RBITS := 96
 endif
 
+CFLAGS ?= -O3 -std=gnu11 -Wall -Wextra
 CXXFLAGS ?= -O3 -std=c++20 -Wall -Wextra -Werror
 ALLCFLAGS = $(CFLAGS) $(ARCHFLAGS) $(VARIANT_DEFS) $(DEFS) -pthread
 ALLCXXFLAGS = $(CXXFLAGS) $(ARCHFLAGS) -pthread

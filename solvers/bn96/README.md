@@ -11,7 +11,7 @@
 `bn96_cc.cpp` implements an exact clean-room MIT $G_T$ cyclic-correlation / orbit-batch solver over $\mathbb{F}_{p^{12}}$:
 - **Subgroup & NTT split:** $d_{\text{full}} = 12 \cdot 13 \cdot 47 \cdot 15467 = 113{,}404{,}044$ ($n_1 = 611$, $n_2 = 15467$, $P = 32768$) using $5 \times 50$-bit Harvey-lazy CRT primes with zero-cost $R_M^{-2}$ cancellation and 16-byte compact CRT accumulation.
 - **Kummer $\le 14$-mul eigenbasis + signed-digit comb + Zig-Zag $P_\infty$ multi-threaded search** — requires **no precomputed disk table**, runs within a configurable `--mem-mb` RAM budget (default `2048 MiB`, using hash-partitioned multi-pass scanning or single-pass `--freeze-stream`), defaults to `--dp-bits 0` and `--tiles 20` ($20 \times 20$), and integrates directly with [`runner/daily.py`](../../runner/daily.py) via `serve` / `--serve`.
-- **Host-verified throughput (`12` threads, `bn96_cc bench`):** Full $d = 113{,}404{,}044$ tile evaluated in **`23,681.1 ms/tile`** (**`4.79 M elems/s`**).
+- **Host-verified throughput (`12` threads, `bn96_cc bench`):** Full $d = 113{,}404{,}044$ tile evaluated in **`23,681.1 ms/tile`** (**`4.79 M elems/s`** — **per-tile** evaluation time, not end-to-end solve time).
 
 ```bash
 make -C solvers/bn96 bn96_cc
@@ -39,3 +39,6 @@ nvcc -O3 -std=c++17 -arch=sm_120 -DW109_R96 -I solvers/bn96/src \
   solvers/bn96/src/rho109.cu -o solvers/bn96/rho109 -lpthread
 python3 solvers/bn96/submit_bn96.py --help
 ```
+
+## Credits
+- **Juho Hanhimäki** (`MIT License`: [`cyclic-correlation-gaussian-period-dlp`](https://github.com/juho-hanhimaki/cyclic-correlation-gaussian-period-dlp), [`bls12-184-campaign`](https://github.com/juho-hanhimaki/bls12-184-campaign)) — Multiplicative-shift cyclic correlation, Kummer eigenbasis conversion, 50-bit Harvey-lazy packing, and Zig-Zag $P_\infty$ framework.

@@ -19,8 +19,8 @@
 - **Host-verified (`make -C solvers/ss384 test` & `python3 solvers/ss384/descend_ss384.py selftest`):**
   - Runs `filter_ss384` (C++20/GMP + Python) -> `solve_mat_gfr` -> `verify_ss384_dlog.py` -> `descend_ss384.py == 0 mod N` E2E, plus byte-identical `polyselect_ss384.py --export-cado` diff against `ss384_stdjl43.poly` and `test_audit_regressions.py` (`(0,2,0)` splitting + `square_trim_2core`).
 - **Live GPU-benchmarked (RTX 5090 `sm_120`, CUDA 12.8):**
-  - `las_gpu` `I=16` (`mfb0=98, lambda0=2.9`): **`505.6 rel/s`** (`9.18 Bpts/s`, `66.25 rel/sq` at `q=128M`, decaying to `48.41` at `q=512M`).
-  - `bwc_u384` (`slab-3b W=1`, PR #103): **`28.90–29.30 Gnz/s`**.
+  - `las_gpu` `I=16` (`mfb0=98, lambda0=2.9`): **`505.6 rel/s`** (`9.18 Bpts/s`, `66.25 rel/sq` at `q=128M`, decaying to `57.21` at `q=256M` and `48.41` at `q=512M`; earlier probe measured `9.39 Bpts/s`, `66.15 rel/sq`, `515.9 rel/s`).
+  - `bwc_u384` (`slab-3b W=1`): **`28.90–29.30 Gnz/s`**.
   - **Remaining 1× RTX 5090 estimate:** **`1,026–1,452 GPU-h`** (`$475–$799` @ `$0.463–$0.55/hr`: `726–864 h` sieve + `300–588 h` LA).
 
 ---

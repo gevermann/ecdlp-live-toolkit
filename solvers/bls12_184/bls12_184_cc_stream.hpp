@@ -1,12 +1,12 @@
 // Clean-room MIT Out-of-Core Sharded Phase 1-4 Streaming Engine for bls12-184.
 //
 // Reuses curve-agnostic 50-bit packing, DFT_{n1}, Phase 3 O_DIRECT/io_uring NTT,
-// GCS-87b shard codecs, FZ12 coarse_sum[4096], and atomic CampaignState from
+// GCS-87b shard codecs, FZ13 coarse_sum[8192] (zero dropped hash bits @ 4096 shards), and atomic CampaignState from
 // solvers/bn128_cc/bn128_cc_stream.hpp & bn128_cc_io.hpp.
 //
 // Supports both:
 //   - opta-gcs87: Option-A Consume-and-Replace + sharded GCS-87b + hit-tile recompute + BSGS
-//   - opta-fz10:  Option-A Consume-and-Replace + sharded FrozenShard10 (FZ12, zero tile replay!)
+//   - opta-fz10:  Option-A Consume-and-Replace + sharded FrozenShard10 (FZ13, zero tile replay!)
 #pragma once
 
 #include "bls12_184_cc.hpp"
@@ -60,20 +60,113 @@ inline bool parse_fp184_hex(const std::string& s, bls12_184::Fp& out) noexcept {
 }
 
 // ============================================================================
-// Sharded FrozenShard10 (V2 FZ12 with 32 KiB coarse_sum[4096]) for opta-fz10
+// Sharded FrozenShard10 (FZ13 with 64 KiB coarse_sum[8192]) for opta-fz10
+//
+// Bit partition for power-of-two num_shards >= 4096 (e.g., 4096 shards):
+//   - shard_idx = fz10_shard_64(h64, num_shards) : bits [52..63] (12+ bits)
+//   - sub       = fz10_sub_64(h64)               : bits [39..51] (13 bits, indexed by coarse_sum[8192])
+//   - h39       = fz10_h39_64(h64)               : bits [0..38]  (39 bits, inside 10-byte FrozenRec10)
+// All 64 bits of h64 are preserved with zero dropped bits while keeping 10 B/record on disk.
+// When num_shards < 4096 (e.g., 16 in selftest) or non-power-of-two, (sub, h39) still keeps
+// the full low 52 bits plus shard range bits; exact 64-bit recovery requires fz10_is_exact_64().
 // ============================================================================
+static constexpr uint32_t FZ10_SUB_BITS = 13u;
+static constexpr size_t   FZ10_N_COARSE = size_t{1} << FZ10_SUB_BITS; // 8192
+static constexpr uint32_t FZ10_SUB_MASK = static_cast<uint32_t>(FZ10_N_COARSE - 1u);
+static constexpr uint32_t FZ13_MAGIC    = 0x33315A46U; // 'FZ13'
+
+struct FZ13Header {
+    uint32_t magic = FZ13_MAGIC;
+    uint32_t n_coarse = static_cast<uint32_t>(FZ10_N_COARSE);
+    uint64_t num_recs = 0;
+    uint32_t num_shards = 0;
+    uint32_t shard_idx = 0;
+    uint64_t reserved = 0;
+};
+static_assert(sizeof(FZ13Header) == 32, "FZ13Header must be 32 bytes");
+static constexpr size_t kFz13HdrBytes = sizeof(FZ13Header) + sizeof(uint64_t) * FZ10_N_COARSE;
+
+struct FZ13Index {
+    FZ13Header hdr{};
+    std::array<uint64_t, FZ10_N_COARSE> coarse_sum{};
+
+    std::vector<uint8_t> serialize_header_and_coarse() const {
+        std::vector<uint8_t> buf(kFz13HdrBytes);
+        std::memcpy(buf.data(), &hdr, sizeof(FZ13Header));
+        std::memcpy(buf.data() + sizeof(FZ13Header), coarse_sum.data(), sizeof(uint64_t) * FZ10_N_COARSE);
+        return buf;
+    }
+
+    bool deserialize_header_and_coarse(const uint8_t* data, size_t len) noexcept {
+        if (len < kFz13HdrBytes) return false;
+        std::memcpy(&hdr, data, sizeof(FZ13Header));
+        if (hdr.magic != FZ13_MAGIC || hdr.n_coarse != static_cast<uint32_t>(FZ10_N_COARSE)) return false;
+        std::memcpy(coarse_sum.data(), data + sizeof(FZ13Header), sizeof(uint64_t) * FZ10_N_COARSE);
+        if (coarse_sum[0] != 0ULL) return false;
+        for (size_t i = 1; i < FZ10_N_COARSE; ++i) {
+            if (coarse_sum[i] < coarse_sum[i - 1]) return false;
+        }
+        return coarse_sum[FZ10_N_COARSE - 1] <= hdr.num_recs;
+    }
+};
+
 struct Fz10Entry184 {
     uint64_t h39 = 0;
     uint64_t j41 = 0;
+    uint16_t sub = 0; // bits [39..51] (13 bits)
+
+    uint64_t key52() const noexcept {
+        return (static_cast<uint64_t>(sub & FZ10_SUB_MASK) << 39) | (h39 & ((1ULL << 39) - 1ULL));
+    }
     bool operator<(const Fz10Entry184& o) const noexcept {
-        return h39 != o.h39 ? (h39 < o.h39) : (j41 < o.j41);
+        const uint64_t ka = key52();
+        const uint64_t kb = o.key52();
+        return ka != kb ? (ka < kb) : (j41 < o.j41);
     }
 };
+
+// 12-byte staging record carrying FrozenRec10 (h39 + j41) plus 13-bit sub-bucket [39..51].
+struct Fz10StageRec12 {
+    uint8_t b[12];
+};
+static_assert(sizeof(Fz10StageRec12) == 12, "Fz10StageRec12 must be 12 bytes");
 
 inline uint32_t fz10_shard_64(uint64_t h64, uint32_t num_shards) noexcept {
     if (num_shards <= 1u) return 0u;
     if (num_shards > (1u << 23)) num_shards = (1u << 23);
     return static_cast<uint32_t>(((h64 >> 40) * num_shards) >> 24);
+}
+
+inline uint16_t fz10_sub_64(uint64_t h64) noexcept {
+    return static_cast<uint16_t>((h64 >> 39) & FZ10_SUB_MASK);
+}
+
+inline uint64_t fz10_h39_64(uint64_t h64) noexcept {
+    return h64 & ((1ULL << 39) - 1ULL);
+}
+
+inline bool fz10_is_exact_64(uint32_t num_shards) noexcept {
+    return num_shards >= 4096u && num_shards <= (1u << 23) &&
+           ((num_shards & (num_shards - 1u)) == 0u);
+}
+
+inline Fz10StageRec12 pack_fz10_stage12(uint64_t h64, uint64_t j41) noexcept {
+    Fz10StageRec12 r{};
+    const bn128_cc::FrozenRec10 fr = bn128_cc::pack_frozen10(fz10_h39_64(h64), j41);
+    std::memcpy(r.b, fr.b, sizeof(bn128_cc::FrozenRec10));
+    const uint16_t sub = fz10_sub_64(h64);
+    r.b[10] = static_cast<uint8_t>(sub & 0xffu);
+    r.b[11] = static_cast<uint8_t>((sub >> 8) & 0x1fu);
+    return r;
+}
+
+inline Fz10Entry184 unpack_fz10_stage12(const Fz10StageRec12& r) noexcept {
+    bn128_cc::FrozenRec10 fr{};
+    std::memcpy(fr.b, r.b, sizeof(bn128_cc::FrozenRec10));
+    Fz10Entry184 e{};
+    bn128_cc::unpack_frozen10(fr, e.h39, e.j41);
+    e.sub = static_cast<uint16_t>(r.b[10]) | (static_cast<uint16_t>(r.b[11] & 0x1fu) << 8);
+    return e;
 }
 
 inline std::string fz10_shard_path(const std::string& tile_dir, uint32_t tile_idx, uint32_t shard_idx) {
@@ -84,16 +177,30 @@ inline std::string fz10_shard_path(const std::string& tile_dir, uint32_t tile_id
 
 inline void write_fz10_shard_184(
     const std::string& path,
-    std::vector<Fz10Entry184>& entries)
+    std::vector<Fz10Entry184>& entries,
+    uint32_t num_shards = 0u,
+    uint32_t shard_idx = 0u)
 {
     std::sort(entries.begin(), entries.end());
-    std::vector<uint32_t> top24(entries.size());
+    std::array<uint64_t, FZ10_N_COARSE> counts{};
     std::vector<bn128_cc::FrozenRec10> recs(entries.size());
     for (size_t i = 0; i < entries.size(); ++i) {
-        top24[i] = static_cast<uint32_t>(entries[i].h39 >> 15);
+        const uint16_t sub = static_cast<uint16_t>(entries[i].sub & FZ10_SUB_MASK);
+        entries[i].sub = sub;
+        ++counts[sub];
         recs[i] = bn128_cc::pack_frozen10(entries[i].h39, entries[i].j41);
     }
-    const bn128_cc::FZ12Index idx = bn128_cc::FZ12Index::build_from_sorted_h24(top24);
+    FZ13Index idx{};
+    idx.hdr.magic = FZ13_MAGIC;
+    idx.hdr.n_coarse = static_cast<uint32_t>(FZ10_N_COARSE);
+    idx.hdr.num_recs = static_cast<uint64_t>(entries.size());
+    idx.hdr.num_shards = num_shards;
+    idx.hdr.shard_idx = shard_idx;
+    uint64_t run = 0;
+    for (size_t s = 0; s < FZ10_N_COARSE; ++s) {
+        idx.coarse_sum[s] = run;
+        run += counts[s];
+    }
     const std::vector<uint8_t> hdr_bytes = idx.serialize_header_and_coarse();
     bn128_cc::DirectStripeFile f;
     if (!f.open_file(path, true, false)) {
@@ -110,29 +217,45 @@ inline void write_fz10_shard_184(
     f.close();
 }
 
-inline std::vector<Fz10Entry184> read_fz10_shard_184(const std::string& path) {
+inline std::vector<Fz10Entry184> read_fz10_shard_184(
+    const std::string& path,
+    bool check_meta = false,
+    uint32_t expected_num_shards = 0u,
+    uint32_t expected_shard_idx = 0u)
+{
     bn128_cc::DirectStripeFile f;
     if (!f.open_file(path, false, false)) {
         throw std::runtime_error("read_fz10_shard_184 open failed: " + path);
     }
-    constexpr size_t kHdrBytes = sizeof(bn128_cc::FZ12Header) + sizeof(uint64_t) * bn128_cc::FZ12_N_COARSE;
-    std::vector<uint8_t> hdr_buf(kHdrBytes);
-    if (!f.read_all(0, hdr_buf.data(), kHdrBytes)) {
+    std::vector<uint8_t> hdr_buf(kFz13HdrBytes);
+    if (!f.read_all(0, hdr_buf.data(), kFz13HdrBytes)) {
         throw std::runtime_error("read_fz10_shard_184 header read failed: " + path);
     }
-    bn128_cc::FZ12Index idx;
+    FZ13Index idx;
     if (!idx.deserialize_header_and_coarse(hdr_buf.data(), hdr_buf.size())) {
-        throw std::runtime_error("read_fz10_shard_184 invalid FZ12 header: " + path);
+        throw std::runtime_error("read_fz10_shard_184 invalid FZ13 header: " + path);
+    }
+    if (check_meta && (idx.hdr.num_shards != expected_num_shards || idx.hdr.shard_idx != expected_shard_idx)) {
+        throw std::runtime_error("read_fz10_shard_184 shard metadata mismatch: " + path);
+    }
+    if (idx.hdr.num_recs > static_cast<uint64_t>(std::numeric_limits<size_t>::max() / sizeof(bn128_cc::FrozenRec10))) {
+        throw std::runtime_error("read_fz10_shard_184 record count overflow: " + path);
     }
     const size_t n = static_cast<size_t>(idx.hdr.num_recs);
     std::vector<Fz10Entry184> out(n);
     if (n > 0) {
         std::vector<bn128_cc::FrozenRec10> recs(n);
-        if (!f.read_all(kHdrBytes, reinterpret_cast<uint8_t*>(recs.data()), n * sizeof(bn128_cc::FrozenRec10))) {
+        if (!f.read_all(kFz13HdrBytes, reinterpret_cast<uint8_t*>(recs.data()),
+                        n * sizeof(bn128_cc::FrozenRec10))) {
             throw std::runtime_error("read_fz10_shard_184 records read failed: " + path);
         }
-        for (size_t i = 0; i < n; ++i) {
-            bn128_cc::unpack_frozen10(recs[i], out[i].h39, out[i].j41);
+        for (size_t s = 0; s < FZ10_N_COARSE; ++s) {
+            const size_t beg = static_cast<size_t>(idx.coarse_sum[s]);
+            const size_t end = (s + 1 < FZ10_N_COARSE) ? static_cast<size_t>(idx.coarse_sum[s + 1]) : n;
+            for (size_t i = beg; i < end; ++i) {
+                bn128_cc::unpack_frozen10(recs[i], out[i].h39, out[i].j41);
+                out[i].sub = static_cast<uint16_t>(s);
+            }
         }
     }
     f.close();
@@ -578,7 +701,37 @@ struct Phase4Result184 {
     std::vector<Fz10Hit> fz10_hits;
 };
 
-// Fused Phase 4: IDFT_{n1} + untwist + IDFT12 + ExplicitCRT184 + zero-sentinel + sharded GCS-87b or FZ12
+inline void merge_join_fz10_sorted_184(
+    const std::vector<Fz10Entry184>& cur,
+    const std::vector<Fz10Entry184>& prior,
+    uint32_t prior_tile,
+    std::vector<Phase4Result184::Fz10Hit>& out_hits)
+{
+    size_t ia = 0, ib = 0;
+    while (ia < cur.size() && ib < prior.size()) {
+        const uint64_t ka = cur[ia].key52();
+        const uint64_t kb = prior[ib].key52();
+        if (ka == kb) {
+            size_t ia_end = ia + 1, ib_end = ib + 1;
+            while (ia_end < cur.size() && cur[ia_end].key52() == ka) ++ia_end;
+            while (ib_end < prior.size() && prior[ib_end].key52() == kb) ++ib_end;
+            for (size_t pa = ia; pa < ia_end; ++pa) {
+                for (size_t pb = ib; pb < ib_end; ++pb) {
+                    out_hits.push_back(
+                        Phase4Result184::Fz10Hit{prior_tile, prior[pb].j41, cur[pa].j41});
+                }
+            }
+            ia = ia_end;
+            ib = ib_end;
+        } else if (ka < kb) {
+            ++ia;
+        } else {
+            ++ib;
+        }
+    }
+}
+
+// Fused Phase 4: IDFT_{n1} + untwist + IDFT12 + ExplicitCRT184 + zero-sentinel + sharded GCS-87b or FZ13
 inline Phase4Result184 stream_phase4_fused_idft_crt_184(
     const bls12_184::CurveParams& ctx,
     const std::vector<bn128_cc::PrimeCorrPlan>& plans,
@@ -606,8 +759,9 @@ inline Phase4Result184 stream_phase4_fused_idft_crt_184(
     const bls12_184::Fp sentinel = zero_sentinel_fp184(ctx, d_ord);
     const bool use_10b = !use_fz10 && bn128_cc::can_use_10b_stage(cfg.num_shards);
     const size_t rec_bytes = use_fz10
-        ? sizeof(bn128_cc::FrozenRec10)
+        ? sizeof(Fz10StageRec12)
         : (use_10b ? sizeof(bn128_cc::RawHash10) : sizeof(bn128_cc::RawHash87));
+    const size_t local_flush_threshold = std::max<size_t>(rec_bytes, ((64ULL << 10) / rec_bytes) * rec_bytes);
 
     std::vector<std::vector<std::vector<uint64_t>>> inv_eta_pow(
         t, std::vector<std::vector<uint64_t>>(12, std::vector<uint64_t>(n1, 1ULL)));
@@ -742,8 +896,26 @@ inline Phase4Result184 stream_phase4_fused_idft_crt_184(
                 for (uint32_t sh = 0; sh < cfg.num_shards; ++sh) local_buf[sh].clear();
                 uint64_t tmp12[12], out12[12], col_crt[16];
 
+                auto flush_local_shard = [&](uint32_t sh) {
+                    if (local_buf[sh].empty()) return;
+                    std::vector<uint8_t> chunk;
+                    {
+                        std::lock_guard<std::mutex> lk(stage_mu);
+                        stage_buf[sh].insert(stage_buf[sh].end(), local_buf[sh].begin(), local_buf[sh].end());
+                        if (stage_buf[sh].size() >= flush_threshold) {
+                            chunk.swap(stage_buf[sh]);
+                        }
+                    }
+                    local_buf[sh].clear();
+                    if (!chunk.empty()) {
+                        std::lock_guard<std::mutex> slk(shard_mu[sh]);
+                        bn128_cc::append_stage_file(stage_paths[sh], chunk.data(), chunk.size());
+                        stage_off[sh] += chunk.size();
+                    }
+                };
+
                 while (!abort_flag.load(std::memory_order_relaxed) &&
-                       !found_sentinel.load(std::memory_order_relaxed)) {
+                       !found_sentinel.load(std::memory_order_acquire)) {
                     const uint64_t jj = next_jj.fetch_add(1ULL);
                     if (jj >= cur_cols) break;
                     const uint64_t j_abs = j0 + jj;
@@ -782,9 +954,9 @@ inline Phase4Result184 stream_phase4_fused_idft_crt_184(
                                         ctx, fr_neg_std(ctx, alpha), fr_inv_std(ctx, den));
                                     if (bls12_184::fp12_eq(bls12_184::fp12_pow_fr(ctx, g_base, a_cand), z_target)) {
                                         std::lock_guard<std::mutex> lk(stage_mu);
-                                        if (!found_sentinel.load()) {
-                                            found_sentinel.store(true);
+                                        if (!found_sentinel.load(std::memory_order_relaxed)) {
                                             sentinel_a = a_cand;
+                                            found_sentinel.store(true, std::memory_order_release);
                                         }
                                         return;
                                     }
@@ -793,9 +965,11 @@ inline Phase4Result184 stream_phase4_fused_idft_crt_184(
                             if (use_fz10) {
                                 const uint64_t h64 = hash_fp184_64(val);
                                 const uint32_t sh = fz10_shard_64(h64, cfg.num_shards);
-                                const uint64_t h39 = h64 & ((1ULL << 39) - 1ULL);
-                                const bn128_cc::FrozenRec10 fr = bn128_cc::pack_frozen10(h39, phi_idx);
-                                local_buf[sh].insert(local_buf[sh].end(), fr.b, fr.b + sizeof(bn128_cc::FrozenRec10));
+                                const Fz10StageRec12 sr = pack_fz10_stage12(h64, phi_idx);
+                                local_buf[sh].insert(local_buf[sh].end(), sr.b, sr.b + sizeof(Fz10StageRec12));
+                                if (local_buf[sh].size() >= local_flush_threshold) {
+                                    flush_local_shard(sh);
+                                }
                             } else {
                                 const bn128_cc::Hash87 h = hash_fp184_87(val);
                                 const uint32_t sh = bn128_cc::h87_shard(h, cfg.num_shards);
@@ -805,6 +979,9 @@ inline Phase4Result184 stream_phase4_fused_idft_crt_184(
                                 } else {
                                     const bn128_cc::RawHash87 r11 = bn128_cc::pack_h87_11(h);
                                     local_buf[sh].insert(local_buf[sh].end(), r11.b, r11.b + sizeof(bn128_cc::RawHash87));
+                                }
+                                if (local_buf[sh].size() >= local_flush_threshold) {
+                                    flush_local_shard(sh);
                                 }
                             }
                         }
@@ -816,6 +993,7 @@ inline Phase4Result184 stream_phase4_fused_idft_crt_184(
                     for (uint32_t sh = 0; sh < cfg.num_shards; ++sh) {
                         if (!local_buf[sh].empty()) {
                             stage_buf[sh].insert(stage_buf[sh].end(), local_buf[sh].begin(), local_buf[sh].end());
+                            local_buf[sh].clear();
                             if (stage_buf[sh].size() >= flush_threshold) {
                                 std::vector<uint8_t> chunk;
                                 chunk.swap(stage_buf[sh]);
@@ -883,8 +1061,9 @@ inline Phase4Result184 stream_phase4_fused_idft_crt_184(
     }
     const uint64_t max_ram_bytes = 64ULL << 30;
     const uint64_t max_n = max_shard_bytes / rec_bytes;
+    const uint64_t entry_bytes = use_fz10 ? sizeof(Fz10Entry184) : sizeof(bn128_cc::Hash87);
     const uint64_t per_merge_worker =
-        max_n * (2ULL * sizeof(bn128_cc::Hash87) + rec_bytes) + (64ULL << 20);
+        max_n * (2ULL * entry_bytes + rec_bytes) + (64ULL << 20);
     const uint32_t max_merge_ram = static_cast<uint32_t>(
         std::max<uint64_t>(1ULL, max_ram_bytes / std::max<uint64_t>(1ULL, per_merge_worker)));
     const uint32_t merge_nt = std::max(1u, std::min({cfg.nthreads, cfg.num_shards, max_merge_ram}));
@@ -903,19 +1082,19 @@ inline Phase4Result184 stream_phase4_fused_idft_crt_184(
                         if (!fs.open_file(stage_paths[sh], false, false)) {
                             throw std::runtime_error("fz10 stage reopen failed");
                         }
-                        std::vector<bn128_cc::FrozenRec10> raw_sh(n);
+                        std::vector<Fz10StageRec12> raw_sh(n);
                         if (!fs.read_all(0, reinterpret_cast<uint8_t*>(raw_sh.data()), bytes)) {
                             throw std::runtime_error("fz10 stage read failed");
                         }
                         fs.close();
                         for (size_t k = 0; k < n; ++k) {
-                            bn128_cc::unpack_frozen10(raw_sh[k], entries[k].h39, entries[k].j41);
+                            entries[k] = unpack_fz10_stage12(raw_sh[k]);
                         }
                     }
                     ::unlink(stage_paths[sh].c_str());
 
                     if (persist_tile) {
-                        write_fz10_shard_184(fz10_shard_path(tile_dir, tile_idx, sh), entries);
+                        write_fz10_shard_184(fz10_shard_path(tile_dir, tile_idx, sh), entries, cfg.num_shards, sh);
                         double old_b = total_bits_a.load(std::memory_order_relaxed);
                         while (!total_bits_a.compare_exchange_weak(
                             old_b, old_b + 80.0 * static_cast<double>(n), std::memory_order_relaxed)) {}
@@ -926,8 +1105,9 @@ inline Phase4Result184 stream_phase4_fused_idft_crt_184(
 
                     std::vector<Phase4Result184::Fz10Hit> local_fz_hits;
                     for (size_t k = 0; k < entries.size();) {
+                        const uint64_t key = entries[k].key52();
                         size_t k_end = k + 1;
-                        while (k_end < entries.size() && entries[k_end].h39 == entries[k].h39) ++k_end;
+                        while (k_end < entries.size() && entries[k_end].key52() == key) ++k_end;
                         for (size_t a = k; a < k_end; ++a) {
                             for (size_t b = a + 1; b < k_end; ++b) {
                                 local_fz_hits.push_back(
@@ -938,28 +1118,9 @@ inline Phase4Result184 stream_phase4_fused_idft_crt_184(
                     }
                     if (!entries.empty()) {
                         for (uint32_t prev = 0; prev < prev_tiles_count; ++prev) {
-                            const std::vector<Fz10Entry184> prior =
-                                read_fz10_shard_184(fz10_shard_path(tile_dir, prev, sh));
-                            size_t ia = 0, ib = 0;
-                            while (ia < entries.size() && ib < prior.size()) {
-                                if (entries[ia].h39 == prior[ib].h39) {
-                                    size_t ia_end = ia + 1, ib_end = ib + 1;
-                                    while (ia_end < entries.size() && entries[ia_end].h39 == entries[ia].h39) ++ia_end;
-                                    while (ib_end < prior.size() && prior[ib_end].h39 == prior[ib].h39) ++ib_end;
-                                    for (size_t pa = ia; pa < ia_end; ++pa) {
-                                        for (size_t pb = ib; pb < ib_end; ++pb) {
-                                            local_fz_hits.push_back(
-                                                Phase4Result184::Fz10Hit{prev, prior[pb].j41, entries[pa].j41});
-                                        }
-                                    }
-                                    ia = ia_end;
-                                    ib = ib_end;
-                                } else if (entries[ia].h39 < prior[ib].h39) {
-                                    ++ia;
-                                } else {
-                                    ++ib;
-                                }
-                            }
+                            const std::vector<Fz10Entry184> prior = read_fz10_shard_184(
+                                fz10_shard_path(tile_dir, prev, sh), true, cfg.num_shards, sh);
+                            merge_join_fz10_sorted_184(entries, prior, prev, local_fz_hits);
                         }
                     }
                     if (!local_fz_hits.empty()) {
@@ -1215,6 +1376,9 @@ inline SolveResult184 run_streaming_campaign_184(
     const std::string scratch_dir = cfg.work_dir + "/scratch";
     const std::string state_path = cfg.work_dir + "/campaign_state.json";
     if (m0 < 1u) throw std::invalid_argument("run_streaming_campaign_184: m0 must be >= 1");
+    if (cfg.num_shards < 1u || cfg.num_shards > (1u << 23)) {
+        throw std::invalid_argument("run_streaming_campaign_184: num_shards must be in [1, 2^23]");
+    }
     bn128_cc::ensure_dir(cfg.work_dir);
     bn128_cc::ensure_dir(tile_dir);
     bn128_cc::ensure_dir(scratch_dir);

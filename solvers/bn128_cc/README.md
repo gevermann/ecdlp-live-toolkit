@@ -37,7 +37,7 @@ make -C solvers/bn128_cc test
 make -C solvers/bn128_cc gpu SM=120
 ./solvers/bn128_cc/bn128_cc_gpu
 
-# Full campaign dry-run / launch (see scripts/setup_nvme_raid.sh & scripts/run_bn128_campaign.sh)
+# Full campaign dry-run / launch (see solvers/bn128_cc/scripts/setup_nvme_raid.sh & solvers/bn128_cc/scripts/run_bn128_campaign.sh)
 ./solvers/bn128_cc/bn128_cc run --preset full --mode opta-gcs87 --m0 9 \
   --work-dir /mnt/nvme0/bn128_cc --threads 80 --shards 4096 --comb-bits 20 \
   --target-file /path/to/bn128_target.hex --dry-run

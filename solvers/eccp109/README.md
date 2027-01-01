@@ -18,9 +18,9 @@
 | Curve | Kernel | `Gsteps/s` | Regs / Spills | Notes |
 |---|---|---:|---|---|
 | `eccp-109` | `coop` (`k_pwalk_coop_noa_109`, `--no-a`) | `24.41–24.50` | `66` / `224 B` stack | Kaliski almost-inverse baseline |
-| `eccp-109` | WarpSpec (`--no-a --ws`, PR #93) | `30.24` (`28s`) | `102` / `0` | `97.5 KiB <= 99 KiB` SMEM, 2-phase `sh_comm[5]` |
-| `eccp-109` | **WarpSpec `K_REG=3` (`--no-a --ws`, PR #108)** | **`32.67`** (`+2.14%`) | **`116` / `0`** | `55.0 KiB <= 64 KiB` carveout (`~73 KiB` L1 for `MXY`); `35.45 G/s` @ `600 W` pre-#108 |
-| `secp112r1` | **WarpSpec `K_REG=3` (`--no-a --ws`, PR #108)** | **`32.13`** (`+2.09%`) | **`116` / `0`** | Same `15+1` double-buffered kernel |
+| `eccp-109` | WarpSpec (`--no-a --ws`, initial 2-phase `sh_comm[5]`) | `30.24` (`28s`) | `102` / `0` | `97.5 KiB <= 99 KiB` SMEM, 2-phase `sh_comm[5]` |
+| `eccp-109` | **WarpSpec `K_REG=3` (`--no-a --ws`, `sh_comm[10]`)** | **`32.67`** (`+2.14%` vs `31.99`) | **`116` / `0`** | `55.0 KiB <= 64 KiB` carveout (`~73 KiB` L1 for `MXY`); `35.45 G/s` @ `600 W` on earlier tuning |
+| `secp112r1` | **WarpSpec `K_REG=3` (`--no-a --ws`, `sh_comm[10]`)** | **`32.13`** (`+2.09%` vs `31.47`) | **`116` / `0`** | Same `15+1` double-buffered kernel (prior WarpSpec was `29.86`) |
 
 Bit-exact `-DW109_R116` parity (`step_digest = d5fededd6918362f`, `dpb = 25`, `step_bits = 13`) matches all published HF Bloom filters (`pre_eccp109_114p_8g.bf`, `110p_8g`, `merged`, `21p`).
 
