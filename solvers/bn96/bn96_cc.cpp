@@ -1322,7 +1322,7 @@ struct SmallDFTPlan {
             const bool unscale = inv && !scale_inv;
             const u64 mul_back = static_cast<u64>(M);
             if (mode == Mode::Fast3 || mode == Mode::Fast4) {
-                u64 tmp_in[4], tmp_out[4];
+                u64 tmp_in[4] = {0, 0, 0, 0}, tmp_out[4] = {0, 0, 0, 0};
                 for (size_t c = 0; c < ncols; ++c) {
                     for (uint32_t j = 0; j < M; ++j) tmp_in[j] = in8[size_t(j) * 8u + c];
                     apply_ws(tmp_in, tmp_out, inv, ws, scale_inv);

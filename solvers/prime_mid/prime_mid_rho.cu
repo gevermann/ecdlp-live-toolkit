@@ -108,6 +108,22 @@ __global__ void k_pm_fieldtest(
     inv_out[tid] = F::from_field(field_inv<F>(a));
 }
 
+template <int NL>
+__device__ __noinline__ void pm_emit_dp(
+    PrimeMidDpRec* __restrict__ dp_buf,
+    unsigned long long slot,
+    Fe32<NL> px,
+    Fe32<NL> py,
+    uint64_t seed,
+    uint32_t step,
+    uint32_t rec_flags,
+    uint32_t rot
+) {
+    PrimeMidDpRec rec{};
+    pack_pm_rec<NL>(rec, px, py, seed, step, rec_flags, rot);
+    dp_buf[slot] = rec;
+}
+
 template <int CID>
 __global__ __launch_bounds__(PM_WS_THREADS, 1)
 void k_prime_mid_ws(
@@ -235,6 +251,9 @@ void k_prime_mid_ws(
             Fe32<NL> inv = acquire_inv(cur);
             Fe32<NL> next_acc = one;
             const bool need_fwd = (s + 2u < steps);
+            const uint32_t st = step_offset + (s >> 1) + 1u;
+            const uint32_t ph = st & (PM_CYC_PERIOD - 1u);
+            const uint32_t cyc_mode = (cyc_tag_buf == nullptr) ? 0u : ((ph == 0u) ? 1u : ((ph == PM_CYC_LAG) ? 2u : 0u));
 
             #pragma unroll
             for (int i = static_cast<int>(PM_B_BANK) - 1; i >= 0; --i) {
@@ -286,18 +305,14 @@ void k_prime_mid_ws(
                     continue;
                 }
 
-                const uint32_t st = step_offset + (s >> 1) + 1u;
-                const uint32_t ph = st & (PM_CYC_PERIOD - 1u);
                 uint32_t esc_bump = 0u;
-                if (cyc_tag_buf) {
-                    if (ph == 0u) {
-                        cyc_tag_buf[idx] = P_c.x.v[0];
-                    } else if (ph == PM_CYC_LAG && P_c.x.v[0] == cyc_tag_buf[idx]) {
-                        nj = (nj + PM_CYC_BUMP) & (PM_TAB_SZ - 1u);
-                        esc_bump = PM_FLAG_ESCAPED;
-                        if (esc_buf) {
-                            esc_buf[idx] = static_cast<uint8_t>(PM_FLAG_ESCAPED);
-                        }
+                if (cyc_mode == 1u) {
+                    cyc_tag_buf[idx] = P_c.x.v[0];
+                } else if (cyc_mode == 2u && P_c.x.v[0] == cyc_tag_buf[idx]) {
+                    nj = (nj + PM_CYC_BUMP) & (PM_TAB_SZ - 1u);
+                    esc_bump = PM_FLAG_ESCAPED;
+                    if (esc_buf) {
+                        esc_buf[idx] = static_cast<uint8_t>(PM_FLAG_ESCAPED);
                     }
                 }
 
@@ -308,11 +323,9 @@ void k_prime_mid_ws(
                         uint32_t rec_flags = esc_flag
                             | ((neg & 1u) ? PM_FLAG_NEG_BIT : 0u)
                             | ((rot & 3u) << PM_FLAG_ROT_SHIFT);
-                        PrimeMidDpRec rec{};
-                        pack_pm_rec<NL>(rec, P_c.x, P_c.y,
-                                        seed_buf ? seed_buf[idx] : static_cast<uint64_t>(idx),
-                                        st, rec_flags, rot);
-                        dp_buf[slot] = rec;
+                        pm_emit_dp<NL>(dp_buf, slot, P_c.x, P_c.y,
+                                       seed_buf ? seed_buf[idx] : static_cast<uint64_t>(idx),
+                                       st, rec_flags, rot);
                     }
                 }
 

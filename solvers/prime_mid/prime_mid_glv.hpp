@@ -394,20 +394,20 @@ PM_HD Scalar32<Traits::NL> scalar_mul(Scalar32<Traits::NL> a, Scalar32<Traits::N
 }
 
 template <typename Traits>
-PM_HD Scalar32<Traits::NL> scalar_zero() noexcept {
+inline Scalar32<Traits::NL> scalar_zero() noexcept {
     Scalar32<Traits::NL> r{};
     return r;
 }
 
 template <typename Traits>
-PM_HD Scalar32<Traits::NL> scalar_one() noexcept {
+inline Scalar32<Traits::NL> scalar_one() noexcept {
     Scalar32<Traits::NL> r{};
     r.v[0] = 1u;
     return r;
 }
 
 template <typename Traits>
-PM_HD bool scalar_is_one(const Scalar32<Traits::NL>& a) noexcept {
+inline bool scalar_is_one(const Scalar32<Traits::NL>& a) noexcept {
     if (a.hi != 0u || a.v[0] != 1u) return false;
     for (int i = 1; i < Traits::NL; ++i) {
         if (a.v[i] != 0u) return false;
@@ -416,7 +416,7 @@ PM_HD bool scalar_is_one(const Scalar32<Traits::NL>& a) noexcept {
 }
 
 template <typename Traits>
-PM_HD Scalar32<Traits::NL> scalar_shr1(Scalar32<Traits::NL> a) noexcept {
+inline Scalar32<Traits::NL> scalar_shr1(Scalar32<Traits::NL> a) noexcept {
     for (int i = 0; i < Traits::NL - 1; ++i) {
         a.v[i] = (a.v[i] >> 1) | (a.v[i + 1] << 31);
     }
@@ -426,7 +426,7 @@ PM_HD Scalar32<Traits::NL> scalar_shr1(Scalar32<Traits::NL> a) noexcept {
 }
 
 template <typename Traits>
-PM_HD Scalar32<Traits::NL> scalar_half_mod(Scalar32<Traits::NL> a) noexcept {
+inline Scalar32<Traits::NL> scalar_half_mod(Scalar32<Traits::NL> a) noexcept {
     if ((a.v[0] & 1u) != 0u) {
         const Scalar32<Traits::NL> n = scalar_order<Traits>();
         uint64_t c = 0ULL;
@@ -442,7 +442,7 @@ PM_HD Scalar32<Traits::NL> scalar_half_mod(Scalar32<Traits::NL> a) noexcept {
 
 // Binary extended GCD modular inverse mod odd prime order n (supports N_HI = 1 for p160).
 template <typename Traits>
-PM_HD Scalar32<Traits::NL> scalar_inv(Scalar32<Traits::NL> a) noexcept {
+inline Scalar32<Traits::NL> scalar_inv(Scalar32<Traits::NL> a) noexcept {
     Scalar32<Traits::NL> u = scalar_canon<Traits>(a);
     if (scalar_is_zero<Traits>(u)) return scalar_zero<Traits>();
     Scalar32<Traits::NL> v = scalar_order<Traits>();
@@ -642,10 +642,10 @@ inline bool verify_pm_rec_crc(const PrimeMidDpRec& r) {
 }
 
 template <typename Traits>
-PM_HD void pm_walk_start_scalars(uint64_t seed,
-                                 bool q_mode,
-                                 Scalar32<Traits::NL>& a0,
-                                 Scalar32<Traits::NL>& b0) noexcept {
+inline void pm_walk_start_scalars(uint64_t seed,
+                                  bool q_mode,
+                                  Scalar32<Traits::NL>& a0,
+                                  Scalar32<Traits::NL>& b0) noexcept {
     uint64_t st_a = seed ^ 0xa0761d6478bd642fULL;
     uint64_t alo = c125_dp::splitmix64(st_a);
     uint64_t ahi = c125_dp::splitmix64(st_a);
@@ -663,15 +663,15 @@ PM_HD void pm_walk_start_scalars(uint64_t seed,
 }
 
 template <typename Traits>
-PM_HD void pm_walk_start_point(uint64_t seed,
-                               bool q_mode,
-                               const EcPt32<Traits::NL>& Q_f,
-                               Scalar32<Traits::NL>& a0,
-                               Scalar32<Traits::NL>& b0,
-                               EcPt32<Traits::NL>& out_pf,
-                               EcPt32<Traits::NL>& out_pc,
-                               uint32_t& out_neg,
-                               uint32_t& out_rot) noexcept {
+inline void pm_walk_start_point(uint64_t seed,
+                                bool q_mode,
+                                const EcPt32<Traits::NL>& Q_f,
+                                Scalar32<Traits::NL>& a0,
+                                Scalar32<Traits::NL>& b0,
+                                EcPt32<Traits::NL>& out_pf,
+                                EcPt32<Traits::NL>& out_pc,
+                                uint32_t& out_neg,
+                                uint32_t& out_rot) noexcept {
     constexpr int NL = Traits::NL;
     const EcPt32<NL> G32 = {Traits::GX_F, Traits::GY_F, 0u};
     pm_walk_start_scalars<Traits>(seed, q_mode, a0, b0);
@@ -688,9 +688,9 @@ PM_HD void pm_walk_start_point(uint64_t seed,
 }
 
 template <typename Traits>
-PM_HD void pm_step_table(EcPt32<Traits::NL>* tab_pt,
-                         Scalar32<Traits::NL>* tab_sc,
-                         uint64_t table_seed = PM_DEFAULT_TABLE_SEED) noexcept {
+inline void pm_step_table(EcPt32<Traits::NL>* tab_pt,
+                          Scalar32<Traits::NL>* tab_sc,
+                          uint64_t table_seed = PM_DEFAULT_TABLE_SEED) noexcept {
     constexpr int NL = Traits::NL;
     const EcPt32<NL> G32 = {Traits::GX_F, Traits::GY_F, 0u};
     for (uint32_t j = 0u; j < PM_TAB_SZ; ++j) {
@@ -708,19 +708,19 @@ PM_HD void pm_step_table(EcPt32<Traits::NL>* tab_pt,
 // includes dx_zero bump, (neg||rot) && nj == j bump, and PM_CYC_PERIOD/LAG/BUMP escape.
 // Returns true iff target_step >= 1, was not a skipped bump step, and (pc.x.v[0] & dp_mask) == 0.
 template <typename Traits>
-PM_HD bool pm_replay_walk(uint64_t rec_seed,
-                          bool q_mode,
-                          const EcPt32<Traits::NL>& Q_f,
-                          const EcPt32<Traits::NL>* tab_pt,
-                          const Scalar32<Traits::NL>* tab_sc,
-                          uint32_t target_step,
-                          uint32_t dp_mask,
-                          EcPt32<Traits::NL>* out_pf,
-                          EcPt32<Traits::NL>* out_pc,
-                          Scalar32<Traits::NL>* out_a,
-                          Scalar32<Traits::NL>* out_b,
-                          uint32_t* out_flags,
-                          uint32_t* out_rot) noexcept {
+inline bool pm_replay_walk(uint64_t rec_seed,
+                           bool q_mode,
+                           const EcPt32<Traits::NL>& Q_f,
+                           const EcPt32<Traits::NL>* tab_pt,
+                           const Scalar32<Traits::NL>* tab_sc,
+                           uint32_t target_step,
+                           uint32_t dp_mask,
+                           EcPt32<Traits::NL>* out_pf,
+                           EcPt32<Traits::NL>* out_pc,
+                           Scalar32<Traits::NL>* out_a,
+                           Scalar32<Traits::NL>* out_b,
+                           uint32_t* out_flags,
+                           uint32_t* out_rot) noexcept {
     using F = typename Traits::Field;
     constexpr int NL = Traits::NL;
 
