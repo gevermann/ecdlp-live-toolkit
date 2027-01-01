@@ -958,6 +958,14 @@ static int load_table(server *s, const char *path, unsigned nthreads) {
     }
     idx += nent;
   }
+  if (g_stop) {
+    fprintf(stderr, "dpserver109: table %s: interrupted\n", path);
+    free(buf);
+    close(fd);
+    s->ntbl--;
+    s->tblfd[ti] = -1;
+    return -1;
+  }
   free(buf);
   fprintf(stderr, "dpserver109: table %s: %llu entries read (%llu distinct keys in hash so far, %llu dropped: full)\n",
           path, (unsigned long long)idx, (unsigned long long)s->n_tblent, (unsigned long long)s->n_tbl_dropped);
