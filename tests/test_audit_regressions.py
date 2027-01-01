@@ -536,8 +536,8 @@ class TestGate2ProtocolAndCliRegressions(unittest.TestCase):
         ss128_ext = "dylib" if sys.platform == "darwin" else "so"
         ss128_has_lib = (ROOT / "solvers" / "ss_128" / f"libss128_fast.{ss128_ext}").is_file()
         ssk2_has_lib = (ROOT / "solvers" / "ss_k2" / f"libss_k2_fast.{ss128_ext}").is_file()
-        self.assertEqual(solve_ss128._FAST_LIB is not None, ss128_has_lib)
-        self.assertEqual(solve_ss_k2._SSK2_FAST_LIB is not None, ssk2_has_lib)
+        self.assertEqual(solve_ss128._FAST_LIB is not None, ss128_has_lib and os.environ.get("SS128_NO_FAST") != "1")
+        self.assertEqual(solve_ss_k2._SSK2_FAST_LIB is not None, ssk2_has_lib and os.environ.get("SSK2_NO_FAST") != "1")
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)

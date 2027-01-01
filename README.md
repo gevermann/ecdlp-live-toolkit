@@ -12,7 +12,7 @@
 
 ## Live `ecdlp.live` Results (`2027-01-01` Snapshot)
 
-The live standings below come from the verified `2027-01-01` `ecdlp.live/api/overview` (`round 35319412`, `47` curves, `4,369` total verified breaks) and `ecdlp.live/api/leaderboard?scope=alltime&curve=all` responses. Open [docs/hall_of_fame_all.html](docs/hall_of_fame_all.html) in a browser for live standings.
+The live standings below come from the verified `2027-01-01` `ecdlp.live/api/overview` (`round 35319412`, `47` curves, `4,370` total verified breaks) and `ecdlp.live/api/leaderboard?scope=alltime&curve=all` responses. Open [docs/hall_of_fame_all.html](docs/hall_of_fame_all.html) in a browser for live standings.
 
 **Evidence labels used throughout this repository:**
 - **Host-verified:** Compiled and run directly on the CPU/host (via `make test-all`, `ctest`/`unittest`, or `-Wall -Wextra -Werror` C/C++ builds).
@@ -43,7 +43,8 @@ The live standings below come from the verified `2027-01-01` `ecdlp.live/api/ove
 | **`mnt6-124`** | Phase-B SexTNFS + CUDA 6D (`solve_mnt6.py` + `mmap_descent/`) | `~1.07 GB` (`fetch_table.py`) | `test_mnt6_124.py` + `mmap_descent` mocks (host-verified) | **`3.58 m`** (`214,889 ms`, `mjos`, CSC Roihu 4× GH200) |
 | **`cp3-240`** | 2D Conjugation NFS (`las_cpu --serve` + `libcp3_fast` + `las_gpu`) | `CP3FB04` / HF shards (`125.5M` rows) | `make -C solvers/cp3_240 test` + `test_cp3_240.py` (host-verified) | **`4.87 m`** (`292,088 ms`, `hellkama_eu`; `zkgbo` first) |
 | **`bls12-184`** | Cyclic-correlation Freeze-and-Stream (`bls12_184_cc run`) + GPU | `CAND_730B_P20` `FrozenShard10` / `896 MiB` VRAM | `test_bls12_184.py` + `bls12_184_cc selftest` (host-verified); `2.63 ms` GPU NTT (RTX 5090, live GPU-benchmarked) | **`6.51 h`** (`23,439,011 ms`, `hellkama_eu`; #2 `odinfree` `CAND_730B_P20_PI6`) |
-| **`bn-128`** | Cyclic-correlation (`solvers/bn128_cc/`, `Option-A + GCS-87b`) | `136.6 TB` peak single-node | `make -C solvers/bn128_cc test` (host-verified); `10.16 ms` `P=2^25` (A100, live GPU-benchmarked) | **`10.73 h`** (`38,642,343 ms`, `hellkama_eu`) |
+| **`bn-128`** | Cyclic-correlation (`solvers/bn128_cc/`, `Option-A + GCS-87b`) | `136.6 TB` peak single-node | `make -C solvers/bn128_cc test` (host-verified); `10.16 ms` `P=2^25` (A100, live GPU-benchmarked) | **`10.73 h`** (`38,642,343 ms`, `hellkama_eu`, [writeup](https://hellkama.eu/bn-128)) |
+| **`ss-384`** | 2D `Even(4,2)` Conjugation NFS (`solvers/ss384/`, `las_gpu` + `filter_ss384` + `bwc_u384`) | Checkpoint A (`227.2M` uniq) on HF | `make -C solvers/ss384 test` (host-verified); `505.6 rel/s` `las_gpu` `I=16` & `28.9–29.3 Gnz/s` `bwc_u384` (RTX 5090) | **`18.64 h`** (`67,117,514 ms` wall / `11m 07s` compute, `hellkama_eu`, [proof #4383](https://ecdlp.live/proof/4383), `2027-01-01`) |
 
 `runner/derive_q.py` and `runner/ecdlp.py` support **34** in-scope `ecdlp.live` challenge curves (30 SHA-256 prime/GLV/pairing curves, 2 SHA-512 supersingular curves, and 2 characteristic-3 curves). `runner/daily.py` defaults to **9 core curves** (`ecdlp-36`, `ss-36`, `ecdlp-52`, `ss-52`, `ss-68`, `ecdlp-64`, `ecdlp-80`, `mnt4-126`, `mnt6-124`) unless `--curves` is passed, and can additionally drive `ecdlp-96`, `bn-96` (`bn96_cc`), `char3-97/163`, `ss-128..320`, and `cp3-240` (via auto-detected `--serve` binaries or `--curve-cmd CURVE=CMD`).
 
@@ -179,7 +180,7 @@ nvcc -O3 -std=c++17 -arch=sm_120 -I solvers/pre80 solvers/pre80/pre80.cu -o runn
 - **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Low-latency midnight networking, Blackwell `sm_120` WarpSpec playbook + negative ablations, `bn96_cc` / `ss_128` / `ss_k2` / `char3` / `bls12_184` engineering, and the 3LP NFS joint-tuple cliff.
 - **[docs/ATTACK_LADDER.md](docs/ATTACK_LADDER.md)** — Visual map from every `ecdlp.live` curve family to its fastest known algorithm and solver directory.
 - **[docs/TABLES.md](docs/TABLES.md)** — Exact commands to build, merge, and verify precomputed tables for every curve.
-- **[docs/UNBROKEN_SOTA.md](docs/UNBROKEN_SOTA.md)** — Complete `2027-01-01` SOTA audit & toolkit matrix for all 24 unbroken `ecdlp.live` curves (`eccp-131` excluded from upgrade scope).
+- **[docs/UNBROKEN_SOTA.md](docs/UNBROKEN_SOTA.md)** — Complete `2027-01-01` SOTA audit & toolkit matrix for all 23 unbroken `ecdlp.live` curves (plus `ss-384`, broken `2027-01-01`; `eccp-131` excluded from upgrade scope).
 - **[docs/curves.json](docs/curves.json)** — Machine-readable catalog of all 47 `ecdlp.live` curves (`2027-01-01`).
 - **[formal/README.md](formal/README.md)** — Scoped formal proofs (Lean 4) & bit-exact PTX / algebra verifier (`formal/verify_field_ptx.py`).
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** — PR workflow, test/bench commands, and zero-trust shard sharing rules.

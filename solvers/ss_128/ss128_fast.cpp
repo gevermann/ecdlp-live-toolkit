@@ -1241,6 +1241,9 @@ void *ss128_ctx_create(
     uint64_t log_g_hi
 ) {
     using namespace ss128_fast;
+    if (n_entries > 0 && (!primes || !roots || !lv_lo || !lv_hi)) {
+        return nullptr;
+    }
     u128 lg = ((u128)log_g_hi << 64) | log_g_lo;
     return new SS128Ctx(n_entries, primes, roots, lv_lo, lv_hi, lg, lg != 0);
 }

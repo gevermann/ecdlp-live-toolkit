@@ -1898,19 +1898,28 @@ struct WorkspaceBytes {
     u64 schan_bytes = 0;
     u64 hat_pair_bytes = 0;
     u64 fp_pair_bytes = 0;
-    u64 stream_ws_bytes() const noexcept { return acc_crt_bytes + schan_bytes + hat_pair_bytes; }
+    u64 ntt_buf_bytes = 0;
+    u64 pa_pb_bytes = 0;
+    u64 scratch_headroom_bytes = 0;
+    u64 stream_ws_bytes() const noexcept {
+        return acc_crt_bytes + schan_bytes + hat_pair_bytes + ntt_buf_bytes + pa_pb_bytes + scratch_headroom_bytes;
+    }
     u64 packed_fp_ws_bytes() const noexcept { return stream_ws_bytes() + fp_pair_bytes; }
 };
 
-inline WorkspaceBytes compute_workspace_bytes(const SplitPreset& pr, size_t table_cap) noexcept {
+inline WorkspaceBytes compute_workspace_bytes(const SplitPreset& pr, size_t table_cap, size_t threads = 1u) noexcept {
     const u64 n_orb = pr.n_orb();
     const u64 d_ord = pr.d_ord();
+    const u64 n_workers = std::min<u64>(std::max<u64>(1ULL, static_cast<u64>(threads)), std::max<u64>(1ULL, pr.n1));
     WorkspaceBytes ws{};
     ws.table_bytes = static_cast<u64>(table_cap) * sizeof(FlatEntry);
     ws.acc_crt_bytes = d_ord * sizeof(u128);
     ws.schan_bytes = 12ULL * n_orb * sizeof(u64);
     ws.hat_pair_bytes = 2ULL * 12ULL * n_orb * sizeof(u64);
     ws.fp_pair_bytes = 2ULL * n_orb * sizeof(Fp12Packed);
+    ws.ntt_buf_bytes = 2ULL * n_orb * sizeof(u64);
+    ws.pa_pb_bytes = n_workers * 2ULL * static_cast<u64>(pr.P) * sizeof(u64);
+    ws.scratch_headroom_bytes = 1ULL << 20;
     return ws;
 }
 
@@ -2074,8 +2083,8 @@ struct SolverCtx {
         const bool cache_all_hat = (static_cast<double>(n_verts) * static_cast<double>(hat_vtx_bytes) <= static_cast<double>(vtx_budget));
         const bool cache_all_ntt = cache_all_hat &&
             (static_cast<double>(n_verts) * static_cast<double>(ntt_vtx_bytes) <= static_cast<double>(vtx_budget));
-        // Gate packed-Fp streaming on total concurrent RAM: ht + acc_crt + Schan + va_hat_s/vb_hat_s + fp_a/fp_b.
-        const WorkspaceBytes ws = compute_workspace_bytes(pr, tp.cap);
+        // Gate packed-Fp streaming on total concurrent RAM: ht + acc_crt + Schan + va_hat_s/vb_hat_s + fp_a/fp_b + buf_am/bm + worker pa/pb.
+        const WorkspaceBytes ws = compute_workspace_bytes(pr, tp.cap, threads);
         const bool use_packed_fp_stream = !cache_all_hat &&
             (static_cast<double>(ws.table_bytes) + static_cast<double>(ws.packed_fp_ws_bytes()) <=
              static_cast<double>(mem_bytes));
@@ -2368,16 +2377,18 @@ static int cmd_selftest(const SolverCtx& sc, size_t threads) {
         const u128 d_true = modn.mul_std(num, modn.inv_std(den));
         const G1Pt Q = g1_mul(fp, d_true, G);
         u128 d_got = 0;
-        // Use mem_mb=3 (64K slots * 16B = 1 MiB + 0.45 MiB packed-Fp ws <= 3 MiB) and k_side=10 (S=733,200) -> forces multi-pass (P>1) + use_packed_fp_stream!
+        // Use mem_mb=6 (256K slots * 16B = 4 MiB; packed-Fp ws incl. ntt_buf/pa_pb/headroom fits in remaining 2 MiB)
+        // and k_side=10 (S=733,200) -> forces multi-pass (P>1), disables cache_all_hat (5.6 MiB > 3 MiB), enables use_packed_fp_stream!
         {
-            const TablePlan tp_chk = compute_table_plan(BN96_N, pr.d_ord(), k_side, k_side, 0u, 3u, false);
-            const WorkspaceBytes ws_chk = compute_workspace_bytes(pr, tp_chk.cap);
+            const TablePlan tp_chk = compute_table_plan(BN96_N, pr.d_ord(), k_side, k_side, 0u, 6u, false);
+            const WorkspaceBytes ws_chk = compute_workspace_bytes(pr, tp_chk.cap, std::max<size_t>(2u, threads));
             const u64 hat_vtx = static_cast<u64>(sc.plans_test.size()) * 12ULL * pr.n_orb() * sizeof(u64);
-            CHK(static_cast<double>(2u * k_side) * hat_vtx > double((3ULL << 20) / 2u), "selftest must disable cache_all_hat");
-            CHK(ws_chk.table_bytes + ws_chk.packed_fp_ws_bytes() <= (3ULL << 20), "selftest must enable use_packed_fp_stream");
+            CHK(tp_chk.num_passes > 1u, "selftest must force multi-pass");
+            CHK(static_cast<double>(2u * k_side) * hat_vtx > double((6ULL << 20) / 2u), "selftest must disable cache_all_hat");
+            CHK(ws_chk.table_bytes + ws_chk.packed_fp_ws_bytes() <= (6ULL << 20), "selftest must enable use_packed_fp_stream");
         }
         const bool ok = sc.solve_point(fp.from_mont(Q.x), fp.from_mont(Q.y), d_got,
-                                       pr, sc.plans_test, alphas, betas, 0, /*mem_mb=*/3u,
+                                       pr, sc.plans_test, alphas, betas, 0, /*mem_mb=*/6u,
                                        std::max<size_t>(2u, threads), false);
         CHK(ok && d_got == d_true, "E2E random-tile multi-pass packed-Fp bn-96 G1 solve exact");
     }
@@ -2529,13 +2540,15 @@ static int cmd_plan(size_t tiles, uint32_t dp_bits, size_t mem_mb, size_t thread
                 mem_mb, freeze_stream ? "freeze-and-stream" : "hash-partitioned multi-pass");
     std::printf("  Table RAM / pass  : %.1f MiB (%zu slots, %zu pass%s)\n",
                 tp.table_mb, tp.cap, tp.num_passes, tp.num_passes == 1 ? "" : "es");
-    const WorkspaceBytes ws = compute_workspace_bytes(pr, tp.cap);
-    std::printf("  Stream workspace  : %.1f MiB (acc_crt=%.1f, Schan=%.1f, hat_pair=%.1f, fp_pair=%.1f MiB)\n",
+    const WorkspaceBytes ws = compute_workspace_bytes(pr, tp.cap, eff_threads);
+    std::printf("  Stream workspace  : %.1f MiB (acc_crt=%.1f, Schan=%.1f, hat_pair=%.1f, fp_pair=%.1f, ntt_buf=%.1f, pa_pb=%.1f MiB)\n",
                 static_cast<double>(ws.packed_fp_ws_bytes()) / (1024.0 * 1024.0),
                 static_cast<double>(ws.acc_crt_bytes) / (1024.0 * 1024.0),
                 static_cast<double>(ws.schan_bytes) / (1024.0 * 1024.0),
                 static_cast<double>(ws.hat_pair_bytes) / (1024.0 * 1024.0),
-                static_cast<double>(ws.fp_pair_bytes) / (1024.0 * 1024.0));
+                static_cast<double>(ws.fp_pair_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(ws.ntt_buf_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(ws.pa_pb_bytes) / (1024.0 * 1024.0));
     if (static_cast<double>(ws.table_bytes) + static_cast<double>(ws.packed_fp_ws_bytes()) >
         static_cast<double>(std::max<size_t>(1u, mem_mb)) * 1024.0 * 1024.0) {
         std::printf("  [info] Packed-Fp streaming disabled under --mem-mb %zu (uses prime-by-prime fallback: %.1f MiB ws)\n",
@@ -2624,16 +2637,16 @@ int main(int argc, char** argv) {
         } else if (a == "--mem-mb" && i + 1 < argc) {
             uint64_t v = 0;
             if (!parse_u64_strict(argv[++i], "--mem-mb", v) || v == 0u ||
-                v > std::numeric_limits<size_t>::max()) {
-                std::fprintf(stderr, "bn96_cc: --mem-mb must be >= 1\n");
+                v > (std::numeric_limits<size_t>::max() >> 20)) {
+                std::fprintf(stderr, "bn96_cc: --mem-mb must be in [1, %llu]\n",
+                             static_cast<unsigned long long>(std::numeric_limits<size_t>::max() >> 20));
                 return 2;
             }
             mem_mb = static_cast<size_t>(v);
         } else if (a == "--threads" && i + 1 < argc) {
             uint64_t v = 0;
-            if (!parse_u64_strict(argv[++i], "--threads", v) || v == 0u ||
-                v > std::numeric_limits<size_t>::max()) {
-                std::fprintf(stderr, "bn96_cc: --threads must be >= 1\n");
+            if (!parse_u64_strict(argv[++i], "--threads", v) || v == 0u || v > 4096u) {
+                std::fprintf(stderr, "bn96_cc: --threads must be in [1, 4096]\n");
                 return 2;
             }
             threads = static_cast<size_t>(v);

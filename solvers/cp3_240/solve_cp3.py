@@ -1194,6 +1194,7 @@ class PersistentLasCpu:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",
         )
         self._stderr_thread = threading.Thread(
             target=self._drain_stderr, args=(self._proc.stderr,), daemon=True,
@@ -1293,17 +1294,27 @@ class PersistentLasCpu:
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     proc.terminate()
-                    proc.wait(timeout=3)
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=1)
         finally:
             th = getattr(self, "_stderr_thread", None)
             if th is not None and th.is_alive():
                 th.join(timeout=1.0)
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
+            stderr_alive = th is not None and th.is_alive()
+            for stream in (proc.stdin, proc.stdout):
                 if stream is not None:
                     try:
                         stream.close()
                     except OSError:
                         pass
+            if proc.stderr is not None and not stderr_alive:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
             self._stderr_thread = None
             self._proc = None
 

@@ -966,6 +966,7 @@ inline Phase4Result184 stream_phase4_fused_idft_crt_184(
                                 const uint64_t h64 = hash_fp184_64(val);
                                 const uint32_t sh = fz10_shard_64(h64, cfg.num_shards);
                                 const Fz10StageRec12 sr = pack_fz10_stage12(h64, phi_idx);
+                                if (local_buf[sh].empty()) local_buf[sh].reserve(local_flush_threshold);
                                 local_buf[sh].insert(local_buf[sh].end(), sr.b, sr.b + sizeof(Fz10StageRec12));
                                 if (local_buf[sh].size() >= local_flush_threshold) {
                                     flush_local_shard(sh);
@@ -973,6 +974,7 @@ inline Phase4Result184 stream_phase4_fused_idft_crt_184(
                             } else {
                                 const bn128_cc::Hash87 h = hash_fp184_87(val);
                                 const uint32_t sh = bn128_cc::h87_shard(h, cfg.num_shards);
+                                if (local_buf[sh].empty()) local_buf[sh].reserve(local_flush_threshold);
                                 if (use_10b) {
                                     const bn128_cc::RawHash10 r10 = bn128_cc::pack_h87_10(h);
                                     local_buf[sh].insert(local_buf[sh].end(), r10.b, r10.b + sizeof(bn128_cc::RawHash10));

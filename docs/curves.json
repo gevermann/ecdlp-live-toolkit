@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "snapshot_date": "2027-01-01",
-  "source": "ecdlp.live/api/overview (round 35319412, 47 curves, 4369 totalVerifiedBreaks) + verified M1-M6 toolkit builds",
+  "source": "ecdlp.live/api/overview (round 35319412, 47 curves, 4370 totalVerifiedBreaks) + verified M1-M6 toolkit builds",
   "curves": [
     {
       "id": "ecdlp-36",
@@ -320,11 +320,11 @@
       "track": "supersingular",
       "bits": 382,
       "eff_bits": 60,
-      "status": "unbroken",
+      "status": "broken",
       "attack_class": "even42-conj-nfs",
       "solver_dir": "solvers/ss384",
-      "table_note": "Checkpoint A (227.2M uniq) on HF; empirical 2-core cliff at ~1.02B",
-      "best_live_at": "-",
+      "table_note": "Broken 2027-01-01 (proof #4383, Palindromic C2 Conjugation NFS); repo Checkpoint A (227.2M uniq) on HF",
+      "best_live_at": "18.64h (hellkama_eu, proof #4383; 11m 07s compute)",
       "build_cmd": "make -C solvers/ss384",
       "bench_cmd": "make -C solvers/ss384 test"
     },

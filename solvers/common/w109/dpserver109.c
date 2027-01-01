@@ -97,11 +97,18 @@ static int parse_u64(const char *s, u64 *out) {
   return 1;
 }
 /* pread exactly len bytes unless EOF; returns bytes read or -1 */
+static volatile sig_atomic_t g_stop = 0;
 static ssize_t pread_full(int fd, void *buf, size_t len, u64 off) {
   size_t got = 0;
   while (got < len) {
     ssize_t r = pread(fd, (char *)buf + got, len - got, (off_t)(off + got));
-    if (r < 0) { if (errno == EINTR) continue; return -1; }
+    if (r < 0) {
+      if (errno == EINTR) {
+        if (g_stop) return -1;
+        continue;
+      }
+      return -1;
+    }
     if (r == 0) break;
     got += (size_t)r;
   }
@@ -719,7 +726,6 @@ static int ingest(server *s, const struct dprec *r_in, u64 loc, int is16, u64 r_
   return 0;
 }
 
-static volatile sig_atomic_t g_stop = 0;
 static void on_stop_sig(int sig) { g_stop = sig ? (sig_atomic_t)sig : 1; }
 
 #define LOC_BUSY (~(u64)1)
@@ -753,6 +759,15 @@ typedef struct tload_thr {
   int fd, ti, err, started;
   u64 lo, hi, inserted;
 } tload_thr;
+static inline void cpu_pause(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__)
+  __asm__ volatile("yield");
+#else
+  sched_yield();
+#endif
+}
 static void *tload_worker(void *vp) {
   enum { CHUNK = 1 << 15, PF = 24 };
   tload_thr *tl = (tload_thr *)vp;
@@ -763,7 +778,7 @@ static void *tload_worker(void *vp) {
   uint8_t *buf = (uint8_t *)malloc((size_t)CHUNK * W109_TBLENT_SIZE);
   u64 idx = tl->lo, ins = 0;
   if (!buf) { tl->err = 1; return NULL; }
-  while (idx < tl->hi) {
+  while (idx < tl->hi && !g_stop) {
     u64 want = tl->hi - idx;
     ssize_t got;
     size_t k, nent;
@@ -794,7 +809,7 @@ static void *tload_worker(void *vp) {
             }
             continue;
           }
-          if (cur == LOC_BUSY) continue;
+          if (cur == LOC_BUSY) { cpu_pause(); continue; }
           if (tab[i].key == key && (cur & LOC_TABLE)) break;
           i = (i + 1) & mask;
         }
@@ -889,19 +904,21 @@ static int load_table(server *s, const char *path, unsigned nthreads) {
       if (t + 1 < nt && pthread_create(&th[t].th, NULL, tload_worker, &th[t]) == 0) th[t].started = 1;
       else tload_worker(&th[t]);
     }
+    u64 added = 0;
     for (t = 0; t < nt; t++) {
       if (th[t].started) pthread_join(th[t].th, NULL);
       if (th[t].err) err = 1;
-      s->count += th[t].inserted;
-      s->n_tblent += th[t].inserted;
+      added += th[t].inserted;
     }
-    if (err) {
-      fprintf(stderr, "dpserver109: table %s: parallel read error\n", path);
+    if (err || g_stop) {
+      fprintf(stderr, "dpserver109: table %s: %s\n", path, g_stop ? "interrupted" : "parallel read error");
       close(fd);
       s->ntbl--;
       s->tblfd[ti] = -1;
       return -1;
     }
+    s->count += added;
+    s->n_tblent += added;
     warn_80(s);
     fprintf(stderr, "dpserver109: table %s: %llu entries loaded in %.2fs on %zu threads (%llu distinct keys in hash)\n",
             path, (unsigned long long)total, now_s() - lt0, nt, (unsigned long long)s->n_tblent);
@@ -1330,18 +1347,29 @@ static int cmd_serve(const opts *o) {
 #else
   fprintf(stderr, "dpserver109: serve build R=2^128, r=%u\n", W109_NSTEPS);
 #endif
-  for (i = 0; i < o->ntables; i++)
-    if (load_table(&s, o->tables[i], o->threads) != 0) return 1;
+  for (i = 0; i < o->ntables; i++) {
+    if (load_table(&s, o->tables[i], o->threads) != 0) {
+      int k;
+      for (k = 0; k < s.ntbl; k++) if (s.tblfd[k] >= 0) { close(s.tblfd[k]); s.tblfd[k] = -1; }
+      free(mem);
+      free(buf);
+      return g_stop ? (128 + (int)g_stop) : 1;
+    }
+  }
 
   /* H1b: if the preloaded tables alone already overflowed the hash, serve would
    * start at 100% capacity and DROP every incoming DP (no walk-vs-walk collision
    * ever lands).  Refuse: the operator must raise --cap. */
   if (s.n_tbl_dropped > 0) {
+    int k;
     fprintf(stderr,
             "dpserver109: *** ERROR: the preloaded --table files hold %llu entries and overflowed the hash at --cap "
             "%u (%llu dropped, limit %llu).  serve would drop every incoming DP.  Restart with a larger --cap ***\n",
             (unsigned long long)(s.n_tblent + s.n_tbl_dropped), s.cap, (unsigned long long)s.n_tbl_dropped,
             (unsigned long long)s.limit);
+    for (k = 0; k < s.ntbl; k++) if (s.tblfd[k] >= 0) { close(s.tblfd[k]); s.tblfd[k] = -1; }
+    free(mem);
+    free(buf);
     return 1;
   }
   if (o->ntables > 0 && s.count > s.limit / 10 * 9)
@@ -1371,8 +1399,10 @@ static int cmd_serve(const opts *o) {
       sleep_ms(5);
     }
     if (g_stop) {
+      int k;
       fprintf(stderr, "dpserver109: interrupted while waiting for target\n");
       dp_fd_cache_close_all();
+      for (k = 0; k < s.ntbl; k++) if (s.tblfd[k] >= 0) { close(s.tblfd[k]); s.tblfd[k] = -1; }
       free(mem);
       free(buf);
       return 128 + (int)g_stop;
@@ -1439,6 +1469,10 @@ static void *vworker(void *vp) {
     }
     if (j->mode == VJ_LOG || j->mode == VJ_LOG_FAST) {
       j->lg[i] = 0;
+      if (!j->Q && !j->is16 && (W109_ID_FLAGS(r->id) & W109_FLAG_TABLE) == 0) {
+        j->ok[i] = 0;
+        continue;
+      }
       if ((r->key | r->id | r->a_lo | r->a_hi_s) != 0 && w109_dprec_a(r) < g_c.n) {
         u128 L = w109_record_log(&g_c, j->seed, r, j->d);
         j->lg[i] = L;
@@ -1605,6 +1639,10 @@ static int cmd_convert(const opts *o) {
       return 1;
     }
   } else {
+    if (o->dhex) {
+      fprintf(stderr, "dpserver109: convert: --d cannot be used in table mode (Q='-')\n");
+      return 2;
+    }
     d = 0;
   }
   if (check_manifests(o, 3, haveQ ? &Q : NULL, "convert") != 0) return 1;

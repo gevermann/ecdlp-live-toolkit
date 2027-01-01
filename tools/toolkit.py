@@ -24,7 +24,7 @@ REQUIRED_FIELDS = {
     "build_cmd",
     "bench_cmd",
 }
-LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+LINK_RE = re.compile(r"\[[^\]]+\]\(([^()]*(?:\([^()]*\)[^()]*)*)\)")
 
 
 def _inline_code_spans(line: str) -> list:
@@ -36,15 +36,36 @@ def _inline_code_spans(line: str) -> list:
         if line[i] != "`":
             i += 1
             continue
+        bs = 0
+        k = i - 1
+        while k >= 0 and line[k] == "\\":
+            bs += 1
+            k -= 1
+        if bs % 2 == 1:
+            i += 1
+            continue
         j = i
         while j < n and line[j] == "`":
             j += 1
-        ticks = line[i:j]
-        end = line.find(ticks, j)
-        if end == -1:
-            break
-        spans.append((i, end + len(ticks)))
-        i = end + len(ticks)
+        run_len = j - i
+        pos = j
+        found_end = -1
+        while pos < n:
+            if line[pos] != "`":
+                pos += 1
+                continue
+            end_pos = pos
+            while end_pos < n and line[end_pos] == "`":
+                end_pos += 1
+            if end_pos - pos == run_len:
+                found_end = end_pos
+                break
+            pos = end_pos
+        if found_end == -1:
+            i = j
+            continue
+        spans.append((i, found_end))
+        i = found_end
     return spans
 
 
@@ -242,9 +263,17 @@ def cmd_lint_docs(_args: argparse.Namespace) -> int:
         text = md.read_text(encoding="utf-8")
         # Skip fenced code blocks
         in_fence = False
+        fence_char = ""
         for lineno, line in enumerate(text.splitlines(), 1):
-            if line.strip().startswith("```"):
-                in_fence = not in_fence
+            stripped = line.strip()
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                ch = stripped[0]
+                if not in_fence:
+                    in_fence = True
+                    fence_char = ch
+                elif ch == fence_char:
+                    in_fence = False
+                    fence_char = ""
                 continue
             if in_fence:
                 continue

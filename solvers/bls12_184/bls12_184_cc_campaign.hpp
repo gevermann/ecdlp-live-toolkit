@@ -2,8 +2,8 @@
 //
 // Features:
 //   - Parallel per-prime evaluation (9x50b deterministic or 8x50b CAND_730B_P20 Hoeffding)
-//   - Disk-backed Option-A 50-bit packed prime buffers + sharded GCS-87b / FrozenShard10 (FZ12)
-//   - Single-pass collision scan with exact hit-tile recompute (GCS-87b) or zero-replay FZ12
+//   - Disk-backed Option-A 50-bit packed prime buffers + sharded GCS-87b / FrozenShard10 (FZ13)
+//   - Single-pass collision scan with exact hit-tile recompute (GCS-87b) or zero-replay FZ13
 //   - Atomic campaign_state.json checkpointing after every tile (--resume for Spot preemption)
 //   - Hardware & free-space preflight (--dry-run) verifying SIMD, I/O backend, RAM, and NVMe
 #pragma once

@@ -681,7 +681,7 @@ inline void print_bls12_184_plan() {
     const double froz10_tb = d * 10.0 / 1e12;
     const double d730 = static_cast<double>(BLS12_184_CAND730_D);
     const double p50_730_tb = d730 * 6.25 / 1e12;
-    const double froz10_730_tb = d730 * 10.08 / 1e12; // incl. 16.8 MB FZ12 prefix + 32 KiB coarse_sum
+    const double froz10_730_tb = d730 * 10.08 / 1e12; // conservative estimate (actual FZ13: 10 B/rec + 64 KiB/shard)
     printf("=== bls12-184 Cyclic-Correlation Blueprint ===\n");
     printf("p = 184b, r = 124b (log2(p)/log2(r) = 1.4872 > 4/3 => L = 1)\n");
     printf("\n[1] Deterministic Preset: BLS12_184_756G_P24 (9x50b CPU / 7x62b GPU)\n");
@@ -706,7 +706,7 @@ inline void print_bls12_184_plan() {
     printf("  CPU CRT: 8 x <2^50 Hoeffding (log2 prod = 399.53 vs RMS 383.13 => 2^15.40 = 43,336 sigma)\n");
     printf("  1 prime (50b packed): %.2f TB | 1 vertex (8p): %.2f TB | 2-vtx Zig-Zag: %.2f TB\n",
            p50_730_tb, 8.0 * p50_730_tb, 16.0 * p50_730_tb);
-    printf("  V2 FZ12 FrozenShard10 (32 KiB coarse_sum): %.2f TB/tile\n", froz10_730_tb);
+    printf("  FZ13 FrozenShard10 (64 KiB coarse_sum[8192]): %.2f TB/tile (conservative)\n", froz10_730_tb);
     printf("  - Azure L160iaos_v5 (138.2 TB NVMe, b=28 384 GiB comb, M0=8, 134.0 TB peak): @hellkama_eu #3637 6.46h/$34.63 (3 tiles)\n");
     printf("  - AWS i7ie.48xlarge (120.0 TB NVMe, b=27 comb): @odin_free #4267 16h25m (Day3)\n");
     printf("  - §7 headroom vs frozen v1 (~114 -> ~54-61 min/tile, 1.9-2.1x):\n");
