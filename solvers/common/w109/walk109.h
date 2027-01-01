@@ -872,8 +872,11 @@ static inline int w109_trail(const w109_ctx *c, w109_pt S, u128 a0, unsigned dpb
     }
     off = 0; len++;
     if (w109_is_dp(x, dpb)) {
-      if (xo) *xo = x; if (yo) *yo = y; if (ao) *ao = a;
-      if (nego) *nego = neg; if (leno) *leno = len;
+      if (xo) *xo = x;
+      if (yo) *yo = y;
+      if (ao) *ao = a;
+      if (nego) *nego = neg;
+      if (leno) *leno = len;
       return 1;
     }
     if (len > maxlen) return 0;

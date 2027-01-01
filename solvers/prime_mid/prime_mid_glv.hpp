@@ -298,12 +298,17 @@ PM_HD int scalar_cmp(const Scalar32<Traits::NL>& a, const Scalar32<Traits::NL>& 
     return 0;
 }
 
+template <int NL>
+PM_HD Scalar32<NL> fe32_to_scalar(Fe32<NL> v, uint32_t hi = 0u) noexcept {
+    Scalar32<NL> s{};
+    for (int i = 0; i < NL; ++i) s.v[i] = v.v[i];
+    s.hi = hi;
+    return s;
+}
+
 template <typename Traits>
 PM_HD Scalar32<Traits::NL> scalar_order() noexcept {
-    Scalar32<Traits::NL> n{};
-    for (int i = 0; i < Traits::NL; ++i) n.v[i] = Traits::N.v[i];
-    n.hi = Traits::N_HI;
-    return n;
+    return fe32_to_scalar<Traits::NL>(Traits::N, Traits::N_HI);
 }
 
 template <typename Traits>
@@ -486,13 +491,9 @@ PM_HD Scalar32<Traits::NL> apply_orbit_scalar(const Scalar32<Traits::NL>& s,
     Scalar32<Traits::NL> r = s;
     if (Traits::HAS_GLV6) {
         if (rot == 1u) {
-            Scalar32<Traits::NL> l{};
-            for (int i = 0; i < Traits::NL; ++i) l.v[i] = Traits::LAM.v[i];
-            r = scalar_mul<Traits>(r, l);
+            r = scalar_mul<Traits>(r, fe32_to_scalar<Traits::NL>(Traits::LAM));
         } else if (rot == 2u) {
-            Scalar32<Traits::NL> l2{};
-            for (int i = 0; i < Traits::NL; ++i) l2.v[i] = Traits::LAM2.v[i];
-            r = scalar_mul<Traits>(r, l2);
+            r = scalar_mul<Traits>(r, fe32_to_scalar<Traits::NL>(Traits::LAM2));
         }
     }
     if (neg) r = scalar_neg<Traits>(r);

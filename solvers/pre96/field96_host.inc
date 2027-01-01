@@ -25,7 +25,8 @@ static inline u128 mulnn(u128 a, u128 b){ u128 r=0; for(int i=95;i>=0;i--){ r=ad
 static inline u128 invn(u128 a){ u128 e=N-2, r=1; while(e){ if(e&1) r=mulnn(r,a); a=mulnn(a,a); e>>=1;} return r; }
 typedef struct { u128 x,y; int inf; } pt;
 static inline pt add(pt p, pt q){
-  if(p.inf) return q; if(q.inf) return p;
+  if(p.inf) return q;
+  if(q.inf) return p;
   u128 l;
   if(p.x==q.x){ if(addm(p.y,q.y)==0) return (pt){0,0,1};
     l = mulm(addm(mulm(3,mulm(p.x,p.x)),A), invm(addm(p.y,p.y)));

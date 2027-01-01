@@ -38,6 +38,9 @@ _Static_assert(DPB<=24, "DPB>24 breaks the low-24-bit DP-mask test ((x.a & dpmas
 static u128 Dpt_x, Dpt_y, DELTA, GAMMA, BETA;
 static inline u128 alpha_s(uint32_t s){ u64 st=0xA1FA80000ULL+s*7919ULL; u64 h=splitmix_r(&st), l=splitmix_r(&st); return (((u128)h<<64)|l)%N; }
 static u64 dpmask = (1u<<DPB)-1;
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((unused))
+#endif
 static u64 cyc_total;      // cycle abandons reported by the GPU (stats only)
 static inline uint32_t cyc_tag(u128 x){ return (uint32_t)x; }   // low 32 bits of x == GPU cyctag(): limb a | (limb b<<24)
 
