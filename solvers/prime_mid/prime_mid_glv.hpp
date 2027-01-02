@@ -394,6 +394,84 @@ PM_HD Scalar32<Traits::NL> scalar_mul(Scalar32<Traits::NL> a, Scalar32<Traits::N
 }
 
 template <typename Traits>
+inline Scalar32<Traits::NL> scalar_zero() noexcept {
+    Scalar32<Traits::NL> r{};
+    return r;
+}
+
+template <typename Traits>
+inline Scalar32<Traits::NL> scalar_one() noexcept {
+    Scalar32<Traits::NL> r{};
+    r.v[0] = 1u;
+    return r;
+}
+
+template <typename Traits>
+inline bool scalar_is_one(const Scalar32<Traits::NL>& a) noexcept {
+    if (a.hi != 0u || a.v[0] != 1u) return false;
+    for (int i = 1; i < Traits::NL; ++i) {
+        if (a.v[i] != 0u) return false;
+    }
+    return true;
+}
+
+template <typename Traits>
+inline Scalar32<Traits::NL> scalar_shr1(Scalar32<Traits::NL> a) noexcept {
+    for (int i = 0; i < Traits::NL - 1; ++i) {
+        a.v[i] = (a.v[i] >> 1) | (a.v[i + 1] << 31);
+    }
+    a.v[Traits::NL - 1] = (a.v[Traits::NL - 1] >> 1) | (a.hi << 31);
+    a.hi >>= 1;
+    return a;
+}
+
+template <typename Traits>
+inline Scalar32<Traits::NL> scalar_half_mod(Scalar32<Traits::NL> a) noexcept {
+    if ((a.v[0] & 1u) != 0u) {
+        const Scalar32<Traits::NL> n = scalar_order<Traits>();
+        uint64_t c = 0ULL;
+        for (int i = 0; i < Traits::NL; ++i) {
+            c += static_cast<uint64_t>(a.v[i]) + n.v[i];
+            a.v[i] = static_cast<uint32_t>(c);
+            c >>= 32;
+        }
+        a.hi += n.hi + static_cast<uint32_t>(c);
+    }
+    return scalar_shr1<Traits>(a);
+}
+
+// Binary extended GCD modular inverse mod odd prime order n (supports N_HI = 1 for p160).
+template <typename Traits>
+inline Scalar32<Traits::NL> scalar_inv(Scalar32<Traits::NL> a) noexcept {
+    Scalar32<Traits::NL> u = scalar_canon<Traits>(a);
+    if (scalar_is_zero<Traits>(u)) return scalar_zero<Traits>();
+    Scalar32<Traits::NL> v = scalar_order<Traits>();
+    Scalar32<Traits::NL> x1 = scalar_one<Traits>();
+    Scalar32<Traits::NL> x2 = scalar_zero<Traits>();
+    while (!scalar_is_one<Traits>(u) && !scalar_is_one<Traits>(v)) {
+        if (scalar_is_zero<Traits>(u) || scalar_is_zero<Traits>(v)) {
+            return scalar_zero<Traits>();
+        }
+        while ((u.v[0] & 1u) == 0u) {
+            u = scalar_shr1<Traits>(u);
+            x1 = scalar_half_mod<Traits>(x1);
+        }
+        while ((v.v[0] & 1u) == 0u) {
+            v = scalar_shr1<Traits>(v);
+            x2 = scalar_half_mod<Traits>(x2);
+        }
+        if (scalar_cmp<Traits>(u, v) >= 0) {
+            u = scalar_sub<Traits>(u, v);
+            x1 = scalar_sub<Traits>(x1, x2);
+        } else {
+            v = scalar_sub<Traits>(v, u);
+            x2 = scalar_sub<Traits>(x2, x1);
+        }
+    }
+    return scalar_is_one<Traits>(u) ? x1 : x2;
+}
+
+template <typename Traits>
 PM_HD Scalar32<Traits::NL> scalar_from_u128(uint64_t lo, uint64_t hi64) noexcept {
     Scalar32<Traits::NL> r{};
     if (Traits::NL >= 1) r.v[0] = static_cast<uint32_t>(lo);
@@ -500,23 +578,60 @@ PM_HD Scalar32<Traits::NL> apply_orbit_scalar(const Scalar32<Traits::NL>& s,
     return r;
 }
 
-// ---------------- Portable 72-byte DP Record (all 5 curves) + C125 Adapter ----------------
-static constexpr uint32_t PM_DP_MAGIC   = 0x32444d50u; // "PMD2"
-static constexpr uint32_t PM_DP_VERSION = 1u;
+// ---------------- Shared Walk Constants, Header & Replay Helpers ----------------
+static constexpr uint32_t PM_TAB_SZ         = 64u;
+static constexpr uint32_t PM_CYC_PERIOD     = 2048u;
+static constexpr uint32_t PM_CYC_LAG        = 12u;
+static constexpr uint32_t PM_CYC_BUMP       = 13u;
+static constexpr uint32_t PM_FLAG_ESCAPED   = 1u << 0;
+static constexpr uint32_t PM_FLAG_NEG_BIT   = 1u << 1;
+static constexpr uint32_t PM_FLAG_ROT_SHIFT = 2u;
+
+static constexpr uint64_t PM_DEFAULT_TABLE_SEED = 0x5090cafe1234ULL;
+
+static constexpr uint32_t PM_DP_MAGIC      = 0x32444d50u; // "PMD2" (legacy v1)
+static constexpr uint32_t PM_DP_VERSION    = 1u;
+static constexpr uint32_t PM_DP_MAGIC_V3   = 0x33444d50u; // "PMD3" (self-describing v2)
+static constexpr uint32_t PM_DP_VERSION_V3 = 2u;
+static constexpr uint32_t PM_HDR_Q_MODE    = 1u;
 
 #pragma pack(push, 1)
+struct PrimeMidFileHeader {
+    uint32_t magic;      // PM_DP_MAGIC_V3 ("PMD3")
+    uint32_t version;    // PM_DP_VERSION_V3 (2u)
+    uint32_t curve_id;   // CurveId (0..4)
+    uint32_t dp_bits;    // DP trailing zero bits [1, 32]
+    uint32_t tab_sz;     // PM_TAB_SZ (64u)
+    uint32_t flags;      // PM_HDR_Q_MODE (bit 0)
+    uint64_t n_rec;      // number of PrimeMidDpRec records following header
+    uint64_t table_seed; // step-table seed
+    uint32_t qx[6];      // canonical target Q.x in [0, p) (0 if table mode)
+    uint32_t qy[6];      // canonical target Q.y in [0, p) (0 if table mode)
+    uint32_t reserved;   // 0u
+    uint32_t crc32;      // IEEE CRC-32 over preceding 92 bytes
+};
+
 struct PrimeMidDpRec {
     uint32_t x[6];     // canonical x in [0, p) (unused high limbs 0)
     uint32_t y[6];     // canonical y in [0, p) (y <= p - y)
     uint64_t seed;     // deterministic walk start seed
     uint32_t step;     // walk step count
-    uint32_t flags;    // FLAG_ESCAPED / orbit flags
+    uint32_t flags;    // PM_FLAG_ESCAPED | (neg << 1) | (rot << 2)
     uint32_t rot;      // GLV-6 rotation index at canonicalization (0..2)
     uint32_t crc32;    // IEEE CRC-32 over preceding 68 bytes
 };
 #pragma pack(pop)
 
+static_assert(sizeof(PrimeMidFileHeader) == 96, "PrimeMidFileHeader must be 96 bytes");
 static_assert(sizeof(PrimeMidDpRec) == 72, "PrimeMidDpRec must be 72 bytes");
+
+inline void seal_pm_hdr(PrimeMidFileHeader& h) {
+    h.crc32 = c125_dp::ieee_crc32(&h, offsetof(PrimeMidFileHeader, crc32));
+}
+
+inline bool verify_pm_hdr_crc(const PrimeMidFileHeader& h) {
+    return h.crc32 == c125_dp::ieee_crc32(&h, offsetof(PrimeMidFileHeader, crc32));
+}
 
 inline void seal_pm_rec(PrimeMidDpRec& r) {
     r.crc32 = c125_dp::ieee_crc32(&r, offsetof(PrimeMidDpRec, crc32));
@@ -524,6 +639,154 @@ inline void seal_pm_rec(PrimeMidDpRec& r) {
 
 inline bool verify_pm_rec_crc(const PrimeMidDpRec& r) {
     return r.crc32 == c125_dp::ieee_crc32(&r, offsetof(PrimeMidDpRec, crc32));
+}
+
+template <typename Traits>
+inline void pm_walk_start_scalars(uint64_t seed,
+                                  bool q_mode,
+                                  Scalar32<Traits::NL>& a0,
+                                  Scalar32<Traits::NL>& b0) noexcept {
+    uint64_t st_a = seed ^ 0xa0761d6478bd642fULL;
+    uint64_t alo = c125_dp::splitmix64(st_a);
+    uint64_t ahi = c125_dp::splitmix64(st_a);
+    a0 = scalar_from_u128<Traits>(alo, ahi);
+    if (scalar_is_zero<Traits>(a0)) a0.v[0] = 1u;
+    if (q_mode) {
+        uint64_t st_b = seed ^ 0xe7037ed1a0b428dbULL;
+        uint64_t blo = c125_dp::splitmix64(st_b);
+        uint64_t bhi = c125_dp::splitmix64(st_b);
+        b0 = scalar_from_u128<Traits>(blo, bhi);
+        if (scalar_is_zero<Traits>(b0)) b0.v[0] = 1u;
+    } else {
+        b0 = scalar_zero<Traits>();
+    }
+}
+
+template <typename Traits>
+inline void pm_walk_start_point(uint64_t seed,
+                                bool q_mode,
+                                const EcPt32<Traits::NL>& Q_f,
+                                Scalar32<Traits::NL>& a0,
+                                Scalar32<Traits::NL>& b0,
+                                EcPt32<Traits::NL>& out_pf,
+                                EcPt32<Traits::NL>& out_pc,
+                                uint32_t& out_neg,
+                                uint32_t& out_rot) noexcept {
+    constexpr int NL = Traits::NL;
+    const EcPt32<NL> G32 = {Traits::GX_F, Traits::GY_F, 0u};
+    pm_walk_start_scalars<Traits>(seed, q_mode, a0, b0);
+    EcPt32<NL> p0 = ec_mul32<Traits>(G32, a0);
+    if (q_mode) {
+        p0 = ec_add32<Traits>(p0, ec_mul32<Traits>(Q_f, b0));
+    }
+    const Scalar32<NL> one_s = scalar_one<Traits>();
+    while (p0.inf) {
+        a0 = scalar_add<Traits>(a0, one_s);
+        p0 = ec_add32<Traits>(p0, G32);
+    }
+    canon_orbit32<Traits>(p0, out_pf, out_pc, out_neg, out_rot);
+}
+
+template <typename Traits>
+inline void pm_step_table(EcPt32<Traits::NL>* tab_pt,
+                          Scalar32<Traits::NL>* tab_sc,
+                          uint64_t table_seed = PM_DEFAULT_TABLE_SEED) noexcept {
+    constexpr int NL = Traits::NL;
+    const EcPt32<NL> G32 = {Traits::GX_F, Traits::GY_F, 0u};
+    for (uint32_t j = 0u; j < PM_TAB_SZ; ++j) {
+        uint64_t rng = table_seed ^ (0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(j + 1u));
+        uint64_t lo = c125_dp::splitmix64(rng);
+        uint64_t hi = c125_dp::splitmix64(rng);
+        Scalar32<NL> s = scalar_from_u128<Traits>(lo, hi);
+        if (scalar_is_zero<Traits>(s)) s.v[0] = 1u;
+        tab_sc[j] = s;
+        tab_pt[j] = ec_mul32<Traits>(G32, s);
+    }
+}
+
+// Bit-exact step-for-step CPU/device replay matching k_prime_mid_ws:
+// includes dx_zero bump, (neg||rot) && nj == j bump, and PM_CYC_PERIOD/LAG/BUMP escape.
+// Returns true iff target_step >= 1, was not a skipped bump step, and (pc.x.v[0] & dp_mask) == 0.
+template <typename Traits>
+inline bool pm_replay_walk(uint64_t rec_seed,
+                           bool q_mode,
+                           const EcPt32<Traits::NL>& Q_f,
+                           const EcPt32<Traits::NL>* tab_pt,
+                           const Scalar32<Traits::NL>* tab_sc,
+                           uint32_t target_step,
+                           uint32_t dp_mask,
+                           EcPt32<Traits::NL>* out_pf,
+                           EcPt32<Traits::NL>* out_pc,
+                           Scalar32<Traits::NL>* out_a,
+                           Scalar32<Traits::NL>* out_b,
+                           uint32_t* out_flags,
+                           uint32_t* out_rot) noexcept {
+    using F = typename Traits::Field;
+    constexpr int NL = Traits::NL;
+
+    EcPt32<NL> pf{}, pc{};
+    Scalar32<NL> a{}, b{};
+    uint32_t neg = 0u, rot = 0u;
+    pm_walk_start_point<Traits>(rec_seed, q_mode, Q_f, a, b, pf, pc, neg, rot);
+    a = apply_orbit_scalar<Traits>(a, neg, rot);
+    b = apply_orbit_scalar<Traits>(b, neg, rot);
+
+    uint32_t j = pc.x.v[0] & (PM_TAB_SZ - 1u);
+    uint32_t cyc_tag = pc.x.v[0];
+    uint32_t esc = 0u;
+    uint32_t last_neg = neg;
+    uint32_t last_rot = rot;
+    bool last_was_bump = (target_step == 0u);
+
+    if (target_step == 0u) return false;
+    for (uint32_t st = 1u; ; ++st) {
+        Fe32<NL> dx = F::sub(tab_pt[j].x, pf.x);
+        if (fe32_is_zero(dx)) {
+            j = (j + 1u) & (PM_TAB_SZ - 1u);
+            last_was_bump = true;
+            if (st == target_step) break;
+            continue;
+        }
+        EcPt32<NL> nxt_raw = ec_add32<Traits>(pf, tab_pt[j]);
+        EcPt32<NL> nf{}, nc{};
+        uint32_t nneg = 0u, nrot = 0u;
+        canon_orbit32<Traits>(nxt_raw, nf, nc, nneg, nrot);
+        uint32_t nj = nc.x.v[0] & (PM_TAB_SZ - 1u);
+        if ((nneg != 0u || nrot != 0u) && nj == j) {
+            j = (j + 1u) & (PM_TAB_SZ - 1u);
+            last_was_bump = true;
+            if (st == target_step) break;
+            continue;
+        }
+        a = apply_orbit_scalar<Traits>(scalar_add<Traits>(a, tab_sc[j]), nneg, nrot);
+        b = apply_orbit_scalar<Traits>(b, nneg, nrot);
+        pf = nf;
+        pc = nc;
+        last_neg = nneg;
+        last_rot = nrot;
+        last_was_bump = false;
+
+        const uint32_t ph = st & (PM_CYC_PERIOD - 1u);
+        if (ph == 0u) {
+            cyc_tag = pc.x.v[0];
+        } else if (ph == PM_CYC_LAG && pc.x.v[0] == cyc_tag) {
+            nj = (nj + PM_CYC_BUMP) & (PM_TAB_SZ - 1u);
+            esc |= PM_FLAG_ESCAPED;
+        }
+        j = nj;
+        if (st == target_step) break;
+    }
+
+    const uint32_t flags = esc
+        | ((last_neg & 1u) ? PM_FLAG_NEG_BIT : 0u)
+        | ((last_rot & 3u) << PM_FLAG_ROT_SHIFT);
+    if (out_pf) *out_pf = pf;
+    if (out_pc) *out_pc = pc;
+    if (out_a) *out_a = a;
+    if (out_b) *out_b = b;
+    if (out_flags) *out_flags = flags;
+    if (out_rot) *out_rot = last_rot;
+    return (!last_was_bump) && ((pc.x.v[0] & dp_mask) == 0u);
 }
 
 // Note: format/CRC adapter only — NOT walk-compatible with curve125_ws.cu / curve125_replay.cpp:

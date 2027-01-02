@@ -316,6 +316,26 @@ struct Mod96 {
         const u64 r = mod_q(m - a_std);
         return r == 0ULL ? 0ULL : (q - r);
     }
+
+    // Division-free centered reduction mod q for 2^49 < q < 2^52 and a_std < m < 2^96.
+    inline u64 centered_mod_q_fast(u128 a_std, u64 q, u64 q2,
+                                   u64 two64_mod_q, u64 two64_ws, u64 barrett_mu) const noexcept {
+        auto mod_q_fast = [&](u128 v) noexcept -> u64 {
+            const u64 lo = static_cast<u64>(v);
+            const u64 hi = static_cast<u64>(v >> 64); // < 2^32 < q
+            const u64 p_hi = static_cast<u64>((static_cast<u128>(hi) * two64_ws) >> 64);
+            const u64 r_hi = hi * two64_mod_q - p_hi * q; // < 2q
+            const u64 est = static_cast<u64>((static_cast<u128>(lo >> 48) * barrett_mu) >> 64);
+            const u64 r_lo = lo - est * q; // < 2q
+            u64 r = r_lo + r_hi;           // < 4q < 2^54
+            if (r >= q2) r -= q2;
+            if (r >= q) r -= q;
+            return r;
+        };
+        if (a_std <= half_m) return mod_q_fast(a_std);
+        const u64 r = mod_q_fast(m - a_std);
+        return r == 0ULL ? 0ULL : (q - r);
+    }
 };
 
 // ============================================================================
@@ -773,6 +793,8 @@ static constexpr std::array<PrimeSpec, 5> BN96_PRIMES50 = {{
 }};
 
 inline u64 add_mod_q(u64 a, u64 b, u64 q) noexcept { u64 s = a + b; return s >= q ? (s - q) : s; }
+inline u64 sub_mod_q(u64 a, u64 b, u64 q) noexcept { return a >= b ? (a - b) : (a + q - b); }
+inline u64 half_mod_q(u64 a, u64 q) noexcept { return ((a & 1ULL) ? (a + q) : a) >> 1; }
 inline u64 mulmod64(u64 a, u64 b, u64 q) noexcept { return static_cast<u64>((static_cast<u128>(a) * b) % q); }
 inline u64 powmod64(u64 base, u64 exp, u64 q) noexcept {
     u64 r = 1ULL;
@@ -840,20 +862,45 @@ struct Pow2NTT {
     }
 
     void forward(u64* a) const noexcept {
-        for (size_t m = N; m >= 2; m >>= 1) {
+        size_t m = N;
+        for (; m >= 4; m >>= 2) {
             const size_t mh = m >> 1;
-            const u64* w = fwd_w.data() + mh;
-            const u64* ws = fwd_ws.data() + mh;
+            const size_t mq = m >> 2;
+            const u64* w1 = fwd_w.data() + mh;
+            const u64* ws1 = fwd_ws.data() + mh;
+            const u64* w2 = fwd_w.data() + mq;
+            const u64* ws2 = fwd_ws.data() + mq;
             for (size_t blk = 0; blk < N; blk += m) {
-                u64* lo = a + blk;
-                u64* hi = a + blk + mh;
-                for (size_t j = 0; j < mh; ++j) {
-                    u64 u = lo[j]; if (u >= q2) u -= q2;
-                    u64 v = hi[j]; if (v >= q2) v -= q2;
-                    lo[j] = u + v;
-                    hi[j] = shoup_mul_lazy(u + q2 - v, w[j], ws[j], q);
+                u64* p0 = a + blk;
+                u64* p1 = p0 + mq;
+                u64* p2 = p0 + mh;
+                u64* p3 = p2 + mq;
+                for (size_t j = 0; j < mq; ++j) {
+                    u64 a0 = p0[j]; if (a0 >= q2) a0 -= q2;
+                    u64 a1 = p1[j]; if (a1 >= q2) a1 -= q2;
+                    u64 a2 = p2[j]; if (a2 >= q2) a2 -= q2;
+                    u64 a3 = p3[j]; if (a3 >= q2) a3 -= q2;
+                    u64 x0 = a0 + a2; if (x0 >= q2) x0 -= q2;
+                    u64 x1 = a1 + a3; if (x1 >= q2) x1 -= q2;
+                    const u64 x2 = shoup_mul_lazy(a0 + q2 - a2, w1[j], ws1[j], q);
+                    const u64 x3 = shoup_mul_lazy(a1 + q2 - a3, w1[j + mq], ws1[j + mq], q);
+                    p0[j] = x0 + x1;
+                    p1[j] = shoup_mul_lazy(x0 + q2 - x1, w2[j], ws2[j], q);
+                    p2[j] = x2 + x3;
+                    p3[j] = shoup_mul_lazy(x2 + q2 - x3, w2[j], ws2[j], q);
                 }
             }
+        }
+        if (m == 2) {
+            for (size_t blk = 0; blk < N; blk += 2) {
+                u64 u = a[blk]; if (u >= q2) u -= q2;
+                u64 v = a[blk + 1]; if (v >= q2) v -= q2;
+                u64 s = u + v; if (s >= q2) s -= q2; if (s >= q) s -= q;
+                u64 d = u + q2 - v; if (d >= q2) d -= q2; if (d >= q) d -= q;
+                a[blk] = s;
+                a[blk + 1] = d;
+            }
+            return;
         }
         for (size_t i = 0; i < N; ++i) {
             u64 v = a[i];
@@ -864,23 +911,63 @@ struct Pow2NTT {
     }
 
     void inverse_scaled(u64* a, u64 scale, u64 scale_ws) const noexcept {
-        for (size_t m = 2; m <= N; m <<= 1) {
+        size_t m = 2;
+        unsigned log_n = 0;
+        for (size_t t = N; t > 1; t >>= 1) ++log_n;
+        if (log_n & 1u) {
+            for (size_t blk = 0; blk < N; blk += 2) {
+                const u64 u = a[blk];
+                const u64 v = a[blk + 1];
+                u64 s = u + v; if (s >= q2) s -= q2;
+                u64 d = u + q2 - v; if (d >= q2) d -= q2;
+                a[blk] = s;
+                a[blk + 1] = d;
+            }
+            m = 4;
+        }
+        for (; m * 2 <= N; m <<= 2) {
             const size_t mh = m >> 1;
-            const u64* w = inv_w.data() + mh;
-            const u64* ws = inv_ws.data() + mh;
-            for (size_t blk = 0; blk < N; blk += m) {
-                u64* lo = a + blk;
-                u64* hi = a + blk + mh;
+            const size_t m2 = m << 1;
+            const u64* w1 = inv_w.data() + mh;
+            const u64* ws1 = inv_ws.data() + mh;
+            const u64* w2 = inv_w.data() + m;
+            const u64* ws2 = inv_ws.data() + m;
+            const bool last = (m2 == N);
+            for (size_t blk = 0; blk < N; blk += m2) {
+                u64* p0 = a + blk;
+                u64* p1 = p0 + mh;
+                u64* p2 = p0 + m;
+                u64* p3 = p2 + mh;
                 for (size_t j = 0; j < mh; ++j) {
-                    const u64 u = lo[j];
-                    const u64 v = shoup_mul_lazy(hi[j], w[j], ws[j], q);
-                    u64 s = u + v; if (s >= q2) s -= q2;
-                    u64 d = u + q2 - v; if (d >= q2) d -= q2;
-                    lo[j] = s; hi[j] = d;
+                    const u64 u0 = p0[j];
+                    const u64 v0 = shoup_mul_lazy(p1[j], w1[j], ws1[j], q);
+                    u64 x0 = u0 + v0; if (x0 >= q2) x0 -= q2;
+                    u64 x1 = u0 + q2 - v0; if (x1 >= q2) x1 -= q2;
+
+                    const u64 u1 = p2[j];
+                    const u64 v1 = shoup_mul_lazy(p3[j], w1[j], ws1[j], q);
+                    u64 y0 = u1 + v1; if (y0 >= q2) y0 -= q2;
+                    u64 y1 = u1 + q2 - v1; if (y1 >= q2) y1 -= q2;
+
+                    const u64 t0 = shoup_mul_lazy(y0, w2[j], ws2[j], q);
+                    const u64 t1 = shoup_mul_lazy(y1, w2[j + mh], ws2[j + mh], q);
+                    u64 r0 = x0 + t0; if (r0 >= q2) r0 -= q2;
+                    u64 r2 = x0 + q2 - t0; if (r2 >= q2) r2 -= q2;
+                    u64 r1 = x1 + t1; if (r1 >= q2) r1 -= q2;
+                    u64 r3 = x1 + q2 - t1; if (r3 >= q2) r3 -= q2;
+                    if (last) {
+                        r0 = shoup_mul(r0, scale, scale_ws, q);
+                        r1 = shoup_mul(r1, scale, scale_ws, q);
+                        r2 = shoup_mul(r2, scale, scale_ws, q);
+                        r3 = shoup_mul(r3, scale, scale_ws, q);
+                    }
+                    p0[j] = r0; p1[j] = r1; p2[j] = r2; p3[j] = r3;
                 }
             }
         }
-        for (size_t i = 0; i < N; ++i) a[i] = shoup_mul(a[i], scale, scale_ws, q);
+        if (N <= 2) {
+            for (size_t i = 0; i < N; ++i) a[i] = shoup_mul(a[i], scale, scale_ws, q);
+        }
     }
 
     void convolve_inplace(u64* a, u64* b) const noexcept {
@@ -892,12 +979,21 @@ struct Pow2NTT {
 };
 
 struct SmallDFTPlan {
-    u64 q = 0;
+    enum class Mode : uint8_t { Dense, GoodThomas, Fast3, Fast4, OddSym };
+
+    u64 q = 0, q2 = 0;
     uint32_t M = 0;
-    u64 root = 1, inv_root = 1, invM = 1;
+    u64 root = 1, inv_root = 1, invM = 1, invM_ws = 0;
     u64 barrett_mu = 0;
     bool use_barrett = false;
-    bool use_gt = false;
+    Mode mode = Mode::Dense;
+    // Fast3 / Fast4 constants
+    u64 fast3_s = 0, fast3_s_ws = 0;
+    u64 fast4_w = 0, fast4_w_ws = 0;
+    // OddSym constants: M = 2*sym_h + 1, tables of size sym_h * sym_h
+    uint32_t sym_h = 0;
+    std::vector<u64> sym_cos, sym_cos_ws, sym_sin, sym_sin_ws;
+    // Good-Thomas decomposition
     uint32_t f0 = 0, f1 = 0;
     std::vector<uint32_t> map_idx;
     std::vector<u64> tbl_fwd, tbl_fwd_ws, tbl_inv, tbl_inv_ws;
@@ -913,18 +1009,56 @@ struct SmallDFTPlan {
     }
 
     void init(u64 mod_q, uint32_t len_M, u64 root_M, u64 /*q_prim_root*/ = 0ULL) {
-        q = mod_q; M = len_M; root = root_M;
+        q = mod_q; q2 = 2ULL * mod_q; M = len_M; root = root_M;
         inv_root = invmod64(root, q);
         invM = invmod64(M, q);
+        invM_ws = shoup_precomp(invM, q);
         use_barrett = (q > (1ULL << 49)) && (q < (1ULL << 52));
         barrett_mu = use_barrett ? static_cast<u64>((static_cast<u128>(1) << 112) / q) : 0ULL;
-        use_gt = false;
+        mode = Mode::Dense;
+
+        if (M == 3u && (q & 1ULL) && add_mod_q(add_mod_q(1ULL, root, q), mulmod64(root, root, q), q) == 0ULL) {
+            mode = Mode::Fast3;
+            fast3_s = half_mod_q(sub_mod_q(root, inv_root, q), q);
+            fast3_s_ws = shoup_precomp(fast3_s, q);
+            return;
+        }
+        if (M == 4u && mulmod64(root, root, q) == q - 1ULL) {
+            mode = Mode::Fast4;
+            fast4_w = root;
+            fast4_w_ws = shoup_precomp(fast4_w, q);
+            return;
+        }
 
         uint32_t best0 = 0;
         for (uint32_t d = 2; d * d <= M; ++d) {
             if (M % d == 0 && std::gcd(d, M / d) == 1) best0 = d;
         }
         if (best0 == 0) {
+            // Even/odd symmetric folding for odd M >= 5 cuts multiplications >2x and tables 4x.
+            if ((M & 1u) == 1u && M >= 5u && M <= 2048u && (q & 1ULL) && use_barrett) {
+                mode = Mode::OddSym;
+                sym_h = (M - 1u) / 2u;
+                sym_cos.resize(size_t(sym_h) * sym_h);
+                sym_cos_ws.resize(size_t(sym_h) * sym_h);
+                sym_sin.resize(size_t(sym_h) * sym_h);
+                sym_sin_ws.resize(size_t(sym_h) * sym_h);
+                for (uint32_t k = 0; k < sym_h; ++k) {
+                    const u64 sf = powmod64(root, k + 1u, q);
+                    const u64 si = powmod64(inv_root, k + 1u, q);
+                    u64 cf = sf, ci = si;
+                    for (uint32_t j = 0; j < sym_h; ++j) {
+                        const size_t idx = size_t(k) * sym_h + j;
+                        const u64 cv = half_mod_q(add_mod_q(cf, ci, q), q);
+                        const u64 sv = half_mod_q(sub_mod_q(cf, ci, q), q);
+                        sym_cos[idx] = cv; sym_cos_ws[idx] = shoup_precomp(cv, q);
+                        sym_sin[idx] = sv; sym_sin_ws[idx] = shoup_precomp(sv, q);
+                        cf = mulmod64(cf, sf, q);
+                        ci = mulmod64(ci, si, q);
+                    }
+                }
+                return;
+            }
             tbl_fwd.resize(size_t(M) * M);
             tbl_fwd_ws.resize(size_t(M) * M);
             tbl_inv.resize(size_t(M) * M);
@@ -943,7 +1077,7 @@ struct SmallDFTPlan {
             }
             return;
         }
-        use_gt = true;
+        mode = Mode::GoodThomas;
         f0 = best0; f1 = M / best0;
         map_idx.resize(M);
         for (uint32_t i0 = 0; i0 < f0; ++i0) {
@@ -959,9 +1093,17 @@ struct SmallDFTPlan {
     struct Workspace {
         std::vector<u64> buf, row_in, row_out;
         std::vector<u64> buf8, row_in8, row_out8;
+        std::vector<u64> sym_a, sym_b, sym_a8, sym_b8;
         std::vector<Workspace> sub_ws;
         void init_for(const SmallDFTPlan& p) {
-            if (!p.use_gt) return;
+            if (p.mode == Mode::OddSym) {
+                sym_a.resize(p.sym_h);
+                sym_b.resize(p.sym_h);
+                sym_a8.resize(size_t(p.sym_h) * 8u);
+                sym_b8.resize(size_t(p.sym_h) * 8u);
+                return;
+            }
+            if (p.mode != Mode::GoodThomas) return;
             buf.resize(p.M);
             row_in.resize(std::max(p.f0, p.f1));
             row_out.resize(std::max(p.f0, p.f1));
@@ -974,17 +1116,90 @@ struct SmallDFTPlan {
         }
     };
 
-    void apply_ws(const u64* in, u64* out, bool inv, Workspace& ws) const noexcept {
-        if (!use_gt) {
+    void apply_ws(const u64* in, u64* out, bool inv, Workspace& ws, bool scale_inv = true) const noexcept {
+        if (mode == Mode::Fast3) {
+            const u64 x0 = in[0];
+            const u64 a1 = add_mod_q(in[1], in[2], q);
+            const u64 b1 = sub_mod_q(in[1], in[2], q);
+            const u64 e1 = sub_mod_q(x0, half_mod_q(a1, q), q);
+            const u64 o1 = shoup_mul(b1, fast3_s, fast3_s_ws, q);
+            u64 y0 = add_mod_q(x0, a1, q);
+            u64 y1 = inv ? sub_mod_q(e1, o1, q) : add_mod_q(e1, o1, q);
+            u64 y2 = inv ? add_mod_q(e1, o1, q) : sub_mod_q(e1, o1, q);
+            if (inv && scale_inv) {
+                y0 = shoup_mul(y0, invM, invM_ws, q);
+                y1 = shoup_mul(y1, invM, invM_ws, q);
+                y2 = shoup_mul(y2, invM, invM_ws, q);
+            }
+            out[0] = y0; out[1] = y1; out[2] = y2;
+            return;
+        }
+        if (mode == Mode::Fast4) {
+            const u64 t0 = add_mod_q(in[0], in[2], q);
+            const u64 t1 = sub_mod_q(in[0], in[2], q);
+            const u64 t2 = add_mod_q(in[1], in[3], q);
+            const u64 t3 = shoup_mul(sub_mod_q(in[1], in[3], q), fast4_w, fast4_w_ws, q);
+            u64 y0 = add_mod_q(t0, t2, q);
+            u64 y2 = sub_mod_q(t0, t2, q);
+            u64 y1 = inv ? sub_mod_q(t1, t3, q) : add_mod_q(t1, t3, q);
+            u64 y3 = inv ? add_mod_q(t1, t3, q) : sub_mod_q(t1, t3, q);
+            if (inv && scale_inv) {
+                y0 = shoup_mul(y0, invM, invM_ws, q);
+                y1 = shoup_mul(y1, invM, invM_ws, q);
+                y2 = shoup_mul(y2, invM, invM_ws, q);
+                y3 = shoup_mul(y3, invM, invM_ws, q);
+            }
+            out[0] = y0; out[1] = y1; out[2] = y2; out[3] = y3;
+            return;
+        }
+        if (mode == Mode::OddSym) {
+            const u64 x0 = in[0];
+            u64 sum_a = x0;
+            for (uint32_t j = 0; j < sym_h; ++j) {
+                const u64 aj = add_mod_q(in[j + 1u], in[M - 1u - j], q);
+                const u64 bj = sub_mod_q(in[j + 1u], in[M - 1u - j], q);
+                ws.sym_a[j] = aj;
+                ws.sym_b[j] = bj;
+                sum_a = add_mod_q(sum_a, aj, q);
+            }
+            out[0] = (inv && scale_inv) ? shoup_mul(sum_a, invM, invM_ws, q) : sum_a;
+            const bool do_scale = inv && scale_inv;
+            for (uint32_t k = 0; k < sym_h; ++k) {
+                const u64* cr = sym_cos.data() + size_t(k) * sym_h;
+                const u64* cws = sym_cos_ws.data() + size_t(k) * sym_h;
+                const u64* sr = sym_sin.data() + size_t(k) * sym_h;
+                const u64* sws = sym_sin_ws.data() + size_t(k) * sym_h;
+                u64 accE = x0, accO = 0ULL;
+                for (uint32_t j = 0; j < sym_h; ++j) {
+                    accE += shoup_mul_lazy(ws.sym_a[j], cr[j], cws[j], q);
+                    accO += shoup_mul_lazy(ws.sym_b[j], sr[j], sws[j], q);
+                }
+                const u64 e = reduce_barrett(accE);
+                const u64 o = reduce_barrett(accO);
+                u64 xk = inv ? sub_mod_q(e, o, q) : add_mod_q(e, o, q);
+                u64 xmk = inv ? add_mod_q(e, o, q) : sub_mod_q(e, o, q);
+                if (do_scale) {
+                    xk = shoup_mul(xk, invM, invM_ws, q);
+                    xmk = shoup_mul(xmk, invM, invM_ws, q);
+                }
+                out[k + 1u] = xk;
+                out[M - 1u - k] = xmk;
+            }
+            return;
+        }
+        if (mode == Mode::Dense) {
             const u64* tbl = inv ? tbl_inv.data() : tbl_fwd.data();
             const u64* tws = inv ? tbl_inv_ws.data() : tbl_fwd_ws.data();
+            const bool unscale = inv && !scale_inv;
+            const u64 mul_back = static_cast<u64>(M);
             if (M <= 2048u) {
                 for (uint32_t k = 0; k < M; ++k) {
                     const u64* row = tbl + size_t(k) * M;
                     const u64* rws = tws + size_t(k) * M;
                     u64 acc = 0;
                     for (uint32_t j = 0; j < M; ++j) acc += shoup_mul_lazy(in[j], row[j], rws[j], q);
-                    out[k] = reduce_barrett(acc);
+                    const u64 v = reduce_barrett(acc);
+                    out[k] = unscale ? mulmod64(v, mul_back, q) : v;
                 }
             } else {
                 for (uint32_t k = 0; k < M; ++k) {
@@ -992,25 +1207,129 @@ struct SmallDFTPlan {
                     const u64* rws = tws + size_t(k) * M;
                     u128 acc = 0;
                     for (uint32_t j = 0; j < M; ++j) acc += shoup_mul_lazy(in[j], row[j], rws[j], q);
-                    out[k] = static_cast<u64>(acc % q);
+                    const u64 v = static_cast<u64>(acc % q);
+                    out[k] = unscale ? mulmod64(v, mul_back, q) : v;
                 }
             }
             return;
         }
         for (uint32_t i0 = 0; i0 < f0; ++i0) {
             for (uint32_t i1 = 0; i1 < f1; ++i1) ws.row_in[i1] = in[map_idx[i0 * f1 + i1]];
-            subs[1].apply_ws(ws.row_in.data(), ws.buf.data() + size_t(i0) * f1, inv, ws.sub_ws[1]);
+            subs[1].apply_ws(ws.row_in.data(), ws.buf.data() + size_t(i0) * f1, inv, ws.sub_ws[1], scale_inv);
         }
         for (uint32_t k1 = 0; k1 < f1; ++k1) {
             for (uint32_t i0 = 0; i0 < f0; ++i0) ws.row_in[i0] = ws.buf[size_t(i0) * f1 + k1];
-            subs[0].apply_ws(ws.row_in.data(), ws.row_out.data(), inv, ws.sub_ws[0]);
+            subs[0].apply_ws(ws.row_in.data(), ws.row_out.data(), inv, ws.sub_ws[0], scale_inv);
             for (uint32_t k0 = 0; k0 < f0; ++k0) out[map_idx[k0 * f1 + k1]] = ws.row_out[k0];
         }
     }
 
     // Batched 8-column DFT: in8/out8 have layout [row * 8 + c] for c in [0, ncols), ncols <= 8.
-    void apply_ws_batch8(const u64* in8, u64* out8, size_t ncols, bool inv, Workspace& ws) const noexcept {
-        if (!use_gt) {
+    void apply_ws_batch8(const u64* in8, u64* out8, size_t ncols, bool inv, Workspace& ws, bool scale_inv = true) const noexcept {
+        if (mode == Mode::OddSym) {
+            const bool do_scale = inv && scale_inv;
+            u64 x0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            u64 sum_a[8];
+            for (size_t c = 0; c < ncols; ++c) {
+                x0[c] = in8[c];
+                sum_a[c] = x0[c];
+            }
+            for (uint32_t j = 0; j < sym_h; ++j) {
+                const u64* p1 = in8 + size_t(j + 1u) * 8u;
+                const u64* p2 = in8 + size_t(M - 1u - j) * 8u;
+                u64* aj = ws.sym_a8.data() + size_t(j) * 8u;
+                u64* bj = ws.sym_b8.data() + size_t(j) * 8u;
+                for (size_t c = 0; c < ncols; ++c) {
+                    const u64 v = add_mod_q(p1[c], p2[c], q);
+                    aj[c] = v;
+                    bj[c] = sub_mod_q(p1[c], p2[c], q);
+                    sum_a[c] = add_mod_q(sum_a[c], v, q);
+                }
+            }
+            for (size_t c = 0; c < ncols; ++c) {
+                out8[c] = do_scale ? shoup_mul(sum_a[c], invM, invM_ws, q) : sum_a[c];
+            }
+            if (ncols == 8u) {
+                for (uint32_t k = 0; k < sym_h; ++k) {
+                    const u64* cr = sym_cos.data() + size_t(k) * sym_h;
+                    const u64* cws = sym_cos_ws.data() + size_t(k) * sym_h;
+                    const u64* sr = sym_sin.data() + size_t(k) * sym_h;
+                    const u64* sws = sym_sin_ws.data() + size_t(k) * sym_h;
+                    u64 accE[8], accO[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                    for (size_t c = 0; c < 8u; ++c) accE[c] = x0[c];
+                    for (uint32_t j = 0; j < sym_h; ++j) {
+                        const u64 cj = cr[j], cwsj = cws[j];
+                        const u64 sj = sr[j], swsj = sws[j];
+                        const u64* aj = ws.sym_a8.data() + size_t(j) * 8u;
+                        const u64* bj = ws.sym_b8.data() + size_t(j) * 8u;
+                        for (size_t c = 0; c < 8u; ++c) {
+                            accE[c] += shoup_mul_lazy(aj[c], cj, cwsj, q);
+                            accO[c] += shoup_mul_lazy(bj[c], sj, swsj, q);
+                        }
+                    }
+                    u64* ok = out8 + size_t(k + 1u) * 8u;
+                    u64* omk = out8 + size_t(M - 1u - k) * 8u;
+                    for (size_t c = 0; c < 8u; ++c) {
+                        const u64 e = reduce_barrett(accE[c]);
+                        const u64 o = reduce_barrett(accO[c]);
+                        u64 xk = inv ? sub_mod_q(e, o, q) : add_mod_q(e, o, q);
+                        u64 xmk = inv ? add_mod_q(e, o, q) : sub_mod_q(e, o, q);
+                        if (do_scale) {
+                            xk = shoup_mul(xk, invM, invM_ws, q);
+                            xmk = shoup_mul(xmk, invM, invM_ws, q);
+                        }
+                        ok[c] = xk;
+                        omk[c] = xmk;
+                    }
+                }
+            } else {
+                for (uint32_t k = 0; k < sym_h; ++k) {
+                    const u64* cr = sym_cos.data() + size_t(k) * sym_h;
+                    const u64* cws = sym_cos_ws.data() + size_t(k) * sym_h;
+                    const u64* sr = sym_sin.data() + size_t(k) * sym_h;
+                    const u64* sws = sym_sin_ws.data() + size_t(k) * sym_h;
+                    u64 accE[8], accO[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                    for (size_t c = 0; c < ncols; ++c) accE[c] = x0[c];
+                    for (uint32_t j = 0; j < sym_h; ++j) {
+                        const u64 cj = cr[j], cwsj = cws[j];
+                        const u64 sj = sr[j], swsj = sws[j];
+                        const u64* aj = ws.sym_a8.data() + size_t(j) * 8u;
+                        const u64* bj = ws.sym_b8.data() + size_t(j) * 8u;
+                        for (size_t c = 0; c < ncols; ++c) {
+                            accE[c] += shoup_mul_lazy(aj[c], cj, cwsj, q);
+                            accO[c] += shoup_mul_lazy(bj[c], sj, swsj, q);
+                        }
+                    }
+                    u64* ok = out8 + size_t(k + 1u) * 8u;
+                    u64* omk = out8 + size_t(M - 1u - k) * 8u;
+                    for (size_t c = 0; c < ncols; ++c) {
+                        const u64 e = reduce_barrett(accE[c]);
+                        const u64 o = reduce_barrett(accO[c]);
+                        u64 xk = inv ? sub_mod_q(e, o, q) : add_mod_q(e, o, q);
+                        u64 xmk = inv ? add_mod_q(e, o, q) : sub_mod_q(e, o, q);
+                        if (do_scale) {
+                            xk = shoup_mul(xk, invM, invM_ws, q);
+                            xmk = shoup_mul(xmk, invM, invM_ws, q);
+                        }
+                        ok[c] = xk;
+                        omk[c] = xmk;
+                    }
+                }
+            }
+            return;
+        }
+        if (mode != Mode::GoodThomas) {
+            const bool unscale = inv && !scale_inv;
+            const u64 mul_back = static_cast<u64>(M);
+            if (mode == Mode::Fast3 || mode == Mode::Fast4) {
+                u64 tmp_in[4] = {0, 0, 0, 0}, tmp_out[4] = {0, 0, 0, 0};
+                for (size_t c = 0; c < ncols; ++c) {
+                    for (uint32_t j = 0; j < M; ++j) tmp_in[j] = in8[size_t(j) * 8u + c];
+                    apply_ws(tmp_in, tmp_out, inv, ws, scale_inv);
+                    for (uint32_t k = 0; k < M; ++k) out8[size_t(k) * 8u + c] = tmp_out[k];
+                }
+                return;
+            }
             const u64* tbl = inv ? tbl_inv.data() : tbl_fwd.data();
             const u64* tws = inv ? tbl_inv_ws.data() : tbl_fwd_ws.data();
             if (ncols == 8u && M <= 2048u) {
@@ -1026,7 +1345,10 @@ struct SmallDFTPlan {
                         }
                     }
                     u64* outp = out8 + size_t(k) * 8u;
-                    for (size_t c = 0; c < 8u; ++c) outp[c] = reduce_barrett(acc[c]);
+                    for (size_t c = 0; c < 8u; ++c) {
+                        const u64 v = reduce_barrett(acc[c]);
+                        outp[c] = unscale ? mulmod64(v, mul_back, q) : v;
+                    }
                 }
             } else {
                 for (uint32_t k = 0; k < M; ++k) {
@@ -1041,7 +1363,10 @@ struct SmallDFTPlan {
                         }
                     }
                     u64* outp = out8 + size_t(k) * 8u;
-                    for (size_t c = 0; c < ncols; ++c) outp[c] = static_cast<u64>(acc[c] % q);
+                    for (size_t c = 0; c < ncols; ++c) {
+                        const u64 v = static_cast<u64>(acc[c] % q);
+                        outp[c] = unscale ? mulmod64(v, mul_back, q) : v;
+                    }
                 }
             }
             return;
@@ -1052,7 +1377,7 @@ struct SmallDFTPlan {
                 u64* dst = ws.row_in8.data() + size_t(i1) * 8u;
                 for (size_t c = 0; c < ncols; ++c) dst[c] = src[c];
             }
-            subs[1].apply_ws_batch8(ws.row_in8.data(), ws.buf8.data() + size_t(i0) * f1 * 8u, ncols, inv, ws.sub_ws[1]);
+            subs[1].apply_ws_batch8(ws.row_in8.data(), ws.buf8.data() + size_t(i0) * f1 * 8u, ncols, inv, ws.sub_ws[1], scale_inv);
         }
         for (uint32_t k1 = 0; k1 < f1; ++k1) {
             for (uint32_t i0 = 0; i0 < f0; ++i0) {
@@ -1060,7 +1385,7 @@ struct SmallDFTPlan {
                 u64* dst = ws.row_in8.data() + size_t(i0) * 8u;
                 for (size_t c = 0; c < ncols; ++c) dst[c] = src[c];
             }
-            subs[0].apply_ws_batch8(ws.row_in8.data(), ws.row_out8.data(), ncols, inv, ws.sub_ws[0]);
+            subs[0].apply_ws_batch8(ws.row_in8.data(), ws.row_out8.data(), ncols, inv, ws.sub_ws[0], scale_inv);
             for (uint32_t k0 = 0; k0 < f0; ++k0) {
                 const u64* src = ws.row_out8.data() + size_t(k0) * 8u;
                 u64* dst = out8 + size_t(map_idx[k0 * f1 + k1]) * 8u;
@@ -1205,7 +1530,7 @@ struct PrimeCorrPlan {
     uint32_t n1 = 0, n2 = 0, P = 0;
     u64 n_orb = 0, d_ord = 0;
     u64 psi = 1, zeta_k = 1, omega_n1 = 1;
-    u64 two64_mod_q = 0;
+    u64 two64_mod_q = 0, two64_ws = 0;
     SmallDFTPlan dft12, dft_n1;
     Pow2NTT ntt_P;
 
@@ -1217,6 +1542,7 @@ struct PrimeCorrPlan {
         d_ord = pr.d_ord();
         P = static_cast<uint32_t>(pr.P);
         two64_mod_q = static_cast<u64>((static_cast<u128>(1) << 64) % q);
+        two64_ws = shoup_precomp(two64_mod_q, q);
 
         const u64 ord_psi = 12ULL * n1;
         psi = powmod64(ps.prim_root, (q - 1ULL) / ord_psi, q);
@@ -1241,6 +1567,34 @@ struct PrimeCorrPlan {
         if (buf_am.size() < static_cast<size_t>(n1) * n2) buf_am.resize(static_cast<size_t>(n1) * n2);
         if (!b_ntt && buf_bm.size() < static_cast<size_t>(n1) * n2) buf_bm.resize(static_cast<size_t>(n1) * n2);
 
+        // Hoist per-worker scratch buffers and twiddle tables across all 12 channels.
+        struct WorkerTLS {
+            std::vector<u64> col_a8, col_b8, eval_a8, eval_b8, in8, out8, pa, pb;
+            SmallDFTPlan::Workspace ws_n1;
+        };
+        const size_t n_threads = pool.num_threads();
+        const size_t workers_ntt = std::min<size_t>(n_threads, static_cast<size_t>(n1));
+        std::vector<WorkerTLS> tls(n_threads);
+        for (size_t tid = 0; tid < n_threads; ++tid) {
+            WorkerTLS& t = tls[tid];
+            if (!a_ntt) {
+                t.col_a8.resize(size_t(n1) * 8u);
+                t.eval_a8.resize(size_t(n1) * 8u);
+            }
+            if (!b_ntt) {
+                t.col_b8.resize(size_t(n1) * 8u);
+                t.eval_b8.resize(size_t(n1) * 8u);
+            }
+            t.in8.resize(size_t(n1) * 8u);
+            t.out8.resize(size_t(n1) * 8u);
+            if (tid < workers_ntt) {
+                t.pa.resize(P);
+                t.pb.resize(P);
+            }
+            t.ws_n1.init_for(dft_n1);
+        }
+        std::vector<u64> ep_tbl(n1), ep_ws_tbl(n1), epg_tbl(n1), epg_ws_tbl(n1), iep_tbl(n1), iep_ws_tbl(n1);
+
         for (uint32_t w = 0; w < 12u; ++w) {
             const u64* a_hat_w = a_hat ? (a_hat + static_cast<size_t>(w) * n_orb) : nullptr;
             const u64* b_hat_w = b_hat ? (b_hat + static_cast<size_t>(w) * n_orb) : nullptr;
@@ -1249,14 +1603,14 @@ struct PrimeCorrPlan {
 
             const u64 gamma_w = powmod64(zeta_k, (12ULL - w) % 12ULL, q);
             const u64 eta_w = powmod64(psi, w % (12ULL * n1), q);
-            const u64 gamma_ws = shoup_precomp(gamma_w, q);
             const u64 inv_eta_w = invmod64(eta_w, q);
 
-            std::vector<u64> ep_tbl(n1), ep_ws_tbl(n1), iep_tbl(n1), iep_ws_tbl(n1);
             {
                 u64 ep = 1ULL, iep = 1ULL;
                 for (uint32_t i = 0; i < n1; ++i) {
                     ep_tbl[i] = ep; ep_ws_tbl[i] = shoup_precomp(ep, q);
+                    const u64 epg = mulmod64(ep, gamma_w, q);
+                    epg_tbl[i] = epg; epg_ws_tbl[i] = shoup_precomp(epg, q);
                     iep_tbl[i] = iep; iep_ws_tbl[i] = shoup_precomp(iep, q);
                     ep = mulmod64(ep, eta_w, q);
                     iep = mulmod64(iep, inv_eta_w, q);
@@ -1265,11 +1619,8 @@ struct PrimeCorrPlan {
 
             if (!a_ntt_w || !b_ntt_w) {
                 const size_t n_blk = (static_cast<size_t>(n2) + 7u) / 8u;
-                pool.parallel_for(n_blk, [&](size_t blk_begin, size_t blk_end, size_t) {
-                    std::vector<u64> col_a8(size_t(n1) * 8u), col_b8(size_t(n1) * 8u);
-                    std::vector<u64> eval_a8(size_t(n1) * 8u), eval_b8(size_t(n1) * 8u);
-                    SmallDFTPlan::Workspace ws_n1;
-                    ws_n1.init_for(dft_n1);
+                pool.parallel_for(n_blk, [&](size_t blk_begin, size_t blk_end, size_t tid) {
+                    WorkerTLS& wt = tls[tid];
                     for (size_t blk = blk_begin; blk < blk_end; ++blk) {
                         const size_t j0 = blk * 8u;
                         const size_t nc = std::min<size_t>(8u, static_cast<size_t>(n2) - j0);
@@ -1277,16 +1628,16 @@ struct PrimeCorrPlan {
                             const size_t idx_base = static_cast<size_t>(i) * n2 + j0;
                             const u64 ep = ep_tbl[i], ep_ws = ep_ws_tbl[i];
                             if (!a_ntt_w) {
-                                u64* ca = col_a8.data() + size_t(i) * 8u;
+                                const u64 epg = epg_tbl[i], epg_ws = epg_ws_tbl[i];
+                                u64* ca = wt.col_a8.data() + size_t(i) * 8u;
                                 for (size_t c = 0; c < nc; ++c) {
                                     const size_t idx = idx_base + c;
-                                    const u64 av = (idx == 0) ? a_hat_w[0]
-                                                              : shoup_mul(a_hat_w[static_cast<size_t>(n_orb) - idx], gamma_w, gamma_ws, q);
-                                    ca[c] = shoup_mul(av, ep, ep_ws, q);
+                                    ca[c] = (idx == 0) ? a_hat_w[0]
+                                                       : shoup_mul(a_hat_w[static_cast<size_t>(n_orb) - idx], epg, epg_ws, q);
                                 }
                             }
                             if (!b_ntt_w) {
-                                u64* cb = col_b8.data() + size_t(i) * 8u;
+                                u64* cb = wt.col_b8.data() + size_t(i) * 8u;
                                 const u64* bh = b_hat_w + idx_base;
                                 for (size_t c = 0; c < nc; ++c) {
                                     cb[c] = shoup_mul(bh[c], ep, ep_ws, q);
@@ -1294,17 +1645,17 @@ struct PrimeCorrPlan {
                             }
                         }
                         if (!a_ntt_w) {
-                            dft_n1.apply_ws_batch8(col_a8.data(), eval_a8.data(), nc, false, ws_n1);
+                            dft_n1.apply_ws_batch8(wt.col_a8.data(), wt.eval_a8.data(), nc, false, wt.ws_n1);
                             for (uint32_t m = 0; m < n1; ++m) {
                                 std::memcpy(buf_am.data() + static_cast<size_t>(m) * n2 + j0,
-                                            eval_a8.data() + size_t(m) * 8u, nc * sizeof(u64));
+                                            wt.eval_a8.data() + size_t(m) * 8u, nc * sizeof(u64));
                             }
                         }
                         if (!b_ntt_w) {
-                            dft_n1.apply_ws_batch8(col_b8.data(), eval_b8.data(), nc, false, ws_n1);
+                            dft_n1.apply_ws_batch8(wt.col_b8.data(), wt.eval_b8.data(), nc, false, wt.ws_n1);
                             for (uint32_t m = 0; m < n1; ++m) {
                                 std::memcpy(buf_bm.data() + static_cast<size_t>(m) * n2 + j0,
-                                            eval_b8.data() + size_t(m) * 8u, nc * sizeof(u64));
+                                            wt.eval_b8.data() + size_t(m) * 8u, nc * sizeof(u64));
                             }
                         }
                     }
@@ -1313,9 +1664,10 @@ struct PrimeCorrPlan {
 
             {
                 std::atomic<uint32_t> next_m{0u};
-                const size_t workers = std::min<size_t>(pool.num_threads(), static_cast<size_t>(n1));
-                pool.parallel_for(workers, [&](size_t, size_t, size_t) {
-                    std::vector<u64> pa(P), pb(P);
+                const size_t workers = std::min<size_t>(n_threads, static_cast<size_t>(n1));
+                pool.parallel_for(workers, [&](size_t, size_t, size_t tid) {
+                    std::vector<u64>& pa = tls[tid].pa;
+                    std::vector<u64>& pb = tls[tid].pb;
                     for (;;) {
                         const uint32_t m = next_m.fetch_add(1u, std::memory_order_relaxed);
                         if (m >= n1) break;
@@ -1352,21 +1704,19 @@ struct PrimeCorrPlan {
             }
 
             const size_t n_blk = (static_cast<size_t>(n2) + 7u) / 8u;
-            pool.parallel_for(n_blk, [&](size_t blk_begin, size_t blk_end, size_t) {
-                std::vector<u64> in8(size_t(n1) * 8u), out8(size_t(n1) * 8u);
-                SmallDFTPlan::Workspace ws_n1;
-                ws_n1.init_for(dft_n1);
+            pool.parallel_for(n_blk, [&](size_t blk_begin, size_t blk_end, size_t tid) {
+                WorkerTLS& wt = tls[tid];
                 for (size_t blk = blk_begin; blk < blk_end; ++blk) {
                     const size_t j0 = blk * 8u;
                     const size_t nc = std::min<size_t>(8u, static_cast<size_t>(n2) - j0);
                     for (uint32_t m = 0; m < n1; ++m) {
-                        std::memcpy(in8.data() + size_t(m) * 8u,
+                        std::memcpy(wt.in8.data() + size_t(m) * 8u,
                                     buf_am.data() + static_cast<size_t>(m) * n2 + j0, nc * sizeof(u64));
                     }
-                    dft_n1.apply_ws_batch8(in8.data(), out8.data(), nc, true, ws_n1);
+                    dft_n1.apply_ws_batch8(wt.in8.data(), wt.out8.data(), nc, true, wt.ws_n1);
                     for (uint32_t i = 0; i < n1; ++i) {
                         const u64 iep = iep_tbl[i], iep_ws = iep_ws_tbl[i];
-                        const u64* o8 = out8.data() + size_t(i) * 8u;
+                        const u64* o8 = wt.out8.data() + size_t(i) * 8u;
                         const size_t base = (static_cast<size_t>(i) * n2 + j0) * 12u + w;
                         for (size_t c = 0; c < nc; ++c) {
                             Schan[base + c * 12u] = shoup_mul(o8[c], iep, iep_ws, q);
@@ -1409,8 +1759,8 @@ struct PrimeCorrPlan {
                 dft12.apply_ws(tmp12, out12, false, ws12);
                 for (uint32_t w = 0; w < 12u; ++w) a_hat[static_cast<size_t>(w) * n_orb + i] = out12[w];
                 for (uint32_t u = 0; u < 12u; ++u) tmp12[u] = b_q[i][u];
-                dft12.apply_ws(tmp12, out12, true, ws12);
-                for (uint32_t w = 0; w < 12u; ++w) b_hat[static_cast<size_t>(w) * n_orb + i] = mulmod64(out12[w], 12ULL, q);
+                dft12.apply_ws(tmp12, out12, true, ws12, /*scale_inv=*/false);
+                for (uint32_t w = 0; w < 12u; ++w) b_hat[static_cast<size_t>(w) * n_orb + i] = out12[w];
             }
         });
         std::vector<u64> Schan, buf_am, buf_bm;
@@ -1580,6 +1930,9 @@ inline void fp_packed_to_hat_prime(
 {
     const size_t n_orb = fp_in.size();
     hat_out.resize(12ULL * n_orb);
+    const bool use_fast_mod = plan.dft12.use_barrett;
+    const u64 q = plan.q, q2 = 2ULL * q;
+    const u64 t64 = plan.two64_mod_q, t64_ws = plan.two64_ws, mu = plan.dft12.barrett_mu;
     pool.parallel_for(n_orb, [&](size_t i_begin, size_t i_end, size_t) {
         u64 tmp12[12], out12[12];
         SmallDFTPlan::Workspace ws12;
@@ -1594,14 +1947,11 @@ inline void fp_packed_to_hat_prime(
                     const u128 c = static_cast<u128>(src[3 * u + 0]) |
                                    (static_cast<u128>(src[3 * u + 1]) << 32) |
                                    (static_cast<u128>(src[3 * u + 2]) << 64);
-                    tmp12[u] = fp_mod.centered_mod_q(c, plan.q, plan.two64_mod_q);
+                    tmp12[u] = use_fast_mod ? fp_mod.centered_mod_q_fast(c, q, q2, t64, t64_ws, mu)
+                                            : fp_mod.centered_mod_q(c, q, t64);
                 }
-                plan.dft12.apply_ws(tmp12, out12, !is_row, ws12);
-                if (is_row) {
-                    for (uint32_t w = 0; w < 12u; ++w) stage[w][off] = out12[w];
-                } else {
-                    for (uint32_t w = 0; w < 12u; ++w) stage[w][off] = mulmod64(out12[w], 12ULL, plan.q);
-                }
+                plan.dft12.apply_ws(tmp12, out12, !is_row, ws12, /*scale_inv=*/false);
+                for (uint32_t w = 0; w < 12u; ++w) stage[w][off] = out12[w];
             }
             for (uint32_t w = 0; w < 12u; ++w) {
                 std::memcpy(hat_out.data() + static_cast<size_t>(w) * n_orb + base, stage[w], len * sizeof(u64));
@@ -1619,6 +1969,9 @@ inline void build_vertex_hat_prime(
     hat_out.resize(12ULL * static_cast<size_t>(n_orb));
     const u128 omega_m = modn.to_mont(omega);
     const u128 coeff_m = modn.to_mont(coeff);
+    const bool use_fast_mod = plan.dft12.use_barrett;
+    const u64 q = plan.q, q2 = 2ULL * q;
+    const u64 t64 = plan.two64_mod_q, t64_ws = plan.two64_ws, mu = plan.dft12.barrett_mu;
     pool.parallel_for(static_cast<size_t>(n_orb), [&](size_t i_begin, size_t i_end, size_t) {
         u128 wi = modn.pow_std(omega, static_cast<u128>(i_begin));
         u64 tmp12[12], out12[12];
@@ -1635,14 +1988,11 @@ inline void build_vertex_hat_prime(
                 if (is_row) ctx.to_normal12(el, coords, /*keep_mont=*/true);
                 else ctx.to_dual12(el, coords, /*keep_mont=*/true);
                 for (int u = 0; u < 12; ++u) {
-                    tmp12[u] = ctx.fp.centered_mod_q(coords[u], plan.q, plan.two64_mod_q);
+                    tmp12[u] = use_fast_mod ? ctx.fp.centered_mod_q_fast(coords[u], q, q2, t64, t64_ws, mu)
+                                            : ctx.fp.centered_mod_q(coords[u], q, t64);
                 }
-                plan.dft12.apply_ws(tmp12, out12, !is_row, ws12);
-                if (is_row) {
-                    for (uint32_t w = 0; w < 12u; ++w) stage[w][off] = out12[w];
-                } else {
-                    for (uint32_t w = 0; w < 12u; ++w) stage[w][off] = mulmod64(out12[w], 12ULL, plan.q);
-                }
+                plan.dft12.apply_ws(tmp12, out12, !is_row, ws12, /*scale_inv=*/false);
+                for (uint32_t w = 0; w < 12u; ++w) stage[w][off] = out12[w];
                 wi = modn.mul_by_mont(wi, omega_m);
             }
             for (uint32_t w = 0; w < 12u; ++w) {
@@ -1910,7 +2260,8 @@ struct WorkspaceBytes {
 inline WorkspaceBytes compute_workspace_bytes(const SplitPreset& pr, size_t table_cap, size_t threads = 1u) noexcept {
     const u64 n_orb = pr.n_orb();
     const u64 d_ord = pr.d_ord();
-    const u64 n_workers = std::min<u64>(std::max<u64>(1ULL, static_cast<u64>(threads)), std::max<u64>(1ULL, pr.n1));
+    const u64 n_threads = std::max<u64>(1ULL, static_cast<u64>(threads));
+    const u64 n_workers = std::min<u64>(n_threads, std::max<u64>(1ULL, pr.n1));
     WorkspaceBytes ws{};
     ws.table_bytes = static_cast<u64>(table_cap) * sizeof(FlatEntry);
     ws.acc_crt_bytes = d_ord * sizeof(u128);
@@ -1918,7 +2269,9 @@ inline WorkspaceBytes compute_workspace_bytes(const SplitPreset& pr, size_t tabl
     ws.hat_pair_bytes = 2ULL * 12ULL * n_orb * sizeof(u64);
     ws.fp_pair_bytes = 2ULL * n_orb * sizeof(Fp12Packed);
     ws.ntt_buf_bytes = 2ULL * n_orb * sizeof(u64);
-    ws.pa_pb_bytes = n_workers * 2ULL * static_cast<u64>(pr.P) * sizeof(u64);
+    // WorkerTLS: pa/pb capped at min(threads, n1) + per-thread 6*n1*8 + SmallDFTPlan::Workspace (<=24*n1) u64s.
+    ws.pa_pb_bytes = n_workers * 2ULL * static_cast<u64>(pr.P) * sizeof(u64) +
+                     n_threads * (6ULL * pr.n1 * 8ULL + 24ULL * pr.n1) * sizeof(u64);
     ws.scratch_headroom_bytes = 1ULL << 20;
     return ws;
 }
